@@ -514,3 +514,46 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
 
     runtime.shutdown_gracefully();
 }
+
+#[gpui_kit::test]
+fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut TestAppContext) {
+    let dir = IsolatedTestDir::new("history-no-resync-theme");
+    let runtime = build_test_runtime(&dir);
+    let sentinel = gpui_kit::Hsla {
+        h: 0.33,
+        s: 0.77,
+        l: 0.44,
+        a: 0.91,
+    };
+
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(680.0), px(420.0)),
+        ))),
+        ..Default::default()
+    };
+
+    let mut caret_after_new = None;
+    let opened = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let rt = Rc::clone(&runtime);
+        cx.open_window(opts, |window, cx| {
+            gpui_kit::component::Theme::global_mut(cx).caret = sentinel;
+            let view =
+                cx.new(|cx| crate::history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+            caret_after_new = Some(gpui_kit::component::Theme::global(cx).caret);
+            cx.new(|cx| {
+                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+            })
+        })
+    });
+    assert!(opened.is_ok(), "headless history panel window should open");
+    assert_eq!(
+        caret_after_new,
+        Some(sentinel),
+        "HistoryPanel::new must rely on AppWorkspaceView's prior sync_component_theme instead of re-invoking ComponentTheme::change"
+    );
+
+    runtime.shutdown_gracefully();
+}

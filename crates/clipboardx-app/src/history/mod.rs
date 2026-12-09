@@ -35,7 +35,7 @@ use crate::history::undo::{DeletedClipUndoStack, UNDO_TTL};
 use crate::icons::{allows_search_focus, sync_readonly_textarea};
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
-use crate::theme::{ThemePalette, lerp_f32, sync_component_theme, ui_font_family};
+use crate::theme::{ThemePalette, lerp_f32, ui_font_family};
 use crate::vault::VaultUiState;
 
 pub(super) const WARM_THUMB_BATCH: usize = 2;
@@ -387,7 +387,6 @@ impl HistoryPanel {
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&palette, Some(window), cx);
 
         let is_slim = cfg.is_compact_mode;
 
