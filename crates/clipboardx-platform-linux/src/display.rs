@@ -18,6 +18,7 @@ mod imp {
     };
 
     use crate::window::imp::resolve_role;
+    use crate::window::with_own_x11_window;
     use crate::x11_dl::{SharedX11Conn, XA_CARDINAL, with_x11};
 
     /// Computes per-monitor usable work areas on an already-locked `SharedX11Conn`.
@@ -73,7 +74,7 @@ mod imp {
     }
 
     pub(super) fn own_window_monitor_work_area() -> Option<ScreenRect> {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let win = resolve_role(conn, WindowRole::Main)?;
             let (l, t, r, b) = conn.window_rect(win)?;
             let areas = query_all_monitor_work_areas(conn);

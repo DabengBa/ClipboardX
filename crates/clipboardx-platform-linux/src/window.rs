@@ -12,6 +12,9 @@ use clipboardx_platform_shared::{
 use crate::LinuxBackend;
 
 #[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use imp::with_own_x11_window;
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) mod imp {
     use std::ffi::c_ulong;
     use std::sync::Mutex;
@@ -31,6 +34,23 @@ pub(crate) mod imp {
 
     static WINDOW_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
     static HOVER_CARD_RECT_PHYS: Mutex<Option<ScreenRect>> = Mutex::new(None);
+
+    /// Returns `true` when ClipboardX's own GPUI windows are backed by X11 and can be queried
+    /// or managed via EWMH. Matches `gpui-pre-linux`'s backend selection: GPUI uses native
+    /// Wayland (`wl_surface`, never present in XWayland's `_NET_CLIENT_LIST`) iff
+    /// `WAYLAND_DISPLAY` is set and non-empty, regardless of `XDG_SESSION_TYPE`.
+    pub(crate) fn should_use_x11_own_window_bridge(wayland_display: Option<&str>) -> bool {
+        wayland_display.is_none_or(str::is_empty)
+    }
+
+    /// Runs `f` against `SharedX11Conn` only when ClipboardX's own windows live on X11.
+    pub(crate) fn with_own_x11_window<R>(f: impl FnOnce(&mut SharedX11Conn) -> R) -> Option<R> {
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        if !should_use_x11_own_window_bridge(wayland_display.as_deref()) {
+            return None;
+        }
+        with_x11(f)
+    }
 
     fn find_own_window_for_role(conn: &mut SharedX11Conn, role: WindowRole) -> Option<c_ulong> {
         let self_pid = std::process::id();
@@ -69,7 +89,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn remember_own_window_hwnd() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = find_own_window_for_role(conn, WindowRole::Main) {
                 WINDOW_ROLES.register(WindowRole::Main, ulong_to_usize(win));
             }
@@ -81,7 +101,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn register_hover_preview_hwnd() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = find_own_window_for_role(conn, WindowRole::HoverPreview) {
                 WINDOW_ROLES.register(WindowRole::HoverPreview, ulong_to_usize(win));
                 conn.set_window_skip_taskbar_and_pager(win);
@@ -97,7 +117,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn register_tray_popup_hwnd() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = find_own_window_for_role(conn, WindowRole::TrayMenu) {
                 WINDOW_ROLES.register(WindowRole::TrayMenu, ulong_to_usize(win));
                 conn.set_window_skip_taskbar_and_pager(win);
@@ -110,7 +130,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn set_own_window_topmost(topmost: bool) {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = resolve_role(conn, WindowRole::Main) {
                 conn.set_window_above(win, topmost);
             }
@@ -118,7 +138,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn bring_own_window_to_front(keep_topmost: bool) {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = resolve_role(conn, WindowRole::Main) {
                 conn.set_window_above(win, keep_topmost);
                 conn.activate_window(win);
@@ -133,7 +153,7 @@ pub(crate) mod imp {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     ) {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             let Some(win) = resolve_role(conn, WindowRole::TrayMenu) else {
                 return;
             };
@@ -161,7 +181,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn configure_pin_sticker_window() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = find_own_window_for_role(conn, WindowRole::PinSticker) {
                 WINDOW_ROLES.register_with_liveness(
                     WindowRole::PinSticker,
@@ -175,7 +195,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn begin_native_window_drag() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             let Some(win) = resolve_role(conn, WindowRole::Main) else {
                 return;
             };
@@ -198,7 +218,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn begin_native_window_resize(edge: WindowResizeEdge) {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             let Some(win) = resolve_role(conn, WindowRole::Main) else {
                 return;
             };
@@ -212,7 +232,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn own_window_visual_rect() -> Option<ScreenRect> {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let win = resolve_role(conn, WindowRole::Main)?;
             conn.window_rect(win)
         })
@@ -220,7 +240,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn move_own_window_visual_to(phys_visual_x: i32, phys_visual_y: i32) -> bool {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let Some(win) = resolve_role(conn, WindowRole::Main) else {
                 return false;
             };
@@ -237,7 +257,7 @@ pub(crate) mod imp {
         phys_vis_h: i32,
         topmost: Option<bool>,
     ) -> bool {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let Some(win) = resolve_role(conn, WindowRole::Main) else {
                 return false;
             };
@@ -256,7 +276,7 @@ pub(crate) mod imp {
         preferred_visual_origin: Option<ScreenPoint>,
         phys_edge_margin: i32,
     ) -> Option<ScreenPoint> {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let preferred = preferred_visual_origin.or_else(|| {
                 let win = resolve_role(conn, WindowRole::Main)?;
                 let (l, t, _, _) = conn.window_rect(win)?;
@@ -305,7 +325,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let Some(main_win) = resolve_role(conn, WindowRole::Main) else {
                 return true;
             };
@@ -346,7 +366,7 @@ pub(crate) mod imp {
         if let Ok(mut guard) = HOVER_CARD_RECT_PHYS.lock() {
             *guard = None;
         }
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if let Some(win) = resolve_role(conn, WindowRole::HoverPreview) {
                 conn.unmap_window(win);
             }
@@ -354,7 +374,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn activate_hover_preview_popup() {
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             let Some(active) = conn.active_window() else {
                 return;
             };
@@ -372,7 +392,7 @@ pub(crate) mod imp {
         if preview == 0 {
             return;
         }
-        let _ = with_x11(|conn| {
+        let _ = with_own_x11_window(|conn| {
             if conn.active_window() == Some(preview)
                 && let Some(main) = resolve_role(conn, WindowRole::Main)
             {
@@ -382,7 +402,7 @@ pub(crate) mod imp {
     }
 
     pub(super) fn is_cursor_over_own_window() -> Option<bool> {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let win = resolve_role(conn, WindowRole::Main)?;
             let rect = conn.window_rect(win)?;
             let (cx, cy, _) = conn.query_pointer_root()?;
@@ -393,7 +413,7 @@ pub(crate) mod imp {
 
     pub(super) fn is_cursor_over_hover_preview() -> Option<bool> {
         let cached_card = HOVER_CARD_RECT_PHYS.lock().ok().and_then(|g| *g);
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let (cx, cy, _) = conn.query_pointer_root()?;
             if let Some(rect) = cached_card {
                 return Some(point_in_rect(rect, cx, cy));
@@ -681,5 +701,21 @@ impl WindowBackend for LinuxBackend {
         {
             None
         }
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::imp::should_use_x11_own_window_bridge;
+
+    #[test]
+    fn x11_own_window_bridge_matches_gpui_wayland_backend_selection() {
+        // Native Wayland sessions (non-empty WAYLAND_DISPLAY): GPUI opens wl_surface windows.
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-0")));
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-1")));
+        // Pure X11 or XWayland-forced launches (WAYLAND_DISPLAY unset or empty, even when
+        // XDG_SESSION_TYPE=wayland): GPUI opens X11 windows that require EWMH management.
+        assert!(should_use_x11_own_window_bridge(None));
+        assert!(should_use_x11_own_window_bridge(Some("")));
     }
 }

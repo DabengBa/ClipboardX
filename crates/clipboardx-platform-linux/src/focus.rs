@@ -16,6 +16,7 @@ mod imp {
     use clipboardx_model::{ForegroundWindowToken, PlatformError};
     use clipboardx_platform_shared::{ActiveWindowInfo, parse_wm_class_bytes, rect_covers_display};
 
+    use crate::window::with_own_x11_window;
     use crate::x11_dl::{XA_WINDOW, u64_to_ulong, ulong_to_usize, usize_to_ulong, with_x11};
 
     fn read_proc_comm(pid: u32) -> Option<String> {
@@ -93,7 +94,7 @@ mod imp {
     }
 
     pub(super) fn is_own_process_foreground() -> bool {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let Some(active) = conn.active_window() else {
                 return false;
             };
