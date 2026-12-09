@@ -15,8 +15,7 @@ use clipboardx_platform::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AppContext, Bounds, Entity, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use rust_i18n::t;
 
@@ -832,19 +831,20 @@ impl ShellController {
                 )
             };
 
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            inactive_frame_interval: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let options = crate::shell::policy::apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            cx.compositor_name(),
+        );
 
         let runtime = Rc::clone(&self.runtime);
         let mut built_view: Option<Entity<HoverPreviewPopupView>> = None;
@@ -855,6 +855,10 @@ impl ShellController {
             anchor_row_center_y: row_center_y,
         };
         let opened = cx.open_window(options, |window, cx| {
+            crate::shell::policy::restore_borderless_window_decorations(
+                window,
+                cx.compositor_name(),
+            );
             register_hover_preview_hwnd();
             let view = cx.new(|cx| HoverPreviewPopupView::new(runtime, initial_spec, window, cx));
             built_view = Some(view.clone());
@@ -931,23 +935,28 @@ impl ShellController {
                     cx,
                 )
             });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let options = crate::shell::policy::apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            cx.compositor_name(),
+        );
 
         let runtime = Rc::clone(&self.runtime);
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let opened = cx.open_window(options, |window, cx| {
+            crate::shell::policy::restore_borderless_window_decorations(
+                window,
+                cx.compositor_name(),
+            );
             register_tray_popup_hwnd();
             let scale = window.scale_factor();
             let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
@@ -1026,18 +1035,19 @@ impl ShellController {
             other => other,
         };
 
-        let options = WindowOptions {
-            window_bounds: Some(cascaded_bounds),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let options = crate::shell::policy::apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(cascaded_bounds),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            cx.compositor_name(),
+        );
 
         let payload = PinStickerPayload {
             sticker_id,
@@ -1054,6 +1064,10 @@ impl ShellController {
         let mut built_view: Option<Entity<PinStickerView>> = None;
 
         let opened = cx.open_window(options, |window, cx| {
+            crate::shell::policy::restore_borderless_window_decorations(
+                window,
+                cx.compositor_name(),
+            );
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();

@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use clipboardx_model::PlatformCapabilities;
 use clipboardx_platform::{WindowResizeEdge, begin_native_window_resize, capabilities};
-use gpui_kit::{ResizeEdge, Window};
+use gpui_kit::{ResizeEdge, Window, WindowBackgroundAppearance, WindowDecorations, WindowOptions};
 
 /// Process-lifetime immutable subset of desktop capabilities cached on first access.
 fn static_capabilities() -> &'static PlatformCapabilities {
@@ -236,6 +236,50 @@ pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {
     (compositor_name == "Wayland").then(|| MAIN_PANEL_WAYLAND_APP_ID.to_owned())
 }
 
+/// Initial `WindowOptions::window_decorations` for borderless transparent GPUI windows.
+///
+/// On native Wayland, `gpui-pre`'s `Window::new` creates `WaylandWindowState` with
+/// `decorations = Client, background = Opaque` (building transparent Wgpu pipelines once),
+/// then invokes `request_decorations(options.window_decorations.unwrap_or(Server))` before
+/// `set_background_appearance(options.window_background)`. Leaving `window_decorations` as
+/// `None` bounces `is_transparent()` through `true -> false -> true`, triggering two redundant
+/// full WGSL/Vulkan pipeline and swapchain rebuilds on every window open.
+///
+/// Requesting `Client` initially keeps `is_transparent()` continuously `true` across both
+/// calls; [`restore_borderless_window_decorations`] then restores `Server` inside the
+/// `open_window` builder after `background_appearance` is already `Transparent` (zero rebuilds,
+/// while keeping `gpui_kit::base::Root` free of `gpui-component`'s 20px Linux CSD border).
+pub fn resolve_initial_borderless_decorations(compositor_name: &str) -> Option<WindowDecorations> {
+    (compositor_name == "Wayland").then_some(WindowDecorations::Client)
+}
+
+/// Returns `true` when `window.request_decorations(WindowDecorations::Server)` should run inside
+/// the `open_window` builder after `background_appearance` is already `Transparent`.
+pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bool {
+    compositor_name == "Wayland"
+}
+
+/// Applies shared borderless transparent chrome options (`titlebar = None`,
+/// `WindowBackgroundAppearance::Transparent`, and Wayland initial `WindowDecorations::Client`).
+pub fn apply_borderless_window_chrome(
+    mut options: WindowOptions,
+    compositor_name: &str,
+) -> WindowOptions {
+    options.titlebar = None;
+    options.window_background = WindowBackgroundAppearance::Transparent;
+    options.window_decorations = resolve_initial_borderless_decorations(compositor_name);
+    options
+}
+
+/// Restores `WindowDecorations::Server` on native Wayland once `Window::new` has already applied
+/// `WindowBackgroundAppearance::Transparent`, keeping `is_transparent()` true (no pipeline
+/// rebuild) while keeping `gpui_kit::base::Root` on the frameless passthrough path.
+pub fn restore_borderless_window_decorations(window: &Window, compositor_name: &str) {
+    if should_restore_server_decorations_after_open(compositor_name) {
+        window.request_decorations(WindowDecorations::Server);
+    }
+}
+
 /// Configures a short-lived background helper child process (such as `--native-ocr-worker`)
 /// so it never flashes a visible console window on Windows.
 pub fn configure_background_child_command(cmd: &mut Command) {
@@ -377,5 +421,45 @@ mod tests {
         assert_eq!(resolve_main_panel_app_id("X11"), None);
         assert_eq!(resolve_main_panel_app_id("headless"), None);
         assert_eq!(resolve_main_panel_app_id(""), None);
+    }
+
+    #[test]
+    fn borderless_chrome_avoids_wayland_opaque_bounce_without_affecting_other_backends() {
+        assert_eq!(
+            resolve_initial_borderless_decorations("Wayland"),
+            Some(WindowDecorations::Client)
+        );
+        assert!(should_restore_server_decorations_after_open("Wayland"));
+
+        for other in ["X11", "headless", ""] {
+            assert_eq!(resolve_initial_borderless_decorations(other), None);
+            assert!(!should_restore_server_decorations_after_open(other));
+        }
+
+        let wayland_opts = apply_borderless_window_chrome(
+            WindowOptions {
+                kind: gpui_kit::WindowKind::PopUp,
+                ..Default::default()
+            },
+            "Wayland",
+        );
+        assert_eq!(
+            wayland_opts.window_decorations,
+            Some(WindowDecorations::Client)
+        );
+        assert_eq!(
+            wayland_opts.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(wayland_opts.titlebar.is_none());
+        assert_eq!(wayland_opts.kind, gpui_kit::WindowKind::PopUp);
+
+        let x11_opts = apply_borderless_window_chrome(WindowOptions::default(), "X11");
+        assert_eq!(x11_opts.window_decorations, None);
+        assert_eq!(
+            x11_opts.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(x11_opts.titlebar.is_none());
     }
 }

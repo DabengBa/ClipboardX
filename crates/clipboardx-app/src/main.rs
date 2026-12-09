@@ -27,8 +27,7 @@ use clipboardx_model::{CapturedClipboardEvent, ClipboardPayload};
 use clipboardx_ocr::native_provider;
 use clipboardx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
-    AppContext, Bounds, QuitMode, Styled, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
@@ -440,24 +439,31 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 runtime.ignore_next_copy();
             }
 
-            let make_smoke_options = || WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(32.0), px(32.0)),
-                    size(px(680.0), px(420.0)),
-                ))),
-                titlebar: None,
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
+            let make_smoke_options = |compositor_name: &str| {
+                crate::shell::policy::apply_borderless_window_chrome(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(32.0), px(32.0)),
+                            size(px(680.0), px(420.0)),
+                        ))),
+                        focus: false,
+                        show: true,
+                        kind: WindowKind::PopUp,
+                        is_movable: false,
+                        is_resizable: false,
+                        is_minimizable: false,
+                        ..Default::default()
+                    },
+                    compositor_name,
+                )
             };
 
             let rt_for_win = Rc::clone(&runtime);
-            let opened = cx.open_window(make_smoke_options(), |window, cx| {
+            let opened = cx.open_window(make_smoke_options(cx.compositor_name()), |window, cx| {
+                crate::shell::policy::restore_borderless_window_decorations(
+                    window,
+                    cx.compositor_name(),
+                );
                 clipboardx_platform::remember_own_window_hwnd();
                 let scale = window.scale_factor().max(0.5);
                 clipboardx_platform::configure_custom_shadow_window(
@@ -532,20 +538,27 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 
                 cx.update(|cx| {
                     let rt_second = Rc::clone(&rt_for_reopen);
-                    if let Ok(second_handle) = cx.open_window(make_smoke_options(), |window, cx| {
-                        clipboardx_platform::remember_own_window_hwnd();
-                        let scale = window.scale_factor().max(0.5);
-                        clipboardx_platform::configure_custom_shadow_window(
-                            (crate::shell::window_shadow_margin() * scale).round() as i32,
-                            (clipboardx_model::LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                        );
-                        let view =
-                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
-                        cx.new(|cx| {
-                            gpui_kit::base::Root::new(view, window, cx)
-                                .bg(gpui_kit::transparent_black())
+                    if let Ok(second_handle) =
+                        cx.open_window(make_smoke_options(cx.compositor_name()), |window, cx| {
+                            crate::shell::policy::restore_borderless_window_decorations(
+                                window,
+                                cx.compositor_name(),
+                            );
+                            clipboardx_platform::remember_own_window_hwnd();
+                            let scale = window.scale_factor().max(0.5);
+                            clipboardx_platform::configure_custom_shadow_window(
+                                (crate::shell::window_shadow_margin() * scale).round() as i32,
+                                (clipboardx_model::LayoutSpec::WINDOW_RADIUS * scale).round()
+                                    as i32,
+                            );
+                            let view = cx
+                                .new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                            cx.new(|cx| {
+                                gpui_kit::base::Root::new(view, window, cx)
+                                    .bg(gpui_kit::transparent_black())
+                            })
                         })
-                    }) {
+                    {
                         *active_for_cycle.borrow_mut() = Some(second_handle);
                         let finish_on_second = Rc::clone(&finish_cycle);
                         let _ = second_handle.update(cx, |_, window, _| {

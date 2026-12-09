@@ -37,8 +37,7 @@ use clipboardx_platform::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
@@ -408,30 +407,33 @@ impl ShellController {
         .unwrap_or_else(|| {
             WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx)
         });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: policy::resolve_main_panel_app_id(cx.compositor_name()),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: false,
-            inactive_frame_interval: None,
-            window_min_size: Some(size(
-                px(CAPSULE_IDLE_WIDTH + pad),
-                px(CAPSULE_IDLE_HEIGHT + pad),
-            )),
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = policy::apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: policy::resolve_main_panel_app_id(compositor),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: false,
+                inactive_frame_interval: None,
+                window_min_size: Some(size(
+                    px(CAPSULE_IDLE_WIDTH + pad),
+                    px(CAPSULE_IDLE_HEIGHT + pad),
+                )),
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let runtime = Rc::clone(&self.runtime);
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
         let mut built_view: Option<Entity<AppWorkspaceView>> = None;
         let opened = cx.open_window(options, |window, cx| {
+            policy::restore_borderless_window_decorations(window, cx.compositor_name());
             remember_own_window_hwnd();
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);
