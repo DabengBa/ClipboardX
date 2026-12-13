@@ -959,7 +959,10 @@ impl X11IncrWriteTransfer {
             self.finished = true;
             return Some(&[]);
         }
-        let end = self.offset.saturating_add(self.chunk_size).min(self.payload.len());
+        let end = self
+            .offset
+            .saturating_add(self.chunk_size)
+            .min(self.payload.len());
         let slice = &self.payload[self.offset..end];
         self.offset = end;
         Some(slice)

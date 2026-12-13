@@ -220,11 +220,9 @@ pub fn query_unix_utc_offset_seconds() -> i32 {
     static OFFSET_CACHE: Mutex<UtcOffsetCache> = Mutex::new(UtcOffsetCache::new());
     let now = Instant::now();
     match OFFSET_CACHE.lock() {
-        Ok(mut cache) => cache.get_or_refresh_checked(
-            now,
-            UNIX_UTC_OFFSET_CACHE_TTL,
-            query_unix_utc_offset_live,
-        ),
+        Ok(mut cache) => {
+            cache.get_or_refresh_checked(now, UNIX_UTC_OFFSET_CACHE_TTL, query_unix_utc_offset_live)
+        }
         Err(mut poisoned) => poisoned.get_mut().get_or_refresh_checked(
             now,
             UNIX_UTC_OFFSET_CACHE_TTL,
@@ -489,7 +487,9 @@ mod tests {
                 }
             }
         }
-        for bad in ["", "+", "+08", "+080", "0800", "+2400", "-0060", "+中文", "-éé"] {
+        for bad in [
+            "", "+", "+08", "+080", "0800", "+2400", "-0060", "+中文", "-éé",
+        ] {
             assert_eq!(parse_utc_offset_z_checked(bad), None);
             assert_eq!(parse_utc_offset_z(bad), 0);
         }

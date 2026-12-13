@@ -723,8 +723,9 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
 
             if !active_incr.is_empty() {
                 let now = Instant::now();
-                active_incr
-                    .retain(|_, entry| now.duration_since(entry.last_activity) < INCR_TRANSFER_TIMEOUT);
+                active_incr.retain(|_, entry| {
+                    now.duration_since(entry.last_activity) < INCR_TRANSFER_TIMEOUT
+                });
             }
 
             poll_readable(fd, 45);

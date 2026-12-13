@@ -297,9 +297,10 @@ fn probe_wayland_transaction(
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
-    let files = read_first_advertised_wayland_mime(&formats, &["text/uri-list"], MAX_CLIP_TEXT_BYTES)
-        .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
-        .unwrap_or_default();
+    let files =
+        read_first_advertised_wayland_mime(&formats, &["text/uri-list"], MAX_CLIP_TEXT_BYTES)
+            .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
 
     let plain_text = read_first_advertised_wayland_mime(
         &formats,
@@ -318,7 +319,8 @@ fn probe_wayland_transaction(
     )
     .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png = read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES);
+    let native_png =
+        read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES);
     let has_image = native_png.is_some();
 
     let raw = RawClipboardData {

@@ -332,7 +332,7 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
     let mut fmt = 0u32;
     let mut name_buf = [0u16; 256];
 
-    // Phase 1: enumerate all advertised format names without materializing any clipboard payload.
+    // First pass: enumerate all advertised format names without materializing any clipboard payload.
     for _ in 0..MAX_ENUMERATED_FORMATS {
         // SAFETY: `EnumClipboardFormats` iterates registered formats while clipboard is open.
         fmt = unsafe { EnumClipboardFormats(fmt) };
@@ -358,7 +358,7 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
         }
     }
 
-    // Phase 2: materialize safe custom registered formats only when not a deferred Word link object.
+    // Second pass: materialize safe custom registered formats only when not a deferred Word link object.
     let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
     if collect_native_raw && !cbx_platform_shared::has_deferred_word_link_formats(&names) {
         for (fmt, name) in custom_candidates {

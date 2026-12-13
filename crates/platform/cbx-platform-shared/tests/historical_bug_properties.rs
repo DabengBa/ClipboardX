@@ -297,9 +297,8 @@ fn counterexample_wayland_rtf_only_imageless_html_and_plain_fallback_echoes_are_
         html: Some("<hr><img src=\"x.png\">".to_owned()),
         rtf: None,
     };
-    let html_fps = collect_batch_suppression_fingerprints(&ClipboardWriteBatch::primary_only(
-        img_html_rich,
-    ));
+    let html_fps =
+        collect_batch_suppression_fingerprints(&ClipboardWriteBatch::primary_only(img_html_rich));
     let empty_plain_html_echo = ClipboardPayload::RichText {
         plain: String::new(),
         html: Some("<hr><img src=\"x.png\">".to_owned()),
@@ -357,11 +356,7 @@ fn counterexample_mime_priority_fallback_quoted_charset_and_utf16_rejection() {
     );
     assert_eq!(
         ordered,
-        vec![
-            "UTF8_STRING",
-            "text/plain; charset = \"UTF-8\"",
-            "STRING",
-        ]
+        vec!["UTF8_STRING", "text/plain; charset = \"UTF-8\"", "STRING",]
     );
 }
 
