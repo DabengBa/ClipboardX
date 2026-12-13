@@ -19,9 +19,10 @@ use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadClock, X11IncrWriteTable, X11IncrWriteTransfer, classify_raw_clipboard_data,
-    encode_gnome_copied_files_paths, encode_uri_list_paths, has_deferred_word_link_formats,
-    is_forbidden_native_raw_format, is_linux_confidential_target_name, is_x11_selection_owner_torn,
+    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrWriteTable,
+    X11IncrWriteTransfer, classify_raw_clipboard_data, encode_gnome_copied_files_paths,
+    encode_uri_list_paths, has_deferred_word_link_formats, is_forbidden_native_raw_format,
+    is_linux_confidential_target_name, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
     parse_uri_list_paths, select_advertised_mimes_in_priority_order, sleep_interruptible,
 };
@@ -30,7 +31,7 @@ use super::x11::{
     EVENT_PROPERTY_NOTIFY, EVENT_SELECTION_CLEAR, PROP_MODE_REPLACE, PROPERTY_CHANGE_MASK,
     PROPERTY_DELETE, PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api, XA_ATOM,
     XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent, has_display_env,
-    load_x11_api, open_x11_display, poll_readable, ulong_to_u64,
+    load_x11_api, open_x11_display, poll_readable, u64_to_ulong, ulong_to_u64, usize_to_ulong,
 };
 
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(600);
@@ -62,6 +63,16 @@ pub(crate) fn detect_watch_mode() -> ClipboardWatchMode {
         let _ = (api.close_display)(dpy);
     }
     ClipboardWatchMode::EventDriven
+}
+
+struct PropertyReadChunk {
+    actual_type: c_ulong,
+    actual_format: c_int,
+    nitems: c_ulong,
+    unit_size: usize,
+    bytes: Vec<u8>,
+    bytes_after: c_ulong,
+    truncated_by_limit: bool,
 }
 
 struct X11ClipboardSession {
@@ -132,6 +143,7 @@ impl X11ClipboardSession {
         prop_atom: c_ulong,
         incr_atom: c_ulong,
         max_bytes: usize,
+        reject_oversized: bool,
     ) -> Option<(c_ulong, c_int, c_ulong, Vec<u8>)> {
         // SAFETY: Requests selection conversion into `prop_atom` on `self.win` and reads the reply
         // with bounded length and timeout, supporting both single-shot and `INCR` transfers.
@@ -162,16 +174,20 @@ impl X11ClipboardSession {
                 }
             }
 
-            let (actual_type, actual_format, nitems, first_bytes) =
-                self.read_and_delete_property(prop_atom, max_bytes)?;
-            if actual_type != incr_atom {
-                return Some((actual_type, actual_format, nitems, first_bytes));
+            let first = self.read_and_delete_property(prop_atom, max_bytes)?;
+            if first.actual_type != incr_atom {
+                if reject_oversized && first.truncated_by_limit {
+                    return None;
+                }
+                return Some((
+                    first.actual_type,
+                    first.actual_format,
+                    first.nitems,
+                    first.bytes,
+                ));
             }
 
-            let mut accumulated = Vec::new();
-            let mut elem_type = 0;
-            let mut elem_format = 8;
-            let mut total_items = 0;
+            let mut acc = X11IncrReadAccumulator::new(max_bytes, reject_oversized);
             let incr_started = Instant::now();
             let mut incr_clock = X11IncrReadClock::default_transfer();
             loop {
@@ -182,23 +198,29 @@ impl X11ClipboardSession {
                     && ev.property.atom == prop_atom
                     && ev.property.state == PROPERTY_NEW_VALUE
                 {
-                    let (ty, fmt, items, chunk) =
-                        self.read_and_delete_property(prop_atom, max_bytes)?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    incr_clock.record_chunk_received(incr_started.elapsed());
-                    elem_type = ty;
-                    elem_format = fmt;
-                    total_items += items;
-                    let remaining_cap = max_bytes.saturating_sub(accumulated.len());
-                    accumulated.extend_from_slice(&chunk[..chunk.len().min(remaining_cap)]);
-                    if accumulated.len() >= max_bytes {
-                        break;
+                    let chunk = self.read_and_delete_property(prop_atom, max_bytes)?;
+                    let effective_after = if chunk.truncated_by_limit {
+                        ulong_to_u64(chunk.bytes_after).max(1)
+                    } else {
+                        0
+                    };
+                    match acc.push_chunk(
+                        ulong_to_u64(chunk.actual_type),
+                        chunk.actual_format,
+                        chunk.unit_size,
+                        &chunk.bytes,
+                        effective_after,
+                    ) {
+                        X11IncrReadStep::Continue => {
+                            incr_clock.record_chunk_received(incr_started.elapsed());
+                        }
+                        X11IncrReadStep::Completed | X11IncrReadStep::Truncated => break,
+                        X11IncrReadStep::OversizedRejected => return None,
                     }
                 }
             }
-            (!accumulated.is_empty()).then_some((elem_type, elem_format, total_items, accumulated))
+            let (ty, fmt, total_items, bytes) = acc.finish()?;
+            Some((u64_to_ulong(ty), fmt, usize_to_ulong(total_items), bytes))
         }
     }
 
@@ -206,7 +228,7 @@ impl X11ClipboardSession {
         &self,
         prop_atom: c_ulong,
         max_bytes: usize,
-    ) -> Option<(c_ulong, c_int, c_ulong, Vec<u8>)> {
+    ) -> Option<PropertyReadChunk> {
         let mut actual_type: c_ulong = 0;
         let mut actual_format: c_int = 0;
         let mut nitems: c_ulong = 0;
@@ -240,13 +262,24 @@ impl X11ClipboardSession {
             }
             return None;
         }
+        // Per X11 protocol, `XGetWindowProperty(..., delete = True)` leaves the property intact
+        // whenever `bytes_after > 0`; delete it explicitly so oversized chunks never linger.
+        if bytes_after > 0 {
+            // SAFETY: Removes unread trailing bytes on our own window's property.
+            unsafe {
+                let _ = (self.api.delete_property)(self.dpy, self.win, prop_atom);
+            }
+        }
         let unit_size = match actual_format {
             8 => 1usize,
             16 => 2usize,
             32 => std::mem::size_of::<c_ulong>(),
             _ => 0usize,
         };
-        let byte_len = (nitems as usize).saturating_mul(unit_size).min(max_bytes);
+        let raw_byte_len = (nitems as usize).saturating_mul(unit_size);
+        let truncated_by_limit = bytes_after > 0 || raw_byte_len > max_bytes;
+        let byte_len = raw_byte_len.min(max_bytes);
+        let effective_items = byte_len.checked_div(unit_size).map_or(0, usize_to_ulong);
         let bytes = if byte_len > 0 {
             // SAFETY: `prop_ptr` points to `nitems * unit_size` bytes allocated by Xlib.
             unsafe { std::slice::from_raw_parts(prop_ptr, byte_len).to_vec() }
@@ -257,7 +290,15 @@ impl X11ClipboardSession {
         unsafe {
             let _ = (self.api.free)(prop_ptr.cast::<c_void>());
         }
-        Some((actual_type, actual_format, nitems, bytes))
+        Some(PropertyReadChunk {
+            actual_type,
+            actual_format,
+            nitems: effective_items,
+            unit_size,
+            bytes,
+            bytes_after,
+            truncated_by_limit,
+        })
     }
 
     fn read_target_names(
@@ -267,9 +308,14 @@ impl X11ClipboardSession {
         prop_atom: c_ulong,
         incr_atom: c_ulong,
     ) -> Vec<String> {
-        let Some((_, actual_format, nitems, raw)) =
-            self.request_selection_raw(clipboard_atom, targets_atom, prop_atom, incr_atom, 65_536)
-        else {
+        let Some((_, actual_format, nitems, raw)) = self.request_selection_raw(
+            clipboard_atom,
+            targets_atom,
+            prop_atom,
+            incr_atom,
+            65_536,
+            false,
+        ) else {
             return Vec::new();
         };
         if actual_format != 32 || nitems == 0 {
@@ -371,29 +417,32 @@ pub(crate) fn probe_x11_transaction(
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
-    let read_mime = |mime: &str, limit: usize| -> Option<Vec<u8>> {
+    let read_mime = |mime: &str, limit: usize, reject_oversized: bool| -> Option<Vec<u8>> {
         let atom = sess.intern(mime)?;
+        // Isolate each target's reply in its own property atom so an aborted oversized `INCR`
+        // stream cannot cross-contaminate a subsequent target read in the same transaction.
         let (_, fmt, _, bytes) =
-            sess.request_selection_raw(clip_atom, atom, prop_atom, incr_atom, limit)?;
+            sess.request_selection_raw(clip_atom, atom, atom, incr_atom, limit, reject_oversized)?;
         (fmt == 8 && !bytes.is_empty()).then_some(bytes)
     };
-    let read_first_advertised = |candidates: &[&str], limit: usize| -> Option<Vec<u8>> {
-        for target in select_advertised_mimes_in_priority_order(&formats, candidates) {
-            if let Some(bytes) = read_mime(target, limit) {
-                return Some(bytes);
+    let read_first_advertised =
+        |candidates: &[&str], limit: usize, reject_oversized: bool| -> Option<Vec<u8>> {
+            for target in select_advertised_mimes_in_priority_order(&formats, candidates) {
+                if let Some(bytes) = read_mime(target, limit, reject_oversized) {
+                    return Some(bytes);
+                }
             }
-        }
-        None
-    };
+            None
+        };
 
-    let files = read_first_advertised(&["text/uri-list"], MAX_CLIP_TEXT_BYTES)
+    let files = read_first_advertised(&["text/uri-list"], MAX_CLIP_TEXT_BYTES, true)
         .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
     let plain_bytes = if formats.is_empty() {
-        read_mime("UTF8_STRING", MAX_CLIP_TEXT_BYTES)
-            .or_else(|| read_mime("text/plain", MAX_CLIP_TEXT_BYTES))
-            .or_else(|| read_mime("STRING", MAX_CLIP_TEXT_BYTES))
+        read_mime("UTF8_STRING", MAX_CLIP_TEXT_BYTES, false)
+            .or_else(|| read_mime("text/plain", MAX_CLIP_TEXT_BYTES, false))
+            .or_else(|| read_mime("STRING", MAX_CLIP_TEXT_BYTES, false))
     } else {
         read_first_advertised(
             &[
@@ -403,17 +452,18 @@ pub(crate) fn probe_x11_transaction(
                 "STRING",
             ],
             MAX_CLIP_TEXT_BYTES,
+            false,
         )
     };
     let plain_text = plain_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = read_first_advertised(&["text/html"], MAX_CLIP_TEXT_BYTES)
+    let html = read_first_advertised(&["text/html"], MAX_CLIP_TEXT_BYTES, true)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = read_first_advertised(&["text/rtf", "application/rtf"], MAX_CLIP_TEXT_BYTES)
+    let rtf = read_first_advertised(&["text/rtf", "application/rtf"], MAX_CLIP_TEXT_BYTES, true)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png = read_first_advertised(&["image/png"], MAX_X11_IMAGE_BYTES);
+    let native_png = read_first_advertised(&["image/png"], MAX_X11_IMAGE_BYTES, true);
     let has_image = native_png.is_some();
 
     let deferred_word_link = has_deferred_word_link_formats(&formats);
@@ -429,7 +479,7 @@ pub(crate) fn probe_x11_transaction(
             if limit == 0 {
                 break;
             }
-            if let Some(bytes) = read_mime(target, limit) {
+            if let Some(bytes) = read_mime(target, limit, true) {
                 let _ = native_collector.try_push(target.clone(), bytes);
             }
         }
@@ -617,12 +667,16 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     }
                 } else if ev.event_type == SELECTION_REQUEST {
                     let req = ev.sel_req;
+                    if req.requestor == 0 {
+                        continue;
+                    }
                     let out_prop = if req.property != 0 {
                         req.property
                     } else {
                         req.target
                     };
                     let mut granted_prop = 0;
+                    let mut started_incr = false;
 
                     if req.selection == clip_atom && out_prop != 0 {
                         if req.target == targets_atom {
@@ -687,6 +741,7 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                                     1,
                                 );
                                 granted_prop = out_prop;
+                                started_incr = true;
                             } else {
                                 let _ = (sess.api.change_property)(
                                     sess.dpy,
@@ -701,6 +756,14 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                                 granted_prop = out_prop;
                             }
                         }
+                    }
+
+                    if !started_incr
+                        && out_prop != 0
+                        && let Some(unsub_win) =
+                            active_incr.cancel_transfer(req.requestor, out_prop)
+                    {
+                        unsubscribe_requestors(vec![unsub_win]);
                     }
 
                     let mut notify = XEvent {

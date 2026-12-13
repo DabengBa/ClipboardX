@@ -14,13 +14,14 @@ use cbx_platform_shared::{
     MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
     MAX_CLIP_TEXT_BYTES, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor, WaylandWatchStreamTracker,
     X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadClock, X11IncrWriteTable, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
-    collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
-    encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
-    encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
-    is_heavy_deferred_design_format, is_linux_confidential_target_name,
-    is_macos_confidential_pasteboard_type, is_macos_nsstring_within_byte_budget,
-    is_windows_confidential_format_value, is_windows_style_file_path, is_x11_selection_owner_torn,
+    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrWriteTable,
+    X11IncrWriteTransfer, batch_fallback_suppression_ttl, collect_batch_suppression_fingerprints,
+    collect_wayland_probe_mimes, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
+    encode_rgba8_to_png, encode_uri_list_paths, extract_visible_text_from_html,
+    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
+    is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
+    is_macos_nsstring_within_byte_budget, is_windows_confidential_format_value,
+    is_windows_style_file_path, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
     mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
     plan_macos_pasteboard_read, resolve_clipboard_text_or_image_payload,
@@ -735,7 +736,7 @@ proptest! {
     #[test]
     fn property_x11_incr_write_table_subscription_set_always_matches_active_external_requestors(
         max_active in 1usize..6,
-        ops in prop::collection::vec((0u8..4, 0u64..6, 1u64..4, 1usize..12), 1..60),
+        ops in prop::collection::vec((0u8..5, 0u64..6, 1u64..4, 1usize..12), 1..60),
     ) {
         const SELF_WIN: u64 = 0;
         let mut table: X11IncrWriteTable<u64, u64, u64> = X11IncrWriteTable::new(SELF_WIN, max_active);
@@ -786,6 +787,25 @@ proptest! {
                             "timeout eviction unsubscribed non-subscribed window {w}"
                         );
                     }
+                }
+                3 => {
+                    let prev_len = table.len();
+                    let unsub = table.cancel_transfer(win, prop_atom);
+                    if let Some(w) = unsub {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.remove(&w),
+                            "cancel_transfer unsubscribed non-subscribed window {w}"
+                        );
+                        prop_assert!(table.len() < prev_len);
+                    }
+                    // After canceling `(win, prop_atom)`, subsequent PropertyDelete must be a no-op.
+                    let mut stale_sent = false;
+                    prop_assert_eq!(
+                        table.on_property_delete(win, prop_atom, now, |_, _| stale_sent = true),
+                        None
+                    );
+                    prop_assert!(!stale_sent, "canceled transfer still emitted a chunk");
                 }
                 _ => {
                     for w in table.clear_all() {
@@ -956,6 +976,44 @@ proptest! {
             prop_assert!(precheck, "UTF-16 precheck falsely rejected in-budget string");
         }
     }
+
+    /// Proves `X11IncrReadAccumulator` reassembles exact in-budget streams (including exact-cap
+    /// transfers), rejects oversized binary streams fail-closed when `reject_oversized == true`,
+    /// and preserves accurate item counts on bounded prefix truncation when `reject_oversized == false`.
+    #[test]
+    fn property_x11_incr_read_accumulator_enforces_exact_cap_and_fail_closed_oversized(
+        chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..64), 1..12),
+        max_bytes in 1usize..256,
+        reject_oversized in any::<bool>(),
+    ) {
+        let full: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let mut acc = X11IncrReadAccumulator::new(max_bytes, reject_oversized);
+        let mut terminal: Option<X11IncrReadStep> = None;
+
+        for chunk in &chunks {
+            let step = acc.push_chunk(77, 8, 1, chunk, 0);
+            if step != X11IncrReadStep::Continue {
+                terminal = Some(step);
+                break;
+            }
+        }
+        if terminal.is_none() {
+            terminal = Some(acc.push_chunk(77, 8, 1, &[], 0));
+        }
+
+        if full.len() <= max_bytes {
+            prop_assert_eq!(terminal, Some(X11IncrReadStep::Completed));
+            let res = acc.finish();
+            prop_assert_eq!(res, Some((77, 8, full.len(), full)));
+        } else if reject_oversized {
+            prop_assert_eq!(terminal, Some(X11IncrReadStep::OversizedRejected));
+            prop_assert_eq!(acc.finish(), None);
+        } else {
+            prop_assert_eq!(terminal, Some(X11IncrReadStep::Truncated));
+            let res = acc.finish();
+            prop_assert_eq!(res, Some((77, 8, max_bytes, full[..max_bytes].to_vec())));
+        }
+    }
 }
 
 #[test]
@@ -1124,4 +1182,88 @@ fn counterexample_x11_incr_read_clock_refreshes_on_chunks_and_caps_at_total_time
         Some(Duration::from_millis(200))
     );
     assert_eq!(slow_clock.remaining_wait(Duration::from_millis(5000)), None);
+}
+
+#[test]
+fn counterexample_x11_incr_cancel_on_slot_reuse_and_fail_closed_oversized_binary_read() {
+    // 1. Reusing `(WIN_A, prop=1)` for a non-INCR request cancels the stale INCR transfer and
+    //    unsubscribes WIN_A immediately so subsequent PropertyDelete cannot overwrite prop=1.
+    let mut table: X11IncrWriteTable<u64, u64, u64> = X11IncrWriteTable::new(0x10, 4);
+    assert_eq!(
+        table
+            .begin_transfer(
+                0xA1,
+                1,
+                99,
+                X11IncrWriteTransfer::new(vec![0xFF; 16], 4),
+                10
+            )
+            .subscribe_window,
+        Some(0xA1)
+    );
+    assert_eq!(table.cancel_transfer(0xA1, 1), Some(0xA1));
+    assert!(!table.is_window_subscribed(0xA1));
+    let mut emitted_stale_chunk = false;
+    assert_eq!(
+        table.on_property_delete(0xA1, 1, 20, |_, _| emitted_stale_chunk = true),
+        None
+    );
+    assert!(
+        !emitted_stale_chunk,
+        "canceled INCR transfer must not emit stale chunks on later PropertyDelete"
+    );
+
+    // 2. Non-truncatable binary/PNG/native-format INCR stream exceeding `max_bytes` (via multi-chunk
+    //    overflow OR single-chunk `bytes_after > 0`) must fail-closed with `None`, while an exact
+    //    `max_bytes` payload followed by an empty sentinel completes cleanly.
+    let mut exact_png = X11IncrReadAccumulator::new(8, true);
+    assert_eq!(
+        exact_png.push_chunk(42, 8, 1, &[1, 2, 3, 4], 0),
+        X11IncrReadStep::Continue
+    );
+    assert_eq!(
+        exact_png.push_chunk(42, 8, 1, &[5, 6, 7, 8], 0),
+        X11IncrReadStep::Continue
+    );
+    assert_eq!(
+        exact_png.push_chunk(42, 8, 1, &[], 0),
+        X11IncrReadStep::Completed
+    );
+    assert_eq!(
+        exact_png.finish(),
+        Some((42, 8, 8, vec![1, 2, 3, 4, 5, 6, 7, 8]))
+    );
+
+    let mut oversized_png = X11IncrReadAccumulator::new(8, true);
+    assert_eq!(
+        oversized_png.push_chunk(42, 8, 1, &[1; 6], 0),
+        X11IncrReadStep::Continue
+    );
+    assert_eq!(
+        oversized_png.push_chunk(42, 8, 1, &[2; 4], 0),
+        X11IncrReadStep::OversizedRejected
+    );
+    assert_eq!(oversized_png.finish(), None);
+
+    let mut single_chunk_after = X11IncrReadAccumulator::new(8, true);
+    assert_eq!(
+        single_chunk_after.push_chunk(42, 8, 1, &[9; 8], 136),
+        X11IncrReadStep::OversizedRejected
+    );
+    assert_eq!(single_chunk_after.finish(), None);
+
+    // 3. Truncatable plain-text INCR stream caps bytes AND keeps `total_items == bytes.len()`.
+    let mut truncated_text = X11IncrReadAccumulator::new(8, false);
+    assert_eq!(
+        truncated_text.push_chunk(42, 8, 1, b"hello", 0),
+        X11IncrReadStep::Continue
+    );
+    assert_eq!(
+        truncated_text.push_chunk(42, 8, 1, b" world!!!", 0),
+        X11IncrReadStep::Truncated
+    );
+    assert_eq!(
+        truncated_text.finish(),
+        Some((42, 8, 8, b"hello wo".to_vec()))
+    );
 }

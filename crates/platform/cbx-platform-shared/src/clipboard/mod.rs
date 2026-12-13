@@ -71,8 +71,8 @@ pub use privacy_markers::{
 };
 pub use x11_incr::{
     X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadClock, X11IncrStartEffects, X11IncrWriteTable, X11IncrWriteTransfer,
-    is_x11_selection_owner_torn,
+    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrStartEffects,
+    X11IncrWriteTable, X11IncrWriteTransfer, is_x11_selection_owner_torn,
 };
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;

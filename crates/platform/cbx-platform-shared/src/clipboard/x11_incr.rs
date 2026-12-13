@@ -246,6 +246,13 @@ impl<W: Copy + Ord, P: Copy + Ord, T: Copy + Ord> X11IncrWriteTable<W, P, T> {
         }
     }
 
+    /// Cancels an active `INCR` transfer for `(requestor, property)` (for example when a newer
+    /// non-`INCR` or rejected `SelectionRequest` reuses the same property slot) and returns
+    /// `Some(requestor)` when that external window drops to zero active transfers.
+    pub fn cancel_transfer(&mut self, requestor: W, property: P) -> Option<W> {
+        self.remove_entry((requestor, property))
+    }
+
     /// Evicts every transfer for which `is_expired(last_activity)` returns `true`, returning all
     /// external requestor windows whose active count reached zero.
     pub fn evict_expired(&mut self, mut is_expired: impl FnMut(T) -> bool) -> Vec<W> {
@@ -332,6 +339,101 @@ impl X11IncrReadClock {
         let chunk_rem = chunk_deadline.checked_sub(elapsed)?;
         let rem = total_rem.min(chunk_rem);
         (!rem.is_zero()).then_some(rem)
+    }
+}
+
+/// Outcome of feeding one X11 `INCR` property chunk into [`X11IncrReadAccumulator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X11IncrReadStep {
+    /// Chunk accepted within budget; keep reading until the terminating empty chunk arrives.
+    Continue,
+    /// Terminating zero-byte sentinel chunk received with the complete payload intact.
+    Completed,
+    /// Payload exceeded `max_bytes` while truncation is permitted (`reject_oversized == false`).
+    Truncated,
+    /// Payload exceeded `max_bytes` while `reject_oversized == true`; caller must abort fail-closed
+    /// rather than ingesting truncated binary/image/markup data.
+    OversizedRejected,
+}
+
+/// Pure read-side ICCCM `INCR` chunk accumulator enforcing byte ceilings, exact boundary handling
+/// (waiting for the empty sentinel when reaching `max_bytes` cleanly without overflow), accurate
+/// item accounting, and fail-closed rejection for non-truncatable payloads (images/HTML/RTF/raw).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11IncrReadAccumulator {
+    max_bytes: usize,
+    reject_oversized: bool,
+    elem_type: u64,
+    elem_format: i32,
+    total_items: usize,
+    bytes: Vec<u8>,
+    rejected: bool,
+}
+
+impl X11IncrReadAccumulator {
+    /// Creates an empty accumulator bounded to `max_bytes`.
+    pub const fn new(max_bytes: usize, reject_oversized: bool) -> Self {
+        Self {
+            max_bytes,
+            reject_oversized,
+            elem_type: 0,
+            elem_format: 8,
+            total_items: 0,
+            bytes: Vec::new(),
+            rejected: false,
+        }
+    }
+
+    /// Feeds one `PropertyNewValue` chunk (`bytes_after > 0` signals Xlib left unread trailing
+    /// bytes on the server property because the single chunk already exceeded `max_bytes`).
+    pub fn push_chunk(
+        &mut self,
+        elem_type: u64,
+        elem_format: i32,
+        unit_size: usize,
+        chunk: &[u8],
+        bytes_after: u64,
+    ) -> X11IncrReadStep {
+        if self.rejected {
+            return X11IncrReadStep::OversizedRejected;
+        }
+        if chunk.is_empty() && bytes_after == 0 {
+            return X11IncrReadStep::Completed;
+        }
+        let remaining_cap = self.max_bytes.saturating_sub(self.bytes.len());
+        let exceeded = self.max_bytes == 0 || bytes_after > 0 || chunk.len() > remaining_cap;
+        if exceeded && self.reject_oversized {
+            self.bytes.clear();
+            self.total_items = 0;
+            self.rejected = true;
+            return X11IncrReadStep::OversizedRejected;
+        }
+        self.elem_type = elem_type;
+        self.elem_format = elem_format;
+        let take = chunk.len().min(remaining_cap);
+        if take > 0 {
+            self.bytes.extend_from_slice(&chunk[..take]);
+            let unit = unit_size.max(1);
+            self.total_items = self.total_items.saturating_add(take / unit);
+        }
+        if exceeded {
+            X11IncrReadStep::Truncated
+        } else {
+            X11IncrReadStep::Continue
+        }
+    }
+
+    /// Finalizes the accumulated buffer, returning `None` if rejected or empty.
+    pub fn finish(self) -> Option<(u64, i32, usize, Vec<u8>)> {
+        if self.rejected || self.bytes.is_empty() {
+            return None;
+        }
+        Some((
+            self.elem_type,
+            self.elem_format,
+            self.total_items,
+            self.bytes,
+        ))
     }
 }
 
