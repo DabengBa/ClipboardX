@@ -376,6 +376,7 @@ pub struct PlatformCapabilities {
     pub primary_modifier_is_command: bool,
     pub uses_native_tray_menu: bool,
     pub prefer_ephemeral_ui_worker: bool,
+    pub deep_idle_hidden_window_teardown: bool,
     pub secret_store_policy: SecretStorePolicy,
 }
 
@@ -410,6 +411,7 @@ impl PlatformCapabilities {
             primary_modifier_is_command: false,
             uses_native_tray_menu: false,
             prefer_ephemeral_ui_worker: false,
+            deep_idle_hidden_window_teardown: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -444,6 +446,7 @@ impl PlatformCapabilities {
             primary_modifier_is_command: true,
             uses_native_tray_menu: false,
             prefer_ephemeral_ui_worker: false,
+            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
@@ -478,6 +481,7 @@ impl PlatformCapabilities {
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
             prefer_ephemeral_ui_worker: true,
+            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -522,6 +526,7 @@ impl PlatformCapabilities {
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
             prefer_ephemeral_ui_worker: true,
+            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -595,6 +600,12 @@ impl PlatformCapabilities {
     /// dependencies and spawn an ephemeral GPUI UI worker process on demand.
     pub const fn prefers_ephemeral_ui_worker(&self) -> bool {
         self.prefer_ephemeral_ui_worker
+    }
+
+    /// Returns whether 60s deep standby should tear down an already-hidden resident main window
+    /// to reclaim unified GPU swapchain and sprite-atlas memory until the next summon.
+    pub const fn prefers_deep_idle_hidden_window_teardown(&self) -> bool {
+        self.deep_idle_hidden_window_teardown
     }
 
     /// Returns whether the history panel can be opened and summoned without claiming OS foreground
@@ -1061,5 +1072,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_deep_idle_hidden_window_teardown_enabled_on_macos_and_linux_only() {
+        assert!(
+            !PlatformCapabilities::windows_desktop().prefers_deep_idle_hidden_window_teardown()
+        );
+        assert!(
+            PlatformCapabilities::macos_cocoa(false).prefers_deep_idle_hidden_window_teardown()
+        );
+        assert!(PlatformCapabilities::macos_cocoa(true).prefers_deep_idle_hidden_window_teardown());
+        assert!(PlatformCapabilities::linux_x11().prefers_deep_idle_hidden_window_teardown());
+        assert!(
+            PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
+                .prefers_deep_idle_hidden_window_teardown()
+        );
     }
 }

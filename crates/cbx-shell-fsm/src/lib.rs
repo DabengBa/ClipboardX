@@ -13,6 +13,7 @@ pub mod mouse_hold;
 pub mod paste_queue;
 pub mod policy;
 mod popup_geometry;
+pub mod reclaim;
 
 pub use dock_geometry::*;
 pub use focus_stack::*;
@@ -22,3 +23,4 @@ pub use list_nav::*;
 pub use mouse_hold::*;
 pub use paste_queue::*;
 pub use policy::*;
+pub use reclaim::*;
