@@ -32,7 +32,7 @@ use gpui_kit::{
 use crate::history::DrawerTransitionVisual;
 use crate::platform_bridge::{
     PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, static_capabilities,
-    window_shadow_margin,
+    uses_toolkit_window_move_for_blind_drag, window_shadow_margin,
 };
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::focus_controller::capture_caret_context;
@@ -1071,16 +1071,19 @@ impl BlindDragTracker {
                 true
             }
             BlindDragMoveDecision::StartNativeDrag => {
-                window.start_window_move();
-                let (guard_cell, token) = bump_effect_gen(&self.move_gen);
-                cx.spawn(async move |_| {
-                    if guard_cell.get() == token {
-                        global_platform_bundle()
-                            .window_frame
-                            .begin_native_window_drag();
-                    }
-                })
-                .detach();
+                if uses_toolkit_window_move_for_blind_drag() {
+                    window.start_window_move();
+                } else {
+                    let (guard_cell, token) = bump_effect_gen(&self.move_gen);
+                    cx.spawn(async move |_| {
+                        if guard_cell.get() == token {
+                            global_platform_bundle()
+                                .window_frame
+                                .begin_native_window_drag();
+                        }
+                    })
+                    .detach();
+                }
                 true
             }
         }

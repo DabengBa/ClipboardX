@@ -14,8 +14,8 @@ use cbx_shell_fsm::{
     needs_window_active_poll_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
     resolve_main_panel_app_id, resolve_panel_focus_for, should_poll_hover_preview_activation_for,
     should_remember_window_on_launch_for, should_restore_server_decorations_after_open,
-    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
-    uses_wayland_initial_client_decorations,
+    should_use_toolkit_window_move_for_blind_drag, uses_custom_hover_popup_shadow_for,
+    uses_fixed_hover_popup_canvas_for, uses_wayland_initial_client_decorations,
 };
 use cbx_ui_primitives::ui_weight_bold_for;
 use gpui_kit::{
@@ -141,6 +141,12 @@ pub fn start_sticker_window_drag(window: &mut Window) {
     if static_capabilities().toolkit_window_move_for_stickers {
         window.start_window_move();
     }
+}
+
+/// Returns `true` when blind-drag native fallback should invoke GPUI's `Window::start_window_move()`
+/// (native Wayland) rather than `WindowFrameBackend::begin_native_window_drag()` (Win/macOS/X11).
+pub fn uses_toolkit_window_move_for_blind_drag() -> bool {
+    should_use_toolkit_window_move_for_blind_drag(static_capabilities())
 }
 
 /// Evaluates whether the floating panel should be treated as focused immediately after opening.

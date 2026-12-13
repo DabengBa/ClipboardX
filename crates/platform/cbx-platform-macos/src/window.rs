@@ -277,17 +277,18 @@ pub enum MacosWindowDragStrategy {
     ManualTrackingFallback,
 }
 
-/// Selects a crash-free window drag strategy from current primary button state and
-/// `[NSApp currentEvent].type`.
+/// Selects a crash-free window drag strategy from current primary button state,
+/// `[NSApp currentEvent].type`, and whether the event belongs to the target window.
 pub const fn select_macos_window_drag_strategy(
     primary_button_held: bool,
     current_event_type: Option<usize>,
+    event_matches_target_window: bool,
 ) -> MacosWindowDragStrategy {
     if !primary_button_held {
         return MacosWindowDragStrategy::Abort;
     }
-    match current_event_type {
-        Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN) => MacosWindowDragStrategy::NativePerformDrag,
+    match (current_event_type, event_matches_target_window) {
+        (Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN), true) => MacosWindowDragStrategy::NativePerformDrag,
         _ => MacosWindowDragStrategy::ManualTrackingFallback,
     }
 }
@@ -357,9 +358,9 @@ mod macos_impl {
     use crate::ffi::ax_cg::{CGEventSourceButtonState, K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION};
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
-        msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0, msg_u16_0,
-        msg_usize0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr, msg_void1_usize,
-        sel,
+        msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0,
+        msg_u16_0, msg_usize0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
+        msg_void1_usize, sel,
     };
 
     const NS_EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
@@ -799,10 +800,15 @@ mod macos_impl {
 
         fn begin_native_window_drag(&self) {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Verifies primary mouse button state and `NSEventTypeLeftMouseDown` before
-            // invoking `performWindowDragWithEvent:`, falling back to manual tracking if async
-            // dispatch already advanced `[NSApp currentEvent]`.
+            // SAFETY: Verifies live main window visibility, primary mouse button state,
+            // `NSEventTypeLeftMouseDown`, and matching `windowNumber` before invoking
+            // `performWindowDragWithEvent:`, falling back to manual tracking otherwise.
             unsafe {
+                let Some(win) = resolve_role_window(WindowRole::Main)
+                    .filter(|&w| is_nswindow_live(w) && msg_bool0(w, sel(c"isVisible")))
+                else {
+                    return;
+                };
                 let ns_event_cls = cls(c"NSEvent");
                 let primary_held =
                     primary_mouse_button_is_held(ns_event_cls, sel(c"pressedMouseButtons"));
@@ -813,15 +819,19 @@ mod macos_impl {
                     msg_ptr0(app, sel(c"currentEvent"))
                 };
                 let event_type = (!event.is_null()).then(|| msg_usize0(event, sel(c"type")));
-                match select_macos_window_drag_strategy(primary_held, event_type) {
+                let win_num_sel = sel(c"windowNumber");
+                let target_win_num = msg_isize0(win, win_num_sel);
+                let event_matches_target = !event.is_null()
+                    && target_win_num > 0
+                    && msg_isize0(event, win_num_sel) == target_win_num;
+                match select_macos_window_drag_strategy(
+                    primary_held,
+                    event_type,
+                    event_matches_target,
+                ) {
                     MacosWindowDragStrategy::Abort => {}
                     MacosWindowDragStrategy::NativePerformDrag => {
-                        if let Some(win) = resolve_role_window(WindowRole::Main)
-                            && is_nswindow_live(win)
-                            && msg_bool0(win, sel(c"isVisible"))
-                        {
-                            msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
-                        }
+                        msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
                     }
                     MacosWindowDragStrategy::ManualTrackingFallback => {
                         dispatch_main_async(null_mut(), run_interactive_drag_session);
@@ -1347,24 +1357,29 @@ mod tests {
     #[test]
     fn counterexample_macos_window_drag_guards_perform_drag_against_non_mousedown_events() {
         // Async GPUI dispatch often arrives when `[NSApp currentEvent]` is `LeftMouseDragged` (6),
-        // `MouseMoved` (5), `AppKitDefined` (13), or `nil`; passing those to
-        // `performWindowDragWithEvent:` raises an AppKit ObjC exception.
+        // `MouseMoved` (5), `AppKitDefined` (13), `nil`, or belongs to a different window; passing
+        // those to `performWindowDragWithEvent:` raises an AppKit ObjC exception or drags the
+        // wrong surface.
         assert_eq!(
-            select_macos_window_drag_strategy(true, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN)),
+            select_macos_window_drag_strategy(true, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN), true),
             MacosWindowDragStrategy::NativePerformDrag
+        );
+        assert_eq!(
+            select_macos_window_drag_strategy(true, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN), false),
+            MacosWindowDragStrategy::ManualTrackingFallback
         );
         for non_down in [None, Some(2), Some(5), Some(6), Some(13)] {
             assert_eq!(
-                select_macos_window_drag_strategy(true, non_down),
+                select_macos_window_drag_strategy(true, non_down, true),
                 MacosWindowDragStrategy::ManualTrackingFallback
             );
         }
         assert_eq!(
-            select_macos_window_drag_strategy(false, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN)),
+            select_macos_window_drag_strategy(false, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN), true),
             MacosWindowDragStrategy::Abort
         );
         assert_eq!(
-            select_macos_window_drag_strategy(false, None),
+            select_macos_window_drag_strategy(false, None, false),
             MacosWindowDragStrategy::Abort
         );
 
@@ -1392,19 +1407,21 @@ mod tests {
     #[test]
     fn property_macos_window_drag_strategy_and_translation_preserve_size_and_safety() {
         for ev_type in 0_usize..=40 {
-            assert_eq!(
-                select_macos_window_drag_strategy(false, Some(ev_type)),
-                MacosWindowDragStrategy::Abort
-            );
-            let expected = if ev_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
-                MacosWindowDragStrategy::NativePerformDrag
-            } else {
-                MacosWindowDragStrategy::ManualTrackingFallback
-            };
-            assert_eq!(
-                select_macos_window_drag_strategy(true, Some(ev_type)),
-                expected
-            );
+            for same_win in [false, true] {
+                assert_eq!(
+                    select_macos_window_drag_strategy(false, Some(ev_type), same_win),
+                    MacosWindowDragStrategy::Abort
+                );
+                let expected = if ev_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN && same_win {
+                    MacosWindowDragStrategy::NativePerformDrag
+                } else {
+                    MacosWindowDragStrategy::ManualTrackingFallback
+                };
+                assert_eq!(
+                    select_macos_window_drag_strategy(true, Some(ev_type), same_win),
+                    expected
+                );
+            }
         }
 
         let start = CocoaFrameRect {

@@ -147,6 +147,18 @@ pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bo
     compositor_name == "Wayland"
 }
 
+/// Returns `true` when a blind-drag fallback (`BlindDragMoveDecision::StartNativeDrag`) must drive
+/// GPUI's `Window::start_window_move()` instead of `WindowFrameBackend::begin_native_window_drag()`.
+///
+/// Native Wayland requires GPUI's `xdg_toplevel.move` with the compositor's `MousePress` serial,
+/// whereas Windows, macOS, and X11 handle dragging through `begin_native_window_drag()`. Calling
+/// `Window::start_window_move()` during a `MouseMoveEvent` (`LeftMouseDragged`) on macOS feeds a
+/// non-`LeftMouseDown` event into `-[NSWindow performWindowDragWithEvent:]` (raising an AppKit
+/// exception), and on X11 duplicates `_NET_WM_MOVERESIZE`.
+pub const fn should_use_toolkit_window_move_for_blind_drag(caps: &PlatformCapabilities) -> bool {
+    caps.session.is_wayland()
+}
+
 /// Evaluates whether the custom tray context menu should close based on outside clicks and focus.
 pub fn should_close_tray_menu(
     elapsed: Duration,
@@ -1296,6 +1308,36 @@ mod tests {
                 in_open_blur_suppress_window: true,
                 ..passive_steady
             }
+        ));
+    }
+
+    #[test]
+    fn counterexample_blind_drag_native_fallback_avoids_toolkit_move_on_macos_windows_and_x11() {
+        use cbx_model::ClipboardWatchMode;
+
+        // macOS must route blind-drag fallback through `begin_native_window_drag()` (never GPUI's
+        // unchecked `performWindowDragWithEvent:` inside a `MouseMoveEvent`), and X11/Windows
+        // already own their native drag initiators; only Wayland requires `xdg_toplevel.move`.
+        assert!(!should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::macos_cocoa(true)
+        ));
+        assert!(!should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::macos_cocoa(false)
+        ));
+        assert!(!should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::windows_desktop()
+        ));
+        assert!(!should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::linux_x11()
+        ));
+        assert!(should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::linux_wayland(
+                true,
+                ClipboardWatchMode::WaylandDataControlEventStream
+            )
+        ));
+        assert!(should_use_toolkit_window_move_for_blind_drag(
+            &PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
         ));
     }
 
