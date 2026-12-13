@@ -317,6 +317,7 @@ impl HotIndex {
                 self.swap_remove_slot(i);
             }
         }
+        self.cold_ceiling = None;
         self.rebuild_sorted_slots();
     }
 
@@ -1068,6 +1069,63 @@ mod tests {
             let with_mask = hot.query_internal(spec, true);
             let brute_force = hot.query_internal(spec, false);
             prop_assert_eq!(with_mask, brute_force);
+        }
+    }
+
+    #[test]
+    fn counterexample_clear_unpinned_resets_stale_max_cold_ceiling() {
+        // When `from_prefix` receives a prefix composed entirely of top-pinned rows, it conservatively
+        // sets `cold_ceiling = (i64::MAX, i64::MAX)`. After `clear_unpinned()`, that stale ceiling
+        // must be cleared so subsequent ordinary evictions re-establish a tight ceiling and allow
+        // hot-page coverage to work again.
+        let mut pinned_prefix = Vec::new();
+        for id in 1..=3 {
+            let mut cand = make_candidate(id, &format!("pin-{id}"), id * 10);
+            cand.summary.pin_order = Some(id);
+            pinned_prefix.push(cand);
+        }
+        let mut hot = HotIndex::from_prefix(pinned_prefix, Vec::new(), 10, 3);
+        assert_eq!(hot.cold_ceiling, Some((i64::MAX, i64::MAX)));
+
+        hot.clear_unpinned();
+        assert_eq!(hot.cold_ceiling, None);
+
+        // Unpin items so ordinary rows can evict cleanly under soft_cap = 3.
+        hot.sync_pin_orders(&[]);
+        hot.clear_unpinned();
+        hot.set_total_db_count(0);
+
+        for id in 10..=15 {
+            hot.upsert(make_candidate(id, &format!("row-{id}"), id * 100));
+            hot.set_total_db_count((id - 9) as u64);
+        }
+        assert!(hot.validate_invariants().is_ok());
+        let page = hot.query(FilterTab::All, None, "", false, SearchContext::default(), 2);
+        assert_eq!(page.len(), 2);
+        assert!(
+            hot.covers_page_end(&page[1]),
+            "stale MAX cold_ceiling must not permanently disable hot page coverage"
+        );
+    }
+
+    #[test]
+    fn property_clear_unpinned_never_retains_stale_cold_ceiling() {
+        for soft_cap in [1usize, 2, 4, 8] {
+            for total in (soft_cap + 1)..=(soft_cap + 6) {
+                let mut rows = Vec::new();
+                for i in 1..=total {
+                    let mut cand = make_candidate(i as i64, &format!("item-{i}"), (i as i64) * 50);
+                    if i == 1 {
+                        cand.summary.is_pinned = true;
+                    }
+                    rows.push(cand);
+                }
+                let mut hot = HotIndex::from_candidates(rows, total as u64, soft_cap);
+                assert!(hot.cold_ceiling.is_some());
+                hot.clear_unpinned();
+                assert_eq!(hot.cold_ceiling, None);
+                assert!(hot.validate_invariants().is_ok());
+            }
         }
     }
 }
