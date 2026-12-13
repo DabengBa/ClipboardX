@@ -123,6 +123,16 @@ pub const fn mouse_trigger_to_cg_button(button: MouseTriggerButton) -> Option<u3
     }
 }
 
+/// Enforces that macOS synthetic input emission fails with [`PlatformError::AccessibilityPermissionDenied`]
+/// when OS Accessibility trust has not been granted.
+pub const fn check_macos_accessibility_for_input(trusted: bool) -> Result<(), PlatformError> {
+    if trusted {
+        Ok(())
+    } else {
+        Err(PlatformError::AccessibilityPermissionDenied)
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct DispatchSlotGuard {
     active: bool,
@@ -350,10 +360,8 @@ impl InputBackend for MacosInputBackend {
         &self,
         shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
-        if !self.is_accessibility_trusted() {
-            return Some(Err(PlatformError::Unsupported(
-                "macOS Accessibility permission required for auto-paste".to_owned(),
-            )));
+        if let Err(err) = check_macos_accessibility_for_input(self.is_accessibility_trusted()) {
+            return Some(Err(err));
         }
         Some(ax_cg::post_key_event(
             MACOS_VK_ANSI_V,
@@ -363,10 +371,8 @@ impl InputBackend for MacosInputBackend {
     }
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>> {
-        if !self.is_accessibility_trusted() {
-            return Some(Err(PlatformError::Unsupported(
-                "macOS Accessibility permission required for synthetic key taps".to_owned(),
-            )));
+        if let Err(err) = check_macos_accessibility_for_input(self.is_accessibility_trusted()) {
+            return Some(Err(err));
         }
         Some(ax_cg::post_key_event(
             simulated_key_to_macos_keycode(key),
@@ -658,5 +664,14 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn counterexample_macos_untrusted_accessibility_returns_permission_denied_variant() {
+        assert_eq!(
+            check_macos_accessibility_for_input(false),
+            Err(PlatformError::AccessibilityPermissionDenied)
+        );
+        assert_eq!(check_macos_accessibility_for_input(true), Ok(()));
     }
 }

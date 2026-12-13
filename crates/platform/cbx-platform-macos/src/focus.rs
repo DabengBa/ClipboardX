@@ -2,14 +2,12 @@
 //! application enumeration, Accessibility caret geometry, `CGWindowListCopyWindowInfo` fullscreen
 //! detection, and auxiliary popup (`HoverPreview` / `TrayMenu`) coordination.
 
-#[cfg(target_os = "macos")]
-use cbx_model::ScreenRect;
-use cbx_model::expand_visual_bounds_by_shadow_margin;
 #[cfg(not(target_os = "macos"))]
+use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
+    ForegroundWindowToken, PlatformError, ScreenRect, expand_visual_bounds_by_shadow_margin,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFocusBackend;
 
 const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
@@ -99,6 +97,37 @@ pub const fn is_macos_target_ready_for_paste(
     true
 }
 
+/// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
+/// processes, or refused AppKit activations fail fast with [`PlatformError::Window`] consistently
+/// with Windows focus restoration instead of stalling downstream 180ms verification loops.
+pub fn validate_macos_restore_outcome(
+    token: ForegroundWindowToken,
+    app_found: bool,
+    activated: bool,
+) -> Result<(), PlatformError> {
+    let Ok(pid) = i32::try_from(token.0) else {
+        return Err(PlatformError::Window(
+            "invalid macOS target process token".to_owned(),
+        ));
+    };
+    if pid <= 0 {
+        return Err(PlatformError::Window(
+            "invalid non-positive macOS target process token".to_owned(),
+        ));
+    }
+    if !app_found {
+        return Err(PlatformError::Window(
+            "target macOS application no longer exists".to_owned(),
+        ));
+    }
+    if !activated {
+        return Err(PlatformError::Window(
+            "NSRunningApplication activateWithOptions returned false".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// macOS AppKit / Accessibility / CoreGraphics backend implementing [`WindowFocusBackend`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFocusBackend;
@@ -127,6 +156,7 @@ mod macos_impl {
         MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
         compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste,
         is_valid_ax_caret_size, macos_popup_uses_native_window_shadow, popup_collection_behavior,
+        validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
@@ -456,21 +486,23 @@ mod macos_impl {
         ) -> Result<(), PlatformError> {
             self.relinquish_own_window_focus();
             let Ok(pid) = i32::try_from(token.0) else {
-                return Ok(());
+                return validate_macos_restore_outcome(token, false, false);
             };
             if pid <= 0 {
-                return Ok(());
+                return validate_macos_restore_outcome(token, false, false);
             }
             let _pool = AutoreleasePool::new();
             // SAFETY: Yields cooperative activation on macOS 14+ when available and activates the
             // target `NSRunningApplication` by PID so its key window regains keyboard focus immediately.
-            unsafe {
+            let (app_found, activated) = unsafe {
                 let target_app = msg_ptr1_i32(
                     cls(c"NSRunningApplication"),
                     sel(c"runningApplicationWithProcessIdentifier:"),
                     pid,
                 );
-                if !target_app.is_null() {
+                if target_app.is_null() {
+                    (false, false)
+                } else {
                     let ns_app = shared_application();
                     if !ns_app.is_null() {
                         let yield_sel = sel(c"yieldActivationToApplication:");
@@ -478,15 +510,16 @@ mod macos_impl {
                             msg_void1_ptr(ns_app, yield_sel, target_app);
                         }
                     }
-                    let _ = msg_bool1_usize(
+                    let ok = msg_bool1_usize(
                         target_app,
                         sel(c"activateWithOptions:"),
                         NS_APPLICATION_ACTIVATE_ALL_WINDOWS
                             | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
                     );
+                    (true, ok)
                 }
-            }
-            Ok(())
+            };
+            validate_macos_restore_outcome(token, app_found, activated)
         }
 
         fn relinquish_own_window_focus(&self) {
@@ -665,6 +698,7 @@ mod macos_impl {
 
         fn reset_tray_popup_window(&self) {
             global_window_roles().unregister(WindowRole::TrayMenu);
+            global_window_chrome().set_tray_shadow_margin_phys(0);
         }
 
         fn configure_transient_popup_window(
@@ -945,6 +979,7 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
 
     fn reset_tray_popup_window(&self) {
         cbx_model::global_window_roles().unregister(cbx_model::WindowRole::TrayMenu);
+        cbx_model::global_window_chrome().set_tray_shadow_margin_phys(0);
     }
 
     fn configure_transient_popup_window(
@@ -1075,6 +1110,62 @@ mod tests {
                     margin,
                 );
                 assert_eq!(inset, card);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_macos_restore_fails_fast_and_tray_reset_clears_shadow_margin() {
+        assert!(matches!(
+            validate_macos_restore_outcome(ForegroundWindowToken(0), true, true),
+            Err(PlatformError::Window(_))
+        ));
+        assert!(matches!(
+            validate_macos_restore_outcome(ForegroundWindowToken(-42), true, true),
+            Err(PlatformError::Window(_))
+        ));
+        assert!(matches!(
+            validate_macos_restore_outcome(ForegroundWindowToken(1234), false, false),
+            Err(PlatformError::Window(_))
+        ));
+        assert!(matches!(
+            validate_macos_restore_outcome(ForegroundWindowToken(1234), true, false),
+            Err(PlatformError::Window(_))
+        ));
+        assert_eq!(
+            validate_macos_restore_outcome(ForegroundWindowToken(1234), true, true),
+            Ok(())
+        );
+
+        let backend = MacosWindowFocusBackend::new();
+        cbx_model::global_window_chrome().set_tray_shadow_margin_phys(28);
+        assert_eq!(
+            cbx_model::global_window_chrome().tray_shadow_margin_phys(),
+            28
+        );
+        backend.reset_tray_popup_window();
+        assert_eq!(
+            cbx_model::global_window_chrome().tray_shadow_margin_phys(),
+            0
+        );
+    }
+
+    #[test]
+    fn property_macos_restore_outcome_only_succeeds_for_positive_found_and_activated_pid() {
+        for raw_pid in [-1_isize, 0, 1, 42, 99_999] {
+            for app_found in [false, true] {
+                for activated in [false, true] {
+                    let res = validate_macos_restore_outcome(
+                        ForegroundWindowToken(raw_pid),
+                        app_found,
+                        activated,
+                    );
+                    let expected_ok = raw_pid > 0 && app_found && activated;
+                    assert_eq!(res.is_ok(), expected_ok);
+                    if !expected_ok {
+                        assert!(matches!(res, Err(PlatformError::Window(_))));
+                    }
+                }
             }
         }
     }

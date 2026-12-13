@@ -133,6 +133,19 @@ fn auto_paste_unavailable_error(caps: &PlatformCapabilities) -> PlatformError {
     }
 }
 
+/// Explicit capability backend collection used to construct a custom [`PlatformBundle`].
+pub struct PlatformBackends {
+    pub window_frame: Arc<dyn WindowFrameBackend>,
+    pub window_focus: Arc<dyn WindowFocusBackend>,
+    pub display: Arc<dyn DisplayBackend>,
+    pub clipboard: Arc<dyn ClipboardBackend>,
+    pub input: Arc<dyn InputBackend>,
+    pub drag: Arc<dyn DragBackend>,
+    pub desktop: Arc<dyn DesktopBackend>,
+    pub system: Arc<dyn SystemBackend>,
+    pub suppressor: SelfWriteSuppressor,
+}
+
 /// Assembled cross-platform OS capability bundle consumed by the runtime and application layers.
 #[derive(Clone)]
 pub struct PlatformBundle {
@@ -149,6 +162,22 @@ pub struct PlatformBundle {
 }
 
 impl PlatformBundle {
+    /// Assembles a [`PlatformBundle`] from explicit capability backends and built-in quirk rules.
+    pub fn from_backends(backends: PlatformBackends) -> Self {
+        Self {
+            window_frame: backends.window_frame,
+            window_focus: backends.window_focus,
+            display: backends.display,
+            clipboard: backends.clipboard,
+            input: backends.input,
+            drag: backends.drag,
+            desktop: backends.desktop,
+            system: backends.system,
+            suppressor: backends.suppressor,
+            quirks: Arc::new(RwLock::new(QuirkEngine::builtin())),
+        }
+    }
+
     /// Detects the active desktop session and wires the corresponding target OS platform crate.
     pub fn detect() -> Self {
         Self::detect_with_suppressor(SelfWriteSuppressor::new())
@@ -476,15 +505,26 @@ impl PlatformBundle {
         &self,
         shortcut: PasteShortcut,
     ) -> Result<(), PlatformError> {
-        if self.system.is_secure_event_input_enabled() {
-            return Err(PlatformError::SecureInputBlocked);
-        }
+        self.simulate_paste_with_plan(QuirkPlan {
+            paste_shortcut: Some(shortcut),
+            ..QuirkPlan::default()
+        })
+    }
+
+    fn simulate_paste_with_plan(&self, plan: QuirkPlan) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             return Err(PlatformError::AccessibilityPermissionDenied);
         }
         if !caps.auto_paste {
             return Err(auto_paste_unavailable_error(&caps));
+        }
+        if !wait_for_secure_input_clear(
+            self.system.as_ref(),
+            SECURE_INPUT_GRACE_WAIT,
+            SECURE_INPUT_POLL_INTERVAL,
+        ) {
+            return Err(PlatformError::SecureInputBlocked);
         }
 
         wait_for_modifiers_release(
@@ -493,10 +533,19 @@ impl PlatformBundle {
             MODIFIER_RELEASE_POLL_INTERVAL,
         );
 
+        if plan.extra_modifier_wait_ms > 0 {
+            let extra_wait =
+                Duration::from_millis(plan.extra_modifier_wait_ms).min(MODIFIER_RELEASE_MAX_WAIT);
+            if !extra_wait.is_zero() {
+                thread::sleep(extra_wait);
+            }
+        }
+
         if self.system.is_secure_event_input_enabled() {
             return Err(PlatformError::SecureInputBlocked);
         }
 
+        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
             None => Err(PlatformError::Unsupported(
@@ -701,7 +750,14 @@ impl AutofillTargetDriver for PlatformBundle {
         target: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
-        restore_and_verify_foreground(
+        self.window_focus.restore_foreground_window(target)?;
+        wait_until_own_focus_released(
+            self.window_focus.as_ref(),
+            &caps,
+            FOCUS_VERIFY_MAX_WAIT,
+            FOCUS_VERIFY_POLL_INTERVAL,
+        )?;
+        verify_foreground_active(
             self.window_focus.as_ref(),
             &caps,
             target,
@@ -719,23 +775,32 @@ impl AutofillTargetDriver for PlatformBundle {
 
     fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
         let caps = self.capabilities();
-        let shortcut = self
-            .evaluate_quirks_for_foreground(caps.os_kind())
-            .paste_shortcut
-            .unwrap_or(PasteShortcut::PrimaryV);
-        self.simulate_paste_with_shortcut(shortcut)
+        let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
+        self.simulate_paste_with_plan(plan)
     }
 
     fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
-        if self.system.is_secure_event_input_enabled() {
-            return Err(PlatformError::SecureInputBlocked);
-        }
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             return Err(PlatformError::AccessibilityPermissionDenied);
         }
         if !caps.auto_paste {
             return Err(auto_paste_unavailable_error(&caps));
+        }
+        if !wait_for_secure_input_clear(
+            self.system.as_ref(),
+            SECURE_INPUT_GRACE_WAIT,
+            SECURE_INPUT_POLL_INTERVAL,
+        ) {
+            return Err(PlatformError::SecureInputBlocked);
+        }
+        wait_for_modifiers_release(
+            || self.input.are_any_modifiers_held(),
+            MODIFIER_RELEASE_MAX_WAIT,
+            MODIFIER_RELEASE_POLL_INTERVAL,
+        );
+        if self.system.is_secure_event_input_enabled() {
+            return Err(PlatformError::SecureInputBlocked);
         }
         match self.input.send_native_key_tap(key) {
             Some(res) => res,
