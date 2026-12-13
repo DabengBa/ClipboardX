@@ -16,20 +16,22 @@ use cbx_platform_shared::{
     MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
     MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
     MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
-    NativeFormatBudgetCollector, is_forbidden_native_raw_format, is_pasteboard_change_count_torn,
-    macos_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    plan_macos_pasteboard_read, read_png_ihdr_dimensions, select_declared_macos_pasteboard_utis,
+    MacosBoundedReadOutcome, NativeFormatBudgetCollector, is_forbidden_native_raw_format,
+    is_pasteboard_change_count_torn, macos_emitted_confidential_markers,
+    normalize_html_for_clipboard_write, plan_macos_pasteboard_read, read_first_declared_macos_uti,
+    read_png_ihdr_dimensions, select_declared_macos_pasteboard_utis, should_fallback_to_macos_tiff,
     sound_cue_wav_bytes, try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
 };
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, cls, is_nsstring_instance, msg_bool0,
-    msg_bool1_isize, msg_bool1_ptr, msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep,
-    msg_init_with_size, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
-    msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool,
-    msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, nsdata_to_vec,
-    nsstring_to_rust_bounded, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
+    AutoreleasePool, CgPoint, CgRect, CgSize, cls, is_nsarray_instance, is_nsdata_instance,
+    is_nsstring_instance, msg_bool0, msg_bool1_isize, msg_bool1_ptr, msg_bool2_ptr_ptr, msg_f64_0,
+    msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr,
+    msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
+    msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, nsdata_to_vec,
+    nsdata_to_vec_bounded, nsstring_to_rust_bounded, nsstring_to_rust_lossless, rust_to_nsstring,
+    sel, slice_to_nsdata,
 };
 
 #[repr(C)]
@@ -878,6 +880,9 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
     // SAFETY: Caller guarantees `pb` is a live `NSPasteboard*` within an autorelease pool.
     unsafe {
         let types = msg_ptr0(pb, sel(c"types"));
+        if !is_nsarray_instance(types) {
+            return Vec::new();
+        }
         let count = msg_usize0(types, sel(c"count"));
         let obj_at = sel(c"objectAtIndex:");
         let mut out = Vec::with_capacity(count);
@@ -893,6 +898,8 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
         out
     }
 }
+
+const MAX_MACOS_FILE_PATH_BYTES: usize = 32_768;
 
 pub(crate) fn read_pasteboard_raw(
     check_confidential: bool,
@@ -924,33 +931,37 @@ pub(crate) fn read_pasteboard_raw(
                 && let Some(file_uti) = rust_to_nsstring(file_uti_name)
             {
                 let items = msg_ptr0(pb, sel(c"pasteboardItems"));
-                let item_count = msg_usize0(items, sel(c"count")).min(4_096);
-                let obj_at = sel(c"objectAtIndex:");
-                let str_for_type = sel(c"stringForType:");
-                let url_cls = cls(c"NSURL");
-                let url_with_str = sel(c"URLWithString:");
-                let file_path_url_sel = sel(c"filePathURL");
-                let path_sel = sel(c"path");
+                if is_nsarray_instance(items) {
+                    let item_count = msg_usize0(items, sel(c"count")).min(4_096);
+                    let obj_at = sel(c"objectAtIndex:");
+                    let str_for_type = sel(c"stringForType:");
+                    let url_cls = cls(c"NSURL");
+                    let url_with_str = sel(c"URLWithString:");
+                    let file_path_url_sel = sel(c"filePathURL");
+                    let path_sel = sel(c"path");
 
-                for i in 0..item_count {
-                    let pb_item = msg_ptr1_usize(items, obj_at, i);
-                    let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
-                    if !is_nsstring_instance(url_ns_str) {
-                        continue;
-                    }
-                    let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
-                    if ns_url.is_null() {
-                        continue;
-                    }
-                    let resolved_url = {
-                        let fp = msg_ptr0(ns_url, file_path_url_sel);
-                        if fp.is_null() { ns_url } else { fp }
-                    };
-                    let path_ns = msg_ptr0(resolved_url, path_sel);
-                    if let Some(p) = nsstring_to_rust_lossless(path_ns)
-                        && !p.trim().is_empty()
-                    {
-                        files.push(p);
+                    for i in 0..item_count {
+                        let pb_item = msg_ptr1_usize(items, obj_at, i);
+                        let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
+                        if !is_nsstring_instance(url_ns_str) {
+                            continue;
+                        }
+                        let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
+                        if ns_url.is_null() {
+                            continue;
+                        }
+                        let resolved_url = {
+                            let fp = msg_ptr0(ns_url, file_path_url_sel);
+                            if fp.is_null() { ns_url } else { fp }
+                        };
+                        let path_ns = msg_ptr0(resolved_url, path_sel);
+                        if let Some(p) =
+                            nsstring_to_rust_bounded(path_ns, MAX_MACOS_FILE_PATH_BYTES)
+                                .into_ready()
+                            && !p.trim().is_empty()
+                        {
+                            files.push(p);
+                        }
                     }
                 }
             }
@@ -963,17 +974,13 @@ pub(crate) fn read_pasteboard_raw(
                 && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
             {
                 let plist = msg_ptr1_ptr(pb, sel(c"propertyListForType:"), legacy_uti.cast_const());
-                let ns_array_cls = cls(c"NSArray");
-                if !plist.is_null()
-                    && !ns_array_cls.is_null()
-                    && msg_bool1_ptr(plist, sel(c"isKindOfClass:"), ns_array_cls)
-                {
+                if is_nsarray_instance(plist) {
                     let count = msg_usize0(plist, sel(c"count")).min(4_096);
                     let obj_at = sel(c"objectAtIndex:");
                     for i in 0..count {
                         let elem = msg_ptr1_usize(plist, obj_at, i);
-                        if is_nsstring_instance(elem)
-                            && let Some(p) = nsstring_to_rust_lossless(elem)
+                        if let Some(p) =
+                            nsstring_to_rust_bounded(elem, MAX_MACOS_FILE_PATH_BYTES).into_ready()
                             && !p.trim().is_empty()
                         {
                             files.push(p);
@@ -986,84 +993,82 @@ pub(crate) fn read_pasteboard_raw(
         let str_for_type = sel(c"stringForType:");
         let data_for_type = sel(c"dataForType:");
 
-        let read_first_string = |candidates: &[&str], limit: usize| -> Option<String> {
-            for uti_name in select_declared_macos_pasteboard_utis(&formats, candidates) {
-                if let Some(uti) = rust_to_nsstring(uti_name)
-                    && let Some(val) = nsstring_to_rust_bounded(
-                        msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
-                        limit,
-                    )
-                {
-                    return Some(val);
-                }
-            }
-            None
+        let read_first_string = |candidates: &[&str],
+                                 limit: usize|
+         -> MacosBoundedReadOutcome<String> {
+            read_first_declared_macos_uti(&formats, candidates, |uti_name| {
+                let Some(uti) = rust_to_nsstring(uti_name) else {
+                    return MacosBoundedReadOutcome::EmptyOrInvalid;
+                };
+                nsstring_to_rust_bounded(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()), limit)
+            })
         };
 
-        let read_first_data = |candidates: &[&str], limit: usize| -> Option<Vec<u8>> {
-            for uti_name in select_declared_macos_pasteboard_utis(&formats, candidates) {
-                if let Some(uti) = rust_to_nsstring(uti_name)
-                    && let Some(bytes) =
-                        nsdata_to_vec(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
-                    && !bytes.is_empty()
-                {
-                    return Some(bytes);
-                }
-            }
-            None
-        };
+        let read_first_data =
+            |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<Vec<u8>> {
+                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
+                    let Some(uti) = rust_to_nsstring(uti_name) else {
+                        return MacosBoundedReadOutcome::EmptyOrInvalid;
+                    };
+                    nsdata_to_vec_bounded(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
+                })
+            };
 
         let plain_text = if plan.read_plain_text {
-            read_first_string(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes)
+            read_first_string(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes).into_ready()
         } else {
             None
         };
 
         let html = if plan.read_html {
-            read_first_string(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes)
+            read_first_string(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes).into_ready()
         } else {
             None
         };
 
         let rtf = if plan.read_rtf {
             read_first_data(MACOS_RTF_PASTEBOARD_TYPES, max_text_bytes)
+                .into_ready()
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .filter(|s| !s.is_empty())
         } else {
             None
         };
 
-        let native_png = if plan.read_png {
+        let png_outcome = if plan.read_png {
             read_first_data(MACOS_PNG_PASTEBOARD_TYPES, max_image_bytes)
         } else {
-            None
+            MacosBoundedReadOutcome::EmptyOrInvalid
         };
 
-        let raw_tiff = if native_png.is_none() && plan.allow_tiff_fallback {
-            read_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes)
+        let raw_tiff = if should_fallback_to_macos_tiff(plan.allow_tiff_fallback, &png_outcome) {
+            read_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes).into_ready()
         } else {
             None
         };
+        let native_png = png_outcome.into_ready();
 
         let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
         if plan.collect_native_raw {
             let length_sel = sel(c"length");
             for fmt in &formats {
-                if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(fmt) {
+                let remaining = collector.remaining_budget_bytes();
+                if remaining == 0 || !collector.can_accept_name(fmt) {
                     continue;
                 }
                 let Some(ns_uti) = rust_to_nsstring(fmt) else {
                     continue;
                 };
                 let ns_data = msg_ptr1_ptr(pb, data_for_type, ns_uti.cast_const());
-                if ns_data.is_null() {
+                if !is_nsdata_instance(ns_data) {
                     continue;
                 }
                 let byte_len = msg_usize0(ns_data, length_sel);
                 if !collector.can_accept_len(byte_len) {
                     continue;
                 }
-                if let Some(bytes) = nsdata_to_vec(ns_data, MAX_SINGLE_NATIVE_FORMAT_BYTES) {
+                let limit = remaining.min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
+                if let Some(bytes) = nsdata_to_vec(ns_data, limit) {
                     let _ = collector.try_push(fmt.clone(), bytes);
                 }
             }

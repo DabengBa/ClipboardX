@@ -12,22 +12,23 @@ use cbx_platform_shared::{
     MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
     MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
     MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
-    MAX_CLIP_TEXT_BYTES, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor, WaylandWatchStreamTracker,
-    X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrWriteTable,
-    X11IncrWriteTransfer, batch_fallback_suppression_ttl, collect_batch_suppression_fingerprints,
-    collect_wayland_probe_mimes, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
-    encode_rgba8_to_png, encode_uri_list_paths, extract_visible_text_from_html,
-    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
-    is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
-    is_macos_nsstring_within_byte_budget, is_windows_confidential_format_value,
-    is_windows_style_file_path, is_x11_selection_owner_torn,
+    MAX_CLIP_TEXT_BYTES, MacosBoundedReadOutcome, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor,
+    WaylandWatchStreamTracker, X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT,
+    X11_INCR_WRITE_CHUNK_BYTES, X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep,
+    X11IncrWriteTable, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
+    collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
+    encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
+    encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
+    is_heavy_deferred_design_format, is_linux_confidential_target_name,
+    is_macos_confidential_pasteboard_type, is_macos_nsstring_within_byte_budget,
+    is_windows_confidential_format_value, is_windows_style_file_path, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
     mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
-    plan_macos_pasteboard_read, resolve_clipboard_text_or_image_payload,
-    secondary_payload_fingerprint, select_advertised_mime,
+    plan_macos_pasteboard_read, read_first_declared_macos_uti,
+    resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
     select_advertised_mimes_in_priority_order, select_declared_macos_pasteboard_utis,
-    should_skip_win32_dib_fallback, windows_emitted_confidential_markers, wrap_windows_cf_html,
+    should_fallback_to_macos_tiff, should_skip_win32_dib_fallback,
+    windows_emitted_confidential_markers, wrap_windows_cf_html,
 };
 use proptest::prelude::*;
 
@@ -1012,6 +1013,123 @@ proptest! {
             prop_assert_eq!(terminal, Some(X11IncrReadStep::Truncated));
             let res = acc.finish();
             prop_assert_eq!(res, Some((77, 8, max_bytes, full[..max_bytes].to_vec())));
+        }
+    }
+
+    /// Proves `read_first_declared_macos_uti` short-circuits immediately on either `Ready` or
+    /// `Oversized` (never probing lower-priority alias UTIs after an oversized primary hit) and
+    /// `should_fallback_to_macos_tiff` skips TIFF fallback whenever PNG succeeded or was oversized.
+    #[test]
+    fn property_macos_read_first_declared_uti_short_circuits_on_ready_or_oversized(
+        outcomes in prop::collection::vec(0u8..3, 5..=5),
+        allow_tiff in any::<bool>(),
+    ) {
+        let advertised: Vec<String> = MACOS_PLAIN_TEXT_PASTEBOARD_TYPES
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect();
+        let mut probed: Vec<&str> = Vec::new();
+        let result = read_first_declared_macos_uti(
+            &advertised,
+            MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
+            |uti| {
+                probed.push(uti);
+                let idx = MACOS_PLAIN_TEXT_PASTEBOARD_TYPES
+                    .iter()
+                    .position(|&c| c == uti)
+                    .unwrap_or(0);
+                match outcomes[idx] {
+                    0 => MacosBoundedReadOutcome::EmptyOrInvalid,
+                    1 => MacosBoundedReadOutcome::Ready(idx),
+                    _ => MacosBoundedReadOutcome::Oversized,
+                }
+            },
+        );
+
+        let first_terminal = outcomes.iter().position(|&code| code != 0);
+        match first_terminal {
+            None => {
+                prop_assert_eq!(result.clone(), MacosBoundedReadOutcome::EmptyOrInvalid);
+                prop_assert_eq!(probed.len(), MACOS_PLAIN_TEXT_PASTEBOARD_TYPES.len());
+            }
+            Some(pos) => {
+                prop_assert_eq!(probed.len(), pos + 1);
+                let expected = if outcomes[pos] == 1 {
+                    MacosBoundedReadOutcome::Ready(pos)
+                } else {
+                    MacosBoundedReadOutcome::Oversized
+                };
+                prop_assert_eq!(result.clone(), expected);
+            }
+        }
+
+        let expected_tiff = allow_tiff && matches!(result, MacosBoundedReadOutcome::EmptyOrInvalid);
+        prop_assert_eq!(should_fallback_to_macos_tiff(allow_tiff, &result), expected_tiff);
+    }
+}
+
+#[test]
+fn counterexample_macos_oversized_uti_short_circuits_aliases_and_skips_tiff_fallback() {
+    // 1. Oversized primary plain-text UTI must NOT trigger redundant Pasteboard Server fetches
+    //    on lower-priority alias UTIs (`NSStringPboardType`, `public.plain-text`, UTF-16).
+    let all_text_utis: Vec<String> = MACOS_PLAIN_TEXT_PASTEBOARD_TYPES
+        .iter()
+        .map(|&s| s.to_owned())
+        .collect();
+    let mut visited = Vec::new();
+    let outcome =
+        read_first_declared_macos_uti(&all_text_utis, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, |uti| {
+            visited.push(uti);
+            if uti == "public.utf8-plain-text" {
+                MacosBoundedReadOutcome::Oversized
+            } else {
+                MacosBoundedReadOutcome::Ready("stale-alias-fallback")
+            }
+        });
+    assert_eq!(outcome, MacosBoundedReadOutcome::Oversized);
+    assert!(outcome.is_oversized());
+    assert_eq!(visited, vec!["public.utf8-plain-text"]);
+
+    // 2. Oversized `public.png` must block fallback TIFF rasterization (uncompressed TIFF is larger).
+    assert!(!should_fallback_to_macos_tiff::<Vec<u8>>(
+        true,
+        &MacosBoundedReadOutcome::Oversized
+    ));
+    assert!(!should_fallback_to_macos_tiff(
+        true,
+        &MacosBoundedReadOutcome::Ready(vec![1])
+    ));
+    assert!(should_fallback_to_macos_tiff::<Vec<u8>>(
+        true,
+        &MacosBoundedReadOutcome::EmptyOrInvalid
+    ));
+    assert!(!should_fallback_to_macos_tiff::<Vec<u8>>(
+        false,
+        &MacosBoundedReadOutcome::EmptyOrInvalid
+    ));
+
+    // 3. `public.utf16-external-plain-text` is recognized as a canonical macOS plain-text UTI
+    //    and every candidate in `MACOS_*_PASTEBOARD_TYPES` is excluded from raw native capture.
+    let utf16_ext = vec!["public.utf16-external-plain-text".to_owned()];
+    assert!(plan_macos_pasteboard_read(&utf16_ext, false, false).read_plain_text);
+    assert_eq!(
+        select_declared_macos_pasteboard_utis(&utf16_ext, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES),
+        vec!["public.utf16-external-plain-text"]
+    );
+    for group in [
+        MACOS_FILE_URL_PASTEBOARD_TYPES,
+        MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
+        MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
+        MACOS_HTML_PASTEBOARD_TYPES,
+        MACOS_RTF_PASTEBOARD_TYPES,
+        MACOS_PNG_PASTEBOARD_TYPES,
+        MACOS_TIFF_PASTEBOARD_TYPES,
+    ] {
+        for &uti in group {
+            assert!(
+                is_forbidden_native_raw_format(uti),
+                "canonical macOS UTI `{uti}` must stay excluded from raw native capture"
+            );
         }
     }
 }

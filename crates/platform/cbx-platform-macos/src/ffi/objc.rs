@@ -4,7 +4,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null_mut;
 
-use cbx_platform_shared::is_macos_nsstring_within_byte_budget;
+use cbx_platform_shared::{MacosBoundedReadOutcome, is_macos_nsstring_within_byte_budget};
 
 const NS_UTF8_STRING_ENCODING: usize = 4;
 
@@ -666,6 +666,28 @@ pub(crate) unsafe fn rust_to_nsstring(text: &str) -> Option<*mut c_void> {
     (!obj.is_null()).then_some(obj)
 }
 
+pub(crate) unsafe fn is_nsarray_instance(obj: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Queries Objective-C runtime class membership before invoking `NSArray` selectors.
+    unsafe {
+        let ns_array_cls = cls(c"NSArray");
+        !ns_array_cls.is_null() && msg_bool1_ptr(obj, sel(c"isKindOfClass:"), ns_array_cls)
+    }
+}
+
+pub(crate) unsafe fn is_nsdata_instance(obj: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Queries Objective-C runtime class membership before invoking `NSData` selectors.
+    unsafe {
+        let ns_data_cls = cls(c"NSData");
+        !ns_data_cls.is_null() && msg_bool1_ptr(obj, sel(c"isKindOfClass:"), ns_data_cls)
+    }
+}
+
 pub(crate) unsafe fn is_nsstring_instance(obj: *mut c_void) -> bool {
     if obj.is_null() {
         return false;
@@ -702,19 +724,19 @@ pub(crate) unsafe fn nsstring_to_rust_lossless(ns_str: *mut c_void) -> Option<St
 pub(crate) unsafe fn nsstring_to_rust_bounded(
     ns_str: *mut c_void,
     max_bytes: usize,
-) -> Option<String> {
-    if max_bytes == 0 {
-        return None;
-    }
+) -> MacosBoundedReadOutcome<String> {
     // SAFETY: Guards against non-`NSString` objects before querying length or UTF-8 bytes.
     if !unsafe { is_nsstring_instance(ns_str) } {
-        return None;
+        return MacosBoundedReadOutcome::EmptyOrInvalid;
     }
     // SAFETY: Verified `ns_str` is a live `NSString` inside the caller's autorelease pool.
     unsafe {
         let utf16_len = msg_usize0(ns_str, sel(c"length"));
+        if utf16_len == 0 {
+            return MacosBoundedReadOutcome::EmptyOrInvalid;
+        }
         if !is_macos_nsstring_within_byte_budget(utf16_len, None, max_bytes) {
-            return None;
+            return MacosBoundedReadOutcome::Oversized;
         }
         let estimated_utf8 = msg_usize1_usize(
             ns_str,
@@ -727,19 +749,22 @@ pub(crate) unsafe fn nsstring_to_rust_bounded(
         if estimated_utf8 > 0
             && !is_macos_nsstring_within_byte_budget(utf16_len, Some(estimated_utf8), max_bytes)
         {
-            return None;
+            return MacosBoundedReadOutcome::Oversized;
         }
         let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
             std::mem::transmute(objc_msgSend as *const c_void);
         let ptr = f(ns_str, sel(c"UTF8String"));
         if ptr.is_null() {
-            return None;
+            return MacosBoundedReadOutcome::EmptyOrInvalid;
         }
         let raw_bytes = CStr::from_ptr(ptr).to_bytes();
-        if !is_macos_nsstring_within_byte_budget(utf16_len, Some(raw_bytes.len()), max_bytes) {
-            return None;
+        if raw_bytes.is_empty() {
+            return MacosBoundedReadOutcome::EmptyOrInvalid;
         }
-        Some(String::from_utf8_lossy(raw_bytes).into_owned())
+        if !is_macos_nsstring_within_byte_budget(utf16_len, Some(raw_bytes.len()), max_bytes) {
+            return MacosBoundedReadOutcome::Oversized;
+        }
+        MacosBoundedReadOutcome::Ready(String::from_utf8_lossy(raw_bytes).into_owned())
     }
 }
 
@@ -754,26 +779,34 @@ pub(crate) unsafe fn nsstring_to_rust_trimmed(ns_str: *mut c_void) -> Option<Str
     }
 }
 
-pub(crate) unsafe fn nsdata_to_vec(ns_data: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
-    if ns_data.is_null() || max_bytes == 0 {
-        return None;
-    }
+pub(crate) unsafe fn nsdata_to_vec_bounded(
+    ns_data: *mut c_void,
+    max_bytes: usize,
+) -> MacosBoundedReadOutcome<Vec<u8>> {
     // SAFETY: Verifies `NSData` class membership before querying `[data length]` and `[data bytes]`.
+    if !unsafe { is_nsdata_instance(ns_data) } {
+        return MacosBoundedReadOutcome::EmptyOrInvalid;
+    }
+    // SAFETY: Verified `ns_data` is a live `NSData` inside the caller's autorelease pool.
     unsafe {
-        let ns_data_cls = cls(c"NSData");
-        if ns_data_cls.is_null() || !msg_bool1_ptr(ns_data, sel(c"isKindOfClass:"), ns_data_cls) {
-            return None;
-        }
         let len = msg_usize0(ns_data, sel(c"length"));
-        if len == 0 || len > max_bytes {
-            return None;
+        if len == 0 {
+            return MacosBoundedReadOutcome::EmptyOrInvalid;
+        }
+        if len > max_bytes {
+            return MacosBoundedReadOutcome::Oversized;
         }
         let ptr = msg_ptr0(ns_data, sel(c"bytes"));
         if ptr.is_null() {
-            return None;
+            return MacosBoundedReadOutcome::EmptyOrInvalid;
         }
-        Some(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
+        MacosBoundedReadOutcome::Ready(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
     }
+}
+
+pub(crate) unsafe fn nsdata_to_vec(ns_data: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    // SAFETY: Delegates to `nsdata_to_vec_bounded` under the same `NSData*` invariant.
+    unsafe { nsdata_to_vec_bounded(ns_data, max_bytes).into_ready() }
 }
 
 pub(crate) unsafe fn slice_to_nsdata(bytes: &[u8]) -> Option<*mut c_void> {

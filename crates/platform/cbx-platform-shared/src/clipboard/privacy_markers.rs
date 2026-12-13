@@ -723,6 +723,7 @@ pub const MACOS_PLAIN_TEXT_PASTEBOARD_TYPES: &[&str] = &[
     "NSStringPboardType",
     "public.plain-text",
     "public.utf16-plain-text",
+    "public.utf16-external-plain-text",
 ];
 
 /// Priority-ordered macOS `NSPasteboard` HTML UTI candidates.
@@ -764,6 +765,65 @@ pub fn select_declared_macos_pasteboard_utis<'a>(
         }
     }
     ordered
+}
+
+/// Result of reading one declared macOS `NSPasteboard` UTI under a strict byte ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacosBoundedReadOutcome<T> {
+    /// Non-empty valid payload within the configured byte budget.
+    Ready(T),
+    /// Declared UTI returned `nil`, empty data, or an invalid Objective-C class; callers may try
+    /// lower-priority declared candidates.
+    EmptyOrInvalid,
+    /// Declared UTI returned a live payload exceeding the byte ceiling; callers must short-circuit
+    /// remaining alias UTIs in the same group (and skip heavier fallbacks such as TIFF after an
+    /// oversized PNG) to prevent multi-copy Pasteboard Server IPC spikes and torn alias reads.
+    Oversized,
+}
+
+impl<T> MacosBoundedReadOutcome<T> {
+    /// Extracts the payload when [`Self::Ready`], discarding empty/invalid and oversized outcomes.
+    pub fn into_ready(self) -> Option<T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            Self::EmptyOrInvalid | Self::Oversized => None,
+        }
+    }
+
+    /// Returns `true` when the read matched a valid payload that exceeded the byte limit.
+    pub const fn is_oversized(&self) -> bool {
+        matches!(self, Self::Oversized)
+    }
+}
+
+/// Evaluates declared macOS pasteboard UTIs from `preferred_utis` in priority order and stops
+/// immediately on the first [`MacosBoundedReadOutcome::Ready`] or [`MacosBoundedReadOutcome::Oversized`].
+pub fn read_first_declared_macos_uti<'a, T, F>(
+    advertised_formats: &'a [String],
+    preferred_utis: &[&str],
+    mut read_uti: F,
+) -> MacosBoundedReadOutcome<T>
+where
+    F: FnMut(&'a str) -> MacosBoundedReadOutcome<T>,
+{
+    for uti in select_declared_macos_pasteboard_utis(advertised_formats, preferred_utis) {
+        match read_uti(uti) {
+            MacosBoundedReadOutcome::EmptyOrInvalid => continue,
+            terminal => return terminal,
+        }
+    }
+    MacosBoundedReadOutcome::EmptyOrInvalid
+}
+
+/// Returns `true` when macOS pasteboard reading should fall back to `public.tiff` / legacy TIFF.
+///
+/// Refuses TIFF fallback both when `public.png` already succeeded and when `public.png` was
+/// explicitly rejected as oversized (uncompressed TIFF is larger and slower to materialize).
+pub const fn should_fallback_to_macos_tiff<T>(
+    allow_tiff_fallback: bool,
+    png_outcome: &MacosBoundedReadOutcome<T>,
+) -> bool {
+    allow_tiff_fallback && matches!(png_outcome, MacosBoundedReadOutcome::EmptyOrInvalid)
 }
 
 /// Validates macOS `NSString` UTF-16 code-unit count and optional exact UTF-8 byte length against
