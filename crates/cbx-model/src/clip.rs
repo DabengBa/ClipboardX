@@ -843,9 +843,10 @@ impl VaultEntryDraft {
 }
 
 /// Returns `true` when `raw` points to a Windows/SMB UNC network share (`\\server\share...`,
-/// `//server/share...`, `\\?\UNC\server\share...`, or remote `file://server/share...`) whose
-/// synchronous `metadata()` / `exists()` / `is_file()` probes can stall threads for 20-60 seconds
-/// when the remote host or NAS is unreachable.
+/// `//server/share...`, `\\?\UNC\server\share...`, RFC 8089 2/4/5-slash remote `file://` URIs
+/// including IPv6 literal hosts such as `file://[2001:db8::1]/share...`) whose synchronous
+/// `metadata()` / `exists()` / `is_file()` probes can stall threads for 20-60 seconds when the
+/// remote host or NAS is unreachable.
 ///
 /// Local drive extended paths (`\\?\C:\...`), local device paths (`\\.\...`), and local `file:///`
 /// or `file://localhost/` URIs return `false`.
@@ -856,11 +857,22 @@ pub fn is_network_unc_path(raw: &str) -> bool {
     }
 
     if let Some(rest) = strip_ascii_prefix_ci(trimmed, "file://") {
-        if rest.starts_with('/') {
+        if let Some(after_third) = strip_uri_slash(rest) {
+            if let Some(after_fourth) = strip_uri_slash(after_third) {
+                if let Some(after_fifth) = strip_uri_slash(after_fourth) {
+                    if strip_uri_slash(after_fifth).is_some() {
+                        return false;
+                    }
+                    return is_unc_remote_tail(after_fifth);
+                }
+                return is_unc_remote_tail(after_fourth);
+            }
             return false;
         }
-        let host = rest.split(['/', '\\']).next().unwrap_or("");
-        return !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !host.contains(':');
+        let host = split_first_uri_segment(rest).0;
+        return !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+            && !is_windows_drive_token(host);
     }
 
     if let Some(rest) = trimmed
@@ -889,7 +901,7 @@ pub fn is_network_unc_path(raw: &str) -> bool {
         }
         if let Some((host, share_rest)) = rest.split_once('/') {
             return !host.is_empty()
-                && !host.contains(':')
+                && !is_windows_drive_token(host)
                 && !share_rest.trim_matches('/').is_empty();
         }
     }
@@ -901,6 +913,68 @@ fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then_some(&input[prefix.len()..])
+}
+
+fn strip_uri_slash(input: &str) -> Option<&str> {
+    input
+        .strip_prefix('/')
+        .or_else(|| strip_ascii_prefix_ci(input, "%2F"))
+}
+
+fn is_windows_drive_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    match bytes.len() {
+        2 => bytes[0].is_ascii_alphabetic() && bytes[1] == b':',
+        4 => bytes[0].is_ascii_alphabetic() && token[1..].eq_ignore_ascii_case("%3A"),
+        _ => false,
+    }
+}
+
+fn split_first_uri_segment(input: &str) -> (&str, Option<&str>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            return (&input[..i], Some(&input[i + 1..]));
+        }
+        if bytes[i] == b'%'
+            && let Some(tail) = input.get(i..i + 3)
+            && (tail.eq_ignore_ascii_case("%2F") || tail.eq_ignore_ascii_case("%5C"))
+        {
+            return (&input[..i], Some(&input[i + 3..]));
+        }
+        i += 1;
+    }
+    (input, None)
+}
+
+fn has_non_slash_uri_content(mut input: &str) -> bool {
+    while let Some(rest) = strip_uri_slash(input)
+        .or_else(|| input.strip_prefix('\\'))
+        .or_else(|| strip_ascii_prefix_ci(input, "%5C"))
+    {
+        input = rest;
+    }
+    !input.is_empty()
+}
+
+fn is_unc_remote_tail(tail: &str) -> bool {
+    let (host, Some(share_rest)) = split_first_uri_segment(tail) else {
+        return false;
+    };
+    if host.is_empty() || is_windows_drive_token(host) {
+        return false;
+    }
+    if host == "." {
+        return false;
+    }
+    if host == "?" {
+        let (sub, Some(unc_tail)) = split_first_uri_segment(share_rest) else {
+            return false;
+        };
+        return sub.eq_ignore_ascii_case("UNC") && has_non_slash_uri_content(unc_tail);
+    }
+    has_non_slash_uri_content(share_rest)
 }
 
 #[cfg(test)]
@@ -986,5 +1060,81 @@ mod tests {
             "file://C:/Users/Demo/Pictures/hero.png"
         ));
         assert!(!is_network_unc_path("https://cdn.example.com/hero.png"));
+    }
+
+    #[test]
+    fn counterexample_network_unc_rejects_rfc8089_4_and_5_slash_and_ipv6_remote_uris() {
+        // RFC 8089 Appendix E.3.2 4-slash and 5-slash path-based UNC URIs (including percent-encoded
+        // leading slashes and `//?/UNC/` device prefixes) must be blocked as network UNC paths.
+        assert!(is_network_unc_path("file:////nas-offline/design/hero.png"));
+        assert!(is_network_unc_path("FILE://///nas-offline/design/hero.png"));
+        assert!(is_network_unc_path(
+            "file:///%2Fnas-offline/design/hero.png"
+        ));
+        assert!(is_network_unc_path(
+            "file:///%2f%2fnas-offline/design/hero.png"
+        ));
+        assert!(is_network_unc_path(
+            "file:////?/UNC/nas-offline/share/spec.pdf"
+        ));
+
+        // RFC 8089 / RFC 3986 IPv6 literal hosts contain colons and must not be mistaken for
+        // Windows drive letters.
+        assert!(is_network_unc_path("file://[2001:db8::1]/share/hero.png"));
+        assert!(is_network_unc_path("file:////[2001:db8::1]/share/hero.png"));
+        assert!(is_network_unc_path(
+            "file://///[2001:db8::1]/share/hero.png"
+        ));
+        assert!(is_network_unc_path("//[2001:db8::1]/share/hero.png"));
+
+        // Local extended-drive, device, drive-letter, and POSIX root paths stay allowed.
+        assert!(!is_network_unc_path("file:////?/C:/Users/Alice/a.png"));
+        assert!(!is_network_unc_path("file:////./PhysicalDrive0"));
+        assert!(!is_network_unc_path("file://C:/Users/Alice/a.png"));
+        assert!(!is_network_unc_path("file://C%3A/Users/Alice/a.png"));
+        assert!(!is_network_unc_path("file://///C:/Users/Alice/a.png"));
+        assert!(!is_network_unc_path("file://////Users/demo/a.png"));
+        assert!(!is_network_unc_path("//C:/Users/Alice/a.png"));
+    }
+
+    #[test]
+    fn property_network_unc_consistently_classifies_remote_hosts_and_local_paths() {
+        const REMOTE_HOSTS: &[&str] = &[
+            "fileserver",
+            "192.168.1.50",
+            "[2001:db8::1]",
+            "[fe80::1]",
+            "nas.corp.local",
+        ];
+        const SHARES: &[&str] = &["share/doc.pdf", "public/a%20b.png", "team/sub/item.txt"];
+        const SCHEMES: &[&str] = &["file://", "FILE://", "File://"];
+
+        for &host in REMOTE_HOSTS {
+            for &share in SHARES {
+                assert!(is_network_unc_path(&format!("//{host}/{share}")));
+                for &scheme in SCHEMES {
+                    assert!(is_network_unc_path(&format!("{scheme}{host}/{share}")));
+                    assert!(is_network_unc_path(&format!("{scheme}//{host}/{share}")));
+                    assert!(is_network_unc_path(&format!("{scheme}///{host}/{share}")));
+                    assert!(is_network_unc_path(&format!("{scheme}/%2F{host}/{share}")));
+                    assert!(is_network_unc_path(&format!(
+                        "{scheme}/%2F%2F{host}/{share}"
+                    )));
+                }
+            }
+        }
+
+        const LOCAL_URIS: &[&str] = &[
+            "file:///Users/alice/a.png",
+            "file:///C:/Users/alice/a.png",
+            "file:///C%3A/Users/alice/a.png",
+            "file://localhost/Users/alice/a.png",
+            "FILE://LOCALHOST/C:/Users/alice/a.png",
+            "file:////?/C:/Users/alice/a.png",
+            "file:////./PhysicalDrive0",
+        ];
+        for &uri in LOCAL_URIS {
+            assert!(!is_network_unc_path(uri), "expected local URI: {uri}");
+        }
     }
 }

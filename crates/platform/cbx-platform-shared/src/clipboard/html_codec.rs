@@ -704,10 +704,33 @@ fn has_file_uri_scheme(raw: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
 }
 
+fn is_decoded_unc_remote_tail(tail: &str) -> bool {
+    let Some((host, share_rest)) = tail.split_once('/') else {
+        return false;
+    };
+    if host.is_empty() || is_windows_drive_path(host) || host == "." {
+        return false;
+    }
+    if host == "?" {
+        let Some((sub, unc_tail)) = share_rest.split_once('/') else {
+            return false;
+        };
+        return sub.eq_ignore_ascii_case("UNC") && !unc_tail.trim_matches('/').is_empty();
+    }
+    !share_rest.trim_matches('/').is_empty()
+}
+
 fn decode_local_file_uri_body(raw_body: &str) -> String {
     let decoded = percent_decode_bytes(raw_body);
     if is_windows_drive_path(&decoded) {
         decoded
+    } else if let Some(five_slash_tail) = decoded.strip_prefix("//")
+        && !five_slash_tail.starts_with('/')
+        && is_decoded_unc_remote_tail(five_slash_tail)
+    {
+        // RFC 8089 Appendix E.3.2 5-slash UNC variant (`file://///server/share/...`):
+        // normalize to canonical `//server/share/...` so UNC blocking stays consistent with raw URI.
+        format!("//{five_slash_tail}")
     } else {
         format!("/{decoded}")
     }
@@ -1123,6 +1146,99 @@ mod tests {
             encode_local_path_to_file_uri("FILE:///tmp/already.txt"),
             Some("FILE:///tmp/already.txt".to_owned())
         );
+    }
+
+    #[test]
+    fn counterexample_rfc8089_4_and_5_slash_and_ipv6_unc_uris_stay_blocked_after_decode() {
+        use cbx_model::is_network_unc_path;
+
+        let cases = [
+            (
+                "file:////nas-offline/design/hero%201.png",
+                "//nas-offline/design/hero 1.png",
+            ),
+            (
+                "FILE://///nas-offline/design/hero%201.png",
+                "//nas-offline/design/hero 1.png",
+            ),
+            (
+                "file:///%2Fnas-offline/design/hero.png",
+                "//nas-offline/design/hero.png",
+            ),
+            (
+                "file:///%2F%2Fnas-offline/design/hero.png",
+                "//nas-offline/design/hero.png",
+            ),
+            (
+                "file://[2001:db8::1]/share/spec%201.pdf",
+                "//[2001:db8::1]/share/spec 1.pdf",
+            ),
+            (
+                "file:////[2001:db8::1]/share/spec%201.pdf",
+                "//[2001:db8::1]/share/spec 1.pdf",
+            ),
+            (
+                "file://///[2001:db8::1]/share/spec%201.pdf",
+                "//[2001:db8::1]/share/spec 1.pdf",
+            ),
+            (
+                "file://///?/UNC/nas-offline/share/a.png",
+                "//?/UNC/nas-offline/share/a.png",
+            ),
+        ];
+
+        for (uri, expected_decoded) in cases {
+            assert!(
+                is_network_unc_path(uri),
+                "raw URI must be blocked as UNC: {uri}"
+            );
+            let decoded = decode_file_uri_path(uri);
+            assert_eq!(decoded.as_deref(), Some(expected_decoded), "uri={uri}");
+            assert!(
+                is_network_unc_path(expected_decoded),
+                "decoded path must stay blocked as UNC: {expected_decoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn property_unc_classification_is_invariant_across_file_uri_decoding() {
+        use cbx_model::is_network_unc_path;
+
+        let uris = [
+            "file:///Users/alice/shot%201.png",
+            "file:///C:/Users/alice/shot%201.png",
+            "file:///C%3A/Users/alice/shot%201.png",
+            "file://localhost/Users/alice/shot%201.png",
+            "file://localhost/D%3a/work/a.txt",
+            "file:////?/C:/Users/alice/a.png",
+            "file:////./PhysicalDrive0",
+            "file://///C:/Users/alice/a.png",
+            "file://////Users/alice/a.png",
+            "file://nas-offline/share/a.png",
+            "file:////nas-offline/share/a.png",
+            "file://///nas-offline/share/a.png",
+            "file:///%2Fnas-offline/share/a.png",
+            "file:///%2F%2Fnas-offline/share/a.png",
+            "file://[2001:db8::1]/share/a.png",
+            "file:////[2001:db8::1]/share/a.png",
+            "file://///[2001:db8::1]/share/a.png",
+            "file:////?/UNC/nas-offline/share/a.png",
+            "file://///?/UNC/nas-offline/share/a.png",
+        ];
+
+        for uri in uris {
+            let raw_unc = is_network_unc_path(uri);
+            let decoded = decode_file_uri_path(uri);
+            assert!(decoded.is_some(), "expected decodable URI: {uri}");
+            if let Some(path) = decoded {
+                assert_eq!(
+                    raw_unc,
+                    is_network_unc_path(&path),
+                    "UNC classification diverged between raw `{uri}` and decoded `{path}`"
+                );
+            }
+        }
     }
 
     #[test]
