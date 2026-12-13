@@ -33,7 +33,7 @@ use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
     PanelFocusMode, SearchFocusTrigger, TrayRetryState, estimate_display_scale_factor,
-    initial_panel_focus_mode, next_idle_reclaim_tier, resolve_visible_panel_topmost,
+    initial_panel_focus_mode, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, ensure_embedded_fonts_registered, is_blind_dragging,
@@ -154,6 +154,7 @@ pub struct ShellController {
     pub(super) suppress_focus_expand_until: Option<Instant>,
     pub(super) suppress_blur_until: Option<Instant>,
     pub(super) quiet_idle_since: Option<Instant>,
+    pub(super) standby_background_dirty_since: Option<Instant>,
     pub(super) idle_reclaim_tier: IdleReclaimTier,
     startup_trim_at: Option<Instant>,
     pub(super) tray_retry: TrayRetryState,
@@ -161,7 +162,7 @@ pub struct ShellController {
     pub(super) capsule_hidden_for_fullscreen: bool,
     pub(super) last_fullscreen_check_at: Option<Instant>,
     pub(super) last_applied_topmost: Option<bool>,
-    window_placement_gen: Rc<Cell<u64>>,
+    pub(super) window_placement_gen: Rc<Cell<u64>>,
     pub(super) hover_op_gen: Rc<Cell<u64>>,
     pub(super) mouse_hold_fsm: MouseHoldTriggerFsm,
     pub(super) mouse_hold_epoch: Instant,
@@ -237,6 +238,7 @@ impl ShellController {
             suppress_focus_expand_until: None,
             suppress_blur_until: Some(Instant::now() + Duration::from_millis(400)),
             quiet_idle_since: None,
+            standby_background_dirty_since: None,
             idle_reclaim_tier: IdleReclaimTier::Active,
             startup_trim_at: Some(Instant::now() + Duration::from_millis(450)),
             tray_retry: TrayRetryState::new(),
@@ -375,6 +377,7 @@ impl ShellController {
         self.runtime.remember_foreground_window();
         self.capsule_hidden_for_fullscreen = false;
         self.quiet_idle_since = None;
+        self.standby_background_dirty_since = None;
         self.idle_reclaim_tier = IdleReclaimTier::Active;
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
@@ -1020,6 +1023,7 @@ impl ShellController {
             sm.mark_hidden();
         }
         self.quiet_idle_since = None;
+        self.standby_background_dirty_since = None;
         self.idle_reclaim_tier = IdleReclaimTier::Active;
     }
 
@@ -1431,7 +1435,7 @@ impl ShellController {
                 }
             }
             if history_changed {
-                self.quiet_idle_since = None;
+                self.on_history_changed_for_idle_reclaim(cx);
                 if self.hover_preview_visible
                     && let Some(req) = self.hover_preview_last_req
                 {
@@ -1449,21 +1453,7 @@ impl ShellController {
             self.runtime.platform.system.trim_process_working_set();
         }
 
-        if self.is_quiet_standby(cx) {
-            let since = *self.quiet_idle_since.get_or_insert(now);
-            let elapsed = now.duration_since(since);
-            if let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {
-                self.idle_reclaim_tier = next_tier;
-                match next_tier {
-                    IdleReclaimTier::LightReclaimed => self.perform_light_idle_reclaim(cx),
-                    IdleReclaimTier::DeepReclaimed => self.perform_deep_idle_reclaim(cx),
-                    IdleReclaimTier::Active => {}
-                }
-            }
-        } else {
-            self.quiet_idle_since = None;
-            self.idle_reclaim_tier = IdleReclaimTier::Active;
-        }
+        self.advance_idle_reclaim_state(now, cx);
 
         if self.runtime.is_ephemeral_ui_worker() && can_exit_ephemeral_ui_worker(self) {
             self.shutdown_and_quit(cx);

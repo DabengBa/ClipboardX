@@ -9,14 +9,18 @@ use cbx_model::{
 };
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
-    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS,
-    IdleReclaimTier, MouseHoldOutcome, PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS,
-    PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode, PassiveOverlayDismissInput,
-    TransientPopoverPollInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
-    compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, resolve_visible_panel_topmost,
-    should_close_tray_menu, should_dismiss_passive_overlay,
-    should_dismiss_transient_popovers_on_poll, should_promote_hover_expanded_to_focused,
+    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, BLUR_DEBOUNCE_MS,
+    DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput,
+    FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, MouseHoldOutcome,
+    PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
+    PassiveOverlayDismissInput, TransientPopoverPollInput, UnfocusedDismissDecision,
+    UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_unfocused_panel_dismiss,
+    next_idle_reclaim_tier, resolve_visible_panel_topmost, should_close_tray_menu,
+    should_dismiss_passive_overlay, should_dismiss_transient_popovers_on_poll,
+    should_promote_hover_expanded_to_focused,
     should_release_passive_overlay_key_on_external_activity,
+    should_reset_idle_reclaim_on_history_change, should_run_standby_background_trim,
+    should_teardown_hidden_main_window_on_deep_idle,
 };
 use cbx_ui_primitives::{
     is_blind_dragging, is_hotkey_held, reset_window_input_arbiter,
@@ -30,7 +34,8 @@ use crate::platform_bridge::{
     should_poll_hover_preview_activation, static_capabilities, uses_strict_os_foreground_focus,
 };
 use crate::shell::effect_executor::{
-    MainWindowShowAction, schedule_hover_popup_restore_main_focus, schedule_main_window_placement,
+    MainWindowShowAction, bump_effect_gen, schedule_hover_popup_restore_main_focus,
+    schedule_main_window_placement,
 };
 use crate::shell::{FloatingStage, ShellController, USER_RESIZE_ARMED};
 
@@ -169,6 +174,7 @@ impl ShellController {
                     release_gpu_image(image, None, cx);
                 }
                 self.quiet_idle_since = None;
+                self.standby_background_dirty_since = None;
                 self.idle_reclaim_tier = IdleReclaimTier::Active;
             }
             WindowBlurBehavior::AutoHide => {
@@ -239,11 +245,14 @@ impl ShellController {
         for image in full_images {
             release_gpu_image(image, None, cx);
         }
+        self.runtime.reclaim_storage_memory();
+        self.runtime.platform.system.trim_allocator_caches();
     }
 
     /// Deep standby reclamation (`60s` quiet capsule/tray): destroys the hidden hover preview
-    /// OS window, drops all cached GPU thumbnail textures, shrinks engine caches, cleans stale
-    /// drag temp files, and trims the OS process working set.
+    /// OS window, drops all cached GPU thumbnail textures, tears down an already-hidden `AutoHide`
+    /// main window on platforms preferring unified-memory GPU release, shrinks engine caches,
+    /// cleans stale drag temp files, and trims the OS process working set.
     pub(super) fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
@@ -273,9 +282,113 @@ impl ShellController {
             release_gpu_image(image, None, cx);
         }
 
+        let blur_behavior = effective_blur_behavior(&self.runtime.snapshot_config());
+        let (on_settings, blur_exempt) = self
+            .active_window
+            .as_ref()
+            .map(|(_, view)| {
+                let ws = view.read(cx);
+                (ws.is_on_settings(), ws.is_blur_exempt(cx))
+            })
+            .unwrap_or((false, false));
+        let teardown_hidden_window =
+            should_teardown_hidden_main_window_on_deep_idle(DeepIdleWindowTeardownInput {
+                prefers_deep_idle_hidden_window_teardown: static_capabilities()
+                    .prefers_deep_idle_hidden_window_teardown(),
+                blur_behavior,
+                main_window_exists: self.active_window.is_some(),
+                main_window_hidden: self.main_window_hidden,
+                main_window_opening: self.main_window_opening,
+                on_settings,
+                blur_exempt,
+                has_active_modal_dialog: self.runtime.has_active_modal_dialog(),
+            });
+        if teardown_hidden_window {
+            self.teardown_hidden_main_window_for_deep_idle(cx);
+        }
+
+        self.standby_background_dirty_since = None;
         self.runtime.reclaim_storage_memory();
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
         self.runtime.platform.system.trim_process_working_set();
+    }
+
+    /// Tears down an already-hidden `AutoHide` main window so the OS reclaims its `CAMetalLayer`
+    /// drawables, `MetalAtlas`, and view hierarchy, then schedules a post-deallocation allocator
+    /// trim once asynchronous native `close` / `autorelease` cleanup finishes.
+    fn teardown_hidden_main_window_for_deep_idle(&mut self, cx: &mut App) {
+        let (guard_cell, token) = bump_effect_gen(&self.window_placement_gen);
+        self.main_window_hidden = false;
+        self.last_applied_topmost = None;
+        if let Some((handle, _)) = self.active_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        self.runtime.platform.window_frame.reset_main_window();
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS))
+                .await;
+            if guard_cell.get() != token {
+                return;
+            }
+            cx.update(|_| {
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    let shell = ctrl.borrow();
+                    if shell.active_window.is_none() && !shell.main_window_opening {
+                        shell.runtime.reclaim_storage_memory();
+                        shell.runtime.platform.system.trim_process_working_set();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Updates idle reclamation state after a clipboard history event without starving standby
+    /// reclamation timers while the panel rests quietly in hidden or docked-capsule standby.
+    pub(super) fn on_history_changed_for_idle_reclaim(&mut self, cx: &App) {
+        if should_reset_idle_reclaim_on_history_change(self.is_quiet_standby(cx)) {
+            self.quiet_idle_since = None;
+            self.standby_background_dirty_since = None;
+        } else if self.idle_reclaim_tier == IdleReclaimTier::DeepReclaimed {
+            self.standby_background_dirty_since
+                .get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Advances the two-tier quiet standby reclamation state machine (`10s` light / `60s` deep)
+    /// and runs periodic incremental trims if background clipboard captures accumulate during
+    /// extended deep standby.
+    pub(super) fn advance_idle_reclaim_state(&mut self, now: Instant, cx: &mut App) {
+        if self.is_quiet_standby(cx) {
+            let since = *self.quiet_idle_since.get_or_insert(now);
+            let elapsed = now.duration_since(since);
+            if let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {
+                self.idle_reclaim_tier = next_tier;
+                match next_tier {
+                    IdleReclaimTier::LightReclaimed => self.perform_light_idle_reclaim(cx),
+                    IdleReclaimTier::DeepReclaimed => self.perform_deep_idle_reclaim(cx),
+                    IdleReclaimTier::Active => {}
+                }
+            } else {
+                let dirty_elapsed = self
+                    .standby_background_dirty_since
+                    .map(|dirty_since| now.duration_since(dirty_since));
+                if should_run_standby_background_trim(self.idle_reclaim_tier, dirty_elapsed) {
+                    self.standby_background_dirty_since = None;
+                    self.runtime.reclaim_storage_memory();
+                    self.runtime.platform.system.trim_allocator_caches();
+                }
+            }
+        } else {
+            self.quiet_idle_since = None;
+            self.standby_background_dirty_since = None;
+            self.idle_reclaim_tier = IdleReclaimTier::Active;
+        }
     }
 
     pub(super) fn handle_after_paste(&mut self, cx: &mut App) {

@@ -15,7 +15,10 @@ use cbx_engine::{
     ClipboardCoalescer, CoalesceDecision, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
 };
-use cbx_model::{AppConfig, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind, SoundCue};
+use cbx_model::{
+    AppConfig, CapturedNativeFormat, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind,
+    SoundCue,
+};
 use cbx_ocr::{ChildCommandConfigurator, resolve_active_provider_with_configurator};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
@@ -27,6 +30,34 @@ use super::config_persister::should_skip_captured_payload;
 use super::{UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
 const NATIVE_OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum payload + native-format byte size on non-image captures that triggers an immediate
+/// calling-thread allocator cache trim on the clipboard watcher thread (`64 KiB`).
+const HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Returns `true` when ingesting a captured clipboard event allocated enough transient payload or
+/// AppKit/OS buffers that the clipboard watcher thread should purge its local allocator caches.
+pub(crate) fn should_trim_allocator_after_capture(
+    payload: &ClipboardPayload,
+    native_formats: &[CapturedNativeFormat],
+) -> bool {
+    if payload.kind() == ClipKind::Image {
+        return true;
+    }
+    let payload_bytes = match payload {
+        ClipboardPayload::Text { plain } => plain.len(),
+        ClipboardPayload::RichText { plain, html, rtf } => plain
+            .len()
+            .saturating_add(html.as_ref().map_or(0, String::len))
+            .saturating_add(rtf.as_ref().map_or(0, String::len)),
+        ClipboardPayload::Image { png_bytes, .. } => png_bytes.len(),
+        ClipboardPayload::Files { paths } => paths.iter().map(String::len).sum(),
+    };
+    let native_bytes: usize = native_formats
+        .iter()
+        .map(|nf| nf.bytes.len())
+        .fold(0usize, usize::saturating_add);
+    payload_bytes.saturating_add(native_bytes) >= HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES
+}
 
 enum WorkerHotkeyCommand {
     Poll(mpsc::SyncSender<Option<HotkeyEventKind>>),
@@ -186,6 +217,8 @@ pub(crate) fn start_background_clipboard_watcher(
                 return;
             }
             let is_image_event = event.payload.kind() == ClipKind::Image;
+            let should_trim_capture =
+                should_trim_allocator_after_capture(&event.payload, &event.native_formats);
             match engine.ingest_event(event) {
                 Ok(Some(id)) => {
                     let auto_enqueued = paste_queue
@@ -202,7 +235,7 @@ pub(crate) fn start_background_clipboard_watcher(
                         }
                         let _ = ocr_tx.send(id);
                     }
-                    if is_image_event {
+                    if should_trim_capture {
                         platform_for_watch.system.trim_allocator_caches();
                     }
                     if cfg_snap.sound_on_copy {
@@ -211,8 +244,15 @@ pub(crate) fn start_background_clipboard_watcher(
                             .play_sound_cue(SoundCue::CopyCaptured);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if should_trim_capture {
+                        platform_for_watch.system.trim_allocator_caches();
+                    }
+                }
                 Err(err) => {
+                    if should_trim_capture {
+                        platform_for_watch.system.trim_allocator_caches();
+                    }
                     tracing::warn!(error = %err, "clipboard event ingestion failed");
                 }
             }
@@ -633,5 +673,35 @@ mod tests {
         assert!(fresh_part.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_heavy_text_and_native_format_captures_trigger_watcher_allocator_trim() {
+        let small_text = ClipboardPayload::Text {
+            plain: "hello".to_owned(),
+        };
+        assert!(!should_trim_allocator_after_capture(&small_text, &[]));
+
+        let large_text = ClipboardPayload::Text {
+            plain: "a".repeat(HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES),
+        };
+        assert!(should_trim_allocator_after_capture(&large_text, &[]));
+
+        let heavy_native = vec![CapturedNativeFormat {
+            os_kind: cbx_model::OsKind::MacOs,
+            format_name: "public.html".to_owned(),
+            bytes: vec![b'x'; HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES],
+        }];
+        assert!(should_trim_allocator_after_capture(
+            &small_text,
+            &heavy_native
+        ));
+
+        let tiny_img = ClipboardPayload::Image {
+            png_bytes: vec![1, 2, 3],
+            width: 1,
+            height: 1,
+        };
+        assert!(should_trim_allocator_after_capture(&tiny_img, &[]));
     }
 }

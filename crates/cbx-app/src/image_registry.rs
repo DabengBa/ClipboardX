@@ -36,8 +36,8 @@ pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u3
     decoded_rgba.saturating_add(bytes.len()).max(bytes.len())
 }
 
-/// Releases a GPUI `Arc<Image>` from both the active GPU sprite atlas (`window.drop_image` /
-/// `cx.drop_image`) and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
+/// Releases a GPUI `Arc<Image>` from every window's active GPU sprite atlas (`cx.drop_image`)
+/// and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
 pub fn release_gpu_image(
     image: Arc<Image>,
     window: Option<&mut gpui_kit::Window>,
@@ -46,7 +46,7 @@ pub fn release_gpu_image(
     if let Some(win) = window
         && let Some(render_img) = Arc::clone(&image).get_render_image(win, cx)
     {
-        let _ = win.drop_image(Arc::clone(&render_img));
+        // `App::drop_image` evicts the image from every open window's sprite atlas plus `win`.
         cx.drop_image(render_img, Some(win));
     }
     image.remove_asset(cx);

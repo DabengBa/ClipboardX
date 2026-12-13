@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use cbx_engine::{
     AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
-    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
+    EngineCommand, EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
@@ -810,9 +810,14 @@ impl AppRuntime {
         trigger_ui_wakeup(&self.ui_wakeup);
     }
 
-    /// Asks the single-writer engine actor to shrink non-essential hot-index and SQLite heap caches.
+    /// Asks the single-writer engine actor to shrink non-essential hot-index and SQLite heap
+    /// caches, then purges the engine thread's own allocator caches (`mi_collect` / Apple zones).
     pub fn reclaim_storage_memory(&self) {
-        let _ = self.engine.shrink_memory();
+        let system = Arc::clone(&self.platform.system);
+        let _ = self.engine.send(EngineCommand::Task(Box::new(move |e| {
+            e.shrink_memory();
+            system.trim_allocator_caches();
+        })));
     }
 
     pub fn drain_ui_events(&self) -> Vec<UiEvent> {
