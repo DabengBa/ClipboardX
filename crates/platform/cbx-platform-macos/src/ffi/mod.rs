@@ -4,5 +4,6 @@
 
 pub(crate) mod appkit;
 pub(crate) mod ax_cg;
+pub(crate) mod memory;
 pub(crate) mod objc;
 pub(crate) mod vision_sec;

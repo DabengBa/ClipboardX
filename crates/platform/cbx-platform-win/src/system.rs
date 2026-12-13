@@ -229,6 +229,8 @@ mod win_impl {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
     }
 
     pub(super) fn local_utc_offset_seconds() -> i32 {
@@ -246,7 +248,36 @@ mod win_impl {
         -bias_minutes.saturating_mul(60)
     }
 
+    pub(super) fn trim_allocator_caches() {
+        type MiCollectFn = unsafe extern "C" fn(bool);
+        static MI_COLLECT: std::sync::OnceLock<Option<MiCollectFn>> = std::sync::OnceLock::new();
+
+        if let Some(collect_fn) = *MI_COLLECT.get_or_init(|| {
+            // SAFETY: Probes the current executable's optional exported `mi_collect` symbol once
+            // per process via `GetModuleHandleW(NULL)` and `GetProcAddress`.
+            unsafe {
+                let module = GetModuleHandleW(std::ptr::null());
+                if module.is_null() {
+                    return None;
+                }
+                let sym = GetProcAddress(module, c"mi_collect".as_ptr());
+                if sym.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, MiCollectFn>(sym))
+                }
+            }
+        }) {
+            // SAFETY: `mi_collect(true)` is thread-safe and purges unused mimalloc segments on
+            // the calling thread without paging out active UI working-set pages.
+            unsafe {
+                collect_fn(true);
+            }
+        }
+    }
+
     pub(super) fn trim_process_working_set() {
+        trim_allocator_caches();
         // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process;
         // `K32EmptyWorkingSet` and `SetProcessWorkingSetSizeEx(..., -1, -1, 0)` cooperatively
         // trim idle working-set pages without affecting active virtual allocations.
@@ -833,6 +864,10 @@ impl SystemBackend for WinSystemBackend {
         win_impl::trim_process_working_set();
     }
 
+    fn trim_allocator_caches(&self) {
+        win_impl::trim_allocator_caches();
+    }
+
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
         swap_directories_with_rollback(a, b)
     }
@@ -1194,5 +1229,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_windows_allocator_and_working_set_trim_are_safe_and_idempotent() {
+        let backend = WinSystemBackend::new();
+        backend.trim_allocator_caches();
+        backend.trim_process_working_set();
     }
 }
