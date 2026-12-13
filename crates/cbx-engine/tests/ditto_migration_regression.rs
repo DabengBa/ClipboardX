@@ -5,9 +5,10 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
+use common::TempDirGuard;
 
 use cbx_engine::{ClipboardService, import_ditto_database};
 use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, FilterTab, StorageError};
@@ -17,38 +18,6 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempTestDir {
-    path: PathBuf,
-}
-
-impl TempTestDir {
-    fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cbx_ditto_reg_{tag}_{}_{}",
-            std::process::id(),
-            seq
-        ));
-        if path.exists() {
-            fs::remove_dir_all(&path)?;
-        }
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn open_fresh_history_store(dir: &Path) -> Result<HistoryStore, Box<dyn std::error::Error>> {
     let blobs = BlobStore::new(dir.join("blobs"))?;
@@ -122,8 +91,57 @@ fn make_cf_dib(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
 }
 
 #[test]
+fn property_ditto_favorites_match_any_positive_sticky_column_or_retention_flag() -> TestResult {
+    let tmp = TempDirGuard::new("sticky_product")?;
+    let source = tmp.path().join("Ditto.db");
+    let mut expected = BTreeSet::new();
+    let mut count = 0;
+    {
+        let mut conn = Connection::open(&source)?;
+        init_ditto_schema(&conn)?;
+        let tx = conn.transaction()?;
+        let ranks = [-2147483647.0, -0.25, 0.0, 0.25, 2.75];
+        for position in ranks {
+            for order in ranks {
+                for group in ranks {
+                    for retain in [false, true] {
+                        count += 1;
+                        let text = format!("sticky-{count}");
+                        tx.execute(
+                            "INSERT INTO Main (lID, lDate, mText, bIsGroup, lParentID, lDontAutoDelete,
+                             stickyPosition, stickyClipOrder, stickyClipGroupOrder)
+                             VALUES (?1, 1731000000, ?2, 0, -1, ?3, ?4, ?5, ?6)",
+                            params![i64::try_from(count)?, text, retain, position, order, group],
+                        )?;
+                        if retain || [position, order, group].iter().any(|&rank| rank > 0.0) {
+                            expected.insert(text);
+                        }
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+    }
+    let store = open_fresh_history_store(tmp.path())?;
+    assert_eq!(
+        import_ditto_database(&store, &source)?.imported_items,
+        count
+    );
+    let rows = ClipboardService::new(store).query_summaries(
+        FilterTab::Favorites,
+        None,
+        "",
+        false,
+        count,
+    )?;
+    let actual: BTreeSet<_> = rows.into_iter().map(|row| row.preview_text).collect();
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
 fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult {
-    let tmp = TempTestDir::new("sticky_real")?;
+    let tmp = TempDirGuard::new("sticky_real")?;
     let ditto_path = tmp.path().join("Ditto.db");
 
     {
@@ -248,7 +266,7 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
 
 #[test]
 fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> TestResult {
-    let tmp = TempTestDir::new("mixed_payloads")?;
+    let tmp = TempDirGuard::new("mixed_payloads")?;
     let ditto_path = tmp.path().join("Ditto.db");
     let expected_png = make_png(8, 6, [59, 130, 246, 255])?;
     let expected_dib = make_cf_dib(5, 7, [34, 197, 94, 255]);
@@ -413,7 +431,7 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
 
 #[test]
 fn regression_idempotent_reimport_and_sha256_content_dedup() -> TestResult {
-    let tmp = TempTestDir::new("idempotent_dedup")?;
+    let tmp = TempDirGuard::new("idempotent_dedup")?;
     let ditto_path = tmp.path().join("Ditto.db");
     let png = make_png(4, 4, [239, 68, 68, 255])?;
 
@@ -501,7 +519,7 @@ fn regression_idempotent_reimport_and_sha256_content_dedup() -> TestResult {
 
 #[test]
 fn regression_corrupted_truncated_missing_and_invalid_schema_db_return_err() -> TestResult {
-    let tmp = TempTestDir::new("corrupted_db")?;
+    let tmp = TempDirGuard::new("corrupted_db")?;
     let store = open_fresh_history_store(tmp.path())?;
 
     // 1. Missing file path -> StorageError::NotFound.
