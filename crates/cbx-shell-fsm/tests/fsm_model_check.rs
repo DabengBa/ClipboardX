@@ -234,7 +234,11 @@ fn exhaustive_bfs_model_check_shell_fsm_safety_and_liveness_across_platforms() {
                     }
                 }
             }
-            eprintln!("BFS {blur:?} reachable states: {}", visited.len());
+            assert!(
+                visited.len() >= 100,
+                "BFS {blur:?} explored unexpectedly few states: {}",
+                visited.len()
+            );
         }
     }
 
