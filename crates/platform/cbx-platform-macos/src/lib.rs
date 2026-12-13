@@ -22,7 +22,10 @@ pub use clipboard::{
     MacosClipboardBackend, has_any_confidential_pasteboard_type,
     has_deferred_word_link_object_types,
 };
-pub use desktop::{MacosDesktopBackend, decode_brand_tray_icon_rgba, map_macos_tray_click};
+pub use desktop::{
+    MacosDesktopBackend, decode_brand_tray_icon_rgba, map_macos_tray_click,
+    resolve_macos_tray_menu_anchor,
+};
 pub use display::{
     MacosDisplayBackend, cocoa_mouse_location_to_top_left_pts, resolve_scale_factor_in_space,
     resolve_work_area_in_space,
