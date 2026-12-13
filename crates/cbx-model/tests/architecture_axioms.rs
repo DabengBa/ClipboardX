@@ -1390,10 +1390,23 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
         root.join("crates/platform/cbx-platform-shared/src/clipboard/autofill.rs"),
     )
     .unwrap_or_default();
+    let autofill_prod = autofill
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(autofill.as_str());
     assert!(
-        autofill.contains("fn write_confidential_text(")
-            && autofill.contains("driver.write_confidential_text(&secret.password)"),
-        "autofill password writes must route through AutofillTargetDriver::write_confidential_text"
+        autofill_prod.contains("fn write_confidential_text(")
+            && autofill_prod.contains("driver.write_confidential_text(&secret.password)")
+            && autofill_prod.contains("driver.write_confidential_text(&secret.username)"),
+        "all autofill credential writes (password and username) must route through AutofillTargetDriver::write_confidential_text"
+    );
+    let autofill_fn_body = autofill_prod
+        .split("pub fn execute_secret_autofill(")
+        .nth(1)
+        .unwrap_or("");
+    assert!(
+        !autofill_fn_body.contains("write_clipboard("),
+        "execute_secret_autofill must never write vault credentials through unmarked write_clipboard"
     );
 }
 
