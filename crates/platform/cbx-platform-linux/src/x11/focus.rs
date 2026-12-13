@@ -22,9 +22,9 @@ impl LinuxX11WindowFocusBackend {
     }
 }
 
-/// Validates an X11 `restore_foreground_window` token so zero or negative XID tokens fail fast
-/// with [`PlatformError::Window`] consistently with Windows and macOS instead of silently
-/// returning `Ok(())` and stalling downstream focus verification.
+/// Validates an X11 `restore_foreground_window` / `is_foreground_window` token so zero or negative
+/// XID tokens fail fast with [`PlatformError::Window`] consistently with Windows and macOS instead
+/// of silently returning `Ok(())` or casting negative values into large XIDs.
 pub fn validate_x11_restore_token(token: ForegroundWindowToken) -> Result<usize, PlatformError> {
     if token.0 <= 0 {
         return Err(PlatformError::Window(
@@ -32,6 +32,31 @@ pub fn validate_x11_restore_token(token: ForegroundWindowToken) -> Result<usize,
         ));
     }
     Ok(token.0 as usize)
+}
+
+/// Expands visual transient popup coordinates `(x, y, w, h)` by `shadow_margin` into outer X11
+/// window bounds matching Windows and macOS popup chrome geometry (`min_edge >= 24`).
+pub const fn compute_x11_transient_popup_outer_frame(
+    phys_vis_x: i32,
+    phys_vis_y: i32,
+    phys_vis_w: i32,
+    phys_vis_h: i32,
+    phys_shadow_margin: i32,
+) -> (i32, i32, i32, i32) {
+    let pad = if phys_shadow_margin > 0 {
+        phys_shadow_margin
+    } else {
+        0
+    };
+    let vis_w = if phys_vis_w > 24 { phys_vis_w } else { 24 };
+    let vis_h = if phys_vis_h > 24 { phys_vis_h } else { 24 };
+    let pad2 = pad.saturating_mul(2);
+    (
+        phys_vis_x.saturating_sub(pad),
+        phys_vis_y.saturating_sub(pad),
+        vis_w.saturating_add(pad2),
+        vis_h.saturating_add(pad2),
+    )
 }
 
 /// Resolves canonical `(app_name, app_id)` from `WM_CLASS` and `/proc/<pid>/comm`.
@@ -58,7 +83,10 @@ mod imp {
         select_work_area_for_point,
     };
 
-    use super::{parse_wm_class_bytes, resolve_x11_app_identity, validate_x11_restore_token};
+    use super::{
+        compute_x11_transient_popup_outer_frame, parse_wm_class_bytes, resolve_x11_app_identity,
+        validate_x11_restore_token,
+    };
     use crate::ffi::x11::{XA_WINDOW, u64_to_ulong, ulong_to_usize, usize_to_ulong, with_x11};
 
     fn read_proc_comm(pid: u32) -> Option<String> {
@@ -124,10 +152,9 @@ mod imp {
     }
 
     pub(super) fn is_foreground_window(token: ForegroundWindowToken) -> bool {
-        let raw = token.0 as usize;
-        if raw == 0 {
+        let Ok(raw) = validate_x11_restore_token(token) else {
             return false;
-        }
+        };
         let target = usize_to_ulong(raw);
         with_x11(|conn| conn.active_window() == Some(target)).unwrap_or(false)
     }
@@ -221,6 +248,17 @@ mod imp {
         });
     }
 
+    fn resolve_or_register_tray_popup(
+        conn: &mut crate::ffi::x11_conn::X11Conn,
+    ) -> Option<std::ffi::c_ulong> {
+        if let Some(win) = conn.resolve_role_window(WindowRole::TrayMenu) {
+            return Some(win);
+        }
+        let win = conn.find_own_window_for_role(WindowRole::TrayMenu)?;
+        global_window_roles().register(WindowRole::TrayMenu, ulong_to_usize(win));
+        Some(win)
+    }
+
     pub(super) fn configure_transient_popup_window(
         phys_anchor_x: i32,
         phys_anchor_y: i32,
@@ -228,11 +266,14 @@ mod imp {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     ) {
-        global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
+        let shadow_pad = phys_shadow_margin.max(0);
+        global_window_chrome().set_tray_shadow_margin_phys(shadow_pad);
         let _ = with_x11(|conn| {
-            let Some(win) = conn.resolve_role_window(WindowRole::TrayMenu) else {
+            let Some(win) = resolve_or_register_tray_popup(conn) else {
                 return;
             };
+            let vis_w = phys_visual_w.max(120);
+            let vis_h = phys_visual_h.max(80);
             let areas = conn.query_all_monitor_work_areas();
             let work = select_work_area_for_point(&areas, phys_anchor_x, phys_anchor_y)
                 .or_else(|| {
@@ -240,20 +281,50 @@ mod imp {
                         .and_then(|(cx, cy)| select_work_area_for_point(&areas, cx, cy))
                 })
                 .unwrap_or((0, 0, 1920, 1080));
-            let (x, y) = compute_transient_popup_origin(
-                phys_anchor_x,
-                phys_anchor_y,
-                phys_visual_w,
-                phys_visual_h,
-                work,
-                phys_shadow_margin.max(8),
-            );
+            let (vis_x, vis_y) =
+                compute_transient_popup_origin(phys_anchor_x, phys_anchor_y, vis_w, vis_h, work, 8);
+            let (ox, oy, ow, oh) =
+                compute_x11_transient_popup_outer_frame(vis_x, vis_y, vis_w, vis_h, shadow_pad);
             conn.set_window_above(win, true);
             conn.set_window_skip_taskbar_and_pager(win);
-            conn.move_resize_window(win, x, y, phys_visual_w, phys_visual_h);
+            conn.move_resize_window(win, ox, oy, ow, oh);
             conn.map_raised(win);
             conn.activate_window(win);
         });
+    }
+
+    pub(super) fn place_transient_popup_exact(
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        phys_shadow_margin: i32,
+        activate: bool,
+        exclude_from_capture: bool,
+    ) -> bool {
+        let _ = exclude_from_capture;
+        let shadow_pad = phys_shadow_margin.max(0);
+        global_window_chrome().set_tray_shadow_margin_phys(shadow_pad);
+        let _ = with_x11(|conn| {
+            let Some(win) = resolve_or_register_tray_popup(conn) else {
+                return;
+            };
+            let vis_w = phys_vis_w.max(64);
+            let vis_h = phys_vis_h.max(64);
+            let (ox, oy, ow, oh) = compute_x11_transient_popup_outer_frame(
+                phys_vis_x, phys_vis_y, vis_w, vis_h, shadow_pad,
+            );
+            conn.set_window_above(win, true);
+            conn.set_window_skip_taskbar_and_pager(win);
+            conn.move_resize_window(win, ox, oy, ow, oh);
+            conn.map_raised(win);
+            if activate {
+                conn.activate_window(win);
+            }
+        });
+        // X11 has no per-window screen-capture exclusion primitive, so report `false` to let
+        // callers such as the screen color loupe apply offset placement safely.
+        false
     }
 
     pub(super) fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
@@ -530,7 +601,44 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (phys_anchor_x, phys_anchor_y, phys_visual_w, phys_visual_h);
-            global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
+            global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin.max(0));
+        }
+    }
+
+    fn place_transient_popup_exact(
+        &self,
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        phys_shadow_margin: i32,
+        activate: bool,
+        exclude_from_capture: bool,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::place_transient_popup_exact(
+                phys_vis_x,
+                phys_vis_y,
+                phys_vis_w,
+                phys_vis_h,
+                phys_shadow_margin,
+                activate,
+                exclude_from_capture,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (
+                phys_vis_x,
+                phys_vis_y,
+                phys_vis_w,
+                phys_vis_h,
+                activate,
+                exclude_from_capture,
+            );
+            global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin.max(0));
+            false
         }
     }
 
@@ -688,6 +796,54 @@ mod tests {
             } else {
                 assert!(matches!(res, Err(PlatformError::Window(_))));
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_x11_transient_popup_outer_frame_expands_shadow_margin_and_clamps() {
+        // Matches Windows/macOS transient popup outer bounds so GPUI custom shadow margins are
+        // never clipped and `is_cursor_over_tray_menu` subtracts the exact same margin cleanly.
+        assert_eq!(
+            compute_x11_transient_popup_outer_frame(400, 300, 220, 180, 16),
+            (384, 284, 252, 212)
+        );
+        assert_eq!(
+            compute_x11_transient_popup_outer_frame(100, 200, 10, 8, -12),
+            (100, 200, 24, 24)
+        );
+        assert_eq!(
+            compute_x11_transient_popup_outer_frame(i32::MIN + 4, 0, 200, 100, 20),
+            (i32::MIN, -20, 240, 140)
+        );
+
+        let backend = LinuxX11WindowFocusBackend::new();
+        assert!(!backend.is_foreground_window(ForegroundWindowToken(-1)));
+        assert!(!backend.is_foreground_window(ForegroundWindowToken(isize::MIN)));
+        assert!(!backend.place_transient_popup_exact(300, 200, 180, 160, 14, false, true));
+        assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 14);
+        assert!(!backend.place_transient_popup_exact(300, 200, 180, 160, -5, true, false));
+        assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
+        backend.reset_tray_popup_window();
+    }
+
+    #[test]
+    fn property_x11_transient_popup_outer_frame_inverts_tray_hit_test_inset() {
+        let mut seed: u64 = 0x51A0_2026_1213_0003;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let vx = ((seed as i32) % 4000).clamp(-1920, 3840);
+            let vy = (((seed >> 16) as i32) % 2500).clamp(-1080, 2160);
+            let vw = (((seed >> 32) as u32 % 800) as i32) + 24;
+            let vh = (((seed >> 44) as u32 % 600) as i32) + 24;
+            let margin = ((seed >> 56) as u32 % 48) as i32;
+
+            let (ox, oy, ow, oh) = compute_x11_transient_popup_outer_frame(vx, vy, vw, vh, margin);
+            assert_eq!(ox + margin, vx);
+            assert_eq!(oy + margin, vy);
+            assert_eq!((ox + ow) - margin, vx + vw);
+            assert_eq!((oy + oh) - margin, vy + vh);
         }
     }
 }

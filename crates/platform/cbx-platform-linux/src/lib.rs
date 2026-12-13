@@ -53,7 +53,10 @@ pub use x11::drag::{
     LinuxX11DragBackend, XDND_DROP_FINISH_TIMEOUT, encode_xdnd_enter_flags, pack_xdnd_position_xy,
     parse_xdnd_status_accepts, resolve_xdnd_finished_dropped,
 };
-pub use x11::focus::{LinuxX11WindowFocusBackend, resolve_x11_app_identity};
+pub use x11::focus::{
+    LinuxX11WindowFocusBackend, compute_x11_transient_popup_outer_frame, resolve_x11_app_identity,
+    validate_x11_restore_token,
+};
 pub use x11::input::{
     EVDEV_FALLBACK_V_KEYCODE, HotkeyDispatchGenerationGuard, LinuxX11InputBackend,
     execute_x11_paste_sequence_with, plan_x11_paste_sequence, resolve_v_keycode,
