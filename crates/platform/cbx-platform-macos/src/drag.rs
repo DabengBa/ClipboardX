@@ -77,20 +77,19 @@ pub fn select_macos_drag_window_handle(
     main_window: Option<MacosDragWindowCandidate>,
     all_windows: &[MacosDragWindowCandidate],
 ) -> Option<usize> {
-    let eligible_key =
-        |c: MacosDragWindowCandidate| c.handle != 0 && c.is_visible && !c.is_reserved_aux_role;
     let eligible_panel = |c: MacosDragWindowCandidate| {
         c.handle != 0 && c.is_visible && !c.is_reserved_aux_role && c.is_main_panel_style
     };
 
     if let Some(key) = key_window
-        && eligible_key(key)
+        && eligible_panel(key)
     {
         return Some(key.handle);
     }
     if let Some(reg_main) = registered_main
         && reg_main.handle != 0
         && reg_main.is_visible
+        && !reg_main.is_reserved_aux_role
     {
         return Some(reg_main.handle);
     }
@@ -256,7 +255,7 @@ mod macos_impl {
         Some(MacosDragWindowCandidate {
             handle: raw,
             is_visible,
-            is_main_panel_style: is_main_panel_style(style_mask),
+            is_main_panel_style: is_main_panel_style(style_mask) || is_pin_sticker,
             is_reserved_aux_role,
         })
     }
@@ -322,8 +321,9 @@ mod macos_impl {
                 } else {
                     msg_usize0(event, sel(c"type"))
                 };
-                let ev_same_window =
-                    !event.is_null() && msg_isize0(event, sel(c"windowNumber")) == target_win_num;
+                let ev_same_window = !event.is_null()
+                    && target_win_num > 0
+                    && msg_isize0(event, sel(c"windowNumber")) == target_win_num;
                 if event.is_null()
                     || !ev_same_window
                     || (ev_type != NS_EVENT_TYPE_LEFT_MOUSE_DOWN
@@ -602,10 +602,21 @@ mod tests {
             select_macos_drag_window_handle(None, None, None, &all),
             Some(0x300)
         );
+        // Even if `NSStatusBarWindow` temporarily becomes `keyWindow` or a stale `registered_main`
+        // slot collides with an auxiliary popup role, selection must skip them and pick the panel.
+        assert_eq!(
+            select_macos_drag_window_handle(Some(status_bar), Some(hover_preview), None, &all),
+            Some(0x300)
+        );
         // If only status bar and auxiliary popups are visible, returns None rather than dragging
         // from the 24x22 menu-bar status item window.
         assert_eq!(
-            select_macos_drag_window_handle(None, None, None, &[status_bar, hover_preview]),
+            select_macos_drag_window_handle(
+                Some(status_bar),
+                Some(hover_preview),
+                None,
+                &[status_bar, hover_preview]
+            ),
             None
         );
     }
@@ -632,11 +643,8 @@ mod tests {
                 });
             }
             let key = candidates.first().copied();
-            let reg_main = candidates
-                .iter()
-                .copied()
-                .find(|c| c.is_main_panel_style && !c.is_reserved_aux_role);
-            let main = candidates.get(1).copied();
+            let reg_main = candidates.get(1).copied();
+            let main = candidates.get(2).copied();
 
             if let Some(chosen) = select_macos_drag_window_handle(key, reg_main, main, &candidates)
             {
@@ -645,9 +653,9 @@ mod tests {
                 if let Some(c) = meta {
                     assert!(c.is_visible, "selected hidden window {c:?}");
                     assert!(!c.is_reserved_aux_role, "selected auxiliary popup {c:?}");
-                    let is_valid_key = key.is_some_and(|k| k.handle == chosen);
+                    let is_explicit_reg_main = reg_main.is_some_and(|r| r.handle == chosen);
                     assert!(
-                        c.is_main_panel_style || is_valid_key,
+                        c.is_main_panel_style || is_explicit_reg_main,
                         "selected non-panel status bar window {c:?}"
                     );
                 }
