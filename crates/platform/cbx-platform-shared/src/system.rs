@@ -127,20 +127,35 @@ pub fn validate_reveal_path(raw_path: &str) -> Result<&str, PlatformError> {
     Ok(trimmed)
 }
 
-/// Parses a Unix `date +%z` timezone offset string (e.g. `"+0800"`, `"-0530"`) into seconds.
-pub fn parse_utc_offset_z(raw: &str) -> i32 {
-    let trimmed = raw.trim();
-    if trimmed.len() < 5 {
-        return 0;
+/// Parses a Unix `date +%z` timezone offset string (e.g. `"+0800"`, `"-0530"`) into signed
+/// seconds, returning `None` for malformed, out-of-range, or non-ASCII inputs without ever
+/// slicing inside a multi-byte UTF-8 character.
+pub fn parse_utc_offset_z_checked(raw: &str) -> Option<i32> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() < 5 {
+        return None;
     }
-    let sign = match trimmed.as_bytes()[0] {
-        b'-' => -1,
-        b'+' => 1,
-        _ => return 0,
+    let sign = match bytes[0] {
+        b'-' => -1_i32,
+        b'+' => 1_i32,
+        _ => return None,
     };
-    let hours = trimmed[1..3].parse::<i32>().unwrap_or(0);
-    let mins = trimmed[3..5].parse::<i32>().unwrap_or(0);
-    sign * (hours * 3600 + mins * 60)
+    let d1 = bytes[1].checked_sub(b'0').filter(|&d| d <= 9)?;
+    let d2 = bytes[2].checked_sub(b'0').filter(|&d| d <= 9)?;
+    let d3 = bytes[3].checked_sub(b'0').filter(|&d| d <= 9)?;
+    let d4 = bytes[4].checked_sub(b'0').filter(|&d| d <= 9)?;
+    let hours = i32::from(d1) * 10 + i32::from(d2);
+    let mins = i32::from(d3) * 10 + i32::from(d4);
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+/// Parses a Unix `date +%z` timezone offset string (e.g. `"+0800"`, `"-0530"`) into seconds,
+/// falling back to `0` (UTC) for malformed inputs.
+pub fn parse_utc_offset_z(raw: &str) -> i32 {
+    parse_utc_offset_z_checked(raw).unwrap_or(0)
 }
 
 /// Refresh interval for cached Unix UTC offsets so DST transitions and travel timezone changes
@@ -148,7 +163,8 @@ pub fn parse_utc_offset_z(raw: &str) -> i32 {
 pub const UNIX_UTC_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Pure TTL-bounded UTC offset cache keeping timestamp formatting fast while picking up OS
-/// timezone and Daylight Saving Time transitions.
+/// timezone and Daylight Saving Time transitions without clobbering a known-good offset on
+/// transient probe failures.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UtcOffsetCache {
     cached: Option<(Instant, i32)>,
@@ -163,6 +179,16 @@ impl UtcOffsetCache {
     where
         F: FnOnce() -> i32,
     {
+        self.get_or_refresh_checked(now, ttl, || Some(query()))
+    }
+
+    /// Returns the cached offset when younger than `ttl`, otherwise queries a fresh offset.
+    /// When `query` fails (`None`), preserves the last known-good offset (or `0` on cold start)
+    /// without advancing the cache timestamp so the next call can retry cleanly.
+    pub fn get_or_refresh_checked<F>(&mut self, now: Instant, ttl: Duration, query: F) -> i32
+    where
+        F: FnOnce() -> Option<i32>,
+    {
         if let Some((captured_at, offset)) = self.cached
             && now
                 .checked_duration_since(captured_at)
@@ -170,18 +196,22 @@ impl UtcOffsetCache {
         {
             return offset;
         }
-        let fresh = query();
-        self.cached = Some((now, fresh));
-        fresh
+        if let Some(fresh) = query() {
+            self.cached = Some((now, fresh));
+            fresh
+        } else {
+            self.cached.map_or(0, |(_, last_good)| last_good)
+        }
     }
 }
 
-fn query_unix_utc_offset_live() -> i32 {
-    let Ok(out) = Command::new("date").arg("+%z").output() else {
-        return 0;
-    };
+fn query_unix_utc_offset_live() -> Option<i32> {
+    let out = Command::new("date").arg("+%z").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let raw = String::from_utf8_lossy(&out.stdout);
-    parse_utc_offset_z(&raw)
+    parse_utc_offset_z_checked(&raw)
 }
 
 /// Queries the local UTC offset in seconds via Unix `date +%z` with a short TTL cache so DST
@@ -190,10 +220,12 @@ pub fn query_unix_utc_offset_seconds() -> i32 {
     static OFFSET_CACHE: Mutex<UtcOffsetCache> = Mutex::new(UtcOffsetCache::new());
     let now = Instant::now();
     match OFFSET_CACHE.lock() {
-        Ok(mut cache) => {
-            cache.get_or_refresh(now, UNIX_UTC_OFFSET_CACHE_TTL, query_unix_utc_offset_live)
-        }
-        Err(mut poisoned) => poisoned.get_mut().get_or_refresh(
+        Ok(mut cache) => cache.get_or_refresh_checked(
+            now,
+            UNIX_UTC_OFFSET_CACHE_TTL,
+            query_unix_utc_offset_live,
+        ),
+        Err(mut poisoned) => poisoned.get_mut().get_or_refresh_checked(
             now,
             UNIX_UTC_OFFSET_CACHE_TTL,
             query_unix_utc_offset_live,
@@ -402,6 +434,64 @@ mod tests {
             let expect_refresh = elapsed_secs >= 60;
             assert_eq!(refreshed, expect_refresh);
             assert_eq!(val, if expect_refresh { 32_400 } else { 28_800 });
+        }
+    }
+
+    #[test]
+    fn counterexample_utc_offset_parser_handles_non_ascii_and_cache_preserves_last_good() {
+        // Multi-byte UTF-8 right after `+` previously panicked when slicing `&trimmed[1..3]`.
+        assert_eq!(parse_utc_offset_z_checked("+中文"), None);
+        assert_eq!(parse_utc_offset_z("+中文"), 0);
+        assert_eq!(parse_utc_offset_z_checked("-😀00"), None);
+        assert_eq!(parse_utc_offset_z_checked("+2500"), None);
+        assert_eq!(parse_utc_offset_z_checked("+0860"), None);
+        assert_eq!(parse_utc_offset_z_checked("+0800\n"), Some(28_800));
+        assert_eq!(parse_utc_offset_z_checked("-0530"), Some(-19_800));
+
+        // Transient `date` failure after TTL expiry must preserve the last known-good offset
+        // instead of clobbering the cache with UTC (0) for the next 60s.
+        let mut cache = UtcOffsetCache::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            cache.get_or_refresh_checked(t0, UNIX_UTC_OFFSET_CACHE_TTL, || Some(28_800)),
+            28_800
+        );
+        assert_eq!(
+            cache.get_or_refresh_checked(
+                t0 + UNIX_UTC_OFFSET_CACHE_TTL,
+                UNIX_UTC_OFFSET_CACHE_TTL,
+                || None,
+            ),
+            28_800
+        );
+        // Next call immediately retries and picks up the new DST/timezone offset.
+        assert_eq!(
+            cache.get_or_refresh_checked(
+                t0 + UNIX_UTC_OFFSET_CACHE_TTL + Duration::from_secs(1),
+                UNIX_UTC_OFFSET_CACHE_TTL,
+                || Some(32_400),
+            ),
+            32_400
+        );
+    }
+
+    #[test]
+    fn property_parse_utc_offset_z_checked_roundtrips_all_valid_hhmm_and_rejects_invalid() {
+        for sign_char in ['+', '-'] {
+            let sign = if sign_char == '-' { -1 } else { 1 };
+            for h in 0..=23 {
+                for m in [0, 15, 30, 45, 59] {
+                    let s = format!("{sign_char}{h:02}{m:02}");
+                    assert_eq!(
+                        parse_utc_offset_z_checked(&s),
+                        Some(sign * (h * 3600 + m * 60))
+                    );
+                }
+            }
+        }
+        for bad in ["", "+", "+08", "+080", "0800", "+2400", "-0060", "+中文", "-éé"] {
+            assert_eq!(parse_utc_offset_z_checked(bad), None);
+            assert_eq!(parse_utc_offset_z(bad), 0);
         }
     }
 }

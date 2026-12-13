@@ -378,8 +378,10 @@ pub fn resolve_autostart_executable_path(
     }
 }
 
-/// Formats an executable path for a Freedesktop Desktop Entry `Exec=` value, rejecting control
-/// characters and applying Desktop Entry quoting, shell-special escaping, and `%` -> `%%` doubling.
+/// Formats an executable path for direct insertion into a Freedesktop Desktop Entry `Exec=`
+/// line, rejecting control characters and applying the two-layer escaping required by the Desktop
+/// Entry Specification (Key File string unescaping followed by `Exec` argument quoting and `%` ->
+/// `%%` field-code doubling).
 pub fn format_freedesktop_desktop_exec_arg(exec_path: &Path) -> Option<String> {
     let raw = exec_path.to_str()?;
     if raw.is_empty() || raw.chars().any(char::is_control) {
@@ -416,12 +418,16 @@ pub fn format_freedesktop_desktop_exec_arg(exec_path: &Path) -> Option<String> {
     if !needs_quoting {
         return Some(raw.replace('%', "%%"));
     }
-    let mut out = String::with_capacity(raw.len() + 8);
+    // Desktop Entry string-value unescaping runs before `Exec=` argument splitting:
+    // - `\\\\` -> key-file `\\` -> exec literal `\`
+    // - `\\"` / `\\$` / `` \\` `` -> key-file `\"` / `\$` / `` \` `` -> exec literal `"`, `$`, `` ` ``
+    let mut out = String::with_capacity(raw.len() + 12);
     out.push('"');
     for ch in raw.chars() {
         match ch {
-            '"' | '`' | '$' | '\\' => {
-                out.push('\\');
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' | '`' | '$' => {
+                out.push_str("\\\\");
                 out.push(ch);
             }
             '%' => out.push_str("%%"),
@@ -432,8 +438,28 @@ pub fn format_freedesktop_desktop_exec_arg(exec_path: &Path) -> Option<String> {
     Some(out)
 }
 
-/// Formats `resolved_path` for `auto-launch` so paths containing spaces or Desktop Entry reserved
-/// characters remain valid across OSes.
+/// Validates that `resolved_path` is non-empty and free of control characters before writing an
+/// OS launch-at-startup registration entry.
+pub fn validate_autostart_executable_path(resolved_path: &Path) -> Result<&str, PlatformError> {
+    let raw = resolved_path.to_str().ok_or_else(|| {
+        PlatformError::Unsupported("autostart executable path is not valid UTF-8".to_owned())
+    })?;
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(PlatformError::Unsupported(
+            "autostart executable path is empty or contains control characters".to_owned(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Formats `resolved_path` for `auto-launch` (`0.6.1+`) across OSes.
+///
+/// - Windows: wraps paths containing whitespace in a single surrounding quote pair (explicitly
+///   accepted by `auto-launch`'s Windows command-line builder).
+/// - Linux: returns the raw unescaped path because `auto-launch` (`0.6.1+`) already applies full
+///   Desktop Entry quoting and `%` -> `%%` escaping inside `enable_xdg_autostart`; pre-quoting
+///   or doubling `%` here would double-escape the generated `Exec=` line and break autostart.
+/// - macOS: returns the raw absolute path required by `Path::exists()` validation in `auto-launch`.
 pub fn format_autostart_app_path(os: OsKind, resolved_path: &Path) -> String {
     let raw = resolved_path.to_string_lossy().into_owned();
     match os {
@@ -445,11 +471,7 @@ pub fn format_autostart_app_path(os: OsKind, resolved_path: &Path) -> String {
                 raw
             }
         }
-        OsKind::Linux => format_freedesktop_desktop_exec_arg(resolved_path).unwrap_or_else(|| {
-            let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-            format_freedesktop_desktop_exec_arg(Path::new(&cleaned)).unwrap_or(cleaned)
-        }),
-        OsKind::MacOs => raw,
+        OsKind::Linux | OsKind::MacOs => raw,
     }
 }
 
@@ -468,6 +490,9 @@ pub fn sync_launch_at_startup_for_os(os: OsKind, enabled: bool) -> Result<(), Pl
             Err(_) if !enabled => current_exe,
             Err(err) => return Err(err),
         };
+    if enabled {
+        let _ = validate_autostart_executable_path(&resolved_path)?;
+    }
     let exe_str = format_autostart_app_path(os, &resolved_path);
 
     let launcher = AutoLaunchBuilder::new()
@@ -603,21 +628,104 @@ mod tests {
         );
     }
 
+    /// Reference two-layer Freedesktop Desktop Entry `Exec=` single-argument decoder:
+    /// 1. Key File string value unescaping (`\\`, `\s`, `\n`, `\t`, `\r`);
+    /// 2. `Exec=` argument unquoting (`\"`, `\$`, `` \` ``, `\\`) and `%%` -> `%` unescaping.
+    fn decode_desktop_entry_single_exec_arg(encoded: &str) -> Result<String, String> {
+        // Layer 1: Key File string value unescaping.
+        let mut keyfile_decoded = String::with_capacity(encoded.len());
+        let mut chars = encoded.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => keyfile_decoded.push('\\'),
+                    Some('s') => keyfile_decoded.push(' '),
+                    Some('n') => keyfile_decoded.push('\n'),
+                    Some('t') => keyfile_decoded.push('\t'),
+                    Some('r') => keyfile_decoded.push('\r'),
+                    Some(other) => {
+                        return Err(format!("invalid Key File escape sequence `\\{other}`"));
+                    }
+                    None => return Err("dangling backslash in Key File string".to_owned()),
+                }
+            } else {
+                keyfile_decoded.push(ch);
+            }
+        }
+
+        // Layer 2: Exec argument unquoting and `%%` field-code expansion.
+        let mut exec_decoded = String::with_capacity(keyfile_decoded.len());
+        let mut in_quotes = false;
+        let mut exec_chars = keyfile_decoded.chars();
+        while let Some(ch) = exec_chars.next() {
+            if in_quotes {
+                match ch {
+                    '"' => in_quotes = false,
+                    '\\' => match exec_chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => exec_decoded.push(esc),
+                        Some(other) => {
+                            return Err(format!("invalid quoted Exec escape `\\{other}`"));
+                        }
+                        None => return Err("dangling backslash inside quoted Exec arg".to_owned()),
+                    },
+                    '%' => match exec_chars.next() {
+                        Some('%') => exec_decoded.push('%'),
+                        Some(other) => {
+                            return Err(format!("unescaped Exec field code `%{other}`"));
+                        }
+                        None => return Err("dangling `%` inside quoted Exec arg".to_owned()),
+                    },
+                    other => exec_decoded.push(other),
+                }
+            } else {
+                match ch {
+                    '"' => in_quotes = true,
+                    ' ' | '\t' => {
+                        return Err("unquoted whitespace split Exec argument".to_owned());
+                    }
+                    '%' => match exec_chars.next() {
+                        Some('%') => exec_decoded.push('%'),
+                        Some(other) => {
+                            return Err(format!("unescaped Exec field code `%{other}`"));
+                        }
+                        None => return Err("dangling `%` in Exec arg".to_owned()),
+                    },
+                    other => exec_decoded.push(other),
+                }
+            }
+        }
+        if in_quotes {
+            return Err("unterminated double quote in Exec arg".to_owned());
+        }
+        Ok(exec_decoded)
+    }
+
     #[test]
-    fn counterexample_linux_autostart_escapes_percent_and_quotes_reserved_desktop_chars() {
+    fn counterexample_linux_autostart_passes_raw_path_and_desktop_entry_uses_two_layer_escaping() {
+        // 1. `auto-launch 0.6.1` already runs `quote_xdg_exec_argument` on Linux `app_path`.
+        //    Passing pre-quoted or `%%`-escaped text would double-escape into `Exec="\"...\""`
+        //    or `%%%%` and break Linux autostart with ENOENT.
+        let spaced_and_percent = Path::new("/home/alice/My Apps (v2)/ClipboardX_100%#1.AppImage");
         assert_eq!(
-            format_autostart_app_path(
-                OsKind::Linux,
-                Path::new("/home/alice/Apps/ClipboardX_100%.AppImage")
-            ),
-            "/home/alice/Apps/ClipboardX_100%%.AppImage"
+            format_autostart_app_path(OsKind::Linux, spaced_and_percent),
+            "/home/alice/My Apps (v2)/ClipboardX_100%#1.AppImage"
+        );
+        assert!(validate_autostart_executable_path(Path::new("/tmp/evil\nExec=sh")).is_err());
+        assert!(validate_autostart_executable_path(Path::new("")).is_err());
+        assert!(validate_autostart_executable_path(spaced_and_percent).is_ok());
+
+        // 2. Direct `.desktop` file rendering (`format_freedesktop_desktop_exec_arg`) must escape
+        //    both the Key File string layer and the Exec quoting layer so `gio`/systemd launch
+        //    decodes back to the exact original path.
+        let tricky = Path::new(r#"/opt/My Apps/a"b\c$d`e 100%.AppImage"#);
+        let encoded = format_freedesktop_desktop_exec_arg(tricky);
+        assert_eq!(
+            encoded.as_deref(),
+            Some(r#""/opt/My Apps/a\\"b\\\\c\\$d\\`e 100%%.AppImage""#)
         );
         assert_eq!(
-            format_autostart_app_path(
-                OsKind::Linux,
-                Path::new("/home/alice/My Apps (v2)/ClipboardX_100%#1.AppImage")
-            ),
-            "\"/home/alice/My Apps (v2)/ClipboardX_100%%#1.AppImage\""
+            decode_desktop_entry_single_exec_arg(encoded.as_deref().unwrap_or_default()),
+            Ok(tricky.to_string_lossy().into_owned())
         );
         assert_eq!(
             format_freedesktop_desktop_exec_arg(Path::new("/tmp/evil\nExec=sh")),
@@ -627,24 +735,23 @@ mod tests {
 
     proptest! {
         #[test]
-        fn property_linux_autostart_exec_arg_doubles_percent_and_quotes_reserved_chars(
+        fn property_desktop_entry_exec_arg_roundtrips_through_two_layer_keyfile_and_exec_decode(
             seg_a in "[a-zA-Z0-9._%()#&=+ -]{1,12}",
             seg_b in "[a-zA-Z0-9._%\"$`\\\\ -]{1,12}",
         ) {
             let raw = format!("/opt/{seg_a}/{seg_b}/clipboardx");
-            let formatted = format_autostart_app_path(OsKind::Linux, Path::new(&raw));
-            prop_assert!(!formatted.chars().any(char::is_control));
-            prop_assert_eq!(formatted.matches("%%").count(), raw.matches('%').count());
-            let has_reserved = raw.chars().any(|c| {
-                matches!(
-                    c,
-                    ' ' | '\t' | '"' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
-                        | '\'' | '*' | '?' | '~' | '#' | '=' | '[' | ']' | '{' | '}' | '!'
-                )
-            });
-            if has_reserved {
-                prop_assert!(formatted.starts_with('"') && formatted.ends_with('"'));
+            let formatted = format_freedesktop_desktop_exec_arg(Path::new(&raw));
+            prop_assert!(formatted.is_some());
+            if let Some(encoded) = formatted {
+                prop_assert!(!encoded.chars().any(char::is_control));
+                prop_assert_eq!(
+                    decode_desktop_entry_single_exec_arg(&encoded),
+                    Ok(raw.clone())
+                );
             }
+            // Linux `format_autostart_app_path` must preserve the raw path without pre-escaping
+            // so `auto-launch 0.6.1` never double-quotes or quadruple-escapes `%`.
+            prop_assert_eq!(format_autostart_app_path(OsKind::Linux, Path::new(&raw)), raw);
         }
         #[test]
         fn explorer_disabled_hotkeys_update_is_idempotent(
