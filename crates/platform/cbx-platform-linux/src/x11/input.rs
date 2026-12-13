@@ -173,8 +173,8 @@ mod imp {
         CanonicalKey, GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback,
         HotkeySlotSpecsWithQueue, HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R,
         XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
-        is_wayland_env_from_process, parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
-        x11_keysym_for_key,
+        parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
+        should_use_linux_wayland_backends_from_process, x11_keysym_for_key,
     };
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -261,7 +261,9 @@ mod imp {
     }
 
     pub(super) fn is_mouse_trigger_button_down(button: MouseTriggerButton) -> bool {
-        if !matches!(button, MouseTriggerButton::MiddleClickHold) || is_wayland_env_from_process() {
+        if !matches!(button, MouseTriggerButton::MiddleClickHold)
+            || should_use_linux_wayland_backends_from_process()
+        {
             return false;
         }
         with_x11(|conn| {
@@ -274,7 +276,7 @@ mod imp {
     pub(super) fn send_native_paste_with_shortcut(
         shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
-        if is_wayland_env_from_process() {
+        if should_use_linux_wayland_backends_from_process() {
             return Some(Err(PlatformError::Unsupported(
                 "Wayland session blocks XTest synthetic paste".to_owned(),
             )));
@@ -338,7 +340,7 @@ mod imp {
     }
 
     pub(super) fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
-        if is_wayland_env_from_process() {
+        if should_use_linux_wayland_backends_from_process() {
             return Some(Err(PlatformError::Unsupported(
                 "Wayland session blocks XTest synthetic key taps".to_owned(),
             )));

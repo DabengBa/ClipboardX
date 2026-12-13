@@ -14,8 +14,8 @@ use cbx_model::{
     ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
 };
 use cbx_platform_shared::{
-    SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
-    validate_external_http_url, validate_reveal_path,
+    SystemBackend, query_unix_utc_offset_seconds, should_use_linux_wayland_backends,
+    swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
 };
 
 pub use crate::ffi::dbus::{
@@ -112,7 +112,9 @@ pub const fn classify_linux_capabilities_with_portals(
     portal_remote_desktop: bool,
 ) -> PlatformCapabilities {
     let secret_policy = linux_secret_store_policy(secret_service_unlocked);
-    if is_wayland {
+    let use_wayland_backends =
+        should_use_linux_wayland_backends(has_wayland_display, has_x11_bridge, is_wayland);
+    if use_wayland_backends {
         let watch_mode = if has_wayland_display {
             ClipboardWatchMode::WaylandDataControlEventStream
         } else {
@@ -308,14 +310,17 @@ impl SystemBackend for LinuxSystemBackend {
     fn detect_capabilities(&self) -> PlatformCapabilities {
         let has_wayland_display =
             std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11_display_env = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
         let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
         let is_wayland = is_linux_wayland_env(has_wayland_display, xdg_session_type.as_deref());
+        let use_wayland_backends =
+            should_use_linux_wayland_backends(has_wayland_display, has_x11_display_env, is_wayland);
 
         #[cfg(target_os = "linux")]
         let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = {
-            let (has_bridge, xtest) = crate::ffi::x11::probe_x11_and_xtest(!is_wayland);
+            let (has_bridge, xtest) = crate::ffi::x11::probe_x11_and_xtest(!use_wayland_backends);
             let secret = crate::ffi::dbus::probe_secret_service_unlocked();
-            let (shortcuts, remote_desktop) = if is_wayland {
+            let (shortcuts, remote_desktop) = if use_wayland_backends {
                 (
                     crate::ffi::dbus::probe_portal_global_shortcuts(),
                     crate::ffi::dbus::probe_portal_remote_desktop(),
@@ -326,13 +331,10 @@ impl SystemBackend for LinuxSystemBackend {
             (has_bridge, xtest, secret, shortcuts, remote_desktop)
         };
         #[cfg(not(target_os = "linux"))]
-        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = (
-            std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
-            false,
-            false,
-            false,
-            false,
-        );
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = {
+            let _ = use_wayland_backends;
+            (has_x11_display_env, false, false, false, false)
+        };
 
         classify_linux_capabilities_with_portals(
             is_wayland,
@@ -606,5 +608,70 @@ mod tests {
             encode_dbus_file_uri(Path::new(r"/tmp/a\b")),
             Some("file:///tmp/a%5Cb".to_owned())
         );
+    }
+
+    #[test]
+    fn property_linux_capability_classifier_matches_backend_routing_invariant() {
+        for mask in 0u8..128 {
+            let is_wayland = (mask & 1) != 0;
+            let has_wayland_display = (mask & 2) != 0;
+            let has_x11_bridge = (mask & 4) != 0;
+            let has_xtest = (mask & 8) != 0;
+            let secret_ready = (mask & 16) != 0;
+            let portal_shortcuts = (mask & 32) != 0;
+            let portal_remote_desktop = (mask & 64) != 0;
+
+            let expected_wayland =
+                should_use_linux_wayland_backends(has_wayland_display, has_x11_bridge, is_wayland);
+            let caps = classify_linux_capabilities_with_portals(
+                is_wayland,
+                has_wayland_display,
+                has_x11_bridge,
+                has_xtest,
+                secret_ready,
+                portal_shortcuts,
+                portal_remote_desktop,
+            );
+
+            assert_eq!(
+                caps.session.is_wayland(),
+                expected_wayland,
+                "capability session diverged from backend routing for mask={mask:#09b}"
+            );
+            if expected_wayland {
+                assert_eq!(
+                    caps.confidential_marker_probe,
+                    caps.clipboard_watch_mode.is_available(),
+                    "Wayland confidential probe must match data-control watch availability"
+                );
+                assert_eq!(caps.portal_global_shortcuts, portal_shortcuts);
+                assert_eq!(caps.auto_paste, portal_remote_desktop);
+            } else {
+                assert_eq!(caps.session, DisplaySession::LinuxX11);
+                assert_eq!(caps.auto_paste, has_x11_bridge && has_xtest);
+                assert_eq!(caps.global_hotkey_supported, has_x11_bridge);
+                assert_eq!(caps.foreground_window_capture, has_x11_bridge);
+                assert_eq!(caps.confidential_marker_probe, has_x11_bridge);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_xwayland_forced_launch_aligns_capabilities_with_x11_backends() {
+        // Explicit XWayland-forced launch: `XDG_SESSION_TYPE=wayland`, `WAYLAND_DISPLAY=""`,
+        // `DISPLAY=":0"`. `PlatformBundle` wires X11 backends, so capabilities must match X11
+        // instead of reporting socketless Wayland with `ClipboardWatchMode::Unavailable`.
+        let forced_xwayland =
+            classify_linux_capabilities_with_portals(true, false, true, true, true, false, false);
+        assert_eq!(forced_xwayland.session, DisplaySession::LinuxX11);
+        assert_eq!(
+            forced_xwayland.clipboard_watch_mode,
+            ClipboardWatchMode::EventDriven
+        );
+        assert!(forced_xwayland.auto_paste);
+        assert!(forced_xwayland.global_hotkey_supported);
+        assert!(forced_xwayland.foreground_window_capture);
+        assert!(forced_xwayland.native_drag_out);
+        assert!(forced_xwayland.confidential_marker_probe);
     }
 }

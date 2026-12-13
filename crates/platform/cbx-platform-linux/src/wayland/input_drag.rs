@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
-    DragBackend, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback, HotkeySubscription,
-    InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome, PasteShortcut,
-    parse_hotkey,
+    DragBackend, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
+    HotkeySlotSpecsWithQueue, HotkeySubscription, InputBackend, NativeDragBadgeVisual,
+    NativeDragData, NativeDragOutcome, PasteShortcut, validate_hotkey_slot_specs_with_queue,
 };
 
 pub use crate::ffi::eis::{
@@ -96,16 +96,6 @@ fn shortcut_for_requested_slot<'a>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(toggle_spec),
-    }
-}
-
-fn shortcuts_conflict(lhs: &str, rhs: &str) -> bool {
-    if lhs.trim().eq_ignore_ascii_case(rhs.trim()) {
-        return true;
-    }
-    match (parse_hotkey(lhs), parse_hotkey(rhs)) {
-        (Ok(a), Ok(b)) => a.id() == b.id(),
-        _ => false,
     }
 }
 
@@ -193,19 +183,12 @@ impl InputBackend for LinuxWaylandInputBackend {
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         let queue_trimmed = queue_spec.map(str::trim).filter(|s| !s.is_empty());
-        let mut active_specs = vec![toggle_spec, compact_spec, pause_spec];
-        if let Some(q) = queue_trimmed {
-            active_specs.push(q);
-        }
-        for i in 0..active_specs.len() {
-            for j in (i + 1)..active_specs.len() {
-                if shortcuts_conflict(active_specs[i], active_specs[j]) {
-                    return Err(PlatformError::Hotkey(
-                        "duplicate shortcut assigned to multiple actions".to_owned(),
-                    ));
-                }
-            }
-        }
+        validate_hotkey_slot_specs_with_queue(HotkeySlotSpecsWithQueue {
+            toggle: toggle_spec,
+            compact: compact_spec,
+            pause: pause_spec,
+            queue: queue_trimmed,
+        })?;
 
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
@@ -658,6 +641,116 @@ mod tests {
                 assert!(rendered.starts_with("[Desktop Entry]\n"));
                 assert!(rendered.contains("\nStartupWMClass=clipboardx\n"));
                 assert!(rendered.contains("\nNoDisplay=true\n"));
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_wayland_hotkeys_reject_reserved_and_invalid_specs_before_portal() {
+        let backend = LinuxWaylandInputBackend::without_portal();
+        let issues = Arc::new(Mutex::new(Vec::<HotkeyRegistrationIssue>::new()));
+        let make_cb = || {
+            let slot = Arc::clone(&issues);
+            Arc::new(move |issue: HotkeyRegistrationIssue| {
+                if let Ok(mut guard) = slot.lock() {
+                    guard.push(issue);
+                }
+            })
+        };
+
+        // System-reserved shortcut (`Win+L`), bare key (`V`), invalid syntax, and reordered
+        // alias duplicate must all fail with `PlatformError::Hotkey` consistently with X11/Win/macOS.
+        for (toggle, compact, pause, queue) in [
+            ("Win+L", "Alt+C", "Alt+P", None),
+            ("Alt+V", "V", "Alt+P", None),
+            ("Alt+V", "Alt+C", "Ctrl+NotAKey", None),
+            ("Alt+V", "Alt+C", "Alt+P", Some("Ctrl+Alt+Delete")),
+            ("Ctrl+Alt+V", "Alt+Ctrl+V", "Alt+P", None),
+        ] {
+            let res = backend.register_hotkeys_with_queue(
+                toggle,
+                compact,
+                pause,
+                queue,
+                Some(HotkeyEventKind::TogglePanelPressed),
+                make_cb(),
+            );
+            assert!(
+                matches!(res, Err(PlatformError::Hotkey(_))),
+                "expected PlatformError::Hotkey for ({toggle}, {compact}, {pause}, {queue:?}), got {:?}",
+                res.err()
+            );
+        }
+        assert!(
+            issues.lock().map(|g| g.is_empty()).unwrap_or(false),
+            "validation failures must abort before emitting unsupported-portal issues"
+        );
+
+        // Valid non-conflicting shortcuts pass validation and degrade to `Unsupported` when Portal
+        // is disabled, recording a structured diagnostic issue.
+        let valid = backend.register_hotkeys_with_queue(
+            "Alt+V",
+            "Ctrl+Shift+C",
+            "Ctrl+Shift+P",
+            Some("Ctrl+Shift+Q"),
+            Some(HotkeyEventKind::TogglePanelPressed),
+            make_cb(),
+        );
+        assert!(matches!(valid, Err(PlatformError::Unsupported(_))));
+        assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn property_wayland_hotkey_prevalidation_matches_shared_policy() {
+        const POOL: &[&str] = &[
+            "Alt+V",
+            "Ctrl+Shift+C",
+            "Ctrl+Shift+P",
+            "Alt+Shift+Q",
+            "Win+L",
+            "Ctrl+Alt+Delete",
+            "V",
+            "Alt+BogusKey",
+            "Shift+Ctrl+C",
+        ];
+
+        let backend = LinuxWaylandInputBackend::without_portal();
+        let noop_cb: HotkeyRegistrationIssueCallback = Arc::new(|_| {});
+        let mut seed: u64 = 0x2026_1213_0001_55AA;
+        for _ in 0..192 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let t = POOL[(seed as usize) % POOL.len()];
+            let c = POOL[((seed >> 8) as usize) % POOL.len()];
+            let p = POOL[((seed >> 16) as usize) % POOL.len()];
+            let q = ((seed >> 24) & 1 == 0).then(|| POOL[((seed >> 25) as usize) % POOL.len()]);
+
+            let shared_ok = validate_hotkey_slot_specs_with_queue(HotkeySlotSpecsWithQueue {
+                toggle: t,
+                compact: c,
+                pause: p,
+                queue: q,
+            })
+            .is_ok();
+            let wayland_res = backend.register_hotkeys_with_queue(
+                t,
+                c,
+                p,
+                q,
+                Some(HotkeyEventKind::TogglePanelPressed),
+                Arc::clone(&noop_cb),
+            );
+            if shared_ok {
+                assert!(
+                    matches!(wayland_res, Err(PlatformError::Unsupported(_))),
+                    "valid specs ({t}, {c}, {p}, {q:?}) must reach portal fallback"
+                );
+            } else {
+                assert!(
+                    matches!(wayland_res, Err(PlatformError::Hotkey(_))),
+                    "invalid/conflicting specs ({t}, {c}, {p}, {q:?}) must fail with Hotkey error"
+                );
             }
         }
     }

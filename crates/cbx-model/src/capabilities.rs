@@ -498,7 +498,7 @@ impl PlatformCapabilities {
             auto_paste: false,
             auto_paste_requires_portal: false,
             foreground_window_capture: false,
-            confidential_marker_probe: has_xwayland,
+            confidential_marker_probe: clipboard_watch_mode.is_available(),
             global_hotkey_supported: false,
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
@@ -981,5 +981,30 @@ mod tests {
         // borderless 8-edge handles through `WindowFrameBackend::begin_native_window_resize`.
         assert!(PlatformCapabilities::macos_cocoa(false).native_window_resize);
         assert!(PlatformCapabilities::macos_cocoa(true).native_window_resize);
+    }
+
+    #[test]
+    fn counterexample_wayland_confidential_probe_tracks_data_control_availability() {
+        let pure_stream = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+        );
+        assert!(pure_stream.confidential_marker_probe);
+
+        let pure_poll = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlPolling,
+        );
+        assert!(pure_poll.confidential_marker_probe);
+
+        let xwayland_restricted = PlatformCapabilities::linux_wayland(
+            true,
+            ClipboardWatchMode::WaylandCompositorRestricted,
+        );
+        assert!(!xwayland_restricted.confidential_marker_probe);
+
+        let xwayland_unavailable =
+            PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::Unavailable);
+        assert!(!xwayland_unavailable.confidential_marker_probe);
     }
 }

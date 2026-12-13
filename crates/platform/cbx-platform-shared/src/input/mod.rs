@@ -203,10 +203,23 @@ pub fn is_reserved_system_hotkey(spec: &str) -> bool {
         .unwrap_or(false)
 }
 
+const fn is_function_key_vk(vk: u32) -> bool {
+    matches!(vk, 0x70..=0x7B)
+}
+
 pub fn validate_hotkey_policy(
     spec: &str,
     parsed: &ParsedGlobalHotkey,
 ) -> Result<(), PlatformError> {
+    let has_modifier = parsed.modifiers.ctrl
+        || parsed.modifiers.alt
+        || parsed.modifiers.shift
+        || parsed.modifiers.meta;
+    if !has_modifier && !is_function_key_vk(parsed.vk) {
+        return Err(PlatformError::Hotkey(format!(
+            "global shortcut '{spec}' requires at least one modifier key"
+        )));
+    }
     if is_reserved_system_key(parsed.modifiers, parsed.vk) {
         return Err(PlatformError::Hotkey(format!(
             "reserved system security shortcut '{spec}' cannot be overridden"
@@ -290,19 +303,16 @@ where
     )
 }
 
-/// Shared pure-safe four-slot registration planner used across OS hotkey implementations.
-pub fn plan_and_register_hotkey_slots_with_queue<R, U>(
+struct ValidatedHotkeySlots<'a> {
+    toggle: (&'a str, ParsedGlobalHotkey, HotKey),
+    compact: (&'a str, ParsedGlobalHotkey, HotKey),
+    pause: (&'a str, ParsedGlobalHotkey, HotKey),
+    queue: Option<(&'a str, ParsedGlobalHotkey, HotKey)>,
+}
+
+fn parse_and_validate_hotkey_slots(
     specs: HotkeySlotSpecsWithQueue<'_>,
-    required_slot: Option<HotkeyEventKind>,
-    allow_windows_hook_fallback: bool,
-    on_issue: &HotkeyRegistrationIssueCallback,
-    mut register_fn: R,
-    mut rollback_fn: U,
-) -> Result<SlotRegistrationPlan, PlatformError>
-where
-    R: FnMut(HotKey) -> Result<(), String>,
-    U: FnMut(&[HotKey]),
-{
+) -> Result<ValidatedHotkeySlots<'_>, PlatformError> {
     let toggle_parsed = parse_global_hotkey_spec(specs.toggle)?;
     let compact_parsed = parse_global_hotkey_spec(specs.compact)?;
     let pause_parsed = parse_global_hotkey_spec(specs.pause)?;
@@ -338,26 +348,61 @@ where
         ));
     }
 
+    Ok(ValidatedHotkeySlots {
+        toggle: (specs.toggle, toggle_parsed, toggle_hk),
+        compact: (specs.compact, compact_parsed, compact_hk),
+        pause: (specs.pause, pause_parsed, pause_hk),
+        queue: queue_slot,
+    })
+}
+
+/// Validates syntax, OS-reserved policy, and cross-slot uniqueness across all configured hotkey
+/// slots using the same canonical rules enforced by native OS hotkey registration backends.
+pub fn validate_hotkey_slot_specs_with_queue(
+    specs: HotkeySlotSpecsWithQueue<'_>,
+) -> Result<(), PlatformError> {
+    parse_and_validate_hotkey_slots(specs).map(|_| ())
+}
+
+/// Shared pure-safe four-slot registration planner used across OS hotkey implementations.
+pub fn plan_and_register_hotkey_slots_with_queue<R, U>(
+    specs: HotkeySlotSpecsWithQueue<'_>,
+    required_slot: Option<HotkeyEventKind>,
+    allow_windows_hook_fallback: bool,
+    on_issue: &HotkeyRegistrationIssueCallback,
+    mut register_fn: R,
+    mut rollback_fn: U,
+) -> Result<SlotRegistrationPlan, PlatformError>
+where
+    R: FnMut(HotKey) -> Result<(), String>,
+    U: FnMut(&[HotKey]),
+{
+    let validated = parse_and_validate_hotkey_slots(specs)?;
+    let (toggle_spec, toggle_parsed, toggle_hk) = validated.toggle;
+    let (compact_spec, compact_parsed, compact_hk) = validated.compact;
+    let (pause_spec, pause_parsed, pause_hk) = validated.pause;
+    let queue_id = validated.queue.map(|(_, _, hk)| hk.id());
+
     let mut slots = Vec::with_capacity(4);
     slots.push((
-        specs.toggle,
+        toggle_spec,
         toggle_parsed,
         toggle_hk,
         HotkeyEventKind::TogglePanelPressed,
     ));
     slots.push((
-        specs.compact,
+        compact_spec,
         compact_parsed,
         compact_hk,
         HotkeyEventKind::ToggleCompactPressed,
     ));
     slots.push((
-        specs.pause,
+        pause_spec,
         pause_parsed,
         pause_hk,
         HotkeyEventKind::TogglePausePressed,
     ));
-    if let Some((queue_spec, queue_parsed, queue_hk)) = queue_slot {
+    if let Some((queue_spec, queue_parsed, queue_hk)) = validated.queue {
         slots.push((
             queue_spec,
             queue_parsed,
