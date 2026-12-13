@@ -711,6 +711,81 @@ pub struct MacosPasteboardReadPlan {
     pub collect_native_raw: bool,
 }
 
+/// Canonical macOS `NSPasteboard` file-URL UTI candidate list.
+pub const MACOS_FILE_URL_PASTEBOARD_TYPES: &[&str] = &["public.file-url"];
+
+/// Legacy macOS `NSPasteboard` filename-array plist candidate list.
+pub const MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES: &[&str] = &["NSFilenamesPboardType"];
+
+/// Priority-ordered macOS `NSPasteboard` plain-text UTI candidates.
+pub const MACOS_PLAIN_TEXT_PASTEBOARD_TYPES: &[&str] = &[
+    "public.utf8-plain-text",
+    "NSStringPboardType",
+    "public.plain-text",
+    "public.utf16-plain-text",
+];
+
+/// Priority-ordered macOS `NSPasteboard` HTML UTI candidates.
+pub const MACOS_HTML_PASTEBOARD_TYPES: &[&str] = &["public.html", "Apple HTML pasteboard type"];
+
+/// Priority-ordered macOS `NSPasteboard` RTF UTI candidates.
+pub const MACOS_RTF_PASTEBOARD_TYPES: &[&str] =
+    &["public.rtf", "NeXT Rich Text Format v1.0 pasteboard type"];
+
+/// Priority-ordered macOS `NSPasteboard` native PNG UTI candidates.
+pub const MACOS_PNG_PASTEBOARD_TYPES: &[&str] = &["public.png"];
+
+/// Priority-ordered macOS `NSPasteboard` TIFF fallback UTI candidates.
+pub const MACOS_TIFF_PASTEBOARD_TYPES: &[&str] = &["public.tiff", "NeXT TIFF v4.0 pasteboard type"];
+
+/// Filters `preferred_utis` against `advertised_formats` (trimmed, ASCII case-insensitive) and
+/// returns matching verbatim pasteboard type strings from `advertised_formats` in candidate
+/// priority order without duplicates.
+///
+/// Materializing only types already declared in `NSPasteboard.types` prevents Pasteboard Server
+/// from triggering implicit cross-UTI translation or deferred rendering on undeclared types.
+pub fn select_declared_macos_pasteboard_utis<'a>(
+    advertised_formats: &'a [String],
+    preferred_utis: &[&str],
+) -> Vec<&'a str> {
+    let mut ordered: Vec<&'a str> = Vec::new();
+    for &candidate in preferred_utis {
+        let trimmed_candidate = candidate.trim();
+        if trimmed_candidate.is_empty() {
+            continue;
+        }
+        for advertised in advertised_formats {
+            let trimmed_adv = advertised.trim();
+            if trimmed_adv.eq_ignore_ascii_case(trimmed_candidate)
+                && !ordered.contains(&trimmed_adv)
+            {
+                ordered.push(trimmed_adv);
+            }
+        }
+    }
+    ordered
+}
+
+/// Validates macOS `NSString` UTF-16 code-unit count and optional exact UTF-8 byte length against
+/// `max_bytes`.
+///
+/// Every valid Unicode UTF-16 code unit encodes to at least 1 UTF-8 byte, so
+/// `utf16_code_units > max_bytes` safely rejects oversized pasteboard strings in O(1) before
+/// calling `-[NSString UTF8String]` and allocating a full UTF-8 copy.
+pub const fn is_macos_nsstring_within_byte_budget(
+    utf16_code_units: usize,
+    utf8_byte_len: Option<usize>,
+    max_bytes: usize,
+) -> bool {
+    if max_bytes == 0 || utf16_code_units == 0 || utf16_code_units > max_bytes {
+        return false;
+    }
+    match utf8_byte_len {
+        Some(bytes) => bytes > 0 && bytes <= max_bytes,
+        None => true,
+    }
+}
+
 /// Builds a pre-materialization read plan from advertised macOS `NSPasteboard` UTI names.
 pub fn plan_macos_pasteboard_read(
     formats: &[String],
@@ -738,23 +813,19 @@ pub fn plan_macos_pasteboard_read(
         };
     }
 
-    let has_uti = |needle: &str| {
-        formats
-            .iter()
-            .any(|f| f.trim().eq_ignore_ascii_case(needle))
+    let has_any = |candidates: &[&str]| {
+        !select_declared_macos_pasteboard_utis(formats, candidates).is_empty()
     };
 
-    let read_files = has_uti("public.file-url") || has_uti("NSFilenamesPboardType");
-    let read_plain_text = has_uti("public.utf8-plain-text")
-        || has_uti("NSStringPboardType")
-        || has_uti("public.plain-text")
-        || has_uti("public.utf16-plain-text");
-    let read_html = has_uti("public.html") || has_uti("Apple HTML pasteboard type");
-    let read_rtf = has_uti("public.rtf") || has_uti("NeXT Rich Text Format v1.0 pasteboard type");
-    let read_png = has_uti("public.png");
+    let read_files = has_any(MACOS_FILE_URL_PASTEBOARD_TYPES)
+        || has_any(MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES);
+    let read_plain_text = has_any(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES);
+    let read_html = has_any(MACOS_HTML_PASTEBOARD_TYPES);
+    let read_rtf = has_any(MACOS_RTF_PASTEBOARD_TYPES);
+    let read_png = has_any(MACOS_PNG_PASTEBOARD_TYPES);
     let has_any_text_uti = read_plain_text || read_html || read_rtf;
     let has_heavy_design = formats.iter().any(|f| is_heavy_deferred_design_format(f));
-    let has_tiff_uti = has_uti("public.tiff") || has_uti("NeXT TIFF v4.0 pasteboard type");
+    let has_tiff_uti = has_any(MACOS_TIFF_PASTEBOARD_TYPES);
     let allow_tiff_fallback =
         has_tiff_uti && !deferred_word_link_object && !(has_heavy_design && has_any_text_uti);
 

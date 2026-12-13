@@ -9,6 +9,9 @@ use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
 use cbx_platform_shared::{
     AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, CaptureGate, ClipboardBackend, ClipboardReadOutcome,
     ClipboardWatchSubscription, FALLBACK_FINGERPRINT_TTL, ForegroundWindowProbe,
+    MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
+    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
+    MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
     MAX_CLIP_TEXT_BYTES, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor, WaylandWatchStreamTracker,
     X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
     X11IncrReadClock, X11IncrWriteTable, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
@@ -16,13 +19,14 @@ use cbx_platform_shared::{
     encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
     encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
     is_heavy_deferred_design_format, is_linux_confidential_target_name,
-    is_macos_confidential_pasteboard_type, is_windows_confidential_format_value,
-    is_windows_style_file_path, is_x11_selection_owner_torn,
+    is_macos_confidential_pasteboard_type, is_macos_nsstring_within_byte_budget,
+    is_windows_confidential_format_value, is_windows_style_file_path, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
     mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
-    resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
-    select_advertised_mimes_in_priority_order, should_skip_win32_dib_fallback,
-    windows_emitted_confidential_markers, wrap_windows_cf_html,
+    plan_macos_pasteboard_read, resolve_clipboard_text_or_image_payload,
+    secondary_payload_fingerprint, select_advertised_mime,
+    select_advertised_mimes_in_priority_order, select_declared_macos_pasteboard_utis,
+    should_skip_win32_dib_fallback, windows_emitted_confidential_markers, wrap_windows_cf_html,
 };
 use proptest::prelude::*;
 
@@ -842,6 +846,172 @@ proptest! {
             }
         }
     }
+
+    /// Proves `select_declared_macos_pasteboard_utis` returns only unique, verbatim advertised
+    /// types in candidate priority order and stays 100% aligned with `plan_macos_pasteboard_read`.
+    #[test]
+    fn property_macos_declared_uti_selection_only_returns_declared_unique_types_in_priority_order(
+        indices in prop::collection::vec(0usize..15, 0..16),
+    ) {
+        const POOL: &[&str] = &[
+            "public.utf8-plain-text",
+            "PUBLIC.UTF8-PLAIN-TEXT",
+            "NSStringPboardType",
+            "public.plain-text",
+            "public.utf16-plain-text",
+            "public.html",
+            "Apple HTML pasteboard type",
+            "public.rtf",
+            "NeXT Rich Text Format v1.0 pasteboard type",
+            "public.png",
+            "public.tiff",
+            "NeXT TIFF v4.0 pasteboard type",
+            "public.file-url",
+            "NSFilenamesPboardType",
+            "com.example.custom-type",
+        ];
+        let advertised: Vec<String> = indices.into_iter().map(|i| POOL[i].to_owned()).collect();
+        let trimmed_advertised: Vec<&str> = advertised.iter().map(|s| s.trim()).collect();
+
+        let candidate_groups = [
+            MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
+            MACOS_HTML_PASTEBOARD_TYPES,
+            MACOS_RTF_PASTEBOARD_TYPES,
+            MACOS_PNG_PASTEBOARD_TYPES,
+            MACOS_TIFF_PASTEBOARD_TYPES,
+            MACOS_FILE_URL_PASTEBOARD_TYPES,
+            MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
+        ];
+
+        for candidates in candidate_groups {
+            let selected = select_declared_macos_pasteboard_utis(&advertised, candidates);
+            let mut seen = BTreeSet::new();
+            let mut last_rank = 0usize;
+            for item in &selected {
+                prop_assert!(
+                    trimmed_advertised.contains(item),
+                    "returned undeclared UTI {item:?} for advertised={advertised:?}"
+                );
+                prop_assert!(seen.insert(*item), "duplicate UTI returned: {item:?}");
+                let rank = candidates
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(item))
+                    .unwrap_or(usize::MAX);
+                prop_assert!(rank >= last_rank, "candidate priority order violated");
+                last_rank = rank;
+            }
+        }
+
+        let plan = plan_macos_pasteboard_read(&advertised, false, false);
+        prop_assert_eq!(
+            plan.read_plain_text,
+            !select_declared_macos_pasteboard_utis(&advertised, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES)
+                .is_empty()
+        );
+        prop_assert_eq!(
+            plan.read_html,
+            !select_declared_macos_pasteboard_utis(&advertised, MACOS_HTML_PASTEBOARD_TYPES)
+                .is_empty()
+        );
+        prop_assert_eq!(
+            plan.read_rtf,
+            !select_declared_macos_pasteboard_utis(&advertised, MACOS_RTF_PASTEBOARD_TYPES)
+                .is_empty()
+        );
+        prop_assert_eq!(
+            plan.read_png,
+            !select_declared_macos_pasteboard_utis(&advertised, MACOS_PNG_PASTEBOARD_TYPES)
+                .is_empty()
+        );
+        prop_assert_eq!(
+            plan.read_files,
+            !select_declared_macos_pasteboard_utis(&advertised, MACOS_FILE_URL_PASTEBOARD_TYPES)
+                .is_empty()
+                || !select_declared_macos_pasteboard_utis(
+                    &advertised,
+                    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
+                )
+                .is_empty()
+        );
+    }
+
+    /// Proves the O(1) UTF-16 code-unit lower bound and exact UTF-8 byte check in
+    /// `is_macos_nsstring_within_byte_budget` never falsely rejects valid Unicode strings and
+    /// strictly enforces `max_bytes`.
+    #[test]
+    fn property_macos_nsstring_budget_matches_utf16_lower_bound_for_arbitrary_unicode(
+        text in "\\PC{0,96}",
+        max_bytes in 0usize..160,
+    ) {
+        let utf16_len = text.encode_utf16().count();
+        let utf8_len = text.len();
+        prop_assert!(utf8_len >= utf16_len);
+
+        let precheck = is_macos_nsstring_within_byte_budget(utf16_len, None, max_bytes);
+        let exact = is_macos_nsstring_within_byte_budget(utf16_len, Some(utf8_len), max_bytes);
+        let expected = !text.is_empty() && utf8_len <= max_bytes;
+
+        prop_assert_eq!(exact, expected);
+        if expected {
+            prop_assert!(precheck, "UTF-16 precheck falsely rejected in-budget string");
+        }
+    }
+}
+
+#[test]
+fn counterexample_macos_declared_uti_filter_and_nsstring_budget_prevent_undeclared_reads_and_oom() {
+    // 1. Legacy app advertising only `NSStringPboardType` must NOT trigger `public.utf8-plain-text`.
+    let legacy_text = vec!["NSStringPboardType".to_owned()];
+    assert_eq!(
+        select_declared_macos_pasteboard_utis(&legacy_text, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES),
+        vec!["NSStringPboardType"]
+    );
+
+    // 2. Priority order beats advertised order, and duplicate declarations are deduplicated.
+    let reversed_text = vec![
+        "public.plain-text".to_owned(),
+        "public.utf8-plain-text".to_owned(),
+        "public.plain-text".to_owned(),
+    ];
+    assert_eq!(
+        select_declared_macos_pasteboard_utis(&reversed_text, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES),
+        vec!["public.utf8-plain-text", "public.plain-text"]
+    );
+
+    // 3. Legacy TIFF-only pasteboard must NOT probe undeclared `public.tiff`.
+    let legacy_tiff = vec!["NeXT TIFF v4.0 pasteboard type".to_owned()];
+    assert_eq!(
+        select_declared_macos_pasteboard_utis(&legacy_tiff, MACOS_TIFF_PASTEBOARD_TYPES),
+        vec!["NeXT TIFF v4.0 pasteboard type"]
+    );
+
+    // 4. Legacy `NSFilenamesPboardType` without `public.file-url` skips `public.file-url` entirely.
+    let legacy_files = vec!["NSFilenamesPboardType".to_owned()];
+    assert!(
+        select_declared_macos_pasteboard_utis(&legacy_files, MACOS_FILE_URL_PASTEBOARD_TYPES)
+            .is_empty()
+    );
+    assert_eq!(
+        select_declared_macos_pasteboard_utis(
+            &legacy_files,
+            MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES
+        ),
+        vec!["NSFilenamesPboardType"]
+    );
+
+    // 5. `plain_text` length guard rejects empty, zero-budget, UTF-16-oversized, and UTF-8-oversized
+    //    strings while accepting exact boundary fits.
+    assert!(!is_macos_nsstring_within_byte_budget(0, Some(0), 1024));
+    assert!(!is_macos_nsstring_within_byte_budget(1, Some(1), 0));
+    assert!(!is_macos_nsstring_within_byte_budget(
+        MAX_CLIP_TEXT_BYTES + 1,
+        None,
+        MAX_CLIP_TEXT_BYTES
+    ));
+    // 4 CJK chars = 4 UTF-16 code units, 12 UTF-8 bytes -> fails 10-byte cap, passes 12-byte cap.
+    assert!(is_macos_nsstring_within_byte_budget(4, None, 10));
+    assert!(!is_macos_nsstring_within_byte_budget(4, Some(12), 10));
+    assert!(is_macos_nsstring_within_byte_budget(4, Some(12), 12));
 }
 
 #[test]

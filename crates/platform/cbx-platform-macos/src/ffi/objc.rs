@@ -4,6 +4,10 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null_mut;
 
+use cbx_platform_shared::is_macos_nsstring_within_byte_budget;
+
+const NS_UTF8_STRING_ENCODING: usize = 4;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CgPoint {
@@ -249,6 +253,17 @@ pub(crate) unsafe fn msg_usize0(obj: *mut c_void, s: *mut c_void) -> usize {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` return `NSUInteger`.
     unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_usize1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(NSUInteger) -> NSUInteger`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept `NSUInteger` and return `NSUInteger`.
+    unsafe { f(obj, s, a1) }
 }
 
 pub(crate) unsafe fn msg_isize0(obj: *mut c_void, s: *mut c_void) -> isize {
@@ -651,14 +666,27 @@ pub(crate) unsafe fn rust_to_nsstring(text: &str) -> Option<*mut c_void> {
     (!obj.is_null()).then_some(obj)
 }
 
+pub(crate) unsafe fn is_nsstring_instance(obj: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Queries Objective-C runtime class membership before sending `NSString` selectors so
+    // malformed plist or pasteboard objects can never raise an unrecognized-selector exception.
+    unsafe {
+        let ns_string_cls = cls(c"NSString");
+        !ns_string_cls.is_null() && msg_bool1_ptr(obj, sel(c"isKindOfClass:"), ns_string_cls)
+    }
+}
+
 pub(crate) unsafe fn nsstring_to_rust_lossless(ns_str: *mut c_void) -> Option<String> {
-    if ns_str.is_null() {
+    // SAFETY: Guards against non-`NSString` objects before invoking `UTF8String`.
+    if !unsafe { is_nsstring_instance(ns_str) } {
         return None;
     }
     // SAFETY: `UTF8String` returns a NUL-terminated UTF-8 C string owned by the autorelease pool.
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    // SAFETY: Caller guarantees `ns_str` is a valid `NSString*`.
+    // SAFETY: Verified `ns_str` is an `NSString` instance above.
     let ptr = unsafe { f(ns_str, sel(c"UTF8String")) };
     if ptr.is_null() {
         return None;
@@ -669,6 +697,50 @@ pub(crate) unsafe fn nsstring_to_rust_lossless(ns_str: *mut c_void) -> Option<St
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+pub(crate) unsafe fn nsstring_to_rust_bounded(
+    ns_str: *mut c_void,
+    max_bytes: usize,
+) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    // SAFETY: Guards against non-`NSString` objects before querying length or UTF-8 bytes.
+    if !unsafe { is_nsstring_instance(ns_str) } {
+        return None;
+    }
+    // SAFETY: Verified `ns_str` is a live `NSString` inside the caller's autorelease pool.
+    unsafe {
+        let utf16_len = msg_usize0(ns_str, sel(c"length"));
+        if !is_macos_nsstring_within_byte_budget(utf16_len, None, max_bytes) {
+            return None;
+        }
+        let estimated_utf8 = msg_usize1_usize(
+            ns_str,
+            sel(c"lengthOfBytesUsingEncoding:"),
+            NS_UTF8_STRING_ENCODING,
+        );
+        // `lengthOfBytesUsingEncoding:` returns `0` when the string cannot be losslessly encoded
+        // (e.g. unpaired surrogate); when non-zero, enforce the exact UTF-8 byte ceiling before
+        // allocating via `UTF8String`.
+        if estimated_utf8 > 0
+            && !is_macos_nsstring_within_byte_budget(utf16_len, Some(estimated_utf8), max_bytes)
+        {
+            return None;
+        }
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let ptr = f(ns_str, sel(c"UTF8String"));
+        if ptr.is_null() {
+            return None;
+        }
+        let raw_bytes = CStr::from_ptr(ptr).to_bytes();
+        if !is_macos_nsstring_within_byte_budget(utf16_len, Some(raw_bytes.len()), max_bytes) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(raw_bytes).into_owned())
+    }
 }
 
 pub(crate) unsafe fn nsstring_to_rust_trimmed(ns_str: *mut c_void) -> Option<String> {
@@ -683,11 +755,15 @@ pub(crate) unsafe fn nsstring_to_rust_trimmed(ns_str: *mut c_void) -> Option<Str
 }
 
 pub(crate) unsafe fn nsdata_to_vec(ns_data: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
-    if ns_data.is_null() {
+    if ns_data.is_null() || max_bytes == 0 {
         return None;
     }
-    // SAFETY: Queries `[data length]` and `[data bytes]` on a valid `NSData*` instance.
+    // SAFETY: Verifies `NSData` class membership before querying `[data length]` and `[data bytes]`.
     unsafe {
+        let ns_data_cls = cls(c"NSData");
+        if ns_data_cls.is_null() || !msg_bool1_ptr(ns_data, sel(c"isKindOfClass:"), ns_data_cls) {
+            return None;
+        }
         let len = msg_usize0(ns_data, sel(c"length"));
         if len == 0 || len > max_bytes {
             return None;

@@ -13,20 +13,23 @@ use cbx_model::{
     sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
 };
 use cbx_platform_shared::{
+    MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
+    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
+    MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
     NativeFormatBudgetCollector, is_forbidden_native_raw_format, is_pasteboard_change_count_torn,
     macos_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    plan_macos_pasteboard_read, read_png_ihdr_dimensions, sound_cue_wav_bytes,
-    try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
+    plan_macos_pasteboard_read, read_png_ihdr_dimensions, select_declared_macos_pasteboard_utis,
+    sound_cue_wav_bytes, try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
 };
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
-    msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0,
-    msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0,
-    msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size,
-    msg_void1_usize, nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel,
-    slice_to_nsdata,
+    AutoreleasePool, CgPoint, CgRect, CgSize, cls, is_nsstring_instance, msg_bool0,
+    msg_bool1_isize, msg_bool1_ptr, msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep,
+    msg_init_with_size, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
+    msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool,
+    msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, nsdata_to_vec,
+    nsstring_to_rust_bounded, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
 };
 
 #[repr(C)]
@@ -915,7 +918,11 @@ pub(crate) fn read_pasteboard_raw(
 
         let mut files = Vec::new();
         if plan.read_files {
-            if let Some(file_uti) = rust_to_nsstring("public.file-url") {
+            if let Some(&file_uti_name) =
+                select_declared_macos_pasteboard_utis(&formats, MACOS_FILE_URL_PASTEBOARD_TYPES)
+                    .first()
+                && let Some(file_uti) = rust_to_nsstring(file_uti_name)
+            {
                 let items = msg_ptr0(pb, sel(c"pasteboardItems"));
                 let item_count = msg_usize0(items, sel(c"count")).min(4_096);
                 let obj_at = sel(c"objectAtIndex:");
@@ -928,7 +935,7 @@ pub(crate) fn read_pasteboard_raw(
                 for i in 0..item_count {
                     let pb_item = msg_ptr1_usize(items, obj_at, i);
                     let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
-                    if url_ns_str.is_null() {
+                    if !is_nsstring_instance(url_ns_str) {
                         continue;
                     }
                     let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
@@ -948,7 +955,12 @@ pub(crate) fn read_pasteboard_raw(
                 }
             }
             if files.is_empty()
-                && let Some(legacy_uti) = rust_to_nsstring("NSFilenamesPboardType")
+                && let Some(&legacy_uti_name) = select_declared_macos_pasteboard_utis(
+                    &formats,
+                    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
+                )
+                .first()
+                && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
             {
                 let plist = msg_ptr1_ptr(pb, sel(c"propertyListForType:"), legacy_uti.cast_const());
                 let ns_array_cls = cls(c"NSArray");
@@ -960,7 +972,8 @@ pub(crate) fn read_pasteboard_raw(
                     let obj_at = sel(c"objectAtIndex:");
                     for i in 0..count {
                         let elem = msg_ptr1_usize(plist, obj_at, i);
-                        if let Some(p) = nsstring_to_rust_lossless(elem)
+                        if is_nsstring_instance(elem)
+                            && let Some(p) = nsstring_to_rust_lossless(elem)
                             && !p.trim().is_empty()
                         {
                             files.push(p);
@@ -973,12 +986,13 @@ pub(crate) fn read_pasteboard_raw(
         let str_for_type = sel(c"stringForType:");
         let data_for_type = sel(c"dataForType:");
 
-        let read_first_string = |utis: &[&str]| -> Option<String> {
-            for &uti_name in utis {
+        let read_first_string = |candidates: &[&str], limit: usize| -> Option<String> {
+            for uti_name in select_declared_macos_pasteboard_utis(&formats, candidates) {
                 if let Some(uti) = rust_to_nsstring(uti_name)
-                    && let Some(val) =
-                        nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
-                    && !val.is_empty()
+                    && let Some(val) = nsstring_to_rust_bounded(
+                        msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
+                        limit,
+                    )
                 {
                     return Some(val);
                 }
@@ -986,8 +1000,8 @@ pub(crate) fn read_pasteboard_raw(
             None
         };
 
-        let read_first_data = |utis: &[&str], limit: usize| -> Option<Vec<u8>> {
-            for &uti_name in utis {
+        let read_first_data = |candidates: &[&str], limit: usize| -> Option<Vec<u8>> {
+            for uti_name in select_declared_macos_pasteboard_utis(&formats, candidates) {
                 if let Some(uti) = rust_to_nsstring(uti_name)
                     && let Some(bytes) =
                         nsdata_to_vec(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
@@ -1000,45 +1014,33 @@ pub(crate) fn read_pasteboard_raw(
         };
 
         let plain_text = if plan.read_plain_text {
-            read_first_string(&[
-                "public.utf8-plain-text",
-                "NSStringPboardType",
-                "public.plain-text",
-                "public.utf16-plain-text",
-            ])
+            read_first_string(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes)
         } else {
             None
         };
 
         let html = if plan.read_html {
-            read_first_string(&["public.html", "Apple HTML pasteboard type"])
-                .filter(|s| s.len() <= max_text_bytes && !s.is_empty())
+            read_first_string(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes)
         } else {
             None
         };
 
         let rtf = if plan.read_rtf {
-            read_first_data(
-                &["public.rtf", "NeXT Rich Text Format v1.0 pasteboard type"],
-                max_text_bytes,
-            )
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .filter(|s| !s.is_empty())
+            read_first_data(MACOS_RTF_PASTEBOARD_TYPES, max_text_bytes)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .filter(|s| !s.is_empty())
         } else {
             None
         };
 
         let native_png = if plan.read_png {
-            read_first_data(&["public.png"], max_image_bytes)
+            read_first_data(MACOS_PNG_PASTEBOARD_TYPES, max_image_bytes)
         } else {
             None
         };
 
         let raw_tiff = if native_png.is_none() && plan.allow_tiff_fallback {
-            read_first_data(
-                &["public.tiff", "NeXT TIFF v4.0 pasteboard type"],
-                max_image_bytes,
-            )
+            read_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes)
         } else {
             None
         };
