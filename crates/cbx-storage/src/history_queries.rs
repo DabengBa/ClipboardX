@@ -264,8 +264,11 @@ impl HistoryStore {
     }
 
     /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
-    /// using FTS5 prefix matching + escaped multi-token `LIKE` recall, with automatic recent-item
-    /// fallback for short subsequence fuzzy queries.
+    /// using direct SQL FTS5 prefix matching and escaped multi-token `LIKE` recall.
+    ///
+    /// Global subsequence fuzzy fallback is coordinated in `cbx-engine` via
+    /// [`Self::scan_search_candidates_matching`] so storage queries never return truncated
+    /// recent-row samples.
     pub fn query_search_candidates(
         &self,
         tab: FilterTab,
@@ -274,7 +277,7 @@ impl HistoryStore {
         exclude_favorites: bool,
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        self.query_search_candidates_with_tags(ColdSearchQuery {
+        self.query_direct_candidates(ColdSearchQuery {
             tab,
             group_id,
             free_text: query,
@@ -285,43 +288,7 @@ impl HistoryStore {
         })
     }
 
-    /// Queries full active search candidates while pushing multi-tag `AND/OR` groups and optional
-    /// source-application filters directly into SQLite `WHERE` predicates so cold matches are
-    /// recalled accurately without `LIMIT` truncation even when `free_text` is empty.
-    pub fn query_search_candidates_with_tags(
-        &self,
-        spec: ColdSearchQuery<'_>,
-    ) -> Result<Vec<SearchCandidate>, StorageError> {
-        if spec.tab == FilterTab::Accounts || spec.limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let conn = self.lock_conn()?;
-        let trimmed = spec.free_text.trim();
-        let primary = self.run_candidate_query(
-            &conn,
-            ColdSearchQuery {
-                free_text: trimmed,
-                ..spec
-            },
-        )?;
-        if !primary.is_empty() || trimmed.is_empty() || trimmed.chars().count() > 24 {
-            return Ok(primary);
-        }
-
-        // Subsequence fuzzy fallback when exact/FTS/LIKE recall yields zero rows on a short query.
-        let fallback_limit = (spec.limit.saturating_mul(3)).clamp(80, 240);
-        self.run_candidate_query(
-            &conn,
-            ColdSearchQuery {
-                free_text: "",
-                limit: fallback_limit,
-                ..spec
-            },
-        )
-    }
-
-    /// Returns SQL matches without the recent-row sample. The engine ranks fuzzy matches globally.
+    /// Returns direct SQL matches without any recent-row sample. The engine ranks fuzzy matches globally.
     pub fn query_direct_candidates(
         &self,
         mut spec: ColdSearchQuery<'_>,
@@ -959,6 +926,23 @@ mod tests {
         assert_eq!(all_ids, vec![id_old_pin, id_new_pin, id_recent, id_fav]);
         assert!(all_hot[3].summary.is_pinned);
 
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_query_search_candidates_returns_empty_instead_of_recent_sample() -> TestResult
+    {
+        let dir = TempDirGuard::new("direct_only_short_query")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let _ = store.upsert_item(&sample_text_rec("h1", "Quantum Xylophone Zebra", 100))?;
+        let _ = store.upsert_item(&sample_text_rec("h2", "plain unrelated note", 200))?;
+
+        // Direct storage query must not fabricate a truncated recent-row sample for short queries
+        // with zero direct FTS/LIKE hits; global fuzzy recall belongs to cbx-engine.
+        let hits = store.query_search_candidates(FilterTab::All, None, "qxz", false, 10)?;
+        assert!(hits.is_empty());
         Ok(())
     }
 }
