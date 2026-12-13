@@ -63,3 +63,6 @@ __pycache__/
 **/superpowers/
 /docs/subsystems/clipboard-benchmarks.md
 
+
+# Official website (Astro, deployed to Cloudflare Pages; kept out of the app repo)
+/website/
