@@ -2,6 +2,7 @@
 //! historical cross-platform clipboard, URI encoding, self-write echo suppression, design-app
 //! format filtering, privacy marker symmetry, and audio cue throttle bugs into permanent gates.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
@@ -9,7 +10,8 @@ use cbx_platform_shared::{
     AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, CaptureGate, ClipboardBackend, ClipboardReadOutcome,
     ClipboardWatchSubscription, FALLBACK_FINGERPRINT_TTL, ForegroundWindowProbe,
     MAX_CLIP_TEXT_BYTES, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor, WaylandWatchStreamTracker,
-    X11_INCR_WRITE_CHUNK_BYTES, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
+    X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
+    X11IncrReadClock, X11IncrWriteTable, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
     collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
     encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
     encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
@@ -722,4 +724,234 @@ proptest! {
         prop_assert_eq!(reassembled, payload);
         prop_assert_eq!(transfer.next_chunk(), None);
     }
+
+    /// Proves `X11IncrWriteTable` keeps external requestor `PropertyChangeMask` subscriptions in
+    /// exact 1:1 bijection with active non-self transfers across arbitrary interleavings of
+    /// starts, chunk completions, timeouts, capacity evictions, and ownership clears.
+    #[test]
+    fn property_x11_incr_write_table_subscription_set_always_matches_active_external_requestors(
+        max_active in 1usize..6,
+        ops in prop::collection::vec((0u8..4, 0u64..6, 1u64..4, 1usize..12), 1..60),
+    ) {
+        const SELF_WIN: u64 = 0;
+        let mut table: X11IncrWriteTable<u64, u64, u64> = X11IncrWriteTable::new(SELF_WIN, max_active);
+        let mut server_subscribed: BTreeSet<u64> = BTreeSet::new();
+        let mut now: u64 = 10;
+
+        for (op_kind, win, prop_atom, payload_len) in ops {
+            now += 10;
+            match op_kind {
+                0 => {
+                    let fx = table.begin_transfer(
+                        win,
+                        prop_atom,
+                        prop_atom + 100,
+                        X11IncrWriteTransfer::new(vec![0xAB; payload_len], 4),
+                        now,
+                    );
+                    for w in fx.unsubscribe_windows {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.remove(&w),
+                            "unsubscribed window {w} that was not subscribed"
+                        );
+                    }
+                    if let Some(w) = fx.subscribe_window {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.insert(w),
+                            "double-subscribed external requestor window {w}"
+                        );
+                    }
+                }
+                1 => {
+                    if let Some(w) = table.on_property_delete(win, prop_atom, now, |_, _| {}) {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.remove(&w),
+                            "completion unsubscribed non-subscribed window {w}"
+                        );
+                    }
+                }
+                2 => {
+                    let cutoff = now.saturating_sub(35);
+                    for w in table.evict_expired(|last| last <= cutoff) {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.remove(&w),
+                            "timeout eviction unsubscribed non-subscribed window {w}"
+                        );
+                    }
+                }
+                _ => {
+                    for w in table.clear_all() {
+                        prop_assert_ne!(w, SELF_WIN);
+                        prop_assert!(
+                            server_subscribed.remove(&w),
+                            "clear_all unsubscribed non-subscribed window {w}"
+                        );
+                    }
+                    prop_assert!(server_subscribed.is_empty());
+                }
+            }
+
+            prop_assert!(table.len() <= max_active);
+            prop_assert_eq!(table.subscribed_window_count(), server_subscribed.len());
+            for candidate_win in 0u64..6 {
+                prop_assert_eq!(
+                    table.is_window_subscribed(candidate_win),
+                    server_subscribed.contains(&candidate_win)
+                );
+            }
+            prop_assert!(!server_subscribed.contains(&SELF_WIN));
+        }
+
+        for w in table.clear_all() {
+            prop_assert!(server_subscribed.remove(&w));
+        }
+        prop_assert!(server_subscribed.is_empty());
+        prop_assert!(table.is_empty());
+    }
+
+    /// Proves `X11IncrReadClock` refreshes per-chunk idle timeout on every chunk while strictly
+    /// enforcing both the idle window and the hard total transfer ceiling.
+    #[test]
+    fn property_x11_incr_read_clock_honors_idle_refresh_and_hard_total_ceiling(
+        idle_ms in 50u64..1000,
+        total_ms in 100u64..8000,
+        deltas in prop::collection::vec(1u64..900, 1..20),
+    ) {
+        let idle = Duration::from_millis(idle_ms);
+        let total = Duration::from_millis(total_ms);
+        let mut clock = X11IncrReadClock::new(idle, total);
+        let mut elapsed = Duration::ZERO;
+        let mut last_chunk = Duration::ZERO;
+
+        for step_ms in deltas {
+            elapsed += Duration::from_millis(step_ms);
+            let expected = total.checked_sub(elapsed).and_then(|tot_rem| {
+                let idle_rem = last_chunk.saturating_add(idle).checked_sub(elapsed)?;
+                let min_rem = tot_rem.min(idle_rem);
+                (!min_rem.is_zero()).then_some(min_rem)
+            });
+            let actual = clock.remaining_wait(elapsed);
+            prop_assert_eq!(actual, expected);
+            if actual.is_some() {
+                clock.record_chunk_received(elapsed);
+                last_chunk = elapsed;
+            }
+        }
+    }
+}
+
+#[test]
+fn counterexample_x11_incr_write_table_unsubscribes_on_all_exit_paths_without_premature_drop() {
+    const SELF_WIN: u64 = 0x10;
+    const WIN_A: u64 = 0xA1;
+    const WIN_B: u64 = 0xB2;
+    const WIN_C: u64 = 0xC3;
+
+    let mut table: X11IncrWriteTable<u64, u64, u64> = X11IncrWriteTable::new(SELF_WIN, 2);
+
+    // 1. Concurrent transfers on the same external window subscribe once and only unsubscribe once
+    //    both transfers finish.
+    let fx1 = table.begin_transfer(WIN_A, 1, 10, X11IncrWriteTransfer::new(vec![1; 4], 4), 100);
+    assert_eq!(fx1.subscribe_window, Some(WIN_A));
+    assert!(fx1.unsubscribe_windows.is_empty());
+
+    let fx2 = table.begin_transfer(WIN_A, 2, 11, X11IncrWriteTransfer::new(vec![2; 4], 4), 110);
+    assert_eq!(fx2.subscribe_window, None);
+    assert!(fx2.unsubscribe_windows.is_empty());
+
+    // Finish property 1 (1 data chunk + 1 empty sentinel): WIN_A must stay subscribed for prop 2.
+    assert_eq!(table.on_property_delete(WIN_A, 1, 120, |_, _| {}), None);
+    assert_eq!(table.on_property_delete(WIN_A, 1, 130, |_, _| {}), None);
+    assert!(table.is_window_subscribed(WIN_A));
+
+    // Finish property 2: WIN_A drops to 0 active transfers and must be unsubscribed immediately.
+    assert_eq!(table.on_property_delete(WIN_A, 2, 140, |_, _| {}), None);
+    assert_eq!(
+        table.on_property_delete(WIN_A, 2, 150, |_, _| {}),
+        Some(WIN_A)
+    );
+    assert!(!table.is_window_subscribed(WIN_A));
+
+    // 2. Capacity eviction unsubscribes evicted external requestor while subscribing newcomer.
+    assert_eq!(
+        table
+            .begin_transfer(WIN_A, 1, 10, X11IncrWriteTransfer::new(vec![1; 8], 4), 200)
+            .subscribe_window,
+        Some(WIN_A)
+    );
+    assert_eq!(
+        table
+            .begin_transfer(WIN_B, 1, 10, X11IncrWriteTransfer::new(vec![1; 8], 4), 210)
+            .subscribe_window,
+        Some(WIN_B)
+    );
+    let evict_fx =
+        table.begin_transfer(WIN_C, 1, 10, X11IncrWriteTransfer::new(vec![1; 8], 4), 220);
+    assert_eq!(evict_fx.unsubscribe_windows, vec![WIN_A]);
+    assert_eq!(evict_fx.subscribe_window, Some(WIN_C));
+    assert!(!table.is_window_subscribed(WIN_A));
+
+    // 3. Timeout eviction unsubscribes expired WIN_B while keeping active WIN_C subscribed.
+    assert_eq!(table.evict_expired(|last| last <= 210), vec![WIN_B]);
+    assert!(!table.is_window_subscribed(WIN_B));
+    assert!(table.is_window_subscribed(WIN_C));
+
+    // 4. Claim/Clear/SelectionClear (`clear_all`) unsubscribes all remaining external requestors.
+    assert_eq!(table.clear_all(), vec![WIN_C]);
+    assert_eq!(table.subscribed_window_count(), 0);
+
+    // 5. Self-window requests never emit subscribe/unsubscribe side effects.
+    let self_fx = table.begin_transfer(
+        SELF_WIN,
+        9,
+        10,
+        X11IncrWriteTransfer::new(vec![9; 4], 4),
+        300,
+    );
+    assert_eq!(self_fx.subscribe_window, None);
+    assert!(self_fx.unsubscribe_windows.is_empty());
+    assert!(table.clear_all().is_empty());
+}
+
+#[test]
+fn counterexample_x11_incr_read_clock_refreshes_on_chunks_and_caps_at_total_timeout() {
+    let mut clock = X11IncrReadClock::default_transfer();
+    assert_eq!(X11_INCR_CHUNK_IDLE_TIMEOUT, Duration::from_millis(600));
+    assert_eq!(X11_INCR_READ_TOTAL_TIMEOUT, Duration::from_secs(5));
+
+    // 1. Large PNG streaming one chunk every 350ms past 600ms total must NOT time out at 700ms.
+    for chunk_idx in 1..=6u64 {
+        let elapsed = Duration::from_millis(chunk_idx * 350);
+        let rem = clock.remaining_wait(elapsed);
+        assert!(
+            rem.is_some(),
+            "chunk {chunk_idx} at {elapsed:?} must not be truncated by fixed 600ms deadline"
+        );
+        clock.record_chunk_received(elapsed);
+    }
+
+    // 2. Stalling 600ms after the last chunk at 2100ms aborts at 2700ms instead of hanging 5s.
+    assert_eq!(
+        clock.remaining_wait(Duration::from_millis(2699)),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(clock.remaining_wait(Duration::from_millis(2700)), None);
+
+    // 3. Slow-drip sender pacing every 400ms still hits the hard 5s overall ceiling.
+    let mut slow_clock = X11IncrReadClock::default_transfer();
+    for step in 1..=12u64 {
+        let elapsed = Duration::from_millis(step * 400);
+        assert!(slow_clock.remaining_wait(elapsed).is_some());
+        slow_clock.record_chunk_received(elapsed);
+    }
+    // At 4800ms, only 200ms remain before the 5000ms overall ceiling (not 600ms idle).
+    assert_eq!(
+        slow_clock.remaining_wait(Duration::from_millis(4800)),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(slow_clock.remaining_wait(Duration::from_millis(5000)), None);
 }

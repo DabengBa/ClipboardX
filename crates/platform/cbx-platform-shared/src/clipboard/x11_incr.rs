@@ -1,0 +1,342 @@
+//! Pure ICCCM `INCR` X11 selection transfer state machines shared by the X11 clipboard backend
+//! and cross-platform property tests.
+//!
+//! Covers:
+//! - Bounded write-side chunk slicing (`X11IncrWriteTransfer`) below the baseline X11 request size;
+//! - Reference-counted external requestor `PropertyChangeMask` subscription tracking
+//!   (`X11IncrWriteTable`) guaranteeing exact unsubscribe on completion, timeout, capacity
+//!   eviction, and ownership clear/reclaim;
+//! - Read-side dual-budget timeout tracking (`X11IncrReadClock`) combining per-chunk activity
+//!   refreshes with a hard overall transfer ceiling;
+//! - Multi-target selection-owner tear detection (`is_x11_selection_owner_torn`).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Default single-property chunk ceiling (`200 KiB`) for X11 `CLIPBOARD` selection writes,
+/// staying strictly below the 256 KiB baseline X11 maximum request size so large PNG/rich-text
+/// payloads switch to ICCCM `INCR` incremental transfer instead of failing with `BadLength`.
+pub const X11_INCR_WRITE_CHUNK_BYTES: usize = 200 * 1024;
+
+/// Maximum idle wait between consecutive `INCR` read chunks before aborting a stalled sender.
+pub const X11_INCR_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Overall hard wall-clock ceiling for an entire `INCR` read transfer regardless of chunk pacing.
+pub const X11_INCR_READ_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pure ICCCM `INCR` write-side state machine slicing large X11 selection payloads into bounded
+/// property chunks terminated by an empty (`&[]`) sentinel chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11IncrWriteTransfer {
+    payload: Vec<u8>,
+    offset: usize,
+    chunk_size: usize,
+    finished: bool,
+}
+
+impl X11IncrWriteTransfer {
+    /// Returns `true` when `payload_len` exceeds `chunk_size` and must be transferred via `INCR`.
+    pub const fn needs_incr(payload_len: usize, chunk_size: usize) -> bool {
+        chunk_size > 0 && payload_len > chunk_size
+    }
+
+    /// Creates a new incremental transfer state over `payload` with the given positive `chunk_size`.
+    pub fn new(payload: Vec<u8>, chunk_size: usize) -> Self {
+        Self {
+            payload,
+            offset: 0,
+            chunk_size: chunk_size.max(1),
+            finished: false,
+        }
+    }
+
+    /// Advertised lower-bound byte length carried by the initial `INCR` property value.
+    pub fn total_bytes(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// Returns the next property chunk slice to send on `PropertyDelete`, ending with one final
+    /// empty slice (`Some(&[])`) before returning `None`.
+    pub fn next_chunk(&mut self) -> Option<&[u8]> {
+        if self.finished {
+            return None;
+        }
+        if self.offset >= self.payload.len() {
+            self.finished = true;
+            return Some(&[]);
+        }
+        let end = self
+            .offset
+            .saturating_add(self.chunk_size)
+            .min(self.payload.len());
+        let slice = &self.payload[self.offset..end];
+        self.offset = end;
+        Some(slice)
+    }
+
+    /// Returns `true` after the terminating empty chunk has been emitted.
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+/// Side effects produced when registering a new `INCR` write transfer in [`X11IncrWriteTable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11IncrStartEffects<W> {
+    /// External requestor window that transitioned from `0 -> 1` active transfers and needs
+    /// `XSelectInput(..., PropertyChangeMask)` before advertising the initial `INCR` property.
+    pub subscribe_window: Option<W>,
+    /// Evicted external requestor windows that dropped to `0` active transfers and must be
+    /// unsubscribed via `XSelectInput(..., 0)`.
+    pub unsubscribe_windows: Vec<W>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveIncrEntry<P, T> {
+    prop_type: P,
+    transfer: X11IncrWriteTransfer,
+    last_activity: T,
+}
+
+/// Pure reference-counted state table for active X11 `INCR` write transfers and external
+/// requestor `PropertyChangeMask` subscriptions.
+///
+/// Guarantees that:
+/// 1. `self_window` is never subscribed/unsubscribed through this table;
+/// 2. Every external requestor window is subscribed exactly once on its first concurrent transfer
+///    and unsubscribed exactly once when its last active transfer ends (completion, timeout
+///    eviction, capacity eviction, or selection claim/clear/loss);
+/// 3. Active transfers never exceed `max_active`.
+#[derive(Debug, Clone)]
+pub struct X11IncrWriteTable<W, P, T> {
+    self_window: W,
+    max_active: usize,
+    entries: BTreeMap<(W, P), ActiveIncrEntry<P, T>>,
+    subscribed_counts: BTreeMap<W, usize>,
+}
+
+impl<W: Copy + Ord, P: Copy + Ord, T: Copy + Ord> X11IncrWriteTable<W, P, T> {
+    /// Creates an empty transfer table anchored to the owner's own window `self_window` and
+    /// bounded to at least 1 concurrent transfer.
+    pub fn new(self_window: W, max_active: usize) -> Self {
+        Self {
+            self_window,
+            max_active: max_active.max(1),
+            entries: BTreeMap::new(),
+            subscribed_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` when there are no active `INCR` transfers.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of active `(requestor, property)` transfers.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of distinct external requestor windows currently subscribed to `PropertyChangeMask`.
+    pub fn subscribed_window_count(&self) -> usize {
+        self.subscribed_counts.len()
+    }
+
+    /// Returns `true` when `window` currently has at least one active external subscription.
+    pub fn is_window_subscribed(&self, window: W) -> bool {
+        self.subscribed_counts.contains_key(&window)
+    }
+
+    /// Registers or replaces an `INCR` transfer for `(requestor, property)` and returns exact
+    /// subscribe/unsubscribe side effects for the X11 server.
+    pub fn begin_transfer(
+        &mut self,
+        requestor: W,
+        property: P,
+        prop_type: P,
+        transfer: X11IncrWriteTransfer,
+        now: T,
+    ) -> X11IncrStartEffects<W> {
+        let key = (requestor, property);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.prop_type = prop_type;
+            existing.transfer = transfer;
+            existing.last_activity = now;
+            return X11IncrStartEffects {
+                subscribe_window: None,
+                unsubscribe_windows: Vec::new(),
+            };
+        }
+
+        let mut evicted_unsub: Option<W> = None;
+        if self.entries.len() >= self.max_active
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_activity)
+                .map(|(&k, _)| k)
+        {
+            evicted_unsub = self.remove_entry(oldest_key);
+        }
+
+        self.entries.insert(
+            key,
+            ActiveIncrEntry {
+                prop_type,
+                transfer,
+                last_activity: now,
+            },
+        );
+
+        let mut subscribe_window = None;
+        if requestor != self.self_window {
+            if evicted_unsub == Some(requestor) {
+                // Reusing the exact window whose final transfer was just evicted keeps its
+                // existing `PropertyChangeMask` subscription intact without redundant churn.
+                self.subscribed_counts.insert(requestor, 1);
+                evicted_unsub = None;
+            } else {
+                let count = self.subscribed_counts.entry(requestor).or_insert(0);
+                if *count == 0 {
+                    subscribe_window = Some(requestor);
+                }
+                *count = count.saturating_add(1);
+            }
+        }
+
+        let mut unsubscribe_windows = Vec::new();
+        if let Some(win) = evicted_unsub {
+            unsubscribe_windows.push(win);
+        }
+
+        X11IncrStartEffects {
+            subscribe_window,
+            unsubscribe_windows,
+        }
+    }
+
+    /// Advances `(requestor, property)` upon receiving `PropertyNotify(PropertyDelete)`, invokes
+    /// `send_chunk(prop_type, chunk_bytes)` with the next chunk slice, and returns `Some(requestor)`
+    /// if the transfer finished and `requestor` has no remaining active transfers.
+    pub fn on_property_delete<F>(
+        &mut self,
+        requestor: W,
+        property: P,
+        now: T,
+        mut send_chunk: F,
+    ) -> Option<W>
+    where
+        F: FnMut(P, &[u8]),
+    {
+        let key = (requestor, property);
+        let remove_done = {
+            let entry = self.entries.get_mut(&key)?;
+            if let Some(chunk) = entry.transfer.next_chunk() {
+                send_chunk(entry.prop_type, chunk);
+                entry.last_activity = now;
+                entry.transfer.is_finished()
+            } else {
+                true
+            }
+        };
+        if remove_done {
+            self.remove_entry(key)
+        } else {
+            None
+        }
+    }
+
+    /// Evicts every transfer for which `is_expired(last_activity)` returns `true`, returning all
+    /// external requestor windows whose active count reached zero.
+    pub fn evict_expired(&mut self, mut is_expired: impl FnMut(T) -> bool) -> Vec<W> {
+        let expired_keys: Vec<(W, P)> = self
+            .entries
+            .iter()
+            .filter_map(|(&key, entry)| is_expired(entry.last_activity).then_some(key))
+            .collect();
+        let mut unsub = Vec::new();
+        for key in expired_keys {
+            if let Some(win) = self.remove_entry(key) {
+                unsub.push(win);
+            }
+        }
+        unsub
+    }
+
+    /// Drops all active transfers (e.g. on `Claim`, `Clear`, or `SelectionClear`) and returns
+    /// every subscribed external requestor window for immediate `XSelectInput(..., 0)` cleanup.
+    pub fn clear_all(&mut self) -> Vec<W> {
+        self.entries.clear();
+        let windows: Vec<W> = self.subscribed_counts.keys().copied().collect();
+        self.subscribed_counts.clear();
+        windows
+    }
+
+    fn remove_entry(&mut self, key: (W, P)) -> Option<W> {
+        self.entries.remove(&key)?;
+        let requestor = key.0;
+        if requestor == self.self_window {
+            return None;
+        }
+        if let Some(count) = self.subscribed_counts.get_mut(&requestor) {
+            if *count <= 1 {
+                self.subscribed_counts.remove(&requestor);
+                return Some(requestor);
+            }
+            *count -= 1;
+        }
+        None
+    }
+}
+
+/// Dual-budget timeout clock for read-side ICCCM `INCR` transfers:
+/// - Every received chunk refreshes the per-chunk idle window (`chunk_idle_timeout`);
+/// - The overall transfer can never exceed `total_timeout` regardless of chunk cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X11IncrReadClock {
+    chunk_idle_timeout: Duration,
+    total_timeout: Duration,
+    last_chunk_elapsed: Duration,
+}
+
+impl X11IncrReadClock {
+    /// Creates an `INCR` read clock with explicit per-chunk idle timeout and total transfer cap.
+    pub const fn new(chunk_idle_timeout: Duration, total_timeout: Duration) -> Self {
+        Self {
+            chunk_idle_timeout,
+            total_timeout,
+            last_chunk_elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Creates an `INCR` read clock with production defaults (600ms inter-chunk idle, 5s total).
+    pub const fn default_transfer() -> Self {
+        Self::new(X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT)
+    }
+
+    /// Records receipt of a valid non-empty chunk at `elapsed` since entering `INCR`, refreshing
+    /// the inter-chunk idle deadline monotonically.
+    pub fn record_chunk_received(&mut self, elapsed: Duration) {
+        if elapsed > self.last_chunk_elapsed {
+            self.last_chunk_elapsed = elapsed;
+        }
+    }
+
+    /// Computes remaining wait duration at `elapsed`, or `None` once either the inter-chunk idle
+    /// budget or the overall transfer ceiling has expired.
+    pub fn remaining_wait(&self, elapsed: Duration) -> Option<Duration> {
+        let total_rem = self.total_timeout.checked_sub(elapsed)?;
+        let chunk_deadline = self
+            .last_chunk_elapsed
+            .saturating_add(self.chunk_idle_timeout);
+        let chunk_rem = chunk_deadline.checked_sub(elapsed)?;
+        let rem = total_rem.min(chunk_rem);
+        (!rem.is_zero()).then_some(rem)
+    }
+}
+
+/// Returns `true` when the X11 `CLIPBOARD` selection owner window changed between the start and
+/// end of a multi-target read transaction, indicating a torn cross-application read.
+pub const fn is_x11_selection_owner_torn(owner_before: u64, owner_after: u64) -> bool {
+    owner_before != 0 && owner_before != owner_after
+}

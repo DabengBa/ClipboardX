@@ -8,6 +8,7 @@ pub mod gate;
 pub mod html_codec;
 pub mod image_io;
 pub mod privacy_markers;
+pub mod x11_incr;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,11 +37,10 @@ pub use html_codec::{
 };
 pub use image_io::{
     ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION, MAX_IMAGE_DECODE_PIXELS, PNG_MAGIC_HEADER,
-    WaylandImagePollThrottle, WaylandWatchStreamTracker, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrWriteTransfer, collect_wayland_probe_mimes, compute_wayland_formats_hash,
-    compute_wayland_probe_fingerprint, decode_win32_dib_to_png, dimensions_within_decode_budget,
-    encode_png_to_win32_dib, encode_rgba8_to_png, is_file_manager_app,
-    is_supported_image_file_path, is_x11_selection_owner_torn, load_image_file_as_png_bytes,
+    WaylandImagePollThrottle, WaylandWatchStreamTracker, collect_wayland_probe_mimes,
+    compute_wayland_formats_hash, compute_wayland_probe_fingerprint, decode_win32_dib_to_png,
+    dimensions_within_decode_budget, encode_png_to_win32_dib, encode_rgba8_to_png,
+    is_file_manager_app, is_supported_image_file_path, load_image_file_as_png_bytes,
     load_image_file_as_png_with_dims, mime_matches_target, payload_hash, read_png_ihdr_dimensions,
     resolve_clipboard_image_payload, resolve_clipboard_text_or_image_payload,
     secondary_payload_fingerprint, select_advertised_mime,
@@ -64,6 +64,11 @@ pub use privacy_markers::{
     macos_emitted_confidential_markers, plan_macos_pasteboard_read, should_skip_win32_dib_fallback,
     validate_macos_richtext_write_outcome, windows_emitted_confidential_markers,
     windows_privacy_rule_kind,
+};
+pub use x11_incr::{
+    X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
+    X11IncrReadClock, X11IncrStartEffects, X11IncrWriteTable, X11IncrWriteTransfer,
+    is_x11_selection_owner_torn,
 };
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;

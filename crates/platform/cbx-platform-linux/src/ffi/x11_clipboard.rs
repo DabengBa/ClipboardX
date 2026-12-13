@@ -19,9 +19,9 @@ use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrWriteTransfer, classify_raw_clipboard_data, encode_gnome_copied_files_paths,
-    encode_uri_list_paths, has_deferred_word_link_formats, is_forbidden_native_raw_format,
-    is_linux_confidential_target_name, is_x11_selection_owner_torn,
+    X11IncrReadClock, X11IncrWriteTable, X11IncrWriteTransfer, classify_raw_clipboard_data,
+    encode_gnome_copied_files_paths, encode_uri_list_paths, has_deferred_word_link_formats,
+    is_forbidden_native_raw_format, is_linux_confidential_target_name, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
     parse_uri_list_paths, select_advertised_mimes_in_priority_order, sleep_interruptible,
 };
@@ -172,22 +172,22 @@ impl X11ClipboardSession {
             let mut elem_type = 0;
             let mut elem_format = 8;
             let mut total_items = 0;
+            let incr_started = Instant::now();
+            let mut incr_clock = X11IncrReadClock::default_transfer();
             loop {
-                let rem = deadline.checked_duration_since(Instant::now())?;
+                let rem = incr_clock.remaining_wait(incr_started.elapsed())?;
                 let ev = self.wait_for_event_timeout(rem)?;
                 if ev.event_type == EVENT_PROPERTY_NOTIFY
                     && ev.property.window == self.win
                     && ev.property.atom == prop_atom
                     && ev.property.state == PROPERTY_NEW_VALUE
                 {
-                    let Some((ty, fmt, items, chunk)) =
-                        self.read_and_delete_property(prop_atom, max_bytes)
-                    else {
-                        break;
-                    };
+                    let (ty, fmt, items, chunk) =
+                        self.read_and_delete_property(prop_atom, max_bytes)?;
                     if chunk.is_empty() {
                         break;
                     }
+                    incr_clock.record_chunk_received(incr_started.elapsed());
                     elem_type = ty;
                     elem_format = fmt;
                     total_items += items;
@@ -541,24 +541,29 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     let incr_atom = sess.intern("INCR");
     SELF_SELECTION_OWNER_WINDOW.store(sess.win as usize, Ordering::Release);
 
-    struct ActiveIncrEntry {
-        prop_type: c_ulong,
-        transfer: X11IncrWriteTransfer,
-        last_activity: Instant,
-    }
-
     let mut active_map: BTreeMap<c_ulong, Vec<u8>> = BTreeMap::new();
-    let mut active_incr: BTreeMap<(c_ulong, c_ulong), ActiveIncrEntry> = BTreeMap::new();
+    let mut active_incr: X11IncrWriteTable<c_ulong, c_ulong, Instant> =
+        X11IncrWriteTable::new(sess.win, MAX_ACTIVE_INCR_TRANSFERS);
     // SAFETY: Event loop servicing `OwnerCommand` updates, `SelectionRequest` messages, and
     // ICCCM `INCR` chunk continuations driven by requestor `PropertyDelete` notifications.
     unsafe {
+        let unsubscribe_requestors = |windows: Vec<c_ulong>| {
+            if windows.is_empty() {
+                return;
+            }
+            for win in windows {
+                let _ = (sess.api.select_input)(sess.dpy, win, 0);
+            }
+            let _ = (sess.api.flush)(sess.dpy);
+        };
+
         let fd = (sess.api.connection_number)(sess.dpy);
         loop {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     OwnerCommand::Claim(string_targets, reply) => {
                         active_map.clear();
-                        active_incr.clear();
+                        unsubscribe_requestors(active_incr.clear_all());
                         for (mime, data) in string_targets {
                             if let Some(atom) = sess.intern(&mime) {
                                 active_map.insert(atom, data);
@@ -570,7 +575,7 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     }
                     OwnerCommand::Clear(reply) => {
                         active_map.clear();
-                        active_incr.clear();
+                        unsubscribe_requestors(active_incr.clear_all());
                         let _ = (sess.api.set_selection_owner)(sess.dpy, clip_atom, 0, 0);
                         let _ = (sess.api.flush)(sess.dpy);
                         let _ = reply.send(Ok(()));
@@ -583,33 +588,32 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                 let _ = (sess.api.next_event)(sess.dpy, &mut ev);
                 if ev.event_type == EVENT_SELECTION_CLEAR && ev.sel_notify.selection == clip_atom {
                     active_map.clear();
-                    active_incr.clear();
+                    unsubscribe_requestors(active_incr.clear_all());
                 } else if ev.event_type == EVENT_PROPERTY_NOTIFY
                     && ev.property.state == PROPERTY_DELETE
                 {
-                    let key = (ev.property.window, ev.property.atom);
-                    let mut remove_done = false;
-                    if let Some(entry) = active_incr.get_mut(&key) {
-                        if let Some(chunk) = entry.transfer.next_chunk() {
+                    let req_win = ev.property.window;
+                    let prop_atom = ev.property.atom;
+                    let unsub_win = active_incr.on_property_delete(
+                        req_win,
+                        prop_atom,
+                        Instant::now(),
+                        |prop_type, chunk| {
                             let _ = (sess.api.change_property)(
                                 sess.dpy,
-                                key.0,
-                                key.1,
-                                entry.prop_type,
+                                req_win,
+                                prop_atom,
+                                prop_type,
                                 8,
                                 PROP_MODE_REPLACE,
                                 chunk.as_ptr(),
                                 chunk.len().min(i32::MAX as usize) as c_int,
                             );
                             let _ = (sess.api.flush)(sess.dpy);
-                            entry.last_activity = Instant::now();
-                            remove_done = entry.transfer.is_finished();
-                        } else {
-                            remove_done = true;
-                        }
-                    }
-                    if remove_done {
-                        active_incr.remove(&key);
+                        },
+                    );
+                    if let Some(win) = unsub_win {
+                        unsubscribe_requestors(vec![win]);
                     }
                 } else if ev.event_type == SELECTION_REQUEST {
                     let req = ev.sel_req;
@@ -648,14 +652,29 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                                     X11_INCR_WRITE_CHUNK_BYTES,
                                 )
                             {
-                                // Subscribe to `PropertyChangeMask` on this private Display before
-                                // advertising the `INCR` property so `PropertyDelete` events drive
-                                // bounded chunk streaming.
-                                let _ = (sess.api.select_input)(
-                                    sess.dpy,
+                                let effects = active_incr.begin_transfer(
                                     req.requestor,
-                                    PROPERTY_CHANGE_MASK,
+                                    out_prop,
+                                    prop_type,
+                                    X11IncrWriteTransfer::new(
+                                        bytes.clone(),
+                                        X11_INCR_WRITE_CHUNK_BYTES,
+                                    ),
+                                    Instant::now(),
                                 );
+                                for old_win in effects.unsubscribe_windows {
+                                    let _ = (sess.api.select_input)(sess.dpy, old_win, 0);
+                                }
+                                if let Some(sub_win) = effects.subscribe_window {
+                                    // Subscribe on this private Display before advertising the
+                                    // `INCR` property so the initial `PropertyDelete` is never
+                                    // missed.
+                                    let _ = (sess.api.select_input)(
+                                        sess.dpy,
+                                        sub_win,
+                                        PROPERTY_CHANGE_MASK,
+                                    );
+                                }
                                 let total_hint: c_ulong = bytes.len() as c_ulong;
                                 let _ = (sess.api.change_property)(
                                     sess.dpy,
@@ -666,25 +685,6 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                                     PROP_MODE_REPLACE,
                                     (&total_hint as *const c_ulong).cast::<c_uchar>(),
                                     1,
-                                );
-                                if active_incr.len() >= MAX_ACTIVE_INCR_TRANSFERS
-                                    && let Some(oldest_key) = active_incr
-                                        .iter()
-                                        .min_by_key(|(_, e)| e.last_activity)
-                                        .map(|(&k, _)| k)
-                                {
-                                    active_incr.remove(&oldest_key);
-                                }
-                                active_incr.insert(
-                                    (req.requestor, out_prop),
-                                    ActiveIncrEntry {
-                                        prop_type,
-                                        transfer: X11IncrWriteTransfer::new(
-                                            bytes.clone(),
-                                            X11_INCR_WRITE_CHUNK_BYTES,
-                                        ),
-                                        last_activity: Instant::now(),
-                                    },
                                 );
                                 granted_prop = out_prop;
                             } else {
@@ -723,9 +723,9 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
 
             if !active_incr.is_empty() {
                 let now = Instant::now();
-                active_incr.retain(|_, entry| {
-                    now.duration_since(entry.last_activity) < INCR_TRANSFER_TIMEOUT
-                });
+                let expired = active_incr
+                    .evict_expired(|last| now.duration_since(last) >= INCR_TRANSFER_TIMEOUT);
+                unsubscribe_requestors(expired);
             }
 
             poll_readable(fd, 45);
