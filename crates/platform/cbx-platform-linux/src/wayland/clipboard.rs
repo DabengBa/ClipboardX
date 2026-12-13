@@ -8,6 +8,8 @@
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", test))]
+use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
@@ -189,6 +191,28 @@ fn run_wl_paste_bounded(args: &[&str], max_bytes: usize) -> Option<BoundedOutput
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn should_drop_child_after_try_wait(result: &io::Result<Option<()>>) -> bool {
+    match result {
+        Ok(Some(())) => true,
+        Ok(None) => false,
+        // `EINTR` means `waitpid(WNOHANG)` was interrupted by a signal before checking the child;
+        // dropping the handle would leak a `<defunct>` zombie, so keep it for the next reap pass.
+        Err(err) => err.kind() != io::ErrorKind::Interrupted,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_and_reap_child_now(child: &mut Child) {
+    let _ = child.kill();
+    loop {
+        match child.wait() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            _ => break,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 trait ReapableChild: Send + 'static {
     /// Attempts non-blocking child reclamation; returns `true` when the child has exited or can no
     /// longer be waited on.
@@ -201,12 +225,12 @@ trait ReapableChild: Send + 'static {
 #[cfg(target_os = "linux")]
 impl ReapableChild for Child {
     fn try_reap(&mut self) -> bool {
-        matches!(self.try_wait(), Ok(Some(_)) | Err(_))
+        let outcome = self.try_wait().map(|status| status.map(|_| ()));
+        should_drop_child_after_try_wait(&outcome)
     }
 
     fn kill_and_reap(&mut self) {
-        let _ = self.kill();
-        let _ = self.wait();
+        kill_and_reap_child_now(self);
     }
 }
 
@@ -270,11 +294,6 @@ impl<C: ReapableChild> DetachedChildReaper<C> {
             }
         }
 
-        // Reap evicted oldest children outside the mutex so waitpid never blocks new callers.
-        for mut old in evicted {
-            old.kill_and_reap();
-        }
-
         if should_spawn_worker {
             let shared = Arc::clone(&self.inner);
             let poll_interval = self.poll_interval;
@@ -300,8 +319,15 @@ impl<C: ReapableChild> DetachedChildReaper<C> {
             if spawned.is_err()
                 && let Ok(mut state) = self.inner.0.lock()
             {
+                state.pending.retain_mut(|c| !c.try_reap());
                 state.worker_running = false;
             }
+        }
+
+        // Reap evicted oldest children outside the mutex so waitpid never blocks new callers or
+        // delays worker startup.
+        for mut old in evicted {
+            old.kill_and_reap();
         }
     }
 
@@ -348,8 +374,9 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
         && let Err(err) = stdin.write_all(payload_bytes)
     {
         drop(stdin);
-        let _ = child.kill();
-        reap_detached_wl_copy(child);
+        // Reap the killed failed child inline rather than consuming a slot in the detached live
+        // selection reaper (which would risk evicting an active `wl-copy` serving clipboard data).
+        kill_and_reap_child_now(&mut child);
         return Err(PlatformError::Clipboard(format!(
             "write to wl-copy stdin failed: {err}"
         )));
@@ -375,9 +402,14 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
                 }
                 thread::sleep(Duration::from_millis(10));
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    reap_detached_wl_copy(child);
+                    return Ok(());
+                }
+            }
             Err(err) => {
-                let _ = child.kill();
-                reap_detached_wl_copy(child);
+                kill_and_reap_child_now(&mut child);
                 return Err(PlatformError::Clipboard(format!(
                     "wait wl-copy failed: {err}"
                 )));
@@ -1076,6 +1108,83 @@ mod tests {
             if !self.reaped.swap(true, Ordering::AcqRel) {
                 self.reap_counter.fetch_add(1, Ordering::AcqRel);
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_wl_copy_try_wait_eintr_never_drops_unreaped_child() {
+        let interrupted: io::Result<Option<()>> = Err(io::Error::from(io::ErrorKind::Interrupted));
+        assert!(
+            !should_drop_child_after_try_wait(&interrupted),
+            "EINTR from waitpid(WNOHANG) must keep child queued rather than leaking a zombie"
+        );
+        assert!(!should_drop_child_after_try_wait(&Ok(None)));
+        assert!(should_drop_child_after_try_wait(&Ok(Some(()))));
+        let other_err: io::Result<Option<()>> = Err(io::Error::from(io::ErrorKind::NotFound));
+        assert!(should_drop_child_after_try_wait(&other_err));
+
+        // Simulate a child that hits 2 consecutive EINTR results before exiting cleanly.
+        struct EintrThenExitChild {
+            eintr_left: usize,
+            reaped: Arc<AtomicBool>,
+        }
+        impl ReapableChild for EintrThenExitChild {
+            fn try_reap(&mut self) -> bool {
+                let res: io::Result<Option<()>> = if self.eintr_left > 0 {
+                    self.eintr_left -= 1;
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    self.reaped.store(true, Ordering::Release);
+                    Ok(Some(()))
+                };
+                should_drop_child_after_try_wait(&res)
+            }
+            fn kill_and_reap(&mut self) {
+                self.reaped.store(true, Ordering::Release);
+            }
+        }
+
+        let reaper = DetachedChildReaper::new(2, Duration::from_millis(3));
+        let reaped = Arc::new(AtomicBool::new(false));
+        reaper.enqueue(EintrThenExitChild {
+            eintr_left: 2,
+            reaped: Arc::clone(&reaped),
+        });
+        assert!(
+            !reaped.load(Ordering::Acquire),
+            "first EINTR probe must not treat the child as reaped"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (reaper.pending_len() > 0 || reaper.is_worker_running()) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reaped.load(Ordering::Acquire),
+            "child must be retained across EINTR and reaped once it exits"
+        );
+        assert_eq!(reaper.pending_len(), 0);
+        assert!(!reaper.is_worker_running());
+    }
+
+    #[test]
+    fn property_try_wait_reap_classifier_preserves_running_and_interrupted_children() {
+        let error_kinds = [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::Other,
+        ];
+        assert!(!should_drop_child_after_try_wait(&Ok(None)));
+        assert!(should_drop_child_after_try_wait(&Ok(Some(()))));
+        for kind in error_kinds {
+            let res: io::Result<Option<()>> = Err(io::Error::from(kind));
+            assert_eq!(
+                should_drop_child_after_try_wait(&res),
+                kind != io::ErrorKind::Interrupted,
+                "unexpected reap decision for error kind {kind:?}"
+            );
         }
     }
 
