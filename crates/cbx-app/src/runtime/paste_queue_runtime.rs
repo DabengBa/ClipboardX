@@ -163,8 +163,9 @@ impl AppRuntime {
                 );
                 write(&batch).map_err(ClipboardXError::from)
             })
-            .inspect_err(|_| {
+            .inspect_err(|err| {
                 tracing::warn!(
+                    error = %err,
                     item_id = item_id.0,
                     "sequential queue clipboard preparation failed"
                 );
@@ -174,6 +175,10 @@ impl AppRuntime {
         let outcome = {
             let mut q = queue()?;
             if q.peek() != Some(item_id) {
+                tracing::debug!(
+                    expected_item_id = item_id.0,
+                    "sequential queue head changed before commit"
+                );
                 return Err(ClipboardXError::Validation(
                     "paste queue head changed".into(),
                 ));
