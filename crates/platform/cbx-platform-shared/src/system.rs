@@ -3,10 +3,11 @@
 //! file reveals, and OS built-in native OCR providers.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SoundCue};
 
@@ -142,16 +143,96 @@ pub fn parse_utc_offset_z(raw: &str) -> i32 {
     sign * (hours * 3600 + mins * 60)
 }
 
-/// Queries and caches the local UTC offset in seconds via Unix `date +%z`.
+/// Refresh interval for cached Unix UTC offsets so DST transitions and travel timezone changes
+/// take effect promptly without spawning `date` on every timestamp format.
+pub const UNIX_UTC_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Pure TTL-bounded UTC offset cache keeping timestamp formatting fast while picking up OS
+/// timezone and Daylight Saving Time transitions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UtcOffsetCache {
+    cached: Option<(Instant, i32)>,
+}
+
+impl UtcOffsetCache {
+    pub const fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn get_or_refresh<F>(&mut self, now: Instant, ttl: Duration, query: F) -> i32
+    where
+        F: FnOnce() -> i32,
+    {
+        if let Some((captured_at, offset)) = self.cached
+            && now
+                .checked_duration_since(captured_at)
+                .is_some_and(|age| age < ttl)
+        {
+            return offset;
+        }
+        let fresh = query();
+        self.cached = Some((now, fresh));
+        fresh
+    }
+}
+
+fn query_unix_utc_offset_live() -> i32 {
+    let Ok(out) = Command::new("date").arg("+%z").output() else {
+        return 0;
+    };
+    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_utc_offset_z(&raw)
+}
+
+/// Queries the local UTC offset in seconds via Unix `date +%z` with a short TTL cache so DST
+/// and timezone changes propagate automatically.
 pub fn query_unix_utc_offset_seconds() -> i32 {
-    static OFFSET_SECS: OnceLock<i32> = OnceLock::new();
-    *OFFSET_SECS.get_or_init(|| {
-        let Ok(out) = Command::new("date").arg("+%z").output() else {
-            return 0;
-        };
-        let raw = String::from_utf8_lossy(&out.stdout);
-        parse_utc_offset_z(&raw)
-    })
+    static OFFSET_CACHE: Mutex<UtcOffsetCache> = Mutex::new(UtcOffsetCache::new());
+    let now = Instant::now();
+    match OFFSET_CACHE.lock() {
+        Ok(mut cache) => {
+            cache.get_or_refresh(now, UNIX_UTC_OFFSET_CACHE_TTL, query_unix_utc_offset_live)
+        }
+        Err(mut poisoned) => poisoned.get_mut().get_or_refresh(
+            now,
+            UNIX_UTC_OFFSET_CACHE_TTL,
+            query_unix_utc_offset_live,
+        ),
+    }
+}
+
+fn unique_swap_pivot_path(anchor: &Path) -> io::Result<PathBuf> {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = anchor.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot swap root directory without parent",
+        )
+    })?;
+    let stem = anchor
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dir");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..16 {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.clipboardx-swap-{pid}-{nanos}-{seq}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary directory swap pivot",
+    ))
 }
 
 /// Rollback-guarded three-way directory exchange on the same filesystem volume.
@@ -165,20 +246,13 @@ pub fn swap_directories_with_rollback(a: &Path, b: &Path) -> io::Result<()> {
             "both directories must exist before atomic swap",
         ));
     }
-    let parent = a.parent().ok_or_else(|| {
-        io::Error::new(
+    if !a.is_dir() || !b.is_dir() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cannot swap root directory without parent",
-        )
-    })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pivot = parent.join(format!(
-        ".clipboardx-swap-pivot-{}-{nanos}",
-        std::process::id()
-    ));
+            "atomic directory swap requires both paths to be directories",
+        ));
+    }
+    let pivot = unique_swap_pivot_path(a)?;
 
     std::fs::rename(a, &pivot)?;
     if let Err(err) = std::fs::rename(b, a) {
@@ -228,5 +302,106 @@ mod tests {
         assert_eq!(std::fs::read(a.join("f")).ok().as_deref(), Some(&b"B"[..]));
         assert_eq!(std::fs::read(b.join("f")).ok().as_deref(), Some(&b"A"[..]));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_directory_swap_rejects_regular_files_and_supports_back_to_back_swaps() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "cbx-plat-system-swap-ce-{}-{nanos}",
+            std::process::id()
+        ));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let file_c = root.join("regular.txt");
+        assert!(std::fs::create_dir_all(&dir_a).is_ok());
+        assert!(std::fs::create_dir_all(&dir_b).is_ok());
+        assert!(std::fs::write(&file_c, b"not-a-dir").is_ok());
+
+        let file_err = swap_directories_with_rollback(&dir_a, &file_c);
+        assert_eq!(
+            file_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let missing_err = swap_directories_with_rollback(&dir_a, &root.join("missing"));
+        assert_eq!(
+            missing_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+
+        // Rapid consecutive swaps must allocate distinct pivot paths and remain lossless.
+        assert!(std::fs::write(dir_a.join("k"), b"1").is_ok());
+        assert!(std::fs::write(dir_b.join("k"), b"2").is_ok());
+        for _ in 0..8 {
+            assert!(swap_directories_with_rollback(&dir_a, &dir_b).is_ok());
+        }
+        assert_eq!(
+            std::fs::read(dir_a.join("k")).ok().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            std::fs::read(dir_b.join("k")).ok().as_deref(),
+            Some(&b"2"[..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_utc_offset_cache_refreshes_across_dst_or_timezone_change() {
+        let mut cache = UtcOffsetCache::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let winter = cache.get_or_refresh(t0, UNIX_UTC_OFFSET_CACHE_TTL, || {
+            calls += 1;
+            -18_000
+        });
+        assert_eq!(winter, -18_000);
+        assert_eq!(calls, 1);
+
+        // Within TTL, cached value is reused without re-querying.
+        let cached = cache.get_or_refresh(
+            t0 + Duration::from_secs(30),
+            UNIX_UTC_OFFSET_CACHE_TTL,
+            || {
+                calls += 1;
+                -14_400
+            },
+        );
+        assert_eq!(cached, -18_000);
+        assert_eq!(calls, 1);
+
+        // Once TTL elapses, DST spring-forward offset (`-04:00`) is picked up immediately.
+        let dst = cache.get_or_refresh(
+            t0 + UNIX_UTC_OFFSET_CACHE_TTL,
+            UNIX_UTC_OFFSET_CACHE_TTL,
+            || {
+                calls += 1;
+                -14_400
+            },
+        );
+        assert_eq!(dst, -14_400);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn property_utc_offset_cache_reuses_strictly_within_ttl_and_refreshes_at_boundary() {
+        let base = Instant::now();
+        let ttl = Duration::from_secs(60);
+        for elapsed_secs in [0_u64, 1, 29, 59, 60, 61, 120] {
+            let mut cache = UtcOffsetCache::new();
+            let _ = cache.get_or_refresh(base, ttl, || 28_800);
+            let mut refreshed = false;
+            let val = cache.get_or_refresh(base + Duration::from_secs(elapsed_secs), ttl, || {
+                refreshed = true;
+                32_400
+            });
+            let expect_refresh = elapsed_secs >= 60;
+            assert_eq!(refreshed, expect_refresh);
+            assert_eq!(val, if expect_refresh { 32_400 } else { 28_800 });
+        }
     }
 }

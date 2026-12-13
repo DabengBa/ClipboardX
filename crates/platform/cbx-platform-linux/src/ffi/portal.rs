@@ -101,55 +101,7 @@ pub fn desktop_entry_search_paths_from_env(
 /// Formats an executable path for a Freedesktop Desktop Entry `Exec=` value, rejecting control
 /// characters and applying Desktop Entry quoting and `%` escaping when needed.
 pub fn format_desktop_entry_exec_arg(exec_path: &Path) -> Option<String> {
-    let raw = exec_path.to_str()?;
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return None;
-    }
-    let needs_quoting = raw.chars().any(|c| {
-        matches!(
-            c,
-            ' ' | '\t'
-                | '"'
-                | '\\'
-                | '$'
-                | '`'
-                | ';'
-                | '&'
-                | '|'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '\''
-                | '*'
-                | '?'
-                | '~'
-                | '#'
-                | '='
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '!'
-        )
-    });
-    if !needs_quoting {
-        return Some(raw.replace('%', "%%"));
-    }
-    let mut out = String::with_capacity(raw.len() + 8);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '"' | '`' | '$' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '%' => out.push_str("%%"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    Some(out)
+    cbx_platform_shared::format_freedesktop_desktop_exec_arg(exec_path)
 }
 
 const PORTAL_MANAGED_DESKTOP_MARKER: &str = "# Managed by ClipboardX";

@@ -378,7 +378,62 @@ pub fn resolve_autostart_executable_path(
     }
 }
 
-/// Formats `resolved_path` for `auto-launch` so paths containing spaces remain valid across OSes.
+/// Formats an executable path for a Freedesktop Desktop Entry `Exec=` value, rejecting control
+/// characters and applying Desktop Entry quoting, shell-special escaping, and `%` -> `%%` doubling.
+pub fn format_freedesktop_desktop_exec_arg(exec_path: &Path) -> Option<String> {
+    let raw = exec_path.to_str()?;
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let needs_quoting = raw.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '"'
+                | '\\'
+                | '$'
+                | '`'
+                | ';'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '\''
+                | '*'
+                | '?'
+                | '~'
+                | '#'
+                | '='
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+        )
+    });
+    if !needs_quoting {
+        return Some(raw.replace('%', "%%"));
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// Formats `resolved_path` for `auto-launch` so paths containing spaces or Desktop Entry reserved
+/// characters remain valid across OSes.
 pub fn format_autostart_app_path(os: OsKind, resolved_path: &Path) -> String {
     let raw = resolved_path.to_string_lossy().into_owned();
     match os {
@@ -390,25 +445,10 @@ pub fn format_autostart_app_path(os: OsKind, resolved_path: &Path) -> String {
                 raw
             }
         }
-        OsKind::Linux => {
-            let needs_quoting = raw
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`'));
-            if needs_quoting {
-                let mut escaped = String::with_capacity(raw.len() + 4);
-                escaped.push('"');
-                for ch in raw.chars() {
-                    if matches!(ch, '"' | '\\' | '$' | '`') {
-                        escaped.push('\\');
-                    }
-                    escaped.push(ch);
-                }
-                escaped.push('"');
-                escaped
-            } else {
-                raw
-            }
-        }
+        OsKind::Linux => format_freedesktop_desktop_exec_arg(resolved_path).unwrap_or_else(|| {
+            let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+            format_freedesktop_desktop_exec_arg(Path::new(&cleaned)).unwrap_or(cleaned)
+        }),
         OsKind::MacOs => raw,
     }
 }
@@ -563,7 +603,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn counterexample_linux_autostart_escapes_percent_and_quotes_reserved_desktop_chars() {
+        assert_eq!(
+            format_autostart_app_path(
+                OsKind::Linux,
+                Path::new("/home/alice/Apps/ClipboardX_100%.AppImage")
+            ),
+            "/home/alice/Apps/ClipboardX_100%%.AppImage"
+        );
+        assert_eq!(
+            format_autostart_app_path(
+                OsKind::Linux,
+                Path::new("/home/alice/My Apps (v2)/ClipboardX_100%#1.AppImage")
+            ),
+            "\"/home/alice/My Apps (v2)/ClipboardX_100%%#1.AppImage\""
+        );
+        assert_eq!(
+            format_freedesktop_desktop_exec_arg(Path::new("/tmp/evil\nExec=sh")),
+            None
+        );
+    }
+
     proptest! {
+        #[test]
+        fn property_linux_autostart_exec_arg_doubles_percent_and_quotes_reserved_chars(
+            seg_a in "[a-zA-Z0-9._%()#&=+ -]{1,12}",
+            seg_b in "[a-zA-Z0-9._%\"$`\\\\ -]{1,12}",
+        ) {
+            let raw = format!("/opt/{seg_a}/{seg_b}/clipboardx");
+            let formatted = format_autostart_app_path(OsKind::Linux, Path::new(&raw));
+            prop_assert!(!formatted.chars().any(char::is_control));
+            prop_assert_eq!(formatted.matches("%%").count(), raw.matches('%').count());
+            let has_reserved = raw.chars().any(|c| {
+                matches!(
+                    c,
+                    ' ' | '\t' | '"' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                        | '\'' | '*' | '?' | '~' | '#' | '=' | '[' | ']' | '{' | '}' | '!'
+                )
+            });
+            if has_reserved {
+                prop_assert!(formatted.starts_with('"') && formatted.ends_with('"'));
+            }
+        }
         #[test]
         fn explorer_disabled_hotkeys_update_is_idempotent(
             existing in proptest::option::of("[A-Za-z0-9 \\t\\r\\n]{0,24}"),

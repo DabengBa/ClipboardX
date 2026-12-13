@@ -3,16 +3,16 @@
 //! browser opening, Explorer file reveal, background child flag configuration, and WinRT OCR.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use cbx_model::SoundCue;
 use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
-use cbx_platform_shared::{SystemBackend, validate_external_http_url, validate_reveal_path};
+use cbx_platform_shared::{
+    SystemBackend, swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
+};
 
 #[cfg(target_os = "windows")]
 const FALLBACK_MAX_OCR_DIMENSION: u32 = 2600;
@@ -84,74 +84,6 @@ fn join_ocr_words(words: &[String]) -> String {
         prev_last = word.chars().last();
     }
     out
-}
-
-fn unique_swap_backup_path(anchor: &Path) -> io::Result<PathBuf> {
-    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    let parent = anchor.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "directory to swap has no parent directory",
-        )
-    })?;
-    let stem = anchor
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dir");
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    for _ in 0..16 {
-        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{stem}.swap-{pid}-{nanos}-{seq}"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temporary swap path",
-    ))
-}
-
-fn atomic_swap_directories_impl(a: &Path, b: &Path) -> io::Result<()> {
-    if a == b {
-        return Ok(());
-    }
-    if !a.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("source directory does not exist: {}", a.display()),
-        ));
-    }
-    if !b.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("target directory does not exist: {}", b.display()),
-        ));
-    }
-
-    let backup = unique_swap_backup_path(a)?;
-    std::fs::rename(a, &backup)?;
-
-    if let Err(err) = std::fs::rename(b, a) {
-        let _ = std::fs::rename(&backup, a);
-        return Err(err);
-    }
-
-    if let Err(err) = std::fs::rename(&backup, b) {
-        let _ = std::fs::rename(a, b);
-        let _ = std::fs::rename(&backup, a);
-        return Err(err);
-    }
-
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -785,7 +717,7 @@ impl SystemBackend for WinSystemBackend {
     }
 
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
-        atomic_swap_directories_impl(a, b)
+        swap_directories_with_rollback(a, b)
     }
 
     fn show_native_confirm_dialog(
@@ -833,7 +765,7 @@ impl SystemBackend for WinSystemBackend {
     fn trim_process_working_set(&self) {}
 
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
-        atomic_swap_directories_impl(a, b)
+        swap_directories_with_rollback(a, b)
     }
 
     fn show_native_confirm_dialog(
@@ -908,6 +840,8 @@ mod tests {
 
     #[test]
     fn atomic_swap_directories_exchanges_contents_and_rejects_missing_dirs() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let backend = WinSystemBackend::new();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

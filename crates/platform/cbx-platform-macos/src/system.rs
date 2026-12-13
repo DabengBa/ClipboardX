@@ -394,6 +394,18 @@ impl SystemBackend for MacosSystemBackend {
         if a == b {
             return Ok(());
         }
+        if !a.exists() || !b.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "both directories must exist before atomic swap",
+            ));
+        }
+        if !a.is_dir() || !b.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic_swap_directories requires both paths to be directories",
+            ));
+        }
         #[cfg(target_os = "macos")]
         {
             match vision_sec::try_darwin_renamex_swap(a, b, DARWIN_RENAME_SWAP) {

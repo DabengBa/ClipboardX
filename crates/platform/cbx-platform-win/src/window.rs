@@ -14,6 +14,31 @@ impl WinWindowFrameBackend {
     }
 }
 
+/// Returns `true` when moving or resizing across monitors changed the window's effective DPI,
+/// requiring a second `SetWindowPos` pass to re-align outer custom-shadow margins.
+pub const fn should_realign_win32_mixed_dpi(pre_dpi: u32, post_dpi: u32) -> bool {
+    post_dpi != pre_dpi
+}
+
+/// Computes the Win32 outer `(x, y, w, h)` frame around a visual rectangle `(vis_x, vis_y, vis_w,
+/// vis_h)` given the active physical shadow margin and non-client delta.
+pub const fn compute_win32_outer_frame_for_visual(
+    vis_x: i32,
+    vis_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+    shadow_pad: i32,
+    nc_w: i32,
+    nc_h: i32,
+) -> (i32, i32, i32, i32) {
+    (
+        vis_x - shadow_pad,
+        vis_y - shadow_pad,
+        vis_w + shadow_pad * 2 + nc_w,
+        vis_h + shadow_pad * 2 + nc_h,
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod frame {
     use cbx_model::{
@@ -355,39 +380,34 @@ mod frame {
         let (nc_w, nc_h) = non_client_size_delta(hwnd);
         let vis_w = phys_vis_w.max(24);
         let vis_h = phys_vis_h.max(24);
-        let total_w = vis_w + shadow_pad * 2 + nc_w;
-        let total_h = vis_h + shadow_pad * 2 + nc_h;
         let z_order = topmost.map(|top| if top { HWND_TOPMOST } else { HWND_NOTOPMOST });
         let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
         if z_order.is_none() {
             flags |= SWP_NOZORDER;
         }
+        let (outer_x, outer_y, total_w, total_h) = super::compute_win32_outer_frame_for_visual(
+            phys_vis_x, phys_vis_y, vis_w, vis_h, shadow_pad, nc_w, nc_h,
+        );
         // SAFETY: `hwnd` was validated by `IsWindow`; atomically updates outer window position and size.
         // If moving across mixed-DPI monitors updates the window's effective DPI, re-aligns outer
         // shadow margins once against the destination monitor's DPI.
         unsafe {
-            let ok = SetWindowPos(
-                hwnd,
-                z_order,
-                phys_vis_x - shadow_pad,
-                phys_vis_y - shadow_pad,
-                total_w,
-                total_h,
-                flags,
-            )
-            .is_ok();
+            let ok = SetWindowPos(hwnd, z_order, outer_x, outer_y, total_w, total_h, flags).is_ok();
             if ok {
                 let post_dpi = query_window_dpi(hwnd);
-                if post_dpi != pre_dpi {
+                if super::should_realign_win32_mixed_dpi(pre_dpi, post_dpi) {
                     let post_pad = shadow_margin_for_hwnd(hwnd);
                     let (post_nc_w, post_nc_h) = non_client_size_delta(hwnd);
+                    let (rx, ry, rw, rh) = super::compute_win32_outer_frame_for_visual(
+                        phys_vis_x, phys_vis_y, vis_w, vis_h, post_pad, post_nc_w, post_nc_h,
+                    );
                     let _ = SetWindowPos(
                         hwnd,
                         None,
-                        phys_vis_x - post_pad,
-                        phys_vis_y - post_pad,
-                        vis_w + post_pad * 2 + post_nc_w,
-                        vis_h + post_pad * 2 + post_nc_h,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
                     );
                 }
@@ -451,12 +471,11 @@ mod frame {
         phys_edge_margin: i32,
     ) -> Option<ScreenPoint> {
         let hwnd = resolve_main_hwnd()?;
+        let pre_dpi = query_window_dpi(hwnd);
         let shadow_pad = shadow_margin_for_hwnd(hwnd);
         let (nc_w, nc_h) = non_client_size_delta(hwnd);
         let vis_w = phys_visual_width.max(24);
         let vis_h = phys_visual_height.max(24);
-        let total_w = vis_w + shadow_pad * 2 + nc_w;
-        let total_h = vis_h + shadow_pad * 2 + nc_h;
         let edge_margin = phys_edge_margin.max(0);
 
         let mut current_rect = RECT::default();
@@ -476,19 +495,43 @@ mod frame {
         } else {
             preferred
         };
+        let (outer_x, outer_y, total_w, total_h) = super::compute_win32_outer_frame_for_visual(
+            vis_x, vis_y, vis_w, vis_h, shadow_pad, nc_w, nc_h,
+        );
 
         // SAFETY: `hwnd` was validated by `IsWindow`; updates window bounds atomically via
-        // `SetWindowPos` without changing z-order or focus.
+        // `SetWindowPos` without changing z-order or focus. If crossing onto a mixed-DPI monitor
+        // changes the window's effective DPI, re-aligns outer shadow margins once against the new DPI.
         unsafe {
-            let _ = SetWindowPos(
+            let ok = SetWindowPos(
                 hwnd,
                 None,
-                vis_x - shadow_pad,
-                vis_y - shadow_pad,
+                outer_x,
+                outer_y,
                 total_w,
                 total_h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
-            );
+            )
+            .is_ok();
+            if ok {
+                let post_dpi = query_window_dpi(hwnd);
+                if super::should_realign_win32_mixed_dpi(pre_dpi, post_dpi) {
+                    let post_pad = shadow_margin_for_hwnd(hwnd);
+                    let (post_nc_w, post_nc_h) = non_client_size_delta(hwnd);
+                    let (rx, ry, rw, rh) = super::compute_win32_outer_frame_for_visual(
+                        vis_x, vis_y, vis_w, vis_h, post_pad, post_nc_w, post_nc_h,
+                    );
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
+                    );
+                }
+            }
         }
         Some((vis_x, vis_y))
     }
@@ -938,4 +981,46 @@ impl WindowFrameBackend for WinWindowFrameBackend {
     }
 
     fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::BASE_DPI;
+
+    use super::*;
+
+    #[test]
+    fn counterexample_win32_mixed_dpi_realignment_triggers_on_100_to_200_dpi_move() {
+        assert!(!should_realign_win32_mixed_dpi(BASE_DPI, BASE_DPI));
+        assert!(should_realign_win32_mixed_dpi(96, 144));
+        assert!(should_realign_win32_mixed_dpi(96, 192));
+        assert!(should_realign_win32_mixed_dpi(192, 96));
+
+        // Moving a 700x500 visual card from 100% DPI (14px shadow) to 200% DPI (28px shadow)
+        // must re-expand the outer frame by 28px on each side so the visual rect stays pinned.
+        let pre = compute_win32_outer_frame_for_visual(1920, 100, 700, 500, 14, 0, 0);
+        let post = compute_win32_outer_frame_for_visual(1920, 100, 700, 500, 28, 0, 0);
+        assert_eq!(pre, (1906, 86, 728, 528));
+        assert_eq!(post, (1892, 72, 756, 556));
+    }
+
+    #[test]
+    fn property_win32_outer_frame_insets_back_to_exact_visual_rect() {
+        for pad in [0_i32, 14, 21, 28, 35] {
+            for (nc_w, nc_h) in [(0_i32, 0_i32), (2, 2), (16, 39)] {
+                for (vx, vy, vw, vh) in [
+                    (-1920, -200, 360, 480),
+                    (0, 0, 700, 500),
+                    (2560, 120, 840, 620),
+                ] {
+                    let (ox, oy, ow, oh) =
+                        compute_win32_outer_frame_for_visual(vx, vy, vw, vh, pad, nc_w, nc_h);
+                    assert_eq!(ox + pad, vx);
+                    assert_eq!(oy + pad, vy);
+                    assert_eq!(ow - pad * 2 - nc_w, vw);
+                    assert_eq!(oh - pad * 2 - nc_h, vh);
+                }
+            }
+        }
+    }
 }
