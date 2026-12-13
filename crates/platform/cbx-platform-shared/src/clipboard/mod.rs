@@ -30,10 +30,11 @@ pub use corruption::{
 };
 pub use gate::{CaptureGate, SelfWriteInProgressGuard, SelfWriteSuppressor};
 pub use html_codec::{
-    MAX_CLIP_TEXT_BYTES, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
-    encode_uri_list_paths, extract_visible_text_from_html, has_substantive_html,
-    has_substantive_rtf, is_windows_style_file_path, normalize_html_for_clipboard_write,
-    parse_uri_list_paths, prefer_rich_text_over_image, wrap_windows_cf_html,
+    MAX_CLIP_TEXT_BYTES, decode_file_uri_path, encode_gnome_copied_files_paths,
+    encode_local_path_to_file_uri, encode_uri_list_paths, extract_visible_text_from_html,
+    has_substantive_html, has_substantive_rtf, is_windows_style_file_path,
+    normalize_html_for_clipboard_write, parse_uri_list_paths, prefer_rich_text_over_image,
+    wrap_windows_cf_html,
 };
 pub use image_io::{
     ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION, MAX_IMAGE_DECODE_PIXELS, PNG_MAGIC_HEADER,

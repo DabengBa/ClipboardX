@@ -691,6 +691,57 @@ pub fn wrap_windows_cf_html(html_fragment: &str) -> String {
     )
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn has_file_uri_scheme(raw: &str) -> bool {
+    raw.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
+fn decode_local_file_uri_body(raw_body: &str) -> String {
+    let decoded = percent_decode_bytes(raw_body);
+    if is_windows_drive_path(&decoded) {
+        decoded
+    } else {
+        format!("/{decoded}")
+    }
+}
+
+/// Decodes a single RFC 8089 `file://` URI into a local filesystem or UNC (`//host/...`) path.
+///
+/// Matches the `file://` scheme and `localhost` authority ASCII case-insensitively, percent-decodes
+/// before checking for a strict Windows drive prefix (`[A-Za-z]:(/|\|$)` so `file:///C%3A/...`
+/// resolves to `C:/...` while POSIX names like `file:///1:2.png` or `file:///a:b` retain their
+/// leading `/`), and returns `None` when `raw_uri` is not a valid `file://` URI.
+pub fn decode_file_uri_path(raw_uri: &str) -> Option<String> {
+    if !has_file_uri_scheme(raw_uri) {
+        return None;
+    }
+    let after_scheme = &raw_uri[7..];
+    if let Some(body) = after_scheme.strip_prefix('/') {
+        let decoded = decode_local_file_uri_body(body);
+        return (!decoded.is_empty()).then_some(decoded);
+    }
+    if after_scheme
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+    {
+        let decoded = decode_local_file_uri_body(&after_scheme[10..]);
+        return (!decoded.is_empty()).then_some(decoded);
+    }
+    if after_scheme.is_empty() || after_scheme.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let decoded = percent_decode_bytes(after_scheme);
+    (!decoded.is_empty()).then(|| format!("//{decoded}"))
+}
+
 /// Percent-decodes an RFC 8089 `text/uri-list` payload into local or remote file paths,
 /// ignoring `#` comment lines and blank lines.
 pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
@@ -700,30 +751,9 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("file:///") {
-            let slice = if rest.as_bytes().get(1) == Some(&b':') {
-                rest
-            } else {
-                &trimmed["file://".len()..]
-            };
-            let decoded = percent_decode_bytes(slice);
-            if !decoded.is_empty() {
+        if has_file_uri_scheme(trimmed) {
+            if let Some(decoded) = decode_file_uri_path(trimmed) {
                 paths.push(decoded);
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
-            let slice = if rest.as_bytes().get(1) == Some(&b':') {
-                rest
-            } else {
-                &trimmed["file://localhost".len()..]
-            };
-            let decoded = percent_decode_bytes(slice);
-            if !decoded.is_empty() {
-                paths.push(decoded);
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("file://") {
-            let decoded = percent_decode_bytes(rest);
-            if !decoded.is_empty() {
-                paths.push(format!("//{decoded}"));
             }
         } else {
             paths.push(trimmed.to_owned());
@@ -737,12 +767,7 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
 /// relative filenames containing colons (e.g. `a:b\c`) never match, so literal backslashes in
 /// Linux/macOS filenames are preserved and percent-encoded as `%5C`.
 pub fn is_windows_style_file_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    (bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/')))
-        || path.starts_with(r"\\")
+    is_windows_drive_path(path) || path.starts_with(r"\\")
 }
 
 /// Encodes a single local or UNC filesystem path into an RFC 8089 `file://` URI.
@@ -755,7 +780,7 @@ pub fn encode_local_path_to_file_uri(raw: &str) -> Option<String> {
         return None;
     }
     let cleaned = raw.trim_matches(['\r', '\n']);
-    if cleaned.starts_with("file://") {
+    if has_file_uri_scheme(cleaned) {
         return Some(cleaned.to_owned());
     }
 
@@ -1053,6 +1078,86 @@ mod tests {
                 "backslash count mismatch for {path} -> {encoded}"
             );
             assert_eq!(parse_uri_list_paths(&encoded), vec![path]);
+        }
+    }
+
+    #[test]
+    fn counterexample_file_uri_handles_percent_encoded_drive_colon_case_and_posix_colons() {
+        // Percent-encoded Windows drive colons (`%3A`/`%3a`) and uppercase scheme/authority
+        // must decode identically to standard `file:///C:/...` paths without leaving a bogus `/`.
+        assert_eq!(
+            decode_file_uri_path("file:///C%3A/Users/Alice/My%20Pic.png"),
+            Some("C:/Users/Alice/My Pic.png".to_owned())
+        );
+        assert_eq!(
+            decode_file_uri_path("FILE://LOCALHOST/d%3a/docs/report.pdf"),
+            Some("d:/docs/report.pdf".to_owned())
+        );
+        assert_eq!(
+            decode_file_uri_path("File://LocalHost/Users/alice/shot%201.png"),
+            Some("/Users/alice/shot 1.png".to_owned())
+        );
+
+        // POSIX filenames containing colons at index 1 must keep their leading `/` because they
+        // are not Windows drive-letter paths.
+        assert_eq!(
+            decode_file_uri_path("file:///1:2.png"),
+            Some("/1:2.png".to_owned())
+        );
+        assert_eq!(
+            decode_file_uri_path("file:///a:b/test.png"),
+            Some("/a:b/test.png".to_owned())
+        );
+
+        // Remote file URI authority preserves the `//` UNC prefix and bare authority-only URIs
+        // degrade cleanly instead of emitting broken relative paths.
+        assert_eq!(
+            decode_file_uri_path("FILE://fileserver/share/a%20b.png"),
+            Some("//fileserver/share/a b.png".to_owned())
+        );
+        assert_eq!(decode_file_uri_path("file://"), None);
+        assert_eq!(decode_file_uri_path("file://localhost"), None);
+
+        // Uppercase `FILE://` inputs passed to the encoder must not be double-wrapped.
+        assert_eq!(
+            encode_local_path_to_file_uri("FILE:///tmp/already.txt"),
+            Some("FILE:///tmp/already.txt".to_owned())
+        );
+    }
+
+    #[test]
+    fn property_rfc8089_file_uri_case_and_colon_encoding_invariants() {
+        const SCHEMES: &[&str] = &["file://", "FILE://", "File://"];
+        const AUTH_PREFIXES: &[&str] = &["/", "localhost/", "LOCALHOST/", "LocalHost/"];
+        const COLONS: &[&str] = &[":", "%3A", "%3a"];
+        const DRIVES: &[char] = &['C', 'D', 'z', 'a'];
+        const TAILS: &[&str] = &["Users/Alice/a%20b.png", "dir/sub/file.txt", ""];
+
+        for &scheme in SCHEMES {
+            for &auth in AUTH_PREFIXES {
+                for &drive in DRIVES {
+                    for &colon in COLONS {
+                        for &tail in TAILS {
+                            let uri = if tail.is_empty() {
+                                format!("{scheme}{auth}{drive}{colon}")
+                            } else {
+                                format!("{scheme}{auth}{drive}{colon}/{tail}")
+                            };
+                            let expected = if tail.is_empty() {
+                                format!("{drive}:")
+                            } else {
+                                format!("{drive}:/{}", percent_decode_bytes(tail))
+                            };
+                            assert_eq!(
+                                decode_file_uri_path(&uri),
+                                Some(expected.clone()),
+                                "mismatch for {uri}"
+                            );
+                            assert_eq!(parse_uri_list_paths(&uri), vec![expected]);
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ use image::ImageFormat;
 use sha2::{Digest, Sha256};
 
 use super::html_codec::{
-    apply_text_budget, has_substantive_html, has_substantive_rtf, percent_decode_bytes,
+    apply_text_budget, decode_file_uri_path, has_substantive_html, has_substantive_rtf,
     prefer_rich_text_over_image,
 };
 
@@ -338,16 +338,11 @@ pub(crate) fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let decoded;
-    let cleaned = if let Some(rest) = trimmed.strip_prefix("file:///") {
-        let raw_slice = if rest.as_bytes().get(1) == Some(&b':') {
-            rest
-        } else {
-            &trimmed["file://".len()..]
-        };
-        decoded = percent_decode_bytes(raw_slice);
-        decoded.as_str()
-    } else if let Some(rest) = trimmed.strip_prefix("file://") {
-        decoded = percent_decode_bytes(rest);
+    let cleaned = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        decoded = decode_file_uri_path(trimmed)?;
         decoded.as_str()
     } else {
         trimmed
@@ -1273,6 +1268,60 @@ mod tests {
                 Some(image::Rgba([250, 140, 30, 96])),
                 "alpha or channels corrupted for header_size={hdr}"
             );
+        }
+    }
+
+    #[test]
+    fn counterexample_normalize_local_file_path_matches_rfc8089_and_blocks_remote_file_uris() {
+        // `file://localhost/...`, uppercase `FILE://`, and `%3A` Windows drive colons must decode
+        // consistently with `parse_uri_list_paths` while remote `file://server/...` URIs must be
+        // blocked as network UNC paths.
+        assert_eq!(
+            normalize_local_file_path("file://localhost/Users/alice/My%20Shot.png"),
+            Some(PathBuf::from("/Users/alice/My Shot.png"))
+        );
+        assert_eq!(
+            normalize_local_file_path("FILE:///C%3A/Users/Alice/clip%2001.jpg"),
+            Some(PathBuf::from("C:/Users/Alice/clip 01.jpg"))
+        );
+        assert_eq!(
+            normalize_local_file_path("file://fileserver/share/secret.png"),
+            None
+        );
+        assert_eq!(
+            normalize_local_file_path("FILE://192.168.1.50/nas/pic.webp"),
+            None
+        );
+        assert_eq!(
+            normalize_local_file_path("file:///1:2.png"),
+            Some(PathBuf::from("/1:2.png"))
+        );
+    }
+
+    #[test]
+    fn property_normalize_local_file_path_always_rejects_remote_host_file_uris() {
+        const HOSTS: &[&str] = &["nas.local", "10.0.0.5", "fileserver", "mac-studio"];
+        const SCHEMES: &[&str] = &["file://", "FILE://", "File://"];
+        const EXTS: &[&str] = &["png", "jpg", "webp", "bmp"];
+
+        for &scheme in SCHEMES {
+            for &host in HOSTS {
+                for &ext in EXTS {
+                    let remote_uri = format!("{scheme}{host}/share/image.{ext}");
+                    assert_eq!(
+                        normalize_local_file_path(&remote_uri),
+                        None,
+                        "remote file URI bypassed UNC guard: {remote_uri}"
+                    );
+
+                    let local_uri = format!("{scheme}localhost/tmp/image.{ext}");
+                    assert_eq!(
+                        normalize_local_file_path(&local_uri),
+                        Some(PathBuf::from(format!("/tmp/image.{ext}"))),
+                        "localhost file URI failed to normalize: {local_uri}"
+                    );
+                }
+            }
         }
     }
 }
