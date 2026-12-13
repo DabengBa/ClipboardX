@@ -195,16 +195,32 @@ impl AppPaths {
 
 /// Launch option taking a settings tab as a separate or inline value.
 pub const OPEN_SETTINGS_CLI_FLAG: &str = "--open-settings";
+/// Internal updater helper flag consuming all trailing positional installer arguments.
+const INSTALL_MACOS_UPDATE_CLI_FLAG: &str = "--install-macos-update";
+/// Internal updater handoff flag taking a single staged bundle path value.
+const START_MACOS_UPDATE_CLI_FLAG: &str = "--start-macos-update";
 
-/// Walks options after argv[0] up to the first unbound `--`. A separate option value
-/// travels with its flag even if it resembles another flag. Inline assignments stay intact.
+/// Walks options after argv[0] up to the first unbound `--` or positional updater-helper command.
+/// Separate option values travel with their flag even if they resemble another flag, while inline
+/// assignments stay intact.
 pub fn cli_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
     let mut tokens = args.iter().skip(1).map(String::as_str);
+    let mut terminated = false;
     std::iter::from_fn(move || {
+        if terminated {
+            return None;
+        }
         let arg = tokens.next()?;
         let value = match arg {
-            "--" => return None,
-            "--data-dir" | OPEN_SETTINGS_CLI_FLAG => tokens.next(),
+            "--" => {
+                terminated = true;
+                return None;
+            }
+            INSTALL_MACOS_UPDATE_CLI_FLAG => {
+                terminated = true;
+                None
+            }
+            "--data-dir" | OPEN_SETTINGS_CLI_FLAG | START_MACOS_UPDATE_CLI_FLAG => tokens.next(),
             _ => None,
         };
         Some((arg, value))
@@ -403,6 +419,66 @@ mod tests {
                 extract_cli_data_dir_arg(&split),
                 extract_cli_data_dir_arg(&joined)
             );
+        }
+    }
+
+    #[test]
+    fn counterexample_updater_helper_args_never_trigger_early_flags_or_data_dir_override() {
+        let install_args = [
+            "cbx",
+            "--install-macos-update",
+            "/tmp/stage",
+            "0.9.0",
+            "zh-CN",
+            "--help",
+            "--data-dir=wrong",
+        ]
+        .map(String::from);
+        let parsed_install: Vec<(&str, Option<&str>)> = cli_options(&install_args).collect();
+        assert_eq!(parsed_install, vec![("--install-macos-update", None)]);
+        assert_eq!(extract_cli_data_dir_arg(&install_args), None);
+
+        let start_args = [
+            "cbx",
+            "--start-macos-update",
+            "--help",
+            "--toggle",
+            "--data-dir=expected",
+        ]
+        .map(String::from);
+        let parsed_start: Vec<(&str, Option<&str>)> = cli_options(&start_args).collect();
+        assert_eq!(
+            parsed_start,
+            vec![
+                ("--start-macos-update", Some("--help")),
+                ("--toggle", None),
+                ("--data-dir=expected", None),
+            ]
+        );
+        assert_eq!(
+            extract_cli_data_dir_arg(&start_args),
+            Some(PathBuf::from("expected"))
+        );
+    }
+
+    #[test]
+    fn property_cli_options_binds_updater_values_and_stops_after_install_helper() {
+        for decoy in [
+            "--help",
+            "-h",
+            "--version",
+            "-V",
+            "--diagnose",
+            "--toggle",
+            "--data-dir=wrong",
+        ] {
+            let install = ["cbx", "--install-macos-update", decoy, "--toggle"].map(String::from);
+            let install_opts: Vec<&str> = cli_options(&install).map(|(arg, _)| arg).collect();
+            assert_eq!(install_opts, vec!["--install-macos-update"]);
+
+            let start = ["cbx", "--start-macos-update", decoy].map(String::from);
+            let start_opts: Vec<(&str, Option<&str>)> = cli_options(&start).collect();
+            assert_eq!(start_opts, vec![("--start-macos-update", Some(decoy))]);
         }
     }
 
