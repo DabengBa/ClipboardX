@@ -7,19 +7,19 @@
 //! adaptive-polling fallback, and `resume_baseline_epoch` post-pause resynchronization.
 
 #[cfg(any(target_os = "linux", test))]
-use std::collections::VecDeque;
-#[cfg(any(target_os = "linux", test))]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(target_os = "linux", test))]
-use std::sync::{Arc, Condvar, Mutex};
 #[cfg(any(target_os = "linux", test))]
 use std::thread;
 #[cfg(target_os = "linux")]
@@ -28,6 +28,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
+
+#[cfg(any(target_os = "linux", test))]
+use crate::ffi::child_reaper::DetachedChildReaper;
+#[cfg(target_os = "linux")]
+use crate::ffi::child_reaper::kill_and_reap_child_now;
+#[cfg(test)]
+use crate::ffi::child_reaper::{ReapableChild, should_drop_child_after_try_wait};
 
 use cbx_model::{
     ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
@@ -115,6 +122,58 @@ pub fn classify_wayland_watch_probe(
     )
 }
 
+/// Parsed `CLIPBOARD_STATE` event emitted by `wl-paste --watch` (`wl-clipboard` 2.3.0+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandWatchEventState {
+    Data,
+    Empty,
+    Sensitive,
+}
+
+/// Parses a single stdout line from the `wl-paste --watch` bridge (`${CLIPBOARD_STATE:-data}`).
+pub fn parse_wayland_watch_event_state(line: &str) -> WaylandWatchEventState {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "nil" | "clear" => WaylandWatchEventState::Empty,
+        "sensitive" => WaylandWatchEventState::Sensitive,
+        _ => WaylandWatchEventState::Data,
+    }
+}
+
+/// Returns `true` when a `wl-paste --watch` event should invoke `wl-paste` to inspect the
+/// selection. Empty (`nil`/`clear`) and confidential (`sensitive` when `check_confidential`)
+/// events short-circuit without spawning `wl-paste` or touching secret plaintext.
+pub const fn should_probe_wayland_watch_event(
+    state: WaylandWatchEventState,
+    check_confidential: bool,
+) -> bool {
+    match state {
+        WaylandWatchEventState::Data => true,
+        WaylandWatchEventState::Empty => false,
+        WaylandWatchEventState::Sensitive => !check_confidential,
+    }
+}
+
+/// Returns `true` when `wl-copy --help` advertises `--sensitive` (`wl-clipboard` 2.3.0+).
+pub fn wl_copy_help_supports_sensitive(help_text: &str) -> bool {
+    help_text
+        .split_ascii_whitespace()
+        .any(|tok| tok.trim_end_matches([',', ':']) == "--sensitive")
+}
+
+/// Builds the `wl-copy` argument list for `mime`, prepending `--sensitive` when writing
+/// confidential payloads on `wl-clipboard` 2.3.0+ (emitting `x-kde-passwordManagerHint`).
+pub fn build_wl_copy_args(
+    mime: &'static str,
+    confidential: bool,
+    supports_sensitive: bool,
+) -> Vec<&'static str> {
+    if confidential && supports_sensitive {
+        vec!["--sensitive", "--type", mime]
+    } else {
+        vec!["--type", mime]
+    }
+}
+
 /// Isolated Linux Wayland data-control clipboard backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxWaylandClipboardBackend;
@@ -133,8 +192,8 @@ struct BoundedOutput {
 }
 
 #[cfg(target_os = "linux")]
-fn run_wl_paste_bounded(args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
-    let mut child = Command::new("wl-paste")
+fn run_wl_cmd_bounded(bin: &str, args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
+    let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -190,164 +249,20 @@ fn run_wl_paste_bounded(args: &[&str], max_bytes: usize) -> Option<BoundedOutput
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn should_drop_child_after_try_wait(result: &io::Result<Option<()>>) -> bool {
-    match result {
-        Ok(Some(())) => true,
-        Ok(None) => false,
-        // `EINTR` means `waitpid(WNOHANG)` was interrupted by a signal before checking the child;
-        // dropping the handle would leak a `<defunct>` zombie, so keep it for the next reap pass.
-        Err(err) => err.kind() != io::ErrorKind::Interrupted,
-    }
+#[cfg(target_os = "linux")]
+fn run_wl_paste_bounded(args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
+    run_wl_cmd_bounded("wl-paste", args, max_bytes)
 }
 
 #[cfg(target_os = "linux")]
-fn kill_and_reap_child_now(child: &mut Child) {
-    let _ = child.kill();
-    loop {
-        match child.wait() {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            _ => break,
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-trait ReapableChild: Send + 'static {
-    /// Attempts non-blocking child reclamation; returns `true` when the child has exited or can no
-    /// longer be waited on.
-    fn try_reap(&mut self) -> bool;
-
-    /// Terminates and reaps an evicted child process that exceeded the detached tracking cap.
-    fn kill_and_reap(&mut self);
-}
-
-#[cfg(target_os = "linux")]
-impl ReapableChild for Child {
-    fn try_reap(&mut self) -> bool {
-        let outcome = self.try_wait().map(|status| status.map(|_| ()));
-        should_drop_child_after_try_wait(&outcome)
-    }
-
-    fn kill_and_reap(&mut self) {
-        kill_and_reap_child_now(self);
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-struct ReaperState<C> {
-    pending: VecDeque<C>,
-    worker_running: bool,
-}
-
-/// Bounded, on-demand background child reaper preventing `<defunct>` zombie accumulation when
-/// `wl-copy` remains alive past [`WL_CMD_TIMEOUT`] to serve Wayland selection offers.
-#[cfg(any(target_os = "linux", test))]
-struct DetachedChildReaper<C: ReapableChild> {
-    inner: Arc<(Mutex<ReaperState<C>>, Condvar)>,
-    max_pending: usize,
-    poll_interval: Duration,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl<C: ReapableChild> DetachedChildReaper<C> {
-    fn new(max_pending: usize, poll_interval: Duration) -> Self {
-        Self {
-            inner: Arc::new((
-                Mutex::new(ReaperState {
-                    pending: VecDeque::new(),
-                    worker_running: false,
-                }),
-                Condvar::new(),
-            )),
-            max_pending: max_pending.max(1),
-            poll_interval: poll_interval.max(Duration::from_millis(1)),
-        }
-    }
-
-    fn enqueue(&self, mut child: C) {
-        if child.try_reap() {
-            return;
-        }
-        let mut evicted: Vec<C> = Vec::new();
-        let mut should_spawn_worker = false;
-        {
-            let (lock, cvar) = &*self.inner;
-            let Ok(mut state) = lock.lock() else {
-                child.kill_and_reap();
-                return;
-            };
-            state.pending.retain_mut(|existing| !existing.try_reap());
-            while state.pending.len() >= self.max_pending {
-                if let Some(oldest) = state.pending.pop_front() {
-                    evicted.push(oldest);
-                } else {
-                    break;
-                }
-            }
-            state.pending.push_back(child);
-            if !state.worker_running {
-                state.worker_running = true;
-                should_spawn_worker = true;
-            } else {
-                cvar.notify_one();
-            }
-        }
-
-        if should_spawn_worker {
-            let shared = Arc::clone(&self.inner);
-            let poll_interval = self.poll_interval;
-            let spawned = thread::Builder::new()
-                .name("cbx-wl-copy-reaper".to_owned())
-                .spawn(move || {
-                    let (lock, cvar) = &*shared;
-                    let Ok(mut state) = lock.lock() else {
-                        return;
-                    };
-                    loop {
-                        state.pending.retain_mut(|c| !c.try_reap());
-                        if state.pending.is_empty() {
-                            state.worker_running = false;
-                            return;
-                        }
-                        let Ok((next_state, _)) = cvar.wait_timeout(state, poll_interval) else {
-                            return;
-                        };
-                        state = next_state;
-                    }
-                });
-            if spawned.is_err()
-                && let Ok(mut state) = self.inner.0.lock()
-            {
-                state.pending.retain_mut(|c| !c.try_reap());
-                state.worker_running = false;
-            }
-        }
-
-        // Reap evicted oldest children outside the mutex so waitpid never blocks new callers or
-        // delays worker startup.
-        for mut old in evicted {
-            old.kill_and_reap();
-        }
-    }
-
-    #[cfg(test)]
-    fn pending_len(&self) -> usize {
-        self.inner
-            .0
-            .lock()
-            .map(|state| state.pending.len())
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    fn is_worker_running(&self) -> bool {
-        self.inner
-            .0
-            .lock()
-            .map(|state| state.worker_running)
-            .unwrap_or(false)
-    }
+fn wl_copy_supports_sensitive_flag() -> bool {
+    static SUPPORTS_SENSITIVE: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS_SENSITIVE.get_or_init(|| {
+        run_wl_cmd_bounded("wl-copy", &["--help"], 16 * 1024).is_some_and(|out| {
+            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
+            wl_copy_help_supports_sensitive(&combined)
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -419,31 +334,35 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
 }
 
 #[cfg(target_os = "linux")]
-fn write_wayland_payload_once(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+fn write_wayland_payload_once(
+    payload: &ClipboardPayload,
+    confidential: bool,
+) -> Result<(), PlatformError> {
+    let supports_sensitive = confidential && wl_copy_supports_sensitive_flag();
+    let run_typed = |mime: &'static str, bytes: &[u8]| {
+        let args = build_wl_copy_args(mime, confidential, supports_sensitive);
+        run_wl_copy_input(&args, bytes)
+    };
     match payload {
-        ClipboardPayload::Text { plain } => {
-            run_wl_copy_input(&["--type", "text/plain;charset=utf-8"], plain.as_bytes())
-        }
+        ClipboardPayload::Text { plain } => run_typed("text/plain;charset=utf-8", plain.as_bytes()),
         ClipboardPayload::RichText { plain, html, rtf } => {
             if let Some(h) = html {
                 let clean = normalize_html_for_clipboard_write(h);
                 if !clean.is_empty() {
-                    return run_wl_copy_input(&["--type", "text/html"], clean.as_bytes());
+                    return run_typed("text/html", clean.as_bytes());
                 }
             }
             if let Some(r) = rtf
                 && !r.is_empty()
             {
-                return run_wl_copy_input(&["--type", "text/rtf"], r.as_bytes());
+                return run_typed("text/rtf", r.as_bytes());
             }
-            run_wl_copy_input(&["--type", "text/plain;charset=utf-8"], plain.as_bytes())
+            run_typed("text/plain;charset=utf-8", plain.as_bytes())
         }
-        ClipboardPayload::Image { png_bytes, .. } => {
-            run_wl_copy_input(&["--type", "image/png"], png_bytes)
-        }
+        ClipboardPayload::Image { png_bytes, .. } => run_typed("image/png", png_bytes),
         ClipboardPayload::Files { paths } => {
             let uri_list = encode_uri_list_paths(paths);
-            run_wl_copy_input(&["--type", "text/uri-list"], uri_list.as_bytes())
+            run_typed("text/uri-list", uri_list.as_bytes())
         }
     }
 }
@@ -753,7 +672,12 @@ fn try_spawn_wl_paste_watch_child() -> Option<(Child, std::process::ChildStdout)
         return None;
     }
     let mut child = Command::new("wl-paste")
-        .args(["--watch", "echo", "cbx"])
+        .args([
+            "--watch",
+            "sh",
+            "-c",
+            "printf '%s\\n' \"${CLIPBOARD_STATE:-data}\"",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -850,7 +774,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(target_os = "linux")]
         {
             execute_suppressed_write(self, payload, suppressor, || {
-                write_wayland_payload_once(payload)
+                write_wayland_payload_once(payload, false)
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -869,11 +793,11 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            // `wl-copy` serves a single MIME per invocation; route explicitly through
-            // `execute_suppressed_write_batch` so `staged_file_paths` and confidential-batch
-            // extended suppression windows are never dropped by a payload-only path.
+            // On `wl-clipboard` 2.3.0+, confidential batches pass `--sensitive` so `wl-copy`
+            // attaches `x-kde-passwordManagerHint` alongside the payload MIME; older builds fall
+            // back to extended self-write suppression and the 30s confidential scrubber.
             execute_suppressed_write_batch(self, batch, suppressor, || {
-                write_wayland_payload_once(&batch.primary)
+                write_wayland_payload_once(&batch.primary, batch.sensitivity.is_confidential())
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -981,10 +905,18 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                                     let is_paused = processor.gate.is_paused();
                                     let resume_epoch = processor.gate.resume_baseline_epoch();
                                     let check_confidential = processor.gate.ignores_confidential();
+                                    let event_state = parse_wayland_watch_event_state(&line);
+                                    let should_probe = should_probe_wayland_watch_event(
+                                        event_state,
+                                        check_confidential,
+                                    );
                                     let should_capture = tracker.on_stream_event(
                                         is_paused,
                                         resume_epoch,
                                         || {
+                                            if !should_probe {
+                                                return None;
+                                            }
                                             throttle.reset();
                                             probe_wayland_snapshot(
                                                 None,
@@ -1400,5 +1332,92 @@ mod tests {
             &secret_formats,
             backend.has_confidential_marker(),
         ));
+    }
+
+    #[test]
+    fn counterexample_wl_clipboard_v2_3_sensitive_flag_and_clipboard_state_handling() {
+        let v23_help = "Options:\n  -t, --type mime/type\n  --sensitive  hint clipboard managers not to persist\n";
+        let v22_help = "Options:\n  -t, --type mime/type\n  -c, --clear  clear clipboard\n";
+        assert!(wl_copy_help_supports_sensitive(v23_help));
+        assert!(!wl_copy_help_supports_sensitive(v22_help));
+        assert!(!wl_copy_help_supports_sensitive("--sensitive-other"));
+        assert_eq!(
+            build_wl_copy_args("text/plain;charset=utf-8", true, true),
+            vec!["--sensitive", "--type", "text/plain;charset=utf-8"]
+        );
+        assert_eq!(
+            build_wl_copy_args("text/plain;charset=utf-8", true, false),
+            vec!["--type", "text/plain;charset=utf-8"]
+        );
+        assert_eq!(
+            build_wl_copy_args("text/plain;charset=utf-8", false, true),
+            vec!["--type", "text/plain;charset=utf-8"]
+        );
+        assert_eq!(
+            parse_wayland_watch_event_state("nil\n"),
+            WaylandWatchEventState::Empty
+        );
+        assert_eq!(
+            parse_wayland_watch_event_state("CLEAR\r\n"),
+            WaylandWatchEventState::Empty
+        );
+        assert_eq!(
+            parse_wayland_watch_event_state("sensitive\n"),
+            WaylandWatchEventState::Sensitive
+        );
+        assert_eq!(
+            parse_wayland_watch_event_state("data\n"),
+            WaylandWatchEventState::Data
+        );
+        assert_eq!(
+            parse_wayland_watch_event_state("cbx\n"),
+            WaylandWatchEventState::Data
+        );
+        assert!(!should_probe_wayland_watch_event(
+            WaylandWatchEventState::Empty,
+            false
+        ));
+        assert!(!should_probe_wayland_watch_event(
+            WaylandWatchEventState::Sensitive,
+            true
+        ));
+        assert!(should_probe_wayland_watch_event(
+            WaylandWatchEventState::Sensitive,
+            false
+        ));
+        assert!(should_probe_wayland_watch_event(
+            WaylandWatchEventState::Data,
+            true
+        ));
+    }
+
+    #[test]
+    fn property_wayland_watch_state_short_circuits_empty_and_opted_in_sensitive_events() {
+        let states = [
+            WaylandWatchEventState::Data,
+            WaylandWatchEventState::Empty,
+            WaylandWatchEventState::Sensitive,
+        ];
+        for state in states {
+            for check_conf in [false, true] {
+                let should_probe = should_probe_wayland_watch_event(state, check_conf);
+                assert_eq!(
+                    should_probe,
+                    state == WaylandWatchEventState::Data
+                        || (state == WaylandWatchEventState::Sensitive && !check_conf)
+                );
+                let mut tracker = WaylandWatchStreamTracker::new_active(Some("prev"), 0);
+                let mut probed = false;
+                let captured = tracker.on_stream_event(false, 0, || {
+                    if !should_probe {
+                        return None;
+                    }
+                    probed = true;
+                    Some("next")
+                });
+                assert_eq!(probed, should_probe);
+                assert_eq!(captured, should_probe);
+            }
+        }
     }
 }

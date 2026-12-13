@@ -31,8 +31,10 @@ pub use common::system::{
     scan_vulkan_icds_in, scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env,
 };
 pub use wayland::clipboard::{
-    LinuxWaylandClipboardBackend, classify_wayland_watch_probe,
-    classify_wayland_watch_probe_with_stream,
+    LinuxWaylandClipboardBackend, WaylandWatchEventState, build_wl_copy_args,
+    classify_wayland_watch_probe, classify_wayland_watch_probe_with_stream,
+    parse_wayland_watch_event_state, should_probe_wayland_watch_event,
+    wl_copy_help_supports_sensitive,
 };
 pub use wayland::input_drag::{
     EIS_HEADER_BYTES, EVDEV_KEY_ENTER, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_TAB,

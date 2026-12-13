@@ -4,6 +4,8 @@
 //! `XInitThreads()` initialization guard, pure-Rust `zbus` D-Bus probes and file-manager RPCs,
 //! XDG Desktop Portal `GlobalShortcuts` session workers, and glibc/kernel syscall helpers.
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod child_reaper;
 pub(crate) mod dbus;
 pub(crate) mod eis;
 pub(crate) mod gpu_affinity;

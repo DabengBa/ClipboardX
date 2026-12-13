@@ -58,7 +58,7 @@
 | Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |
 | Linux X11 剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、同槽位非 `INCR` 复用取消与零窗口拦截；读侧 600ms 块间刷新 + 5s 总上限、`bytes_after` 显式删属性、按目标隔离属性、非文本超限 Fail-Closed 与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/x11_clipboard.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
-| Linux Wayland 剪贴板受控探针读写、`wl-paste --watch` 基于 `resume_baseline_epoch` 的暂停/恢复基线重建、`wl-copy` 后台 `EINTR` 安全防僵尸回收与失败路径原地回收、`write_batch` 抑制上下文与读侧隐私探测（写入侧受 `wl-copy` 单 MIME 限制，机密复制由延长自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
+| Linux Wayland 剪贴板受控探针读写、`wl-paste --watch` 消费 `CLIPBOARD_STATE`（`data`/`nil`/`clear`/`sensitive` 短路零触碰明文）与基于 `resume_baseline_epoch` 的暂停/恢复基线重建、`wl-copy` 后台 `EINTR` 安全防僵尸回收与失败路径原地回收、`write_batch` 按需探测 `wl-copy --sensitive`（v2.3.0+ 原生发射 `x-kde-passwordManagerHint`；旧版由延长自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
 | Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴、`restore_token` 与原生 Wayland 拖拽诚实能力降级（含 XWayland 存在时仍返回 `Unsupported` 并与 `PlatformCapabilities::native_drag_out = false` 对齐） | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
 | 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
 | 局域网扫码秒传（按需随机端口 + 一次性 Token）与客户端 E2EE WebDAV 增量同步 | `crates/cbx-sync/src/` |
