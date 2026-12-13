@@ -1,4 +1,4 @@
-//! Exhaustive BFS model checking for [`ShellFsm`] and [`FocusStack`], plus multi-monitor
+//! Reachability of a finite abstraction for [`ShellFsm`] and [`FocusStack`], plus multi-monitor
 //! mixed-DPI capsule and panel containment proofs.
 
 use std::collections::{HashSet, VecDeque};
@@ -19,7 +19,7 @@ struct AbstractStateKey {
     surface: PanelSurfaceMode,
     prev_surface: PanelSurfaceMode,
     pinned_on_top: bool,
-    modal_depth_clamped: u8,
+    modal_depth: u32,
     blur_behavior: u8,
     focus_stack: Vec<FocusTarget>,
 }
@@ -48,7 +48,7 @@ fn abstract_key(fsm: &ShellFsm) -> AbstractStateKey {
         surface: fsm.surface(),
         prev_surface: fsm.prev_non_settings_surface(),
         pinned_on_top: fsm.pinned_on_top(),
-        modal_depth_clamped: fsm.modal_dialog_depth().min(2) as u8,
+        modal_depth: fsm.modal_dialog_depth(),
         blur_behavior,
         focus_stack: fsm.focus_stack().as_slice().to_vec(),
     }
@@ -119,9 +119,6 @@ fn exhaustive_bfs_model_check_shell_fsm_safety_and_liveness_across_platforms() {
             while let Some((state, t)) = queue.pop_front() {
                 verify_state_invariants(&state);
                 total_visited += 1;
-                if visited.len() >= 1_200 {
-                    break;
-                }
 
                 // Invariant: freshly opened panel inside OPEN_BLUR_SUPPRESS_MS must never collapse
                 // on a passive blur poll without an outside click.
@@ -178,11 +175,8 @@ fn exhaustive_bfs_model_check_shell_fsm_safety_and_liveness_across_platforms() {
                         now_ms: t + 100,
                     },
                     ShellEvent::SetPinnedOnTop(!state.pinned_on_top()),
-                    if state.modal_dialog_depth() == 0 {
-                        ShellEvent::EnterModalDialog
-                    } else {
-                        ShellEvent::ExitModalDialog
-                    },
+                    ShellEvent::EnterModalDialog,
+                    ShellEvent::ExitModalDialog,
                     ShellEvent::CapsuleExpandRequested {
                         active_tab: FilterTab::All,
                         vault_unlocked: false,
@@ -225,6 +219,13 @@ fn exhaustive_bfs_model_check_shell_fsm_safety_and_liveness_across_platforms() {
                 ];
 
                 for ev in transitions {
+                    // Restrict the event alphabet to balanced nesting of depth at most two.
+                    if matches!(ev, ShellEvent::EnterModalDialog) && state.modal_dialog_depth() >= 2
+                        || matches!(ev, ShellEvent::ExitModalDialog)
+                            && state.modal_dialog_depth() == 0
+                    {
+                        continue;
+                    }
                     let mut next = state.clone();
                     let _ = next.step(ev);
                     let key = abstract_key(&next);
@@ -233,6 +234,7 @@ fn exhaustive_bfs_model_check_shell_fsm_safety_and_liveness_across_platforms() {
                     }
                 }
             }
+            eprintln!("BFS {blur:?} reachable states: {}", visited.len());
         }
     }
 
