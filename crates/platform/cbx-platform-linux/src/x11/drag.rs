@@ -41,10 +41,38 @@ pub const fn parse_xdnd_status_accepts(flags_word: i64) -> bool {
     (flags_word & 1) != 0
 }
 
-/// Evaluates whether an `XdndFinished` reply confirms a completed drop (`data.l[1]` bit `0` set
-/// or `XdndDrop` already accepted and dispatched).
-pub const fn resolve_xdnd_finished_dropped(flags_word: i64, drop_was_sent: bool) -> bool {
-    (flags_word & 1) != 0 || drop_was_sent
+/// Returns `true` when an `XdndStatus` or `XdndFinished` message's sender window (`data.l[0]`)
+/// matches the currently active XDND target window or its validated `XdndProxy` window.
+///
+/// Rejects zero window IDs and stale replies from previously hovered windows after fast pointer
+/// transitions across windows.
+pub const fn xdnd_message_matches_target(
+    msg_window: u64,
+    active_target_window: u64,
+    active_proxy_window: u64,
+) -> bool {
+    msg_window != 0 && (msg_window == active_target_window || msg_window == active_proxy_window)
+}
+
+/// Evaluates whether an `XdndFinished` reply confirms a completed drop under XDND v3..=v5.
+///
+/// Per XDND v5, `data.l[1]` bit `0` explicitly signals acceptance (`1`) or rejection (`0`), so a
+/// v5 target clearing bit `0` must report cancellation even after `XdndDrop` was dispatched.
+/// Earlier XDND v3/v4 targets leave `data.l[1]` unset and therefore confirm completion whenever
+/// `drop_was_sent` is `true`.
+pub const fn resolve_xdnd_finished_dropped(
+    negotiated_version: i64,
+    flags_word: i64,
+    drop_was_sent: bool,
+) -> bool {
+    if !drop_was_sent {
+        return false;
+    }
+    if negotiated_version >= 5 {
+        (flags_word & 1) != 0
+    } else {
+        true
+    }
 }
 
 /// Isolated Linux X11 XDND v5 native drag-and-drop source backend.
@@ -69,7 +97,7 @@ mod imp {
 
     use super::{
         XDND_DROP_FINISH_TIMEOUT, encode_xdnd_enter_flags, pack_xdnd_position_xy,
-        parse_xdnd_status_accepts, resolve_xdnd_finished_dropped,
+        parse_xdnd_status_accepts, resolve_xdnd_finished_dropped, xdnd_message_matches_target,
     };
     use crate::ffi::x11::{
         ANY_PROPERTY_TYPE, BUTTON_PRESS, BUTTON_PRESS_MASK, BUTTON_RELEASE, BUTTON_RELEASE_MASK,
@@ -77,7 +105,7 @@ mod imp {
         POINTER_MOTION_MASK, PROP_MODE_REPLACE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api,
         XA_ATOM, XA_WINDOW, XClientMessageData, XClientMessageEvent, XEvent, XSelectionEvent,
         XSelectionRequestEvent, clong_to_i64, clong_to_ulong, i64_to_clong, load_x11_api,
-        open_x11_display, read_single_long_prop_raw, u32_to_clong, ulong_to_clong,
+        open_x11_display, read_single_long_prop_raw, u32_to_clong, ulong_to_clong, ulong_to_u64,
     };
 
     const XK_ESCAPE: c_ulong = 0xFF1B;
@@ -143,6 +171,13 @@ mod imp {
         (check == proxy).then_some(proxy)
     }
 
+    #[derive(Clone, Copy)]
+    struct ActiveXdndTarget {
+        dispatch_win: c_ulong,
+        target_win: c_ulong,
+        version: c_long,
+    }
+
     fn find_xdnd_target(
         api: &X11Api,
         dpy: *mut c_void,
@@ -151,10 +186,10 @@ mod imp {
         root_y: c_int,
         aware_atom: c_ulong,
         proxy_atom: c_ulong,
-    ) -> Option<(c_ulong, c_long)> {
+    ) -> Option<ActiveXdndTarget> {
         let max_ver = i64_to_clong(5);
         let mut cur = root;
-        let mut best: Option<(c_ulong, c_long)> = None;
+        let mut best: Option<ActiveXdndTarget> = None;
         for _ in 0..16 {
             let mut dst_x = 0;
             let mut dst_y = 0;
@@ -168,9 +203,13 @@ mod imp {
             if ok == 0 || child == NONE {
                 break;
             }
-            let target = resolve_xdnd_proxy(api, dpy, child, proxy_atom).unwrap_or(child);
-            if let Some(ver) = xdnd_aware_version(api, dpy, target, aware_atom) {
-                best = Some((target, ver.min(max_ver)));
+            let dispatch_win = resolve_xdnd_proxy(api, dpy, child, proxy_atom).unwrap_or(child);
+            if let Some(ver) = xdnd_aware_version(api, dpy, dispatch_win, aware_atom) {
+                best = Some(ActiveXdndTarget {
+                    dispatch_win,
+                    target_win: child,
+                    version: ver.min(max_ver),
+                });
             }
             cur = child;
         }
@@ -341,7 +380,7 @@ mod imp {
             cleanup.pointer_grabbed = true;
 
             let esc_keycode = (api.keysym_to_keycode)(dpy, XK_ESCAPE);
-            let mut current_target: Option<(c_ulong, c_long)> = None;
+            let mut current_target: Option<ActiveXdndTarget> = None;
             let mut target_accepts = false;
             let mut drop_sent_at: Option<Instant> = None;
             let mut last_event_time: c_ulong = CURRENT_TIME;
@@ -352,31 +391,32 @@ mod imp {
                 |mx: c_int,
                  my: c_int,
                  event_time: c_ulong,
-                 current_target: &mut Option<(c_ulong, c_long)>,
+                 current_target: &mut Option<ActiveXdndTarget>,
                  target_accepts: &mut bool| {
                     let next_target =
                         find_xdnd_target(api, dpy, root, mx, my, xdnd_aware, xdnd_proxy);
-                    if next_target.map(|t| t.0) != current_target.map(|t| t.0) {
-                        if let Some((prev_win, _)) = *current_target {
+                    if next_target.map(|t| t.dispatch_win) != current_target.map(|t| t.dispatch_win)
+                    {
+                        if let Some(prev) = *current_target {
                             send_client_msg(
                                 api,
                                 dpy,
-                                prev_win,
+                                prev.dispatch_win,
                                 xdnd_leave,
                                 [ulong_to_clong(src_win), 0, 0, 0, 0],
                             );
                         }
                         *current_target = next_target;
                         *target_accepts = false;
-                        if let Some((new_win, ver)) = *current_target {
+                        if let Some(new_t) = *current_target {
                             let flags = i64_to_clong(encode_xdnd_enter_flags(
-                                clong_to_i64(ver),
+                                clong_to_i64(new_t.version),
                                 mime_atoms.len(),
                             ));
                             send_client_msg(
                                 api,
                                 dpy,
-                                new_win,
+                                new_t.dispatch_win,
                                 xdnd_enter,
                                 [
                                     ulong_to_clong(src_win),
@@ -388,12 +428,12 @@ mod imp {
                             );
                         }
                     }
-                    if let Some((target_win, _)) = *current_target {
+                    if let Some(active) = *current_target {
                         let packed_xy = u32_to_clong(pack_xdnd_position_xy(mx, my));
                         send_client_msg(
                             api,
                             dpy,
-                            target_win,
+                            active.dispatch_win,
                             xdnd_position,
                             [
                                 ulong_to_clong(src_win),
@@ -492,11 +532,11 @@ mod imp {
                 if (api.pending)(dpy) == 0 {
                     if drop_sent_at.is_none() {
                         if is_keycode_pressed(api, dpy, esc_keycode) {
-                            if let Some((target_win, _)) = current_target {
+                            if let Some(active) = current_target {
                                 send_client_msg(
                                     api,
                                     dpy,
-                                    target_win,
+                                    active.dispatch_win,
                                     xdnd_leave,
                                     [ulong_to_clong(src_win), 0, 0, 0, 0],
                                 );
@@ -519,12 +559,12 @@ mod imp {
                         if ok != 0 && (pmask & BUTTON1_MASK) == 0 {
                             let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
                             cleanup.pointer_grabbed = false;
-                            if let Some((target_win, _)) = current_target {
+                            if let Some(active) = current_target {
                                 if target_accepts {
                                     send_client_msg(
                                         api,
                                         dpy,
-                                        target_win,
+                                        active.dispatch_win,
                                         xdnd_drop,
                                         [
                                             ulong_to_clong(src_win),
@@ -540,7 +580,7 @@ mod imp {
                                     send_client_msg(
                                         api,
                                         dpy,
-                                        target_win,
+                                        active.dispatch_win,
                                         xdnd_leave,
                                         [ulong_to_clong(src_win), 0, 0, 0, 0],
                                     );
@@ -569,11 +609,11 @@ mod imp {
                         );
                     }
                     BUTTON_PRESS if drop_sent_at.is_none() && ev.button.button == 3 => {
-                        if let Some((target_win, _)) = current_target {
+                        if let Some(active) = current_target {
                             send_client_msg(
                                 api,
                                 dpy,
-                                target_win,
+                                active.dispatch_win,
                                 xdnd_leave,
                                 [ulong_to_clong(src_win), 0, 0, 0, 0],
                             );
@@ -589,12 +629,12 @@ mod imp {
                         };
                         let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
                         cleanup.pointer_grabbed = false;
-                        if let Some((target_win, _)) = current_target {
+                        if let Some(active) = current_target {
                             if target_accepts {
                                 send_client_msg(
                                     api,
                                     dpy,
-                                    target_win,
+                                    active.dispatch_win,
                                     xdnd_drop,
                                     [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
                                 );
@@ -604,7 +644,7 @@ mod imp {
                                 send_client_msg(
                                     api,
                                     dpy,
-                                    target_win,
+                                    active.dispatch_win,
                                     xdnd_leave,
                                     [ulong_to_clong(src_win), 0, 0, 0, 0],
                                 );
@@ -615,16 +655,37 @@ mod imp {
                         }
                     }
                     CLIENT_MESSAGE => {
+                        let msg_win = ulong_to_u64(clong_to_ulong(ev.client.data.l[0]));
                         if ev.client.message_type == xdnd_status {
-                            target_accepts =
-                                parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
-                        } else if ev.client.message_type == xdnd_finished {
-                            if resolve_xdnd_finished_dropped(
-                                clong_to_i64(ev.client.data.l[1]),
-                                drop_sent_at.is_some(),
-                            ) {
-                                outcome = NativeDragOutcome::Dropped;
+                            if drop_sent_at.is_none()
+                                && let Some(active) = current_target
+                                && xdnd_message_matches_target(
+                                    msg_win,
+                                    ulong_to_u64(active.target_win),
+                                    ulong_to_u64(active.dispatch_win),
+                                )
+                            {
+                                target_accepts =
+                                    parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
                             }
+                        } else if ev.client.message_type == xdnd_finished
+                            && drop_sent_at.is_some()
+                            && let Some(active) = current_target
+                            && xdnd_message_matches_target(
+                                msg_win,
+                                ulong_to_u64(active.target_win),
+                                ulong_to_u64(active.dispatch_win),
+                            )
+                        {
+                            outcome = if resolve_xdnd_finished_dropped(
+                                clong_to_i64(active.version),
+                                clong_to_i64(ev.client.data.l[1]),
+                                true,
+                            ) {
+                                NativeDragOutcome::Dropped
+                            } else {
+                                NativeDragOutcome::Cancelled
+                            };
                             break;
                         }
                     }
@@ -688,9 +749,12 @@ mod tests {
 
         assert!(parse_xdnd_status_accepts(0b01));
         assert!(!parse_xdnd_status_accepts(0b10));
-        assert!(resolve_xdnd_finished_dropped(1, false));
-        assert!(resolve_xdnd_finished_dropped(0, true));
-        assert!(!resolve_xdnd_finished_dropped(0, false));
+        assert!(resolve_xdnd_finished_dropped(5, 1, true));
+        assert!(!resolve_xdnd_finished_dropped(5, 0, true));
+        assert!(resolve_xdnd_finished_dropped(4, 0, true));
+        assert!(resolve_xdnd_finished_dropped(3, 0, true));
+        assert!(!resolve_xdnd_finished_dropped(5, 1, false));
+        assert!(!resolve_xdnd_finished_dropped(4, 1, false));
 
         let backend = LinuxX11DragBackend::new();
         assert_eq!(
@@ -705,5 +769,62 @@ mod tests {
             backend.start_native_drag(&NativeDragData::Files(vec![PathBuf::new()])),
             NativeDragOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn counterexample_xdnd_v5_rejection_and_stale_window_replies_are_handled_strictly() {
+        // Under XDND v5, `XdndFinished` with bit 0 cleared (`flags_word == 0`) explicitly signals
+        // the target rejected the drop even after `XdndDrop` was dispatched.
+        assert!(!resolve_xdnd_finished_dropped(5, 0, true));
+        assert!(!resolve_xdnd_finished_dropped(5, 0b10, true));
+        assert!(resolve_xdnd_finished_dropped(5, 0b01, true));
+        // Under XDND v3/v4, bit 0 is undefined and `drop_was_sent == true` confirms completion.
+        assert!(resolve_xdnd_finished_dropped(4, 0, true));
+        assert!(resolve_xdnd_finished_dropped(3, 0, true));
+
+        // Stale `XdndStatus`/`XdndFinished` from previously hovered window `0x1001` must be
+        // ignored once pointer moved to target `0x2002` (with proxy `0x2003`).
+        assert!(!xdnd_message_matches_target(0x1001, 0x2002, 0x2003));
+        assert!(!xdnd_message_matches_target(0, 0, 0x2003));
+        assert!(xdnd_message_matches_target(0x2002, 0x2002, 0x2003));
+        assert!(xdnd_message_matches_target(0x2003, 0x2002, 0x2003));
+    }
+
+    #[test]
+    fn property_xdnd_finished_and_target_window_matching_invariants_hold() {
+        for ver in 3_i64..=6 {
+            for flags in [0_i64, 1, 2, 3, -2, -1] {
+                for drop_sent in [false, true] {
+                    let expected = if !drop_sent {
+                        false
+                    } else if ver >= 5 {
+                        (flags & 1) != 0
+                    } else {
+                        true
+                    };
+                    assert_eq!(
+                        resolve_xdnd_finished_dropped(ver, flags, drop_sent),
+                        expected,
+                        "mismatch for ver={ver}, flags={flags}, drop_sent={drop_sent}"
+                    );
+                }
+            }
+        }
+
+        let mut seed: u64 = 0xD4A9_2026_1213_0004;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let target = (seed & 0xFFFF) | 1;
+            let proxy = ((seed >> 16) & 0xFFFF) | 1;
+            let other = target.wrapping_add(proxy).wrapping_add(7) | 1;
+            assert!(xdnd_message_matches_target(target, target, proxy));
+            assert!(xdnd_message_matches_target(proxy, target, proxy));
+            assert!(!xdnd_message_matches_target(0, target, proxy));
+            if other != target && other != proxy {
+                assert!(!xdnd_message_matches_target(other, target, proxy));
+            }
+        }
     }
 }

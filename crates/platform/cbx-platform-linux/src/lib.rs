@@ -51,7 +51,7 @@ pub use wayland::window::{LinuxWaylandWindowFocusBackend, LinuxWaylandWindowFram
 pub use x11::clipboard::LinuxX11ClipboardBackend;
 pub use x11::drag::{
     LinuxX11DragBackend, XDND_DROP_FINISH_TIMEOUT, encode_xdnd_enter_flags, pack_xdnd_position_xy,
-    parse_xdnd_status_accepts, resolve_xdnd_finished_dropped,
+    parse_xdnd_status_accepts, resolve_xdnd_finished_dropped, xdnd_message_matches_target,
 };
 pub use x11::focus::{
     LinuxX11WindowFocusBackend, compute_x11_transient_popup_outer_frame, resolve_x11_app_identity,
