@@ -14,7 +14,7 @@
   <a href="https://linux.do/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Community-LINUX%20DO-06B6D4?style=flat-square" width="138" height="20" alt="LINUX DO" style="display: inline-block; vertical-align: middle;" /></a>
 </p>
 
-[Download Latest Release](https://github.com/GXSZone/ClipboardX/releases/latest) · [Watch Full 36s HD Launch Film (with Audio)](assets/screenshots/clipboardx-promo-en-preview.mp4)
+[Official Website](https://clipboardx.pages.dev) · [Download Latest Release](https://github.com/GXSZone/ClipboardX/releases/latest) · [Watch Full 36s HD Launch Film (with Audio)](assets/screenshots/clipboardx-promo-en-preview.mp4)
 
 <br />
 

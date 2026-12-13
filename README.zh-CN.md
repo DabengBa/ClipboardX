@@ -14,7 +14,7 @@
   <a href="https://linux.do/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Community-LINUX%20DO-06B6D4?style=flat-square" width="138" height="20" alt="LINUX DO" style="display: inline-block; vertical-align: middle;" /></a>
 </p>
 
-[下载最新版安装包](https://github.com/GXSZone/ClipboardX/releases/latest) · [观看完整 36 秒有声高清宣传片 (1080p MP4)](assets/screenshots/clipboardx-promo-zh-preview.mp4)
+[官方网站](https://clipboardx.pages.dev) · [下载最新版安装包](https://github.com/GXSZone/ClipboardX/releases/latest) · [观看完整 36 秒有声高清宣传片 (1080p MP4)](assets/screenshots/clipboardx-promo-zh-preview.mp4)
 
 <br />
 
