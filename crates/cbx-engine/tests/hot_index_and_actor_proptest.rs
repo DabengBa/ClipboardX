@@ -6,92 +6,27 @@
 //! 3. Concurrent [`CoreEngineActor`] command serialization, monotonic [`RenderSnapshot`] revisions,
 //!    strictly password-free `vault_rows` projections, and on-demand [`VaultSecretDetail`] loading.
 
+mod common;
+#[path = "common/services.rs"]
+mod services;
+use common::TempDirGuard;
+use services::open_services;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use cbx_engine::{
-    ClipboardService, CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, VaultService,
-    ViewFilterState,
-};
+use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, ViewFilterState};
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
-    ClipboardXError, FilterTab, GroupId, PinMoveDirection, SecretStore, SmartSubtype, StorageError,
+    ClipboardXError, FilterTab, GroupId, PinMoveDirection, SmartSubtype, StorageError,
     VaultEntryDraft,
 };
-use cbx_storage::BlobStore;
-use cbx_storage::{HistoryStore, SearchCandidate, VaultStore};
+use cbx_storage::SearchCandidate;
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::any;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
-use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> std::io::Result<Self> {
-        let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cbx_engine_prop_{label}_{}_{}_{}",
-            std::process::id(),
-            seq,
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct MemorySecretStore;
-
-impl SecretStore for MemorySecretStore {
-    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-        Ok(Zeroizing::new(vec![0x77; 32]))
-    }
-
-    fn save_vault_trusted_dek(&self, _: &[u8]) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-        Ok(None)
-    }
-
-    fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
-}
-
-fn open_services(
-    dir: &Path,
-) -> Result<(ClipboardService, VaultService), Box<dyn std::error::Error>> {
-    let blobs = BlobStore::new(dir.join("blobs"))?;
-    let history = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
-    let vault = VaultService::new(
-        VaultStore::new(dir.join("vault.db")),
-        Arc::new(MemorySecretStore),
-    );
-    Ok((ClipboardService::new(history), vault))
-}
 
 #[derive(Debug, Clone)]
 struct ModelEntry {
@@ -915,5 +850,43 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
     assert_eq!(rev2, rev1 + 1);
     engine.verify_hot_index_matches_sqlite()?;
 
+    Ok(())
+}
+
+#[test]
+fn partial_mirror_page_matches_sqlite_even_when_old_protected_rows_fill_it() -> TestResult {
+    let dir = TempDirGuard::new("protected_gap")?;
+    let (service, vault) = open_services(dir.path())?;
+    let group = service.create_group("kept")?;
+    let mut engine =
+        CoreEngine::with_options(service.clone(), vault, AppConfig::default(), 3, None)?;
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        ids.push(engine.create_text_item(&format!("entry {i}"), "", (i == 0).then_some(group))?);
+    }
+    for step in 0..6 {
+        match step {
+            1 => engine.reload_from_storage()?,
+            2 => engine.assign_group(ids[0], None)?,
+            3 => {
+                engine.pin_item(ids[1])?;
+            }
+            4 => {
+                engine.unpin_item(ids[1])?;
+            }
+            5 => engine.delete_item(ids[6])?,
+            _ => {}
+        }
+        for tab in [FilterTab::All, FilterTab::Text] {
+            for limit in 1..=8 {
+                let page = engine.query_summaries_hybrid(tab, None, "", None, limit)?;
+                let expected = service
+                    .store()
+                    .query_summary_rows_only(tab, None, true, limit)?;
+                let ids = |rows: &[ClipSummary]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+                assert_eq!(ids(&page), ids(&expected), "limit={limit}, step={step}");
+            }
+        }
+    }
     Ok(())
 }

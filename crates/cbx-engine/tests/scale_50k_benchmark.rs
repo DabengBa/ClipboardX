@@ -11,75 +11,28 @@
 //!    subsequence fuzzy matching, bounded `/regex/`, and multi-tag `tag:alpha tag:beta|gamma`
 //!    `AND/OR` filtering.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+mod common;
+#[path = "common/services.rs"]
+mod services;
+use common::TempDirGuard;
+use services::open_services;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{
-    ClipboardService, CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext,
-    VaultService, build_pinyin_index,
+    CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext, build_pinyin_index,
 };
 use cbx_model::{
     AppConfig, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind,
-    FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SecretStore, SmartSubtype,
-    StorageError, UuidV7,
+    FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SmartSubtype, UuidV7,
 };
-use cbx_storage::{BlobStore, HistoryStore, MAX_PENDING_EVICTION_POOL_ITEMS, VaultStore};
+use cbx_storage::MAX_PENDING_EVICTION_POOL_ITEMS;
 use rusqlite::{Connection, TransactionBehavior, params};
-use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const TOTAL_BENCHMARK_ITEMS: i64 = 50_000;
 const HYDRATION_BUDGET: Duration = Duration::from_millis(2_500);
 const HOT_QUERY_BUDGET: Duration = Duration::from_millis(350);
-
-struct BenchTempDir {
-    path: PathBuf,
-}
-
-impl BenchTempDir {
-    fn new(label: &str) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "cbx_scale_50k_{label}_{}_{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for BenchTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct MemorySecretStore;
-
-impl SecretStore for MemorySecretStore {
-    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-        Ok(Zeroizing::new(vec![0x5A; 32]))
-    }
-
-    fn save_vault_trusted_dek(&self, _: &[u8]) -> Result<(), StorageError> {
-        Ok(())
-    }
-
-    fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-        Ok(None)
-    }
-
-    fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
-}
 
 struct SeedRowSpec {
     kind: ClipKind,
@@ -281,10 +234,10 @@ fn build_seed_row(id: i64) -> SeedRowSpec {
 #[test]
 fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction_gate() -> TestResult
 {
-    let dir = BenchTempDir::new("gate_50k")?;
+    let dir = TempDirGuard::new("gate_50k")?;
     let db_path = dir.path().join("history.db");
-    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
-    let store = HistoryStore::open(&db_path, blobs)?;
+    let (service, vault) = open_services(dir.path())?;
+    let store = service.store();
     let group_id = store.create_group("CoreInfra", 500)?;
 
     // Batch-populate 50,000 multi-format rows inside one explicit SQLite transaction so FTS5
@@ -421,11 +374,6 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     assert_eq!(store.total_count()?, TOTAL_BENCHMARK_ITEMS as u64);
 
     // 1. Measure `CoreEngine` + `HotIndex` (`DEFAULT_HOT_INDEX_SOFT_CAP = 5,000`) cold startup hydration.
-    let service = ClipboardService::new(store.clone());
-    let vault = VaultService::new(
-        VaultStore::new(dir.path().join("vault.db")),
-        Arc::new(MemorySecretStore),
-    );
     let config = AppConfig::default();
 
     let hydrate_start = Instant::now();

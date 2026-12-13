@@ -2,6 +2,8 @@
 //! latency on 5,000-entry datasets, lock-free `ArcSwap<AppConfig>` read throughput, and
 //! `CoreEngine` background ingestion latency.
 
+mod common;
+use common::TempDirGuard;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -148,55 +150,40 @@ fn perf_hot_index_and_config_read_smoke_budget() {
 }
 
 #[test]
-fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_overhead() {
+fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_overhead()
+-> Result<(), Box<dyn std::error::Error>> {
     use cbx_engine::engine::CoreEngine;
     use cbx_engine::service::ClipboardService;
     use cbx_engine::vault_service::VaultService;
     use cbx_model::VaultUnlockPolicy;
     use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let root = std::env::temp_dir().join(format!(
-        "cbx_engine_lazy_bench_{}_{}",
-        std::process::id(),
-        nanos
-    ));
-    let Ok(blobs) = BlobStore::new(root.join("blobs")) else {
-        let _ = std::fs::remove_dir_all(&root);
-        return;
-    };
-    let Ok(store) = HistoryStore::open(&root.join("history.db"), Arc::new(blobs)) else {
-        let _ = std::fs::remove_dir_all(&root);
-        return;
-    };
+    let dir = TempDirGuard::new("lazy_bench")?;
+    let root = dir.path();
+    let blobs = BlobStore::new(root.join("blobs"))?;
+    let store = HistoryStore::open(&root.join("history.db"), Arc::new(blobs))?;
     let service = ClipboardService::new(store);
     let vault_store = VaultStore::new(root.join("vault.db"));
     vault_store.set_lock_config(VaultUnlockPolicy::OncePerSession, 15);
-    let _ = vault_store.init_with_passphrase(b"BenchVaultPass#2026", None);
+    vault_store.init_with_passphrase(b"BenchVaultPass#2026", None)?;
     let vault = VaultService::new(
         vault_store,
-        Arc::new(OsSecretStore::local_file_only(root.clone())),
+        Arc::new(OsSecretStore::local_file_only(root.to_path_buf())),
     );
     let cfg = AppConfig::default();
 
-    let Ok(mut engine) = CoreEngine::new(service, vault, cfg) else {
-        let _ = std::fs::remove_dir_all(&root);
-        return;
-    };
+    let mut engine = CoreEngine::new(service, vault, cfg)?;
 
     // Seed 300 entries first so snapshot publication work is non-trivial.
     for i in 0..300 {
-        let _ = engine.create_text_item(&format!("seed-item-{i}"), "", None);
+        engine.create_text_item(&format!("seed-item-{i}"), "", None)?;
     }
 
     // Measure 40 visible writes (eager snapshot publication each time).
     assert!(engine.set_ui_visible(true).is_ok());
     let t_vis = Instant::now();
     for i in 0..40 {
-        let _ = engine.create_text_item(&format!("visible-write-{i}"), "", None);
+        engine.create_text_item(&format!("visible-write-{i}"), "", None)?;
     }
     let vis_us_per_write = t_vis.elapsed().as_micros() / 40;
 
@@ -209,7 +196,7 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
         + 10_000;
     let t_hid = Instant::now();
     for i in 0..40 {
-        let _ = engine.ingest_event(cbx_model::CapturedClipboardEvent {
+        engine.ingest_event(cbx_model::CapturedClipboardEvent {
             payload: cbx_model::ClipboardPayload::Text {
                 plain: format!("hidden-write-{i}"),
             },
@@ -217,7 +204,7 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
             source_app_name: Some("BenchApp".to_owned()),
             source_app_id: None,
             captured_at_ms: base_ms + i as i64,
-        });
+        })?;
     }
     let hid_us_per_write = t_hid.elapsed().as_micros() / 40;
     // Snapshot was not needlessly rebuilt while hidden.
@@ -238,5 +225,62 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
     eprintln!(
         "BENCH_LAZY_SNAPSHOT: visible_write={vis_us_per_write}us/op hidden_write={hid_us_per_write}us/op wakeup_materialize={wake_us}us"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// Setup, allocations for the input fixtures and invariant checks are outside the timer.
+#[test]
+#[ignore = "release microbenchmark; run alone with --ignored --nocapture"]
+fn perf_hot_mutations_and_bulk_eviction() -> Result<(), Box<dyn std::error::Error>> {
+    let mut updates = [0u128; 5];
+    let mut deletes = updates;
+    let mut hydration = updates;
+    for i in 0..updates.len() {
+        let mut hot = build_large_hot_index(5_000);
+        let mut rows = Vec::with_capacity(500);
+        for j in 0..500 {
+            let id = ClipItemId(1 + j * 7919 % 5000);
+            let mut row = hot
+                .get_candidate(id)
+                .ok_or("missing update fixture")?
+                .clone();
+            row.summary.updated_at_ms += 10_000_000 + j;
+            rows.push(row);
+        }
+        let start = Instant::now();
+        for row in rows {
+            hot.upsert(row);
+        }
+        updates[i] = start.elapsed().as_nanos() / 500;
+        hot.validate_invariants()?;
+
+        let mut rows = Vec::with_capacity(25_000);
+        for id in 1..=25_000 {
+            let mut row = hot
+                .get_candidate(ClipItemId(1 + id % 5000))
+                .ok_or("missing fixture")?
+                .clone();
+            row.summary.id = ClipItemId(id);
+            rows.push(row);
+        }
+        let start = Instant::now();
+        let hydrated = HotIndex::from_candidates(rows, 25_000, 5_000);
+        hydration[i] = start.elapsed().as_micros();
+        assert_eq!(hydrated.len(), 5_000);
+        hydrated.validate_invariants()?;
+
+        let start = Instant::now();
+        for j in 0..500 {
+            assert!(hot.remove(ClipItemId(1 + j * 7919 % 5000)));
+        }
+        deletes[i] = start.elapsed().as_nanos() / 500;
+        hot.validate_invariants()?;
+    }
+    updates.sort_unstable();
+    deletes.sort_unstable();
+    hydration.sort_unstable();
+    eprintln!(
+        "BENCH_MUTATIONS: upsert_ns={updates:?} remove_ns={deletes:?} hydrate_us={hydration:?}"
+    );
+    Ok(())
 }

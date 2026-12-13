@@ -44,23 +44,19 @@ const fn ordered_pair_bit(prev_idx: usize, next_idx: usize) -> u64 {
     1u64 << (((prev_idx * 37 + next_idx) * 17) & 63)
 }
 
-#[inline]
-fn accumulate_str_masks(
-    s: &str,
-    char_mask: &mut u64,
-    seen_before: &mut [u64; 36],
-    has_non_ascii: &mut bool,
-) {
-    let mut seen = *char_mask & ALL_ASCII_ALNUM_MASK;
-    for &b in s.as_bytes() {
-        if let Some(idx) = ascii_alnum_index(b) {
-            seen_before[idx] |= seen;
-            seen |= 1u64 << idx;
-        } else if b >= 0x80 {
-            *has_non_ascii = true;
-        }
-    }
-    *char_mask |= seen;
+fn searchable_fields(c: &SearchCandidate) -> impl Iterator<Item = &str> {
+    let s = &c.summary;
+    [
+        s.alias.as_str(),
+        &s.preview_text,
+        &c.search_text,
+        s.derived_text.as_deref().unwrap_or_default(),
+        &c.pinyin_index,
+        &s.ocr_text,
+        s.source_app_name.as_deref().unwrap_or_default(),
+    ]
+    .into_iter()
+    .chain(s.tags.iter().map(String::as_str))
 }
 
 /// Computes both the 36-bit ASCII alphanumeric presence bitmask (`char_mask`) and the 64-bit
@@ -72,50 +68,15 @@ fn accumulate_str_masks(
 pub fn compute_haystack_masks(cand: &SearchCandidate) -> (u64, u64) {
     let mut char_mask = 0u64;
     let mut seen_before = [0u64; 36];
-    let mut has_non_ascii = false;
-
-    accumulate_str_masks(
-        &cand.summary.alias,
-        &mut char_mask,
-        &mut seen_before,
-        &mut has_non_ascii,
-    );
-    accumulate_str_masks(
-        &cand.summary.preview_text,
-        &mut char_mask,
-        &mut seen_before,
-        &mut has_non_ascii,
-    );
-    accumulate_str_masks(
-        &cand.search_text,
-        &mut char_mask,
-        &mut seen_before,
-        &mut has_non_ascii,
-    );
-    if let Some(ref dt) = cand.summary.derived_text {
-        accumulate_str_masks(dt, &mut char_mask, &mut seen_before, &mut has_non_ascii);
-    }
-    accumulate_str_masks(
-        &cand.pinyin_index,
-        &mut char_mask,
-        &mut seen_before,
-        &mut has_non_ascii,
-    );
-    accumulate_str_masks(
-        &cand.summary.ocr_text,
-        &mut char_mask,
-        &mut seen_before,
-        &mut has_non_ascii,
-    );
-    if let Some(ref app) = cand.summary.source_app_name {
-        accumulate_str_masks(app, &mut char_mask, &mut seen_before, &mut has_non_ascii);
-    }
-    for tag in &cand.summary.tags {
-        accumulate_str_masks(tag, &mut char_mask, &mut seen_before, &mut has_non_ascii);
-    }
-
-    if has_non_ascii {
-        return (char_mask | ALL_ASCII_ALNUM_MASK, u64::MAX);
+    for field in searchable_fields(cand) {
+        for &byte in field.as_bytes() {
+            if let Some(idx) = ascii_alnum_index(byte) {
+                seen_before[idx] |= char_mask;
+                char_mask |= 1u64 << idx;
+            } else if !byte.is_ascii() {
+                return (ALL_ASCII_ALNUM_MASK, u64::MAX);
+            }
+        }
     }
 
     let mut pair_mask = 0u64;
@@ -133,7 +94,17 @@ pub fn compute_haystack_masks(cand: &SearchCandidate) -> (u64, u64) {
 /// Encodes searchable fields into the 36-bit ASCII alphanumeric presence bitmask (`'a'..='z'` in
 /// bits `0..26`, `'0'..='9'` in bits `26..36`).
 pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
-    compute_haystack_masks(cand).0
+    let mut mask = 0;
+    for field in searchable_fields(cand) {
+        for &byte in field.as_bytes() {
+            if let Some(idx) = ascii_alnum_index(byte) {
+                mask |= 1u64 << idx;
+            } else if !byte.is_ascii() {
+                return ALL_ASCII_ALNUM_MASK;
+            }
+        }
+    }
+    mask
 }
 
 /// Extracts required ASCII alphanumeric presence bits (`'a'..='z'` in `0..26`, `'0'..='9'` in
@@ -195,38 +166,49 @@ pub struct HotIndex {
     /// Slot indices kept strictly sorted by `(pin_order.is_none(), pin_order, Reverse(updated_at_ms), Reverse(id))`
     /// so empty-keyword browsing stops after collecting `limit` rows with zero per-query sorting.
     sorted_slots: Vec<usize>,
+    // Upper bound on (updated_at_ms, id) for any nonresident ordinary row.
+    cold_ceiling: Option<(i64, i64)>,
     total_db_count: u64,
     soft_cap: usize,
+}
+
+fn recency(row: &ClipSummary) -> (i64, i64) {
+    (row.updated_at_ms, row.id.0)
+}
+
+fn evictable(row: &ClipSummary) -> bool {
+    row.pin_order.is_none() && !row.is_pinned && row.group_id.is_none() && row.tags.is_empty()
 }
 
 impl HotIndex {
     /// Creates an empty [`HotIndex`] configured with `soft_cap`.
     pub fn new(soft_cap: usize) -> Self {
-        Self {
-            ids: Vec::new(),
-            kinds: Vec::new(),
-            subtypes: Vec::new(),
-            is_pinned: Vec::new(),
-            pin_orders: Vec::new(),
-            group_ids: Vec::new(),
-            updated_at_ms: Vec::new(),
-            char_masks: Vec::new(),
-            subseq_pair_masks: Vec::new(),
-            candidates: Vec::new(),
-            id_to_slot: HashMap::new(),
-            sorted_slots: Vec::new(),
-            total_db_count: 0,
-            soft_cap,
-        }
+        Self::from_candidates(Vec::new(), 0, soft_cap)
     }
 
     /// Hydrates a [`HotIndex`] from preloaded [`SearchCandidate`] rows, enforcing deduplication
     /// and soft-cap eviction invariants immediately.
     pub fn from_candidates(
-        candidates: Vec<SearchCandidate>,
+        mut candidates: Vec<SearchCandidate>,
         total_db_count: u64,
         soft_cap: usize,
     ) -> Self {
+        // Resolve duplicate IDs before selection: the last version determines protection and rank.
+        let mut cold_ceiling = None;
+        if candidates.len() > soft_cap {
+            let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+            candidates.reverse();
+            candidates.retain(|c| seen.insert(c.summary.id));
+            let protected = candidates.iter().filter(|c| !evictable(&c.summary)).count();
+            let keep = soft_cap.max(protected);
+            if keep < candidates.len() {
+                let (_, first_cold, _) = candidates.select_nth_unstable_by_key(keep, |c| {
+                    (evictable(&c.summary), Reverse(recency(&c.summary)))
+                });
+                cold_ceiling = Some(recency(&first_cold.summary));
+                candidates.truncate(keep);
+            }
+        }
         let cap_hint = candidates.len();
         let mut index = Self {
             ids: Vec::with_capacity(cap_hint),
@@ -241,33 +223,89 @@ impl HotIndex {
             candidates: Vec::with_capacity(cap_hint),
             id_to_slot: HashMap::with_capacity(cap_hint),
             sorted_slots: Vec::with_capacity(cap_hint),
+            cold_ceiling,
             total_db_count,
             soft_cap,
         };
         for cand in candidates {
             index.push_or_replace_without_evict(cand);
         }
-        index.evict_to_soft_cap();
         index.rebuild_sorted_slots();
         index
     }
 
-    /// Inserts or updates a [`SearchCandidate`] in place and enforces the soft-cap eviction rule.
-    pub fn upsert(&mut self, mut candidate: SearchCandidate) {
-        candidate.summary.match_snippet = None;
-        self.push_or_replace_without_evict(candidate);
-        self.evict_to_soft_cap();
-        self.rebuild_sorted_slots();
+    /// Hydrates an ordered SQLite prefix plus all protected records.
+    pub(crate) fn from_prefix(
+        mut prefix: Vec<SearchCandidate>,
+        protected: Vec<SearchCandidate>,
+        count: u64,
+        cap: usize,
+    ) -> Self {
+        let boundary = prefix
+            .last()
+            .filter(|c| c.summary.pin_order.is_none())
+            .map(|c| recency(&c.summary))
+            .unwrap_or((i64::MAX, i64::MAX));
+        prefix.extend(protected);
+        let mut index = Self::from_candidates(prefix, count, cap);
+        index.cold_ceiling = index.cold_ceiling.max(Some(boundary));
+        index
     }
 
-    /// Removes `id` from all SoA columns via `swap_remove`, keeping `id_to_slot` synchronized.
+    /// A page ending strictly before all omitted rows is globally complete.
+    pub(crate) fn covers_page_end(&self, last: &ClipSummary) -> bool {
+        last.is_top_pinned() || self.cold_ceiling.is_some_and(|bound| recency(last) > bound)
+    }
+
+    /// Inserts or updates one row, preserving the order of all unaffected slots.
+    pub fn upsert(&mut self, candidate: SearchCandidate) {
+        let old = self.id_to_slot.get(&candidate.summary.id).copied();
+        let reorder = old.is_none_or(|slot| {
+            self.updated_at_ms[slot] != candidate.summary.updated_at_ms
+                || self.pin_orders[slot] != candidate.summary.pin_order
+        });
+        if reorder && let Some(slot) = old {
+            self.sorted_slots.remove(self.sorted_position(slot));
+        }
+        let slot = self.push_or_replace_without_evict(candidate);
+        if reorder {
+            self.sorted_slots.insert(self.sorted_position(slot), slot);
+        }
+        self.evict_to_soft_cap();
+    }
+
+    /// Removes the slot, repairing the only other position affected by swap removal.
     pub fn remove(&mut self, id: ClipItemId) -> bool {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        self.sorted_slots.remove(self.sorted_position(slot));
+        let last = self.len() - 1;
+        if slot != last {
+            let pos = self.sorted_position(last);
+            self.sorted_slots[pos] = slot;
+        }
         self.swap_remove_slot(slot);
-        self.rebuild_sorted_slots();
         true
+    }
+
+    /// Resolve IDs after each swap and rebuild the ordered projection once for large batches.
+    pub(crate) fn remove_many(&mut self, ids: &[ClipItemId]) {
+        if ids.len() <= 8 {
+            for &id in ids {
+                self.remove(id);
+            }
+            return;
+        }
+        let before = self.len();
+        for id in ids {
+            if let Some(&slot) = self.id_to_slot.get(id) {
+                self.swap_remove_slot(slot);
+            }
+        }
+        if self.len() != before {
+            self.rebuild_sorted_slots();
+        }
     }
 
     /// Removes all unprotected entries (neither top-pinned, nor favorited, nor grouped, nor tagged).
@@ -334,11 +372,7 @@ impl HotIndex {
         self.is_pinned[slot] = pinned;
         self.candidates[slot].summary.is_pinned = pinned;
         if !pinned {
-            let before = self.ids.len();
             self.evict_to_soft_cap();
-            if self.ids.len() != before {
-                self.rebuild_sorted_slots();
-            }
         }
         true
     }
@@ -351,11 +385,7 @@ impl HotIndex {
         self.group_ids[slot] = group_id;
         self.candidates[slot].summary.group_id = group_id;
         if group_id.is_none() {
-            let before = self.ids.len();
             self.evict_to_soft_cap();
-            if self.ids.len() != before {
-                self.rebuild_sorted_slots();
-            }
         }
         true
     }
@@ -371,12 +401,13 @@ impl HotIndex {
             }
         }
         if cleared_any {
-            let before = self.ids.len();
             self.evict_to_soft_cap();
-            if self.ids.len() != before {
-                self.rebuild_sorted_slots();
-            }
         }
+    }
+
+    fn refresh_masks(&mut self, slot: usize) {
+        (self.char_masks[slot], self.subseq_pair_masks[slot]) =
+            compute_haystack_masks(&self.candidates[slot]);
     }
 
     /// Updates the searchable alias of a resident item in place and refreshes its search masks.
@@ -385,9 +416,7 @@ impl HotIndex {
             return false;
         };
         self.candidates[slot].summary.alias = alias.trim().to_owned();
-        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
-        self.char_masks[slot] = char_mask;
-        self.subseq_pair_masks[slot] = pair_mask;
+        self.refresh_masks(slot);
         true
     }
 
@@ -397,9 +426,7 @@ impl HotIndex {
             return false;
         };
         self.candidates[slot].summary.ocr_text = ocr_text.trim().to_owned();
-        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
-        self.char_masks[slot] = char_mask;
-        self.subseq_pair_masks[slot] = pair_mask;
+        self.refresh_masks(slot);
         true
     }
 
@@ -412,15 +439,9 @@ impl HotIndex {
         tags.sort();
         tags.dedup();
         self.candidates[slot].summary.tags = tags;
-        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
-        self.char_masks[slot] = char_mask;
-        self.subseq_pair_masks[slot] = pair_mask;
+        self.refresh_masks(slot);
         if self.candidates[slot].summary.tags.is_empty() {
-            let before = self.ids.len();
             self.evict_to_soft_cap();
-            if self.ids.len() != before {
-                self.rebuild_sorted_slots();
-            }
         }
         true
     }
@@ -444,8 +465,8 @@ impl HotIndex {
             }
         }
 
-        self.evict_to_soft_cap();
         self.rebuild_sorted_slots();
+        self.evict_to_soft_cap();
         missing
     }
 
@@ -528,51 +549,34 @@ impl HotIndex {
             || parsed.regex_pattern.is_some()
             || parsed.app_filter.is_some();
 
-        if !has_text_or_regex_or_app {
-            let mut results = Vec::with_capacity(limit.min(self.sorted_slots.len()));
-            for &slot in &self.sorted_slots {
-                if exclude_favorites && self.is_pinned[slot] {
-                    continue;
-                }
-                if let Some(gid) = group_id
-                    && self.group_ids[slot] != Some(gid)
-                {
-                    continue;
-                }
-                if !columns_match_filter_tab(
+        let slots = self.sorted_slots.iter().copied().filter(|&slot| {
+            let fits = |tab| {
+                columns_match_filter_tab(
                     self.kinds[slot],
                     self.subtypes[slot],
                     self.is_pinned[slot],
-                    effective_tab,
-                ) {
-                    continue;
-                }
-                if let Some(type_tab) = parsed.type_filter
-                    && type_tab != effective_tab
-                    && !columns_match_filter_tab(
-                        self.kinds[slot],
-                        self.subtypes[slot],
-                        self.is_pinned[slot],
-                        type_tab,
-                    )
-                {
-                    continue;
-                }
-                if !parsed.tag_filters.is_empty()
-                    && !tags_match_filter_groups(
+                    tab,
+                )
+            };
+            (!exclude_favorites || !self.is_pinned[slot])
+                && group_id.is_none_or(|gid| self.group_ids[slot] == Some(gid))
+                && fits(effective_tab)
+                && parsed
+                    .type_filter
+                    .is_none_or(|tab| tab == effective_tab || fits(tab))
+                && (parsed.tag_filters.is_empty()
+                    || tags_match_filter_groups(
                         &self.candidates[slot].summary.tags,
                         &parsed.tag_filters,
-                    )
-                {
-                    continue;
-                }
-                let mut summary = self.candidates[slot].summary.clone();
-                summary.match_snippet = None;
-                results.push(summary);
-                if results.len() >= limit {
-                    break;
-                }
-            }
+                    ))
+        });
+        if !has_text_or_regex_or_app {
+            let mut results = Vec::with_capacity(limit.min(self.len()));
+            results.extend(
+                slots
+                    .take(limit)
+                    .map(|slot| self.candidates[slot].summary.clone()),
+            );
             return results;
         }
 
@@ -587,42 +591,7 @@ impl HotIndex {
 
         let mut matched_refs: Vec<&SearchCandidate> = Vec::with_capacity(self.ids.len().min(256));
         let mut max_cand_ts = ctx.now_ms;
-        for &slot in &self.sorted_slots {
-            if exclude_favorites && self.is_pinned[slot] {
-                continue;
-            }
-            if let Some(gid) = group_id
-                && self.group_ids[slot] != Some(gid)
-            {
-                continue;
-            }
-            if !columns_match_filter_tab(
-                self.kinds[slot],
-                self.subtypes[slot],
-                self.is_pinned[slot],
-                effective_tab,
-            ) {
-                continue;
-            }
-            if let Some(type_tab) = parsed.type_filter
-                && type_tab != effective_tab
-                && !columns_match_filter_tab(
-                    self.kinds[slot],
-                    self.subtypes[slot],
-                    self.is_pinned[slot],
-                    type_tab,
-                )
-            {
-                continue;
-            }
-            if !parsed.tag_filters.is_empty()
-                && !tags_match_filter_groups(
-                    &self.candidates[slot].summary.tags,
-                    &parsed.tag_filters,
-                )
-            {
-                continue;
-            }
+        for slot in slots {
             if required_char_mask != 0
                 && (self.char_masks[slot] & required_char_mask) != required_char_mask
             {
@@ -720,8 +689,12 @@ impl HotIndex {
             }
         }
 
+        // With n valid slots, strict order on keys ending in unique IDs implies a permutation.
+        if self.sorted_slots.iter().any(|&slot| slot >= n) {
+            return Err("sorted slot out of bounds".into());
+        }
         for pair in self.sorted_slots.windows(2) {
-            if self.slot_sort_key(pair[0]) > self.slot_sort_key(pair[1]) {
+            if self.slot_sort_key(pair[0]) >= self.slot_sort_key(pair[1]) {
                 return Err(format!(
                     "sorted_slots out of order between slots {} and {}",
                     pair[0], pair[1]
@@ -753,40 +726,40 @@ impl HotIndex {
         )
     }
 
-    fn rebuild_sorted_slots(&mut self) {
-        self.sorted_slots.clear();
-        self.sorted_slots.extend(0..self.ids.len());
-        let pin_orders = &self.pin_orders;
-        let updated_at_ms = &self.updated_at_ms;
-        let ids = &self.ids;
-        self.sorted_slots.sort_unstable_by_key(|&slot| {
-            (
-                pin_orders[slot].is_none(),
-                pin_orders[slot],
-                Reverse(updated_at_ms[slot]),
-                Reverse(ids[slot].0),
-            )
-        });
+    fn sorted_position(&self, slot: usize) -> usize {
+        let key = self.slot_sort_key(slot);
+        self.sorted_slots
+            .partition_point(|&other| self.slot_sort_key(other) < key)
     }
 
-    fn push_or_replace_without_evict(&mut self, mut candidate: SearchCandidate) {
+    fn rebuild_sorted_slots(&mut self) {
+        let mut slots = std::mem::take(&mut self.sorted_slots);
+        slots.clear();
+        slots.extend(0..self.len());
+        slots.sort_unstable_by_key(|&slot| self.slot_sort_key(slot));
+        self.sorted_slots = slots;
+    }
+
+    fn push_or_replace_without_evict(&mut self, mut candidate: SearchCandidate) -> usize {
         candidate.summary.match_snippet = None;
         let id = candidate.summary.id;
-        let (char_mask, pair_mask) = compute_haystack_masks(&candidate);
         if let Some(&slot) = self.id_to_slot.get(&id) {
+            if !searchable_fields(&self.candidates[slot]).eq(searchable_fields(&candidate)) {
+                (self.char_masks[slot], self.subseq_pair_masks[slot]) =
+                    compute_haystack_masks(&candidate);
+            }
             self.kinds[slot] = candidate.summary.kind;
             self.subtypes[slot] = candidate.summary.subtype;
             self.is_pinned[slot] = candidate.summary.is_pinned;
             self.pin_orders[slot] = candidate.summary.pin_order;
             self.group_ids[slot] = candidate.summary.group_id;
             self.updated_at_ms[slot] = candidate.summary.updated_at_ms;
-            self.char_masks[slot] = char_mask;
-            self.subseq_pair_masks[slot] = pair_mask;
             self.candidates[slot] = candidate;
-            return;
+            return slot;
         }
 
         let slot = self.ids.len();
+        let (char_mask, pair_mask) = compute_haystack_masks(&candidate);
         self.ids.push(id);
         self.kinds.push(candidate.summary.kind);
         self.subtypes.push(candidate.summary.subtype);
@@ -798,35 +771,45 @@ impl HotIndex {
         self.subseq_pair_masks.push(pair_mask);
         self.candidates.push(candidate);
         self.id_to_slot.insert(id, slot);
+        slot
     }
 
     fn is_slot_evictable(&self, slot: usize) -> bool {
-        self.pin_orders[slot].is_none()
-            && !self.is_pinned[slot]
-            && self.group_ids[slot].is_none()
-            && self.candidates[slot].summary.tags.is_empty()
+        evictable(&self.candidates[slot].summary)
     }
 
     fn evict_to_soft_cap(&mut self) {
-        while self.ids.len() > self.soft_cap {
-            let mut victim_slot: Option<usize> = None;
-            let mut victim_key: Option<(i64, i64)> = None;
-
-            for slot in 0..self.ids.len() {
-                if !self.is_slot_evictable(slot) {
-                    continue;
-                }
-                let key = (self.updated_at_ms[slot], self.ids[slot].0);
-                if victim_key.is_none_or(|best| key < best) {
-                    victim_key = Some(key);
-                    victim_slot = Some(slot);
-                }
-            }
-
-            let Some(slot) = victim_slot else {
-                break;
-            };
-            self.swap_remove_slot(slot);
+        let excess = self.len().saturating_sub(self.soft_cap);
+        if excess == 0 {
+            return;
+        }
+        let mut oldest = self
+            .sorted_slots
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&slot| self.is_slot_evictable(slot))
+            .take(excess);
+        let Some(first) = oldest.next() else { return };
+        // The newest victim bounds every omitted row in this batch.
+        if excess == 1 {
+            self.cold_ceiling = self
+                .cold_ceiling
+                .max(Some(recency(&self.candidates[first].summary)));
+            self.remove(self.ids[first]);
+        } else {
+            let mut newest = first;
+            let victims: Vec<_> = std::iter::once(first)
+                .chain(oldest)
+                .map(|slot| {
+                    newest = slot;
+                    self.ids[slot]
+                })
+                .collect();
+            self.cold_ceiling = self
+                .cold_ceiling
+                .max(Some(recency(&self.candidates[newest].summary)));
+            self.remove_many(&victims);
         }
     }
 
@@ -1012,7 +995,37 @@ mod tests {
         assert_eq!(neg_req, rust_only);
     }
 
+    #[test]
+    fn invariant_checker_rejects_duplicate_and_out_of_bounds_slots() {
+        let mut hot = HotIndex::from_candidates(
+            vec![make_candidate(1, "x", 0), make_candidate(2, "y", 0)],
+            2,
+            2,
+        );
+        hot.sorted_slots = vec![1, 1];
+        assert!(hot.validate_invariants().is_err());
+        hot.sorted_slots = vec![1, 2];
+        assert!(hot.validate_invariants().is_err());
+    }
+
     proptest! {
+        #[test]
+        fn bulk_delete_matches_single_removals_with_duplicate_and_missing_ids(
+            ids in prop::collection::vec(0i64..64, 0..90)
+        ) {
+            let rows = (0..48).map(|i| make_candidate(i, "same", i % 4)).collect();
+            let mut bulk = HotIndex::from_candidates(rows, 48, 48);
+            let mut single = bulk.clone();
+            let ids: Vec<_> = ids.into_iter().map(ClipItemId).collect();
+            for &id in &ids {
+                single.remove(id);
+            }
+            bulk.remove_many(&ids);
+            prop_assert!(bulk.validate_invariants().is_ok());
+            let query = |hot: &HotIndex| hot.query(FilterTab::All, None, "", false, SearchContext::default(), 48);
+            prop_assert_eq!(query(&bulk), query(&single));
+        }
+
         #[test]
         fn char_mask_prefilter_produces_identical_results_to_unfiltered_brute_force(
             entries in prop::collection::vec(

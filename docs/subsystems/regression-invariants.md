@@ -11,3 +11,15 @@
 ```powershell
 cargo test -p cbx-storage --test historical_bug_properties benchmark_pin_and_paste_moves_in_50k_history -- --ignored --nocapture
 ```
+
+## 热索引与分页
+
+[HotIndex](../../crates/cbx-engine/src/hot_index.rs) 保持 ID、槽位和排序表一一对应。重复 ID 以后一次输入为准，置顶、收藏、带分组或标签的项受保护。批量装载先选取保留集合，再建立掩码和排序表。受保护项可超过软上限。单项更新用二分定位，交换删除时同步修正槽位。
+
+[引擎](../../crates/cbx-engine/src/engine.rs) 从 SQLite 排序前缀和全部受保护记录构造部分镜像。`cold_ceiling` 保守地限制遗漏记录的最大时间与 ID 排序键。仅空查询、未指定分组且非收藏页可以走部分镜像快速路径，须取满一页且末项置顶或严格新于冷记录上界。无法确认时回到 SQLite。完整镜像无此限制。
+
+[微基准](../../crates/cbx-engine/tests/perf_benchmarks.rs) 分开计量 5000 条中更新和删除各 500 次，以及 25000 条候选装载至 5000 条的耗时。输入构造在计时外，结果取五轮中位数。该基准不包含 SQL 和 UI。
+
+```powershell
+cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- --ignored --nocapture
+```

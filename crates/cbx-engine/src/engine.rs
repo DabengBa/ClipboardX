@@ -249,10 +249,7 @@ impl CoreEngine {
 
     /// Executes a hybrid hot/cold clip summary query without mutating engine state.
     ///
-    /// - When [`HotIndex::is_complete_mirror`] is `true`, serves 100% from [`HotIndex`] with zero SQLite I/O.
-    /// - When cold records exist (`is_complete_mirror() == false`), automatically falls back to
-    ///   SQLite FTS5 whenever a keyword/regex/app filter is active, `Favorites` tab is selected,
-    ///   a custom `group_id` is selected, or the hot index yields fewer than `limit` rows.
+    /// A partial mirror may answer only a browse page known to precede all cold rows.
     pub fn query_summaries_hybrid(
         &self,
         tab: FilterTab,
@@ -265,54 +262,27 @@ impl CoreEngine {
             return Ok(Vec::new());
         }
 
-        let parsed = parse_query(query);
-        let effective_tab = if tab == FilterTab::All {
-            parsed.type_filter.unwrap_or(FilterTab::All)
-        } else {
-            tab
-        };
-        if effective_tab == FilterTab::Accounts {
-            return Ok(Vec::new());
-        }
-
         let ctx = SearchContext {
             active_app,
             now_ms: current_unix_ms(),
         };
-        let hot_hits = self.hot_index.query(
-            tab,
-            group_id,
-            query,
-            self.config.hide_favorites_in_all,
-            ctx,
-            limit,
-        );
-
-        if self.hot_index.is_complete_mirror() {
-            return Ok(hot_hits);
+        let hide = self.config.hide_favorites_in_all;
+        let complete = self.hot_index.is_complete_mirror();
+        if complete
+            || (query.trim().is_empty() && group_id.is_none() && tab != FilterTab::Favorites)
+        {
+            let page = self.hot_index.query(tab, group_id, query, hide, ctx, limit);
+            if complete
+                || (page.len() == limit
+                    && page
+                        .last()
+                        .is_some_and(|end| self.hot_index.covers_page_end(end)))
+            {
+                return Ok(page);
+            }
         }
-
-        let has_search_or_regex_or_app_or_tag = !parsed.free_text.is_empty()
-            || parsed.regex_pattern.is_some()
-            || parsed.app_filter.is_some()
-            || !parsed.tag_filters.is_empty();
-        let needs_cold_fallback = has_search_or_regex_or_app_or_tag
-            || effective_tab == FilterTab::Favorites
-            || group_id.is_some()
-            || hot_hits.len() < limit;
-
-        if needs_cold_fallback {
-            self.service.query_summaries_with_search_context(
-                tab,
-                group_id,
-                query,
-                self.config.hide_favorites_in_all,
-                ctx,
-                limit,
-            )
-        } else {
-            Ok(hot_hits)
-        }
+        self.service
+            .query_summaries_with_search_context(tab, group_id, query, hide, ctx, limit)
     }
 
     pub fn set_filter(&mut self, next: ViewFilterState) -> Result<(), ClipboardXError> {
@@ -720,8 +690,8 @@ impl CoreEngine {
 
         let deleted = self.service.delete_items_batch(ids)?;
         if deleted > 0 {
+            self.hot_index.remove_many(ids);
             for &id in ids {
-                let _ = self.hot_index.remove(id);
                 self.borrow_tracker.forget_item(id);
             }
             if !was_complete && self.hot_index.len() < self.hot_index.soft_cap() {
@@ -1336,17 +1306,16 @@ fn hydrate_hot_index_from_service(
 ) -> Result<HotIndex, ClipboardXError> {
     let total_count = service.total_count()?;
     let candidates = service.load_hot_candidates(soft_cap)?;
-    let mut hot = HotIndex::from_candidates(candidates, total_count, soft_cap);
-
-    if total_count > soft_cap as u64 {
-        for cand in service.store().load_protected_hot_candidates()? {
-            if !hot.contains(cand.summary.id) {
-                hot.upsert(cand);
-            }
-        }
+    if total_count <= soft_cap as u64 {
+        return Ok(HotIndex::from_candidates(candidates, total_count, soft_cap));
     }
-
-    Ok(hot)
+    let protected = service.store().load_protected_hot_candidates()?;
+    Ok(HotIndex::from_prefix(
+        candidates,
+        protected,
+        total_count,
+        soft_cap,
+    ))
 }
 
 fn seed_borrow_tracker_from_hot_index(tracker: &mut TransientBorrowTracker, hot: &HotIndex) {
