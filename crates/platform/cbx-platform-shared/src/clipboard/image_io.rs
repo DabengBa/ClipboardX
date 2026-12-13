@@ -732,65 +732,67 @@ pub const fn should_resync_wayland_baseline(
 /// Pure state tracker for event-driven Wayland clipboard watch streams (`wl-paste --watch`).
 ///
 /// Unlike polling loops, an event stream wakes only when the compositor advertises a selection
-/// change. Explicitly distinguishes a known-empty initial clipboard (`new_active(None)`) from a
-/// paused startup with unknown baseline (`new_paused()`), so the user's first normal copy after an
-/// empty startup is never swallowed while paused events still never probe clipboard payloads.
+/// change. Explicitly distinguishes a known-empty initial clipboard (`new_active(None, epoch)`)
+/// from a paused startup (`new_paused(epoch)`) and tracks `CaptureGate::resume_baseline_epoch()`,
+/// so:
+/// 1. Active empty startup captures the user's first normal copy immediately;
+/// 2. Events while paused never probe clipboard contents and mark the baseline stale;
+/// 3. The first non-paused event after any pause window or `resume_baseline_epoch` advance only
+///    silently re-establishes the baseline (returning `false`), preventing deferred `wl-paste`
+///    pipe notifications from capturing content copied while paused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandWatchStreamTracker<S> {
-    first_banner_seen: bool,
-    baseline_known: bool,
+    needs_baseline_resync: bool,
+    seen_resume_epoch: u64,
     last_snapshot: Option<S>,
 }
 
 impl<S: PartialEq> WaylandWatchStreamTracker<S> {
     /// Initializes the stream tracker for an active (unpaused) watcher whose initial clipboard
-    /// snapshot is already known (`None` when the clipboard started empty).
-    pub const fn new_active(initial_snapshot: Option<S>) -> Self {
+    /// snapshot (`None` when the clipboard started empty) and `resume_baseline_epoch` are known.
+    pub const fn new_active(initial_snapshot: Option<S>, initial_resume_epoch: u64) -> Self {
         Self {
-            first_banner_seen: false,
-            baseline_known: true,
+            needs_baseline_resync: false,
+            seen_resume_epoch: initial_resume_epoch,
             last_snapshot: initial_snapshot,
         }
     }
 
     /// Initializes the stream tracker for a watcher that starts while capture is paused (so the
     /// pre-existing clipboard contents were intentionally not probed).
-    pub const fn new_paused() -> Self {
+    pub const fn new_paused(initial_resume_epoch: u64) -> Self {
         Self {
-            first_banner_seen: false,
-            baseline_known: false,
+            needs_baseline_resync: true,
+            seen_resume_epoch: initial_resume_epoch,
             last_snapshot: None,
         }
     }
 
-    /// Alias of [`Self::new_active`] initializing an active watcher with a known initial snapshot.
-    pub const fn new(initial_snapshot: Option<S>) -> Self {
-        Self::new_active(initial_snapshot)
-    }
-
     /// Processes one wake-up event from the event stream and returns `true` when the watcher
     /// should capture the live clipboard payload.
-    pub fn on_stream_event<F>(&mut self, is_paused: bool, probe_snapshot: F) -> bool
+    pub fn on_stream_event<F>(
+        &mut self,
+        is_paused: bool,
+        current_resume_epoch: u64,
+        probe_snapshot: F,
+    ) -> bool
     where
         F: FnOnce() -> Option<S>,
     {
         if is_paused {
-            self.first_banner_seen = true;
-            self.baseline_known = true;
+            self.needs_baseline_resync = true;
+            self.seen_resume_epoch = current_resume_epoch;
             self.last_snapshot = None;
             return false;
         }
+        let must_resync =
+            self.needs_baseline_resync || current_resume_epoch != self.seen_resume_epoch;
+        self.seen_resume_epoch = current_resume_epoch;
         let next_snapshot = probe_snapshot();
-        if !self.first_banner_seen {
-            self.first_banner_seen = true;
-            if !self.baseline_known {
-                self.baseline_known = true;
-                self.last_snapshot = next_snapshot;
-                return false;
-            }
-            if next_snapshot == self.last_snapshot {
-                return false;
-            }
+        if must_resync {
+            self.needs_baseline_resync = false;
+            self.last_snapshot = next_snapshot;
+            return false;
         }
         let changed = next_snapshot != self.last_snapshot;
         let has_content = next_snapshot.is_some();

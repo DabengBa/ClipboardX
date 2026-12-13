@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
 use cbx_platform_shared::{
-    AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES,
-    SelfWriteSuppressor, WaylandWatchStreamTracker, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrWriteTransfer, collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
+    AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, CaptureGate, ClipboardBackend, ClipboardReadOutcome,
+    ClipboardWatchSubscription, FALLBACK_FINGERPRINT_TTL, ForegroundWindowProbe,
+    MAX_CLIP_TEXT_BYTES, SEQUENCE_SUPPRESS_TTL, SelfWriteSuppressor, WaylandWatchStreamTracker,
+    X11_INCR_WRITE_CHUNK_BYTES, X11IncrWriteTransfer, batch_fallback_suppression_ttl,
+    collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
     encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
     encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
     is_heavy_deferred_design_format, is_linux_confidential_target_name,
@@ -238,36 +240,114 @@ fn counterexample_wayland_single_mime_richtext_write_suppresses_derived_html_ech
 }
 
 #[test]
-fn counterexample_wayland_watch_stream_does_not_swallow_first_post_resume_copy() {
-    // 1. Normal start with baseline "A", initial banner skipped, pause with no copies, resume,
-    //    then first copy "B" MUST be captured (not swallowed as a stale baseline).
-    let mut tracker = WaylandWatchStreamTracker::new(Some("A"));
-    assert!(!tracker.on_stream_event(false, || Some("A")));
-    // Pause -> resume with no event during pause -> user copies "B".
-    assert!(tracker.on_stream_event(false, || Some("B")));
+fn counterexample_wayland_watch_stream_resyncs_on_pause_and_epoch_advance_while_capturing_empty_start()
+ {
+    // 1. Pause -> copy secret "S" -> fast resume (epoch advances 0 -> 1) before `wl-paste --watch`
+    //    pipe line arrives: `is_paused` is already false, so epoch advance MUST force a silent
+    //    baseline resync instead of capturing "S". Subsequent normal copy "B" is captured.
+    let mut tracker = WaylandWatchStreamTracker::new_active(Some("A"), 0);
+    assert!(!tracker.on_stream_event(false, 0, || Some("A")));
+    assert!(!tracker.on_stream_event(false, 1, || Some("S")));
+    assert!(!tracker.on_stream_event(false, 1, || Some("S")));
+    assert!(tracker.on_stream_event(false, 1, || Some("B")));
 
-    // 2. Pause -> user copies secret "S" during pause (must NOT invoke probe!) -> resume ->
-    //    user copies "B" (or even re-copies "A") MUST be captured.
+    // 2. Event arrives while paused (`is_paused = true`, must NOT probe!), then after resuming a
+    //    follow-up event observes the paused-period secret "S": MUST silently rebuild the baseline
+    //    (returning false) rather than comparing `None != Some("S")` and capturing "S".
     let mut probed_while_paused = false;
-    assert!(!tracker.on_stream_event(true, || {
+    assert!(!tracker.on_stream_event(true, 1, || {
         probed_while_paused = true;
         Some("S")
     }));
     assert!(!probed_while_paused);
-    assert!(tracker.on_stream_event(false, || Some("B")));
+    assert!(!tracker.on_stream_event(false, 1, || Some("S")));
+    assert!(tracker.on_stream_event(false, 1, || Some("AfterSecret")));
 
-    // 3. Start paused -> initial banner arrives after resume -> baseline recorded without capture
-    //    -> subsequent copy "C" captured.
-    let mut delayed = WaylandWatchStreamTracker::new_paused();
-    assert!(!delayed.on_stream_event(false, || Some("existing")));
-    assert!(delayed.on_stream_event(false, || Some("C")));
+    // 3. Start paused -> first event after resume records baseline without capture -> next copy
+    //    "C" is captured.
+    let mut delayed = WaylandWatchStreamTracker::new_paused(0);
+    assert!(!delayed.on_stream_event(false, 1, || Some("existing")));
+    assert!(delayed.on_stream_event(false, 1, || Some("C")));
 
-    // 4. Start active with empty clipboard (`new_active(None)`) -> user's very first copy "First"
-    //    MUST be captured immediately (never swallowed as an unknown baseline).
-    let mut empty_start = WaylandWatchStreamTracker::new_active(None);
-    assert!(empty_start.on_stream_event(false, || Some("First")));
-    assert!(!empty_start.on_stream_event(false, || Some("First")));
-    assert!(empty_start.on_stream_event(false, || Some("Second")));
+    // 4. Start active with empty clipboard (`new_active(None, 0)`) -> user's very first copy
+    //    "First" MUST be captured immediately (both without and with an initial empty banner).
+    let mut empty_start_no_banner = WaylandWatchStreamTracker::new_active(None, 0);
+    assert!(empty_start_no_banner.on_stream_event(false, 0, || Some("First")));
+    assert!(!empty_start_no_banner.on_stream_event(false, 0, || Some("First")));
+    assert!(empty_start_no_banner.on_stream_event(false, 0, || Some("Second")));
+
+    let mut empty_start_with_banner = WaylandWatchStreamTracker::new_active(None, 0);
+    assert!(!empty_start_with_banner.on_stream_event(false, 0, || None));
+    assert!(empty_start_with_banner.on_stream_event(false, 0, || Some("First")));
+}
+
+#[test]
+fn counterexample_default_write_batch_preserves_staged_file_suppression_and_confidential_ttl() {
+    struct SequenceLessStubBackend;
+    impl ClipboardBackend for SequenceLessStubBackend {
+        fn sequence_number(&self) -> Option<u64> {
+            None
+        }
+        fn has_confidential_marker(&self) -> bool {
+            false
+        }
+        fn native_png_format_name(&self) -> &'static str {
+            "image/png"
+        }
+        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, cbx_model::PlatformError> {
+            Ok(None)
+        }
+        fn write_payload(
+            &self,
+            _payload: &ClipboardPayload,
+            _suppressor: &SelfWriteSuppressor,
+        ) -> Result<(), cbx_model::PlatformError> {
+            Ok(())
+        }
+        fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), cbx_model::PlatformError> {
+            Ok(())
+        }
+        fn start_watcher(
+            &self,
+            _gate: CaptureGate,
+            _suppressor: SelfWriteSuppressor,
+            _foreground_probe: ForegroundWindowProbe,
+            _on_event: cbx_model::ClipboardEventHandler,
+        ) -> Result<Box<dyn ClipboardWatchSubscription>, cbx_model::PlatformError> {
+            Err(cbx_model::PlatformError::Unsupported("stub".to_owned()))
+        }
+    }
+
+    let staged = "/tmp/cbx_staging/img 01.png".to_owned();
+    let img_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+        png_bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        width: 8,
+        height: 8,
+    })
+    .with_staged_file_paths(vec![staged.clone()]);
+    assert_eq!(
+        batch_fallback_suppression_ttl(&img_batch),
+        FALLBACK_FINGERPRINT_TTL
+    );
+
+    let suppressor = SelfWriteSuppressor::new();
+    let backend = SequenceLessStubBackend;
+    assert!(backend.write_batch(&img_batch, &suppressor).is_ok());
+    let staged_files_fp = payload_hash(&ClipboardPayload::Files {
+        paths: vec![staged],
+    });
+    assert!(
+        suppressor.should_ignore(&staged_files_fp),
+        "default write_batch must not drop staged_file_paths suppression fingerprints"
+    );
+
+    let conf_batch = ClipboardWriteBatch::confidential_text("vault-secret-xyz");
+    assert_eq!(
+        batch_fallback_suppression_ttl(&conf_batch),
+        SEQUENCE_SUPPRESS_TTL
+    );
+    assert!(backend.write_batch(&conf_batch, &suppressor).is_ok());
+    assert!(suppressor.should_ignore(&payload_hash(&conf_batch.primary)));
 }
 
 #[test]
@@ -564,32 +644,56 @@ proptest! {
         prop_assert_eq!(decoded, paths);
     }
 
-    /// Proves `WaylandWatchStreamTracker` never invokes the clipboard probe while paused and
-    /// captures every post-resume distinct non-empty change.
+    /// Proves `WaylandWatchStreamTracker` never probes while paused, silently rebuilds its
+    /// baseline on the first active event after any pause window or `resume_baseline_epoch`
+    /// advance, and captures every distinct active non-empty change (including empty-start first copy).
     #[test]
-    fn property_wayland_watch_stream_never_probes_while_paused_and_captures_post_resume_changes(
-        steps in prop::collection::vec((any::<bool>(), prop::option::of(1u8..6)), 1..30),
+    fn property_wayland_watch_stream_never_probes_while_paused_and_resyncs_every_epoch_or_pause(
+        start_paused in any::<bool>(),
+        initial_snap in prop::option::of(1u8..6),
+        steps in prop::collection::vec((any::<bool>(), any::<bool>(), prop::option::of(1u8..6)), 1..40),
     ) {
-        let mut tracker = WaylandWatchStreamTracker::new(Some(0u8));
-        // Consume initial startup banner.
-        let _ = tracker.on_stream_event(false, || Some(0u8));
-        let mut expected_last: Option<u8> = Some(0u8);
+        let mut epoch: u64 = 0;
+        let mut tracker = if start_paused {
+            WaylandWatchStreamTracker::new_paused(epoch)
+        } else {
+            WaylandWatchStreamTracker::new_active(initial_snap, epoch)
+        };
+        let mut expected_needs_resync = start_paused;
+        let mut expected_epoch = epoch;
+        let mut expected_last = if start_paused { None } else { initial_snap };
 
-        for (paused, payload) in steps {
+        for (paused, bump_epoch, payload) in steps {
+            if bump_epoch {
+                epoch = epoch.saturating_add(1);
+            }
             let mut probed = false;
-            let captured = tracker.on_stream_event(paused, || {
+            let captured = tracker.on_stream_event(paused, epoch, || {
                 probed = true;
                 payload
             });
             if paused {
                 prop_assert!(!probed, "watcher must never probe clipboard while paused");
                 prop_assert!(!captured);
+                expected_needs_resync = true;
+                expected_epoch = epoch;
                 expected_last = None;
             } else {
                 prop_assert!(probed);
-                let expected_capture = payload.is_some() && payload != expected_last;
-                prop_assert_eq!(captured, expected_capture);
-                expected_last = payload;
+                let must_resync = expected_needs_resync || epoch != expected_epoch;
+                expected_epoch = epoch;
+                if must_resync {
+                    prop_assert!(
+                        !captured,
+                        "first active event after pause/epoch advance must only resync baseline"
+                    );
+                    expected_needs_resync = false;
+                    expected_last = payload;
+                } else {
+                    let expected_capture = payload.is_some() && payload != expected_last;
+                    prop_assert_eq!(captured, expected_capture);
+                    expected_last = payload;
+                }
             }
         }
     }

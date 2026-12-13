@@ -168,7 +168,25 @@ pub trait ClipboardBackend: Send + Sync {
         batch: &ClipboardWriteBatch,
         suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
-        self.write_payload(&batch.primary, suppressor)
+        let fallback_ttl = batch_fallback_suppression_ttl(batch);
+        let fallback_fps = if self.sequence_number().is_none() {
+            let fps = collect_batch_suppression_fingerprints(batch);
+            for fp in &fps {
+                suppressor.suppress_for(fp.clone(), fallback_ttl);
+            }
+            Some(fps)
+        } else {
+            None
+        };
+        let result = self.write_payload(&batch.primary, suppressor);
+        if result.is_ok()
+            && let Some(fps) = fallback_fps
+        {
+            for fp in fps {
+                suppressor.suppress_for(fp, fallback_ttl);
+            }
+        }
+        result
     }
 
     /// Clears the OS clipboard while recording exact self-write suppression tokens.
@@ -539,9 +557,24 @@ pub fn collect_batch_suppression_fingerprints(batch: &ClipboardWriteBatch) -> Ve
     fps
 }
 
+/// Returns the fallback content-fingerprint suppression TTL for a [`ClipboardWriteBatch`] on
+/// backends without monotonic clipboard sequence counters (such as Linux X11/Wayland).
+///
+/// Confidential batches receive the extended [`SEQUENCE_SUPPRESS_TTL`] window so slow polling or
+/// delayed event-stream wakeups never re-ingest self-written vault credentials into plaintext
+/// clipboard history.
+pub const fn batch_fallback_suppression_ttl(batch: &ClipboardWriteBatch) -> Duration {
+    if batch.sensitivity.is_confidential() {
+        SEQUENCE_SUPPRESS_TTL
+    } else {
+        FALLBACK_FINGERPRINT_TTL
+    }
+}
+
 fn execute_suppressed_write_with_fingerprints<F, MakeFps>(
     backend: &dyn ClipboardBackend,
     suppressor: &SelfWriteSuppressor,
+    fallback_ttl: Duration,
     make_fingerprints: MakeFps,
     mut write_once: F,
 ) -> Result<(), PlatformError>
@@ -555,7 +588,7 @@ where
     let fallback_fingerprints = if pre_seq.is_none() {
         let fps = make_fingerprints();
         for fp in &fps {
-            suppressor.suppress_for(fp.clone(), FALLBACK_FINGERPRINT_TTL);
+            suppressor.suppress_for(fp.clone(), fallback_ttl);
         }
         Some(fps)
     } else {
@@ -570,7 +603,7 @@ where
             suppressor.suppress_sequence_range(pre_seq, post_seq, SEQUENCE_SUPPRESS_TTL);
         } else if let Some(fps) = fallback_fingerprints {
             for fp in fps {
-                suppressor.suppress_for(fp, FALLBACK_FINGERPRINT_TTL);
+                suppressor.suppress_for(fp, fallback_ttl);
             }
         }
     }
@@ -591,6 +624,7 @@ where
     execute_suppressed_write_with_fingerprints(
         backend,
         suppressor,
+        FALLBACK_FINGERPRINT_TTL,
         || collect_payload_suppression_fingerprints(payload),
         write_once,
     )
@@ -610,6 +644,7 @@ where
     execute_suppressed_write_with_fingerprints(
         backend,
         suppressor,
+        batch_fallback_suppression_ttl(batch),
         || collect_batch_suppression_fingerprints(batch),
         write_once,
     )
