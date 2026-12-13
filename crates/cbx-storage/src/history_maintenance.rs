@@ -8,7 +8,7 @@ use cbx_model::{
     ClipItemId, ClipLifecycleState, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind,
     UuidV7,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
@@ -103,186 +103,100 @@ impl HistoryStore {
         Ok(next_pinned != 0)
     }
 
-    /// Pins an active item into the independent top-pin ordered slot list (`max(pin_order) + 1`),
-    /// recording a `Metadata` oplog entry in the same transaction.
-    /// If already pinned, returns its current `pin_order` unchanged.
+    /// Appends an active item to the independent top-pin list, preserving any existing slot.
     pub fn pin_item(&self, id: ClipItemId) -> Result<i64, StorageError> {
-        let now_ms = current_unix_ms();
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("pin_item tx failed: {err}")))?;
-
-        let current: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "SELECT COALESCE(sync_uuid, ''), pin_order
-                 FROM clip_items
-                 WHERE id = ?1 AND lifecycle_state = 'active'",
-                params![id.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("pin_item lookup failed: {err}")))?;
-
-        let Some((cur_uuid, existing_order)) = current else {
-            return Err(StorageError::NotFound(id.to_string()));
-        };
-        if let Some(order) = existing_order {
-            return Ok(order);
-        }
-
-        let max_order: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(pin_order), 0)
-                 FROM clip_items
-                 WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|err| StorageError::Database(format!("pin_item max query failed: {err}")))?;
-        let next_order = max_order + 1;
-        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
-        let hlc = self.next_hlc_sortable(now_ms);
-
-        tx.execute(
-            "UPDATE clip_items SET pin_order = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
-            params![next_order, sync_uuid, hlc, id.0],
-        )
-        .map_err(|err| StorageError::Database(format!("pin_item update failed: {err}")))?;
-
-        let payload = json!({ "field": "pin_order", "value": next_order }).to_string();
-        append_sync_oplog_tx(
-            &tx,
-            &sync_uuid,
-            SyncOpKind::Metadata,
-            &hlc,
-            &payload,
-            now_ms,
-        )?;
-
-        tx.commit()
-            .map_err(|err| StorageError::Database(format!("pin_item commit failed: {err}")))?;
-        Ok(next_order)
+        self.edit_pin(id, PinEdit::Append)?
+            .ok_or_else(|| StorageError::NotFound(id.to_string()))
     }
 
-    /// Removes an active item from the top-pin slot list, compacts remaining `pin_order` values
-    /// into contiguous `1..=N`, and records a `Metadata` oplog entry.
-    /// Returns `true` if the item was previously top-pinned.
+    /// Removes a top pin and closes its slot. Returns whether the item was pinned.
     pub fn unpin_item(&self, id: ClipItemId) -> Result<bool, StorageError> {
-        let now_ms = current_unix_ms();
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("unpin_item tx failed: {err}")))?;
-
-        let existing: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "SELECT COALESCE(sync_uuid, ''), pin_order
-                 FROM clip_items
-                 WHERE id = ?1 AND lifecycle_state = 'active'",
-                params![id.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("unpin_item lookup failed: {err}")))?;
-
-        let Some((cur_uuid, Some(_))) = existing else {
-            return Ok(false);
-        };
-
-        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
-        let hlc = self.next_hlc_sortable(now_ms);
-        tx.execute(
-            "UPDATE clip_items SET pin_order = NULL, sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3",
-            params![sync_uuid, hlc, id.0],
-        )
-        .map_err(|err| StorageError::Database(format!("unpin_item update failed: {err}")))?;
-
-        let remaining = load_pinned_ids_tx(&tx)?;
-        rewrite_pin_orders_tx(&tx, &remaining)?;
-
-        let payload = json!({ "field": "pin_order", "value": serde_json::Value::Null }).to_string();
-        append_sync_oplog_tx(
-            &tx,
-            &sync_uuid,
-            SyncOpKind::Metadata,
-            &hlc,
-            &payload,
-            now_ms,
-        )?;
-
-        tx.commit()
-            .map_err(|err| StorageError::Database(format!("unpin_item commit failed: {err}")))?;
-        Ok(true)
+        Ok(self.edit_pin(id, PinEdit::Remove)?.is_some())
     }
 
-    /// Reorders a top-pinned active item relatively (`Up` / `Down` / `Top`), compacts slots `1..=N`,
-    /// and records a `Metadata` oplog entry. Returns `Ok(None)` if not currently top-pinned.
     pub fn move_pinned_item(
         &self,
         id: ClipItemId,
         direction: PinMoveDirection,
     ) -> Result<Option<i64>, StorageError> {
-        self.reorder_pinned_item_with(id, "move_pinned_item", |pos, len| match direction {
-            PinMoveDirection::Up => pos.saturating_sub(1),
-            PinMoveDirection::Down => (pos + 1).min(len.saturating_sub(1)),
-            PinMoveDirection::Top => 0,
-        })
+        self.edit_pin(id, PinEdit::Relative(direction))
     }
 
-    /// Moves a top-pinned active item to a specific 0-based slot index, compacts slots `1..=N`,
-    /// and records a `Metadata` oplog entry. Returns `Ok(None)` if not currently top-pinned.
+    /// Moves a pinned item to a zero-based index, clamped to the last available slot.
     pub fn move_pinned_to(
         &self,
         id: ClipItemId,
         target_index: usize,
     ) -> Result<Option<i64>, StorageError> {
-        self.reorder_pinned_item_with(id, "move_pinned_to", |_pos, len| {
-            target_index.min(len.saturating_sub(1))
-        })
+        self.edit_pin(id, PinEdit::At(target_index))
     }
 
-    fn reorder_pinned_item_with(
-        &self,
-        id: ClipItemId,
-        op: &str,
-        compute_target: impl FnOnce(usize, usize) -> usize,
-    ) -> Result<Option<i64>, StorageError> {
-        let now_ms = current_unix_ms();
+    fn edit_pin(&self, id: ClipItemId, edit: PinEdit) -> Result<Option<i64>, StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("{op} tx failed: {err}")))?;
-
-        let mut pinned = load_pinned_ids_tx(&tx)?;
-        let Some(pos) = pinned.iter().position(|&pid| pid == id.0) else {
+            .map_err(|err| StorageError::Database(format!("edit pin tx: {err}")))?;
+        let row: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, ''), pin_order FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
+                [id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("edit pin lookup: {err}")))?;
+        let Some((uuid, old)) = row else {
             return Ok(None);
         };
-
-        let target_pos = compute_target(pos, pinned.len());
-        if target_pos != pos {
-            let item = pinned.remove(pos);
-            pinned.insert(target_pos, item);
-        }
-        rewrite_pin_orders_tx(&tx, &pinned)?;
-
-        let next_slot = (target_pos + 1) as i64;
-        record_pin_move_oplog_tx(&tx, self, id.0, next_slot, now_ms)?;
-
+        let requested = match (edit, old) {
+            (PinEdit::Append, None) => Some(i64::MAX),
+            (PinEdit::Append, _) | (_, None) => return Ok(old),
+            (PinEdit::Remove, _) => None,
+            (PinEdit::Relative(direction), Some(slot)) => Some(match direction {
+                PinMoveDirection::Up => slot.saturating_sub(1),
+                PinMoveDirection::Down => slot.saturating_add(1),
+                PinMoveDirection::Top => 1,
+            }),
+            (PinEdit::At(index), _) => {
+                Some(i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1))
+            }
+        };
+        let next = shift_pin_neighbors(&tx, old, requested)?;
+        let now_ms = current_unix_ms();
+        let sync_uuid = ensure_uuid(uuid, now_ms);
+        let hlc = self.next_hlc_sortable(now_ms);
+        tx.execute(
+            "UPDATE clip_items SET pin_order = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
+            params![next, sync_uuid, hlc, id.0],
+        )
+        .map_err(|err| StorageError::Database(format!("edit pin update: {err}")))?;
+        let payload = json!({ "field": "pin_order", "value": next }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("{op} commit failed: {err}")))?;
-
-        Ok(Some(next_slot))
+            .map_err(|err| StorageError::Database(format!("edit pin commit: {err}")))?;
+        Ok(next.or(old))
     }
 
-    /// Returns all currently top-pinned active item IDs ordered by `pin_order ASC`.
+    /// Returns all active top pins in slot order without acquiring a write lock.
     pub fn list_pinned_ids(&self) -> Result<Vec<ClipItemId>, StorageError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("list_pinned_ids tx failed: {err}")))?;
-        let ids = load_pinned_ids_tx(&tx)?;
-        Ok(ids.into_iter().map(ClipItemId).collect())
+        let conn = self.lock_conn()?;
+        collect_mapped_rows(
+            &conn,
+            "SELECT id FROM clip_items INDEXED BY idx_items_pin_order
+             WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
+             ORDER BY pin_order, id",
+            [],
+            "load pinned ids",
+            0,
+            |r| r.get(0).map(ClipItemId),
+        )
     }
 
     /// Lists all user-defined groups.
@@ -338,46 +252,9 @@ impl HistoryStore {
         item_id: ClipItemId,
         group_id: Option<GroupId>,
     ) -> Result<(), StorageError> {
-        let now_ms = current_unix_ms();
-        let hlc = self.next_hlc_sortable(now_ms);
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("assign_group tx failed: {err}")))?;
-
-        let cur_uuid: Option<String> = tx
-            .query_row(
-                "SELECT COALESCE(sync_uuid, '')
-                 FROM clip_items
-                 WHERE id = ?1 AND lifecycle_state = 'active'",
-                params![item_id.0],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("assign_group lookup: {err}")))?;
-
-        let Some(cur_uuid) = cur_uuid else {
+        if self.assign_group_batch(&[item_id], group_id)? == 0 {
             return Err(StorageError::NotFound(item_id.to_string()));
-        };
-        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
-
-        tx.execute(
-            "UPDATE clip_items SET group_id = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
-            params![group_id.map(|g| g.0), sync_uuid, hlc, item_id.0],
-        )
-        .map_err(|err| StorageError::Database(format!("assign_group failed: {err}")))?;
-
-        let payload = json!({ "field": "group_id", "value": group_id.map(|g| g.0) }).to_string();
-        append_sync_oplog_tx(
-            &tx,
-            &sync_uuid,
-            SyncOpKind::Metadata,
-            &hlc,
-            &payload,
-            now_ms,
-        )?;
-        tx.commit()
-            .map_err(|err| StorageError::Database(format!("assign_group commit: {err}")))?;
+        }
         Ok(())
     }
 
@@ -511,8 +388,7 @@ impl HistoryStore {
             }
 
             if any_top_pinned {
-                let remaining = load_pinned_ids_tx(&tx)?;
-                rewrite_pin_orders_tx(&tx, &remaining)?;
+                compact_pin_orders(&tx)?;
             }
 
             tx.commit().map_err(|err| {
@@ -708,56 +584,70 @@ fn ensure_uuid(cur: String, now_ms: i64) -> String {
     }
 }
 
-fn record_pin_move_oplog_tx(
-    tx: &Transaction<'_>,
-    store: &HistoryStore,
-    item_id: i64,
-    next_slot: i64,
-    now_ms: i64,
-) -> Result<(), StorageError> {
-    let cur_uuid: String = tx
-        .query_row(
-            "SELECT COALESCE(sync_uuid, '') FROM clip_items WHERE id = ?1",
-            params![item_id],
-            |r| r.get(0),
-        )
-        .map_err(|err| StorageError::Database(format!("read pin move uuid: {err}")))?;
-    let sync_uuid = ensure_uuid(cur_uuid, now_ms);
-    let hlc = store.next_hlc_sortable(now_ms);
-    tx.execute(
-        "UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3",
-        params![sync_uuid, hlc, item_id],
-    )
-    .map_err(|err| StorageError::Database(format!("update pin move hlc: {err}")))?;
-    let payload = json!({ "field": "pin_order", "value": next_slot }).to_string();
-    append_sync_oplog_tx(tx, &sync_uuid, SyncOpKind::Metadata, &hlc, &payload, now_ms)
+enum PinEdit {
+    Append,
+    Remove,
+    Relative(PinMoveDirection),
+    At(usize),
 }
 
-pub(crate) fn load_pinned_ids_tx(tx: &Transaction<'_>) -> Result<Vec<i64>, StorageError> {
-    collect_mapped_rows(
-        tx,
-        "SELECT id FROM clip_items
-         WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
-         ORDER BY pin_order ASC, id ASC",
-        [],
-        "load pinned ids",
-        0,
-        |r| r.get::<_, i64>(0),
-    )
-}
-
-pub(crate) fn rewrite_pin_orders_tx(
+/// The caller writes the returned slot in the same transaction. Only intervening rows
+/// change rank, so replacing the old slot with the new one preserves the permutation 1..=N.
+pub(crate) fn shift_pin_neighbors(
     tx: &Transaction<'_>,
-    ordered_ids: &[i64],
-) -> Result<(), StorageError> {
-    for (idx, &item_id) in ordered_ids.iter().enumerate() {
-        let slot = (idx + 1) as i64;
-        tx.execute(
-            "UPDATE clip_items SET pin_order = ?1 WHERE id = ?2",
-            params![slot, item_id],
-        )
-        .map_err(|err| StorageError::Database(format!("rewrite pin_order failed: {err}")))?;
+    old: Option<i64>,
+    requested: Option<i64>,
+) -> Result<Option<i64>, StorageError> {
+    if old == requested {
+        return Ok(old);
     }
+    let next = if let Some(slot) = requested {
+        let last: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(pin_order), 0) FROM clip_items INDEXED BY idx_items_pin_order
+                 WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|err| StorageError::Database(format!("last pin slot: {err}")))?;
+        let upper = last.saturating_add(i64::from(old.is_none())).max(1);
+        let target = slot.clamp(1, upper);
+        if target > last {
+            return Ok(Some(target));
+        }
+        Some(target)
+    } else {
+        None
+    };
+    let (lo, hi, delta) = match (old, next) {
+        (None, Some(to)) => (to, i64::MAX, 1),
+        (Some(from), None) => (from.saturating_add(1), i64::MAX, -1),
+        (Some(from), Some(to)) if from < to => (from + 1, to, -1),
+        (Some(from), Some(to)) if from > to => (to, from - 1, 1),
+        _ => return Ok(next),
+    };
+    tx.execute(
+        "UPDATE clip_items INDEXED BY idx_items_pin_order SET pin_order = pin_order + ?3
+         WHERE lifecycle_state = 'active' AND pin_order BETWEEN ?1 AND ?2",
+        params![lo, hi, delta],
+    )
+    .map_err(|err| StorageError::Database(format!("shift pin slots: {err}")))?;
+    Ok(next)
+}
+
+/// Repair legacy gaps and ties or close multiple deleted slots in one ordered pass.
+pub(crate) fn compact_pin_orders(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute(
+        "WITH ranks AS (
+             SELECT id, ROW_NUMBER() OVER (ORDER BY pin_order, id) AS slot
+             FROM clip_items INDEXED BY idx_items_pin_order
+             WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
+         )
+         UPDATE clip_items SET pin_order = ranks.slot FROM ranks
+         WHERE clip_items.id = ranks.id AND clip_items.pin_order != ranks.slot",
+        [],
+    )
+    .map_err(|err| StorageError::Database(format!("compact pin slots: {err}")))?;
     Ok(())
 }
 

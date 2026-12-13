@@ -23,7 +23,7 @@ use crate::history_formats::{
     NewFormatRecord, collect_item_format_blob_hashes_tx, derive_canonical_formats_from_columns,
     merge_missing_item_formats_tx, replace_item_formats_tx,
 };
-use crate::history_maintenance::{load_pinned_ids_tx, rewrite_pin_orders_tx};
+use crate::history_maintenance::shift_pin_neighbors;
 use crate::history_repo::{HistoryStore, current_unix_ms};
 
 /// Maximum inline byte budget (`64 KiB`) for canonical text/rich-text representations inside a
@@ -608,12 +608,17 @@ impl HistoryStore {
                 }
 
                 let mut stale_blobs = BTreeSet::new();
+                let mut old_pin = existing.pin_order;
                 // Resolve potential UNIQUE(content_hash) collision if another distinct row holds
                 // `clip.content_hash`.
                 if existing.content_hash != clip.content_hash
                     && let Some(conflict) = find_local_item_by_hash_tx(&tx, &clip.content_hash)?
                     && conflict.id != existing.id
                 {
+                    if let Some(removed) = conflict.pin_order {
+                        shift_pin_neighbors(&tx, Some(removed), None)?;
+                        old_pin = old_pin.map(|slot| slot - i64::from(slot > removed));
+                    }
                     for h in tombstone_item_silent_tx(
                         &tx,
                         conflict.id,
@@ -637,6 +642,7 @@ impl HistoryStore {
                 }
 
                 let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), now_ms)?;
+                let next_pin = shift_pin_neighbors(&tx, old_pin, clip.pin_order)?;
                 let was_tombstone = existing.lifecycle == ClipLifecycleState::Tombstone;
                 let content_changed = was_tombstone || existing.content_hash != clip.content_hash;
 
@@ -688,7 +694,7 @@ impl HistoryStore {
                             materialized.thumb_ref,
                             sanitize_meta_json_for_sync(&clip.meta_json),
                             i64::from(clip.is_pinned),
-                            clip.pin_order,
+                            next_pin,
                             group_id,
                             materialized.byte_size as i64,
                             clip.created_at,
@@ -727,7 +733,7 @@ impl HistoryStore {
                             clip.alias,
                             clip.derived_text,
                             i64::from(clip.is_pinned),
-                            clip.pin_order,
+                            next_pin,
                             group_id,
                             clip.updated_at,
                             canonical_remote_hlc,
@@ -741,10 +747,6 @@ impl HistoryStore {
                 }
 
                 replace_item_tags_silent_tx(&tx, existing.id, &clip.tags, now_ms)?;
-                if existing.pin_order.is_some() || clip.pin_order.is_some() {
-                    let ordered = load_pinned_ids_tx(&tx)?;
-                    rewrite_pin_orders_tx(&tx, &ordered)?;
-                }
 
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("commit remote update tx: {err}"))
@@ -784,7 +786,7 @@ impl HistoryStore {
                         materialized.thumb_ref,
                         sanitize_meta_json_for_sync(&clip.meta_json),
                         i64::from(clip.is_pinned),
-                        clip.pin_order,
+                        shift_pin_neighbors(&tx, None, clip.pin_order)?,
                         group_id,
                         materialized.byte_size as i64,
                         clip.created_at,
@@ -798,10 +800,6 @@ impl HistoryStore {
                 let item_id = tx.last_insert_rowid();
                 replace_item_formats_tx(&tx, item_id, &materialized.formats)?;
                 replace_item_tags_silent_tx(&tx, item_id, &clip.tags, now_ms)?;
-                if clip.pin_order.is_some() {
-                    let ordered = load_pinned_ids_tx(&tx)?;
-                    rewrite_pin_orders_tx(&tx, &ordered)?;
-                }
 
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("commit remote insert tx: {err}"))
@@ -876,10 +874,7 @@ impl HistoryStore {
             }
 
             let blobs = tombstone_item_silent_tx(&tx, existing.id, sync_uuid, remote_hlc, now_ms)?;
-            if existing.pin_order.is_some() {
-                let remaining = load_pinned_ids_tx(&tx)?;
-                rewrite_pin_orders_tx(&tx, &remaining)?;
-            }
+            shift_pin_neighbors(&tx, existing.pin_order, None)?;
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("commit remote tombstone: {err}")))?;
             (true, blobs)

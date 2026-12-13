@@ -20,7 +20,7 @@ use crate::history_formats::{
     append_sync_oplog_tx, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
     replace_item_formats_tx, resolve_effective_formats,
 };
-use crate::history_maintenance::{load_pinned_ids_tx, rewrite_pin_orders_tx};
+use crate::history_maintenance::shift_pin_neighbors;
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, map_summary_row};
 use crate::legacy_decrypt::{
     is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,
@@ -334,7 +334,7 @@ impl HistoryStore {
             let max_other_unpinned: Option<i64> = conn
                 .query_row(
                     "SELECT MAX(updated_at)
-                     FROM clip_items
+                     FROM clip_items INDEXED BY idx_items_unpinned_updated
                      WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1",
                     params![id.0],
                     |r| r.get(0),
@@ -545,10 +545,7 @@ impl HistoryStore {
                 for h in tombstone_item_tx(&tx, id.0, &src_uuid, &hlc_src, rec.timestamp_ms)? {
                     stale.insert(h);
                 }
-                if old_pin_order.is_some() {
-                    let remaining = load_pinned_ids_tx(&tx)?;
-                    rewrite_pin_orders_tx(&tx, &remaining)?;
-                }
+                shift_pin_neighbors(&tx, old_pin_order, None)?;
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("update_text_record commit failed: {err}"))
                 })?;
@@ -750,7 +747,7 @@ impl HistoryStore {
                         rec.source_app_name,
                         rec.source_app_id,
                         i64::from(opts.is_pinned),
-                        opts.pin_order,
+                        shift_pin_neighbors(&tx, None, opts.pin_order)?,
                         opts.group_id.map(|g| g.0),
                         rec.byte_size as i64,
                         opts.created_at_ms,
@@ -764,10 +761,6 @@ impl HistoryStore {
                 })?;
 
                 replace_item_formats_tx(&tx, id, &effective_formats)?;
-                if opts.pin_order.is_some() {
-                    let ordered = load_pinned_ids_tx(&tx)?;
-                    rewrite_pin_orders_tx(&tx, &ordered)?;
-                }
                 let payload = json!({ "content_hash": rec.content_hash }).to_string();
                 append_sync_oplog_tx(
                     &tx,
@@ -794,7 +787,8 @@ impl HistoryStore {
             } else {
                 &cur_ocr
             };
-            let next_pin_order = cur_pin_order.or(opts.pin_order);
+            let next_pin_order =
+                shift_pin_neighbors(&tx, cur_pin_order, cur_pin_order.or(opts.pin_order))?;
             merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
             if was_pending
                 || next_alias != cur_alias
@@ -862,7 +856,7 @@ impl HistoryStore {
                 rec.source_app_name,
                 rec.source_app_id,
                 i64::from(opts.is_pinned),
-                opts.pin_order,
+                shift_pin_neighbors(&tx, None, opts.pin_order)?,
                 opts.group_id.map(|g| g.0),
                 rec.byte_size as i64,
                 opts.created_at_ms,
@@ -896,54 +890,7 @@ impl HistoryStore {
     /// `item_formats`, zeroes cold/sensitive columns, records `SyncOpKind::Tombstone` in
     /// `sync_oplog`, and garbage-collects unreferenced `.blob` files after commit.
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), StorageError> {
-        let now_ms = current_unix_ms();
-        let orphaned = {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("delete_item tx failed: {err}")))?;
-
-            let existing: Option<(String, Option<i64>, String)> = tx
-                .query_row(
-                    "SELECT COALESCE(sync_uuid, ''), pin_order, lifecycle_state
-                     FROM clip_items
-                     WHERE id = ?1",
-                    params![id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|err| StorageError::Database(format!("read item before delete: {err}")))?;
-
-            let Some((cur_uuid, pin_order, lifecycle_raw)) = existing else {
-                return Ok(());
-            };
-            if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
-                return Ok(());
-            }
-
-            let sync_uuid = if cur_uuid.is_empty() {
-                UuidV7::generate(now_ms).to_string()
-            } else {
-                cur_uuid
-            };
-            let hlc = self.next_hlc_sortable(now_ms);
-            let candidates = tombstone_item_tx(&tx, id.0, &sync_uuid, &hlc, now_ms)?;
-
-            if pin_order.is_some() {
-                let remaining = load_pinned_ids_tx(&tx)?;
-                rewrite_pin_orders_tx(&tx, &remaining)?;
-            }
-
-            tx.commit().map_err(|err| {
-                StorageError::Database(format!("delete_item commit failed: {err}"))
-            })?;
-            candidates
-        };
-
-        for candidate in orphaned {
-            self.gc_blob_if_unreferenced(&candidate)?;
-        }
-        Ok(())
+        self.delete_items_batch(&[id]).map(|_| ())
     }
 
     pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
