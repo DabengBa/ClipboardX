@@ -3,7 +3,7 @@
 //! browser opening, Explorer file reveal, background child flag configuration, and WinRT OCR.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -11,7 +11,8 @@ use std::sync::Arc;
 use cbx_model::SoundCue;
 use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
 use cbx_platform_shared::{
-    SystemBackend, swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
+    SystemBackend, decode_file_uri_path, swap_directories_with_rollback,
+    validate_external_http_url, validate_reveal_path,
 };
 
 fn is_windows_drive_root(path: &str) -> bool {
@@ -19,30 +20,56 @@ fn is_windows_drive_root(path: &str) -> bool {
     bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
 }
 
-/// Normalizes a Windows directory path for `explorer.exe` by converting `/` to `\` and rejecting
-/// control characters or double quotes.
-pub fn normalize_windows_explorer_dir_arg(dir: &Path) -> Result<String, PlatformError> {
-    let raw = dir.to_string_lossy();
-    let trimmed = validate_reveal_path(raw.as_ref())?;
-    if trimmed.contains('"') {
-        return Err(PlatformError::Unsupported(
-            "Windows explorer directory path cannot contain double quotes".to_owned(),
-        ));
-    }
-    Ok(trimmed.replace('/', "\\"))
+fn is_windows_drive_prefixed(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\')
 }
 
-/// Formats a raw `explorer.exe` `/select,"<path>"` command-line argument so paths containing
-/// spaces (e.g. `C:\Program Files\...`) are quoted around the path rather than wrapping the
-/// `/select,` switch itself, while rejecting double quotes and control characters.
-pub fn format_windows_explorer_select_raw_arg(raw_path: &str) -> Result<String, PlatformError> {
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(tail) = path.strip_prefix(r"\\?\") {
+        if let Some(prefix) = tail.get(..4)
+            && prefix.eq_ignore_ascii_case(r"UNC\")
+        {
+            let rest = &tail[4..];
+            if !rest.is_empty() {
+                return format!(r"\\{rest}");
+            }
+        }
+        if is_windows_drive_prefixed(tail) {
+            return tail.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+/// Decodes optional RFC 8089 `file://` URIs, converts `/` to `\`, strips Win32 extended-length
+/// `\\?\` / `\\?\UNC\` prefixes that `explorer.exe` rejects, trims non-root trailing backslashes,
+/// and rejects control characters or embedded double quotes.
+pub fn normalize_windows_explorer_path(raw_path: &str) -> Result<String, PlatformError> {
     let trimmed = validate_reveal_path(raw_path)?;
-    if trimmed.contains('"') {
+    let decoded = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        let path = decode_file_uri_path(trimmed).ok_or_else(|| {
+            PlatformError::Unsupported("invalid file:// URI for Windows explorer reveal".to_owned())
+        })?;
+        validate_reveal_path(&path)?.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+
+    if decoded.contains('"') {
         return Err(PlatformError::Unsupported(
             "Windows explorer reveal path cannot contain double quotes".to_owned(),
         ));
     }
-    let mut normalized = trimmed.replace('/', "\\");
+
+    let replaced = decoded.replace('/', "\\");
+    let mut normalized = strip_windows_verbatim_prefix(&replaced);
     while normalized.ends_with('\\') && !is_windows_drive_root(&normalized) && normalized != r"\\" {
         normalized.pop();
     }
@@ -51,6 +78,38 @@ pub fn format_windows_explorer_select_raw_arg(raw_path: &str) -> Result<String, 
             "Windows explorer reveal path must point to a concrete target".to_owned(),
         ));
     }
+    Ok(normalized)
+}
+
+/// Resolves a Windows reveal target into an absolute `explorer.exe`-compatible path, resolving
+/// relative non-UNC local paths against `base_dir` while leaving UNC network shares untouched.
+pub fn resolve_windows_reveal_path_with_base(
+    raw_path: &str,
+    base_dir: &Path,
+) -> Result<String, PlatformError> {
+    let normalized = normalize_windows_explorer_path(raw_path)?;
+    if cbx_model::is_network_unc_path(&normalized)
+        || is_windows_drive_prefixed(&normalized)
+        || normalized.starts_with(r"\\")
+    {
+        return Ok(normalized);
+    }
+    let joined: PathBuf = base_dir.join(&normalized);
+    normalize_windows_explorer_path(&joined.to_string_lossy())
+}
+
+/// Normalizes a Windows directory path for `explorer.exe` by decoding `file://` URIs, stripping
+/// `\\?\` / `\\?\UNC\` extended prefixes, converting `/` to `\`, and rejecting quotes/controls.
+pub fn normalize_windows_explorer_dir_arg(dir: &Path) -> Result<String, PlatformError> {
+    let raw = dir.to_string_lossy();
+    normalize_windows_explorer_path(raw.as_ref())
+}
+
+/// Formats a raw `explorer.exe` `/select,"<path>"` command-line argument so paths containing
+/// spaces (e.g. `C:\Program Files\...`) are quoted around the path rather than wrapping the
+/// `/select,` switch itself, while normalizing `file://` URIs and stripping `\\?\` prefixes.
+pub fn format_windows_explorer_select_raw_arg(raw_path: &str) -> Result<String, PlatformError> {
+    let normalized = normalize_windows_explorer_path(raw_path)?;
     if normalized.ends_with('\\') {
         Ok(format!("/select,{normalized}"))
     } else {
@@ -149,7 +208,7 @@ mod win_impl {
     };
     use windows::core::PCWSTR;
 
-    use super::{validate_external_http_url, validate_reveal_path};
+    use super::validate_external_http_url;
     use crate::ffi::win32_hwnd::encode_utf16_nul;
 
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -268,7 +327,10 @@ mod win_impl {
 
     use cbx_platform_shared::spawn_detached_shell_command;
 
-    use super::{format_windows_explorer_select_raw_arg, normalize_windows_explorer_dir_arg};
+    use super::{
+        format_windows_explorer_select_raw_arg, normalize_windows_explorer_dir_arg,
+        normalize_windows_explorer_path,
+    };
 
     fn open_directory_in_explorer(dir: &Path) -> Result<(), PlatformError> {
         let normalized = normalize_windows_explorer_dir_arg(dir)?;
@@ -280,9 +342,9 @@ mod win_impl {
     }
 
     pub(super) fn reveal_file_in_os(raw_path: &str) -> Result<(), PlatformError> {
-        let trimmed = validate_reveal_path(raw_path)?;
-        if cbx_model::is_network_unc_path(trimmed) {
-            let select_arg = format_windows_explorer_select_raw_arg(trimmed)?;
+        let normalized = normalize_windows_explorer_path(raw_path)?;
+        if cbx_model::is_network_unc_path(&normalized) {
+            let select_arg = format_windows_explorer_select_raw_arg(&normalized)?;
             let mut cmd = Command::new("explorer.exe");
             cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
             spawn_detached_shell_command(&mut cmd).map_err(|err| {
@@ -290,7 +352,15 @@ mod win_impl {
             })?;
             return Ok(());
         }
-        let target = Path::new(trimmed);
+        let target_buf = {
+            let p = Path::new(&normalized);
+            if p.is_relative() {
+                std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+            } else {
+                p.to_path_buf()
+            }
+        };
+        let target = target_buf.as_path();
         if !target.exists() {
             if let Some(parent) = target.parent().filter(|p| p.exists()) {
                 return open_directory_in_explorer(parent);
@@ -304,7 +374,7 @@ mod win_impl {
             return open_directory_in_explorer(target);
         }
 
-        let select_arg = format_windows_explorer_select_raw_arg(trimmed)?;
+        let select_arg = format_windows_explorer_select_raw_arg(&target.to_string_lossy())?;
         let mut cmd = Command::new("explorer.exe");
         cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
         spawn_detached_shell_command(&mut cmd)
@@ -1023,17 +1093,82 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_windows_explorer_strips_verbatim_prefixes_decodes_file_uris_and_resolves_relative()
+     {
+        // `explorer.exe` rejects `\\?\` and `\\?\UNC\` extended-length prefixes and fails to
+        // navigate raw `file://` URIs or relative paths.
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"\\?\C:\Users\Demo\My Shot 01.png"),
+            Ok(r#"/select,"C:\Users\Demo\My Shot 01.png""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"\\?\UNC\nas-box\My Share\a b.txt"),
+            Ok(r#"/select,"\\nas-box\My Share\a b.txt""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"\\?\unc\corp-nas\team\spec.pdf"),
+            Ok(r#"/select,"\\corp-nas\team\spec.pdf""#.to_owned())
+        );
+        assert_eq!(
+            normalize_windows_explorer_dir_arg(Path::new(r"\\?\D:\Work\Team A\")),
+            Ok(r"D:\Work\Team A".to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg("file:///C:/My%20Docs/report%201.pdf"),
+            Ok(r#"/select,"C:\My Docs\report 1.pdf""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg("file://nas-box/My%20Share/hero%201.png"),
+            Ok(r#"/select,"\\nas-box\My Share\hero 1.png""#.to_owned())
+        );
+        assert!(format_windows_explorer_select_raw_arg("file://nas-only").is_err());
+
+        // Relative local paths resolve cleanly against base directory without introducing `\\?\`.
+        assert_eq!(
+            resolve_windows_reveal_path_with_base(
+                r"logs\clip 1.log",
+                Path::new(r"C:\Users\Demo\ClipboardX")
+            ),
+            Ok(r"C:\Users\Demo\ClipboardX\logs\clip 1.log".to_owned())
+        );
+        // UNC shares stay untouched by base_dir.
+        assert_eq!(
+            resolve_windows_reveal_path_with_base(
+                "file://nas-box/share/a%20b.txt",
+                Path::new(r"C:\Users\Demo")
+            ),
+            Ok(r"\\nas-box\share\a b.txt".to_owned())
+        );
+    }
+
+    #[test]
     fn property_windows_explorer_select_raw_arg_invariants_hold() {
-        const ROOTS: &[&str] = &["C:", "D:", r"\\server\share"];
+        const ROOTS: &[&str] = &[
+            "C:",
+            "D:",
+            r"\\?\C:",
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+            "file:///C:",
+            "file://server/share",
+        ];
         const DIRS: &[&str] = &["Users", "Program Files", "My Docs/2026", "中文 目录"];
         const FILES: &[&str] = &["a.png", "my file 1.txt", "a,b(1).pdf", "截图 01.png"];
 
         for root in ROOTS {
             for dir in DIRS {
                 for file in FILES {
-                    let forward = format!("{root}/{dir}/{file}");
-                    let formatted = format_windows_explorer_select_raw_arg(&forward);
-                    assert!(formatted.is_ok(), "unexpected error for {forward}");
+                    let raw = if root.starts_with("file://") {
+                        format!(
+                            "{root}/{}/{}",
+                            dir.replace(' ', "%20"),
+                            file.replace(' ', "%20")
+                        )
+                    } else {
+                        format!("{root}/{dir}/{file}")
+                    };
+                    let formatted = format_windows_explorer_select_raw_arg(&raw);
+                    assert!(formatted.is_ok(), "unexpected error for {raw}");
                     if let Ok(arg) = formatted {
                         assert!(
                             arg.starts_with(r#"/select,""#),
@@ -1045,6 +1180,14 @@ mod tests {
                         assert!(
                             !path_part.contains('/'),
                             "forward slash leaked in path: {arg}"
+                        );
+                        assert!(
+                            !path_part.starts_with(r#""\\?\"#),
+                            "verbatim prefix leaked into explorer arg: {arg}"
+                        );
+                        assert!(
+                            !path_part.to_ascii_lowercase().contains("file:"),
+                            "raw file:// scheme leaked into explorer arg: {arg}"
                         );
                         assert_eq!(arg.matches('"').count(), 2, "unexpected quote count: {arg}");
                     }
