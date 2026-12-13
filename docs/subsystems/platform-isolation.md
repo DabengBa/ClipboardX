@@ -44,14 +44,16 @@
 | 故障现象 | 唯一落刀文件 |
 | :--- | :--- |
 | Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
+| Windows 系统路径定位（`explorer.exe /select,"<path>"` 剥离 `\\?\` / `\\?\UNC\`、解码 `file://` URI 与相对路径绝对化）、确认弹窗与 WinRT OCR | `crates/platform/cbx-platform-win/src/system.rs` |
 | Windows `Win+V` 钩子或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` |
 | Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、失效 `CF_HDROP` 过滤、双格式图片写入与单锁原子 4 项隐私标记发射 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
 | Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护） | `crates/platform/cbx-platform-win/src/display.rs` |
 | Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
-| macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略 | `crates/platform/cbx-platform-macos/src/window.rs` |
+| macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略、盲拖仅走原生门禁（`performWindowDragWithEvent:` 校验 `LeftMouseDown` 与 `windowNumber` + `NSEventTrackingRunLoopMode` 回退） | `crates/platform/cbx-platform-macos/src/window.rs` |
 | macOS 屏幕放大镜像素网格 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
-| macOS `NSPasteboard` 剪贴板读写（`NSArray`/`NSData`/`NSString` 全量 `isKindOfClass:` 类型防护、`max_text_bytes` 有界文本、按已声明 UTI 过滤与 `Oversized` 别名短路/禁超限 PNG 回退 TIFF、单次事务隐私标记发射） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc}.rs` |
+| macOS `NSPasteboard` 剪贴板读写（`NSArray`/`NSData`/`NSString` 全量 `isKindOfClass:` 类型防护、`max_text_bytes` 有界文本、UTF-16 原始 `NSData` BOM/字节序有界回退解码、按已声明 UTI 过滤与 `Oversized` 别名短路/禁超限 PNG 回退 TIFF、单次事务隐私标记发射） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc}.rs` |
+| macOS 原生拖出（优先非辅助可见主面板/贴纸，拒选 `NSStatusBarWindow` 与辅助弹窗，校验 `windowNumber > 0`） | `crates/platform/cbx-platform-macos/src/drag.rs` |
 | macOS `NonactivatingPanel` 被动 keyWindow 追踪、`yieldActivationToApplication:` 焦点排空栅栏与悬停预览/托盘/右键/取色浮窗透明自绘阴影（禁用 `Titled` 原生黑线） | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 | `crates/platform/cbx-platform-macos/src/system.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
@@ -59,7 +61,7 @@
 | Linux X11 剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、同槽位非 `INCR` 复用取消与零窗口拦截；读侧 600ms 块间刷新 + 5s 总上限、`bytes_after` 显式删属性、按目标隔离属性、非文本超限 Fail-Closed 与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/x11_clipboard.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
 | Linux Wayland 剪贴板受控探针读写、`wl-paste --watch` 消费 `CLIPBOARD_STATE`（`data`/`nil`/`clear`/`sensitive` 短路零触碰明文）与基于 `resume_baseline_epoch` 的暂停/恢复基线重建、`wl-copy` 后台 `EINTR` 安全防僵尸回收与失败路径原地回收、`write_batch` 按需探测 `wl-copy --sensitive`（v2.3.0+ 原生发射 `x-kde-passwordManagerHint`；旧版由延长自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
-| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴、`restore_token` 与原生 Wayland 拖拽诚实能力降级（含 XWayland 存在时仍返回 `Unsupported` 并与 `PlatformCapabilities::native_drag_out = false` 对齐） | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
+| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴（`CLOCK_MONOTONIC` 时间戳、单帧单键原子发送、`EINTR` 重试与短写撕裂防污染回滚）、`restore_token` 与原生 Wayland 拖拽诚实能力降级（含 XWayland 存在时仍返回 `Unsupported` 并与 `PlatformCapabilities::native_drag_out = false` 对齐） | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` + `src/ffi/eis.rs` |
 | 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
 | 局域网扫码秒传（按需随机端口 + 一次性 Token）与客户端 E2EE WebDAV 增量同步 | `crates/cbx-sync/src/` |
 | 全局界面等比缩放与无描边色阶 | `crates/cbx-ui-primitives` + `crates/cbx-model/src/settings.rs` |
