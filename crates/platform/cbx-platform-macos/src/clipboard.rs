@@ -89,19 +89,27 @@ fn probe_macos_pasteboard(
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> NativeClipboardProbe {
-    let Some(raw_pb) = appkit::read_pasteboard_raw(
+    let raw_pb = match appkit::read_pasteboard_raw(
+        check_confidential,
         MAX_CLIP_TEXT_BYTES,
         MAX_MACOS_IMAGE_BYTES,
         collect_native_raw,
-    ) else {
-        return NativeClipboardProbe::Busy("NSPasteboard unavailable".to_owned());
+    ) {
+        appkit::MacosPasteboardReadResult::Ready(raw) => raw,
+        appkit::MacosPasteboardReadResult::ConfidentialBlocked => {
+            return NativeClipboardProbe::ConfidentialBlocked;
+        }
+        appkit::MacosPasteboardReadResult::TornChangeCount => {
+            return NativeClipboardProbe::Busy(
+                "NSPasteboard changeCount changed during read".to_owned(),
+            );
+        }
+        appkit::MacosPasteboardReadResult::Unavailable => {
+            return NativeClipboardProbe::Busy("NSPasteboard unavailable".to_owned());
+        }
     };
-    let type_refs: Vec<&str> = raw_pb.formats.iter().map(String::as_str).collect();
-    let os_confidential = has_any_confidential_pasteboard_type(&type_refs);
-    if check_confidential && os_confidential {
-        return NativeClipboardProbe::ConfidentialBlocked;
-    }
-    let deferred_word = has_deferred_word_link_object_types(&type_refs);
+    let os_confidential = raw_pb.os_confidential;
+    let deferred_word = raw_pb.deferred_word_link_object;
     let raw_tiff = raw_pb.raw_tiff;
     let has_image = raw_pb.native_png.is_some() || raw_tiff.is_some();
 
@@ -428,5 +436,137 @@ mod tests {
 
         let backend = MacosClipboardBackend::new();
         assert_eq!(backend.native_png_format_name(), "public.png");
+    }
+
+    #[test]
+    fn counterexample_macos_read_plan_blocks_confidential_before_any_payload_fetch() {
+        use cbx_platform_shared::plan_macos_pasteboard_read;
+
+        for &uti in MACOS_CONFIDENTIAL_PASTEBOARD_TYPES {
+            let formats = vec![
+                "public.utf8-plain-text".to_owned(),
+                "public.html".to_owned(),
+                "public.tiff".to_owned(),
+                uti.to_owned(),
+            ];
+            let blocked = plan_macos_pasteboard_read(&formats, true, true);
+            assert!(blocked.os_confidential);
+            assert!(blocked.block_confidential);
+            assert!(!blocked.read_files);
+            assert!(!blocked.read_plain_text);
+            assert!(!blocked.read_html);
+            assert!(!blocked.read_rtf);
+            assert!(!blocked.read_png);
+            assert!(!blocked.allow_tiff_fallback);
+            assert!(!blocked.collect_native_raw);
+
+            // When confidential filtering is disabled (`check_confidential == false`), normal
+            // reads proceed while still reporting `os_confidential == true`.
+            let allowed = plan_macos_pasteboard_read(&formats, false, true);
+            assert!(allowed.os_confidential);
+            assert!(!allowed.block_confidential);
+            assert!(allowed.read_plain_text);
+            assert!(allowed.read_html);
+            assert!(allowed.allow_tiff_fallback);
+            assert!(allowed.collect_native_raw);
+        }
+    }
+
+    #[test]
+    fn counterexample_macos_read_plan_skips_word_deferred_tiff_and_preserves_photoshop_pure_image()
+    {
+        use cbx_platform_shared::plan_macos_pasteboard_read;
+
+        // Microsoft Word deferred link object must disable eager `public.tiff` materialization
+        // before calling AppKit `dataForType:`.
+        let word_formats = vec![
+            "public.utf8-plain-text".to_owned(),
+            "public.rtf".to_owned(),
+            "public.tiff".to_owned(),
+            MICROSOFT_WORD_LINK_SOURCE_TYPE.to_owned(),
+            MICROSOFT_WORD_OBJECT_LINK_TYPE.to_owned(),
+        ];
+        let word_plan = plan_macos_pasteboard_read(&word_formats, true, true);
+        assert!(word_plan.deferred_word_link_object);
+        assert!(word_plan.read_plain_text);
+        assert!(word_plan.read_rtf);
+        assert!(!word_plan.allow_tiff_fallback);
+
+        // Heavy design app with text skips fallback TIFF; pure design-app image selection without
+        // text preserves TIFF capture.
+        let ps_with_text = vec![
+            "Adobe Photoshop Image".to_owned(),
+            "public.utf8-plain-text".to_owned(),
+            "public.tiff".to_owned(),
+        ];
+        assert!(!plan_macos_pasteboard_read(&ps_with_text, true, false).allow_tiff_fallback);
+
+        let ps_pure_image = vec!["Adobe Photoshop Image".to_owned(), "public.tiff".to_owned()];
+        assert!(plan_macos_pasteboard_read(&ps_pure_image, true, false).allow_tiff_fallback);
+    }
+
+    #[test]
+    fn counterexample_macos_change_count_torn_and_richtext_write_failure_are_detected() {
+        use cbx_platform_shared::{
+            is_pasteboard_change_count_torn, validate_macos_richtext_write_outcome,
+        };
+
+        assert!(!is_pasteboard_change_count_torn(Some(42), Some(42)));
+        assert!(is_pasteboard_change_count_torn(Some(42), Some(43)));
+        assert!(!is_pasteboard_change_count_torn(None, Some(43)));
+        assert!(!is_pasteboard_change_count_torn(Some(42), None));
+
+        assert!(validate_macos_richtext_write_outcome(false, false, false).is_err());
+        assert!(validate_macos_richtext_write_outcome(true, false, false).is_ok());
+        assert!(validate_macos_richtext_write_outcome(false, true, false).is_ok());
+        assert!(validate_macos_richtext_write_outcome(false, false, true).is_ok());
+    }
+
+    #[test]
+    fn property_macos_read_plan_enforces_confidential_and_word_tiff_invariants() {
+        use cbx_platform_shared::plan_macos_pasteboard_read;
+
+        const UTIS: &[&str] = &[
+            "public.file-url",
+            "public.utf8-plain-text",
+            "public.html",
+            "public.rtf",
+            "public.png",
+            "public.tiff",
+            MICROSOFT_WORD_LINK_SOURCE_TYPE,
+            MICROSOFT_WORD_OBJECT_LINK_TYPE,
+            "org.nspasteboard.ConcealedType",
+            "Adobe Photoshop Image",
+        ];
+
+        for mask in 0u16..(1u16 << UTIS.len()) {
+            let formats: Vec<String> = UTIS
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| (mask & (1u16 << i)) != 0)
+                .map(|(_, &uti)| uti.to_owned())
+                .collect();
+            for check_conf in [false, true] {
+                let plan = plan_macos_pasteboard_read(&formats, check_conf, true);
+                if check_conf && plan.os_confidential {
+                    assert!(plan.block_confidential);
+                    assert!(
+                        !plan.read_files
+                            && !plan.read_plain_text
+                            && !plan.read_html
+                            && !plan.read_rtf
+                            && !plan.read_png
+                            && !plan.allow_tiff_fallback
+                            && !plan.collect_native_raw
+                    );
+                }
+                if plan.deferred_word_link_object {
+                    assert!(
+                        !plan.allow_tiff_fallback,
+                        "deferred Word link object must never allow eager TIFF fallback for mask={mask:#012b}"
+                    );
+                }
+            }
+        }
     }
 }

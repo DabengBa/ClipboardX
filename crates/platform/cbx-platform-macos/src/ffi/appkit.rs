@@ -13,9 +13,10 @@ use cbx_model::{
     sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
 };
 use cbx_platform_shared::{
-    NativeFormatBudgetCollector, is_forbidden_native_raw_format,
+    NativeFormatBudgetCollector, is_forbidden_native_raw_format, is_pasteboard_change_count_torn,
     macos_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    read_png_ihdr_dimensions, sound_cue_wav_bytes, try_acquire_global_audio_cue_slot,
+    plan_macos_pasteboard_read, read_png_ihdr_dimensions, sound_cue_wav_bytes,
+    try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
 };
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
@@ -129,6 +130,8 @@ const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
 pub(crate) struct MacosRawPasteboard {
     pub(crate) formats: Vec<String>,
+    pub(crate) os_confidential: bool,
+    pub(crate) deferred_word_link_object: bool,
     pub(crate) files: Vec<String>,
     pub(crate) plain_text: Option<String>,
     pub(crate) html: Option<String>,
@@ -136,6 +139,13 @@ pub(crate) struct MacosRawPasteboard {
     pub(crate) native_png: Option<Vec<u8>>,
     pub(crate) raw_tiff: Option<Vec<u8>>,
     pub(crate) native_formats: Vec<CapturedNativeFormat>,
+}
+
+pub(crate) enum MacosPasteboardReadResult {
+    Ready(MacosRawPasteboard),
+    ConfidentialBlocked,
+    TornChangeCount,
+    Unavailable,
 }
 
 pub(crate) unsafe fn shared_application() -> *mut c_void {
@@ -882,22 +892,31 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
 }
 
 pub(crate) fn read_pasteboard_raw(
+    check_confidential: bool,
     max_text_bytes: usize,
     max_image_bytes: usize,
     collect_native_raw: bool,
-) -> Option<MacosRawPasteboard> {
+) -> MacosPasteboardReadResult {
     let _pool = AutoreleasePool::new();
-    // SAFETY: Reads `NSPasteboard.generalPasteboard` types, items, strings, and data buffers
-    // within a single autorelease pool scope on this thread.
+    // SAFETY: Reads `NSPasteboard.generalPasteboard` types, changeCount, items, strings, and data
+    // buffers within a single autorelease pool scope on this thread.
     unsafe {
         let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
         if pb.is_null() {
-            return None;
+            return MacosPasteboardReadResult::Unavailable;
         }
+        let change_sel = sel(c"changeCount");
+        let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
         let formats = read_types_from_pasteboard_ptr(pb);
+        let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
+        if plan.block_confidential {
+            return MacosPasteboardReadResult::ConfidentialBlocked;
+        }
 
         let mut files = Vec::new();
-        if let Some(file_uti) = rust_to_nsstring("public.file-url") {
+        if plan.read_files
+            && let Some(file_uti) = rust_to_nsstring("public.file-url")
+        {
             let items = msg_ptr0(pb, sel(c"pasteboardItems"));
             let item_count = msg_usize0(items, sel(c"count")).min(4_096);
             let obj_at = sel(c"objectAtIndex:");
@@ -933,34 +952,50 @@ pub(crate) fn read_pasteboard_raw(
         let str_for_type = sel(c"stringForType:");
         let data_for_type = sel(c"dataForType:");
 
-        let plain_text = rust_to_nsstring("public.utf8-plain-text").and_then(|uti| {
-            nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
-        });
-
-        let html = rust_to_nsstring("public.html")
-            .and_then(|uti| {
+        let plain_text = if plan.read_plain_text {
+            rust_to_nsstring("public.utf8-plain-text").and_then(|uti| {
                 nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
             })
-            .filter(|s| s.len() <= max_text_bytes && !s.is_empty());
+        } else {
+            None
+        };
 
-        let rtf = rust_to_nsstring("public.rtf")
-            .and_then(|uti| {
+        let html = if plan.read_html {
+            rust_to_nsstring("public.html")
+                .and_then(|uti| {
+                    nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
+                })
+                .filter(|s| s.len() <= max_text_bytes && !s.is_empty())
+        } else {
+            None
+        };
+
+        let rtf = if plan.read_rtf {
+            rust_to_nsstring("public.rtf")
+                .and_then(|uti| {
+                    nsdata_to_vec(
+                        msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                        max_text_bytes,
+                    )
+                })
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let native_png = if plan.read_png {
+            rust_to_nsstring("public.png").and_then(|uti| {
                 nsdata_to_vec(
                     msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                    max_text_bytes,
+                    max_image_bytes,
                 )
             })
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .filter(|s| !s.is_empty());
+        } else {
+            None
+        };
 
-        let native_png = rust_to_nsstring("public.png").and_then(|uti| {
-            nsdata_to_vec(
-                msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                max_image_bytes,
-            )
-        });
-
-        let raw_tiff = if native_png.is_none() {
+        let raw_tiff = if native_png.is_none() && plan.allow_tiff_fallback {
             rust_to_nsstring("public.tiff").and_then(|uti| {
                 nsdata_to_vec(
                     msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
@@ -972,7 +1007,7 @@ pub(crate) fn read_pasteboard_raw(
         };
 
         let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
-        if collect_native_raw {
+        if plan.collect_native_raw {
             let length_sel = sel(c"length");
             for fmt in &formats {
                 if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(fmt) {
@@ -995,8 +1030,15 @@ pub(crate) fn read_pasteboard_raw(
             }
         }
 
-        Some(MacosRawPasteboard {
+        let change_after = u64::try_from(msg_isize0(pb, change_sel)).ok();
+        if is_pasteboard_change_count_torn(change_before, change_after) {
+            return MacosPasteboardReadResult::TornChangeCount;
+        }
+
+        MacosPasteboardReadResult::Ready(MacosRawPasteboard {
             formats,
+            os_confidential: plan.os_confidential,
+            deferred_word_link_object: plan.deferred_word_link_object,
             files,
             plain_text,
             html,
@@ -1088,11 +1130,14 @@ fn write_pasteboard_transaction(
                 }
             }
             ClipboardPayload::RichText { plain, html, rtf } => {
+                let mut wrote_plain = false;
+                let mut wrote_html = false;
+                let mut wrote_rtf = false;
                 if let (Some(ns_str), Some(uti)) = (
                     rust_to_nsstring(plain),
                     rust_to_nsstring("public.utf8-plain-text"),
                 ) {
-                    let _ = msg_bool2_ptr_ptr(pb, set_str, ns_str, uti);
+                    wrote_plain = msg_bool2_ptr_ptr(pb, set_str, ns_str, uti);
                 }
                 if let Some(h) = html {
                     let clean_html = normalize_html_for_clipboard_write(h);
@@ -1102,7 +1147,7 @@ fn write_pasteboard_transaction(
                             rust_to_nsstring("public.html"),
                         )
                     {
-                        let _ = msg_bool2_ptr_ptr(pb, set_str, ns_html, uti);
+                        wrote_html = msg_bool2_ptr_ptr(pb, set_str, ns_html, uti);
                     }
                 }
                 if let Some(r) = rtf
@@ -1112,8 +1157,9 @@ fn write_pasteboard_transaction(
                         rust_to_nsstring("public.rtf"),
                     )
                 {
-                    let _ = msg_bool2_ptr_ptr(pb, set_data, ns_rtf, uti);
+                    wrote_rtf = msg_bool2_ptr_ptr(pb, set_data, ns_rtf, uti);
                 }
+                validate_macos_richtext_write_outcome(wrote_plain, wrote_html, wrote_rtf)?;
             }
             ClipboardPayload::Image { png_bytes, .. } => {
                 let ns_png = slice_to_nsdata(png_bytes)

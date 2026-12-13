@@ -675,6 +675,110 @@ impl NativeFormatBudgetCollector {
     }
 }
 
+/// Pre-materialization read plan for macOS `NSPasteboard` derived purely from advertised UTI names.
+///
+/// Computing this plan before calling `stringForType:` / `dataForType:` guarantees that:
+/// 1. Confidential password-manager entries never materialize plaintext into memory;
+/// 2. Microsoft Word deferred link objects (`com.microsoft.Link-Source` + `com.microsoft.ObjectLink`)
+///    never trigger eager `public.tiff` rasterization deadlocks;
+/// 3. Heavy design suites (Photoshop/Illustrator) skip fallback TIFF rasterization when text/HTML/RTF
+///    is present while still capturing pure selection images when no text representation exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacosPasteboardReadPlan {
+    pub os_confidential: bool,
+    pub block_confidential: bool,
+    pub deferred_word_link_object: bool,
+    pub read_files: bool,
+    pub read_plain_text: bool,
+    pub read_html: bool,
+    pub read_rtf: bool,
+    pub read_png: bool,
+    pub allow_tiff_fallback: bool,
+    pub collect_native_raw: bool,
+}
+
+/// Builds a pre-materialization read plan from advertised macOS `NSPasteboard` UTI names.
+pub fn plan_macos_pasteboard_read(
+    formats: &[String],
+    check_confidential: bool,
+    collect_native_raw: bool,
+) -> MacosPasteboardReadPlan {
+    let os_confidential = formats
+        .iter()
+        .any(|ty| is_macos_confidential_pasteboard_type(ty));
+    let block_confidential = check_confidential && os_confidential;
+    let deferred_word_link_object = has_deferred_word_link_formats(formats);
+
+    if block_confidential || formats.is_empty() {
+        return MacosPasteboardReadPlan {
+            os_confidential,
+            block_confidential,
+            deferred_word_link_object,
+            read_files: false,
+            read_plain_text: false,
+            read_html: false,
+            read_rtf: false,
+            read_png: false,
+            allow_tiff_fallback: false,
+            collect_native_raw: false,
+        };
+    }
+
+    let has_uti = |needle: &str| {
+        formats
+            .iter()
+            .any(|f| f.trim().eq_ignore_ascii_case(needle))
+    };
+
+    let read_files = has_uti("public.file-url") || has_uti("NSFilenamesPboardType");
+    let read_plain_text = has_uti("public.utf8-plain-text")
+        || has_uti("NSStringPboardType")
+        || has_uti("public.plain-text")
+        || has_uti("public.utf16-plain-text");
+    let read_html = has_uti("public.html") || has_uti("Apple HTML pasteboard type");
+    let read_rtf = has_uti("public.rtf") || has_uti("NeXT Rich Text Format v1.0 pasteboard type");
+    let read_png = has_uti("public.png");
+    let has_any_text_uti = read_plain_text || read_html || read_rtf;
+    let has_heavy_design = formats.iter().any(|f| is_heavy_deferred_design_format(f));
+    let allow_tiff_fallback = has_uti("public.tiff")
+        && !deferred_word_link_object
+        && !(has_heavy_design && has_any_text_uti);
+
+    MacosPasteboardReadPlan {
+        os_confidential,
+        block_confidential: false,
+        deferred_word_link_object,
+        read_files,
+        read_plain_text,
+        read_html,
+        read_rtf,
+        read_png,
+        allow_tiff_fallback,
+        collect_native_raw,
+    }
+}
+
+/// Returns `true` when `NSPasteboard.changeCount` drifted between the start and end of a read
+/// transaction, indicating a concurrent external clipboard overwrite that could tear multi-format data.
+pub const fn is_pasteboard_change_count_torn(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if b != a)
+}
+
+/// Validates that at least one representation of a `RichText` payload succeeded on `NSPasteboard`.
+pub fn validate_macos_richtext_write_outcome(
+    wrote_plain: bool,
+    wrote_html: bool,
+    wrote_rtf: bool,
+) -> Result<(), cbx_model::PlatformError> {
+    if wrote_plain || wrote_html || wrote_rtf {
+        Ok(())
+    } else {
+        Err(cbx_model::PlatformError::Clipboard(
+            "NSPasteboard RichText write failed for all representations".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
