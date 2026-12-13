@@ -262,6 +262,58 @@ pub const fn is_primary_mouse_button_held(
     (pressed_mouse_buttons_mask & 1) != 0 || cg_left_button_down
 }
 
+/// AppKit `NSEventTypeLeftMouseDown` raw enum value (`1`).
+pub const NS_EVENT_TYPE_LEFT_MOUSE_DOWN: usize = 1;
+
+/// Drag initiation strategy selected for macOS [`WindowFrameBackend::begin_native_window_drag`].
+///
+/// `-[NSWindow performWindowDragWithEvent:]` requires a live hardware `NSEventTypeLeftMouseDown`
+/// event while the primary mouse button is physically pressed; passing `LeftMouseDragged`,
+/// `MouseMoved`, `AppKitDefined`, or synthetic events raises an Objective-C exception in AppKit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosWindowDragStrategy {
+    Abort,
+    NativePerformDrag,
+    ManualTrackingFallback,
+}
+
+/// Selects a crash-free window drag strategy from current primary button state and
+/// `[NSApp currentEvent].type`.
+pub const fn select_macos_window_drag_strategy(
+    primary_button_held: bool,
+    current_event_type: Option<usize>,
+) -> MacosWindowDragStrategy {
+    if !primary_button_held {
+        return MacosWindowDragStrategy::Abort;
+    }
+    match current_event_type {
+        Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN) => MacosWindowDragStrategy::NativePerformDrag,
+        _ => MacosWindowDragStrategy::ManualTrackingFallback,
+    }
+}
+
+/// Computes the translated AppKit bottom-left frame for manual drag tracking, preserving window
+/// dimensions and failing closed on non-finite cursor samples.
+pub fn compute_cocoa_drag_frame(
+    start: CocoaFrameRect,
+    start_mouse: (f64, f64),
+    cur_mouse: (f64, f64),
+) -> CocoaFrameRect {
+    if !start_mouse.0.is_finite()
+        || !start_mouse.1.is_finite()
+        || !cur_mouse.0.is_finite()
+        || !cur_mouse.1.is_finite()
+    {
+        return start;
+    }
+    CocoaFrameRect {
+        x: start.x + (cur_mouse.0 - start_mouse.0),
+        y: start.y + (cur_mouse.1 - start_mouse.1),
+        width: start.width,
+        height: start.height,
+    }
+}
+
 /// macOS AppKit backend implementing [`WindowFrameBackend`] for the main panel and pin stickers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFrameBackend;
@@ -285,11 +337,12 @@ mod macos_impl {
     use cbx_platform_shared::WindowFrameBackend;
 
     use super::{
-        CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend,
-        RESIZE_TRACKING_POLL_INTERVAL_SECS, cocoa_frames_differ, compute_cocoa_resize_frame,
-        content_max_size_points, content_min_size_points, decode_resize_edge, encode_resize_edge,
+        CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowDragStrategy,
+        MacosWindowFrameBackend, RESIZE_TRACKING_POLL_INTERVAL_SECS, cocoa_frames_differ,
+        compute_cocoa_drag_frame, compute_cocoa_resize_frame, content_max_size_points,
+        content_min_size_points, decode_resize_edge, encode_resize_edge,
         is_primary_mouse_button_held, main_window_collection_behavior,
-        sharing_type_for_capture_protection,
+        select_macos_window_drag_strategy, sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
         NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_cocoa_frame_in_ca_transaction,
@@ -364,12 +417,11 @@ mod macos_impl {
     }
 
     /// Runs a non-reentrant AppKit `NSEventTrackingRunLoopMode` loop on the main queue after GPUI
-    /// releases its `App` borrow, tracking global `[NSEvent mouseLocation]` across displays and
-    /// committing each frame change synchronously via `CATransaction`.
-    unsafe extern "C" fn run_interactive_resize_session(context: *mut c_void) {
-        let Some(edge) = decode_resize_edge(context as usize) else {
-            return;
-        };
+    /// releases its `App` borrow, updating the main window frame through `compute_frame`.
+    unsafe fn run_interactive_frame_tracking_session(
+        flush_end: bool,
+        compute_frame: impl Fn(CocoaFrameRect, (f64, f64), (f64, f64)) -> CocoaFrameRect,
+    ) {
         if RESIZE_SESSION_ACTIVE.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -390,26 +442,15 @@ mod macos_impl {
             if !is_nswindow_live(win) || !msg_bool0(win, sel(c"isVisible")) {
                 return;
             }
-
             let app = shared_application();
-            if app.is_null() {
-                return;
-            }
             let tracking_mode = NSEventTrackingRunLoopMode;
-            if tracking_mode.is_null() {
+            if app.is_null() || tracking_mode.is_null() {
                 return;
             }
 
             let start_frame = cg_rect_to_cocoa(msg_rect0(win, sel(c"frame")));
             let start_loc = msg_point0(ns_event_cls, sel(c"mouseLocation"));
             let start_mouse = (start_loc.x, start_loc.y);
-            let (min_vis_w, min_vis_h) = global_window_chrome().main_min_visual_size_logical();
-            let (max_vis_w, max_vis_h) = global_window_chrome().main_max_visual_size_logical();
-            let min_outer =
-                content_min_size_points(min_vis_w, min_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
-            let max_outer =
-                content_max_size_points(max_vis_w, max_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
-
             let mut last_frame = start_frame;
             let ns_date_cls = cls(c"NSDate");
             let date_sel = sel(c"dateWithTimeIntervalSinceNow:");
@@ -438,14 +479,7 @@ mod macos_impl {
                         break;
                     }
                     let loc = msg_point0(ns_event_cls, mouse_loc_sel);
-                    let next = compute_cocoa_resize_frame(
-                        start_frame,
-                        start_mouse,
-                        (loc.x, loc.y),
-                        edge,
-                        min_outer,
-                        max_outer,
-                    );
+                    let next = compute_frame(start_frame, start_mouse, (loc.x, loc.y));
                     if cocoa_frames_differ(last_frame, next) {
                         apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
                         last_frame = next;
@@ -456,14 +490,7 @@ mod macos_impl {
                 match msg_usize0(event, event_type_sel) {
                     NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED => {
                         let loc = msg_point0(ns_event_cls, mouse_loc_sel);
-                        let next = compute_cocoa_resize_frame(
-                            start_frame,
-                            start_mouse,
-                            (loc.x, loc.y),
-                            edge,
-                            min_outer,
-                            max_outer,
-                        );
+                        let next = compute_frame(start_frame, start_mouse, (loc.x, loc.y));
                         if cocoa_frames_differ(last_frame, next) {
                             apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
                             last_frame = next;
@@ -471,14 +498,7 @@ mod macos_impl {
                     }
                     NS_EVENT_TYPE_LEFT_MOUSE_UP => {
                         let loc = msg_point0(ns_event_cls, mouse_loc_sel);
-                        let next = compute_cocoa_resize_frame(
-                            start_frame,
-                            start_mouse,
-                            (loc.x, loc.y),
-                            edge,
-                            min_outer,
-                            max_outer,
-                        );
+                        let next = compute_frame(start_frame, start_mouse, (loc.x, loc.y));
                         if cocoa_frames_differ(last_frame, next) {
                             apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
                         }
@@ -498,13 +518,43 @@ mod macos_impl {
                             break;
                         }
                     }
-                    NS_EVENT_TYPE_RIGHT_MOUSE_DOWN => {
-                        break;
-                    }
+                    NS_EVENT_TYPE_RIGHT_MOUSE_DOWN => break,
                     _ => {}
                 }
             }
-            flush_ca_transaction();
+            if flush_end {
+                flush_ca_transaction();
+            }
+        }
+    }
+
+    unsafe extern "C" fn run_interactive_resize_session(context: *mut c_void) {
+        let Some(edge) = decode_resize_edge(context as usize) else {
+            return;
+        };
+        let (min_vis_w, min_vis_h) = global_window_chrome().main_min_visual_size_logical();
+        let (max_vis_w, max_vis_h) = global_window_chrome().main_max_visual_size_logical();
+        let min_outer = content_min_size_points(min_vis_w, min_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
+        let max_outer = content_max_size_points(max_vis_w, max_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
+        // SAFETY: Runs on `_dispatch_main_q` outside active GPUI borrows.
+        unsafe {
+            run_interactive_frame_tracking_session(true, |start, origin_mouse, cur_mouse| {
+                compute_cocoa_resize_frame(
+                    start,
+                    origin_mouse,
+                    cur_mouse,
+                    edge,
+                    min_outer,
+                    max_outer,
+                )
+            });
+        }
+    }
+
+    unsafe extern "C" fn run_interactive_drag_session(_context: *mut c_void) {
+        // SAFETY: Runs on `_dispatch_main_q` outside active GPUI borrows.
+        unsafe {
+            run_interactive_frame_tracking_session(false, compute_cocoa_drag_frame);
         }
     }
 
@@ -749,14 +799,33 @@ mod macos_impl {
 
         fn begin_native_window_drag(&self) {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Starts an AppKit window drag using the current mouse event when available.
+            // SAFETY: Verifies primary mouse button state and `NSEventTypeLeftMouseDown` before
+            // invoking `performWindowDragWithEvent:`, falling back to manual tracking if async
+            // dispatch already advanced `[NSApp currentEvent]`.
             unsafe {
+                let ns_event_cls = cls(c"NSEvent");
+                let primary_held =
+                    primary_mouse_button_is_held(ns_event_cls, sel(c"pressedMouseButtons"));
                 let app = shared_application();
-                let event = msg_ptr0(app, sel(c"currentEvent"));
-                if let Some(win) = resolve_role_window(WindowRole::Main)
-                    && !event.is_null()
-                {
-                    msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
+                let event = if app.is_null() {
+                    null_mut()
+                } else {
+                    msg_ptr0(app, sel(c"currentEvent"))
+                };
+                let event_type = (!event.is_null()).then(|| msg_usize0(event, sel(c"type")));
+                match select_macos_window_drag_strategy(primary_held, event_type) {
+                    MacosWindowDragStrategy::Abort => {}
+                    MacosWindowDragStrategy::NativePerformDrag => {
+                        if let Some(win) = resolve_role_window(WindowRole::Main)
+                            && is_nswindow_live(win)
+                            && msg_bool0(win, sel(c"isVisible"))
+                        {
+                            msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
+                        }
+                    }
+                    MacosWindowDragStrategy::ManualTrackingFallback => {
+                        dispatch_main_async(null_mut(), run_interactive_drag_session);
+                    }
                 }
             }
         }
@@ -1272,6 +1341,102 @@ mod tests {
             let bit0 = (mask & 1) != 0;
             assert_eq!(is_primary_mouse_button_held(mask, false), bit0);
             assert!(is_primary_mouse_button_held(mask, true));
+        }
+    }
+
+    #[test]
+    fn counterexample_macos_window_drag_guards_perform_drag_against_non_mousedown_events() {
+        // Async GPUI dispatch often arrives when `[NSApp currentEvent]` is `LeftMouseDragged` (6),
+        // `MouseMoved` (5), `AppKitDefined` (13), or `nil`; passing those to
+        // `performWindowDragWithEvent:` raises an AppKit ObjC exception.
+        assert_eq!(
+            select_macos_window_drag_strategy(true, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN)),
+            MacosWindowDragStrategy::NativePerformDrag
+        );
+        for non_down in [None, Some(2), Some(5), Some(6), Some(13)] {
+            assert_eq!(
+                select_macos_window_drag_strategy(true, non_down),
+                MacosWindowDragStrategy::ManualTrackingFallback
+            );
+        }
+        assert_eq!(
+            select_macos_window_drag_strategy(false, Some(NS_EVENT_TYPE_LEFT_MOUSE_DOWN)),
+            MacosWindowDragStrategy::Abort
+        );
+        assert_eq!(
+            select_macos_window_drag_strategy(false, None),
+            MacosWindowDragStrategy::Abort
+        );
+
+        let start = CocoaFrameRect {
+            x: 120.0,
+            y: 340.0,
+            width: 420.0,
+            height: 600.0,
+        };
+        assert_eq!(
+            compute_cocoa_drag_frame(start, (200.0, 500.0), (245.5, 470.0)),
+            CocoaFrameRect {
+                x: 165.5,
+                y: 310.0,
+                width: 420.0,
+                height: 600.0,
+            }
+        );
+        assert_eq!(
+            compute_cocoa_drag_frame(start, (200.0, 500.0), (f64::NAN, 470.0)),
+            start
+        );
+    }
+
+    #[test]
+    fn property_macos_window_drag_strategy_and_translation_preserve_size_and_safety() {
+        for ev_type in 0_usize..=40 {
+            assert_eq!(
+                select_macos_window_drag_strategy(false, Some(ev_type)),
+                MacosWindowDragStrategy::Abort
+            );
+            let expected = if ev_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
+                MacosWindowDragStrategy::NativePerformDrag
+            } else {
+                MacosWindowDragStrategy::ManualTrackingFallback
+            };
+            assert_eq!(
+                select_macos_window_drag_strategy(true, Some(ev_type)),
+                expected
+            );
+        }
+
+        let start = CocoaFrameRect {
+            x: -1440.0,
+            y: 120.0,
+            width: 480.0,
+            height: 640.0,
+        };
+        let mut seed: u64 = 0xD2A6_2026_1213_0001;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let dx = ((seed & 0xFFFF) as i16) as f64 / 16.0;
+            let dy = (((seed >> 16) & 0xFFFF) as i16) as f64 / 16.0;
+            let origin_mouse = (300.0, 400.0);
+            let moved = compute_cocoa_drag_frame(
+                start,
+                origin_mouse,
+                (origin_mouse.0 + dx, origin_mouse.1 + dy),
+            );
+            assert_eq!(moved.width, start.width);
+            assert_eq!(moved.height, start.height);
+            assert!((moved.x - (start.x + dx)).abs() < 1e-9);
+            assert!((moved.y - (start.y + dy)).abs() < 1e-9);
+            let back = compute_cocoa_drag_frame(
+                moved,
+                (origin_mouse.0 + dx, origin_mouse.1 + dy),
+                origin_mouse,
+            );
+            assert!((back.x - start.x).abs() < 1e-9);
+            assert!((back.y - start.y).abs() < 1e-9);
         }
     }
 }

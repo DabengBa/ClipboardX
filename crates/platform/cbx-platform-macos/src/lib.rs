@@ -59,10 +59,12 @@ pub use system::{
 };
 pub use window::{
     MAIN_WINDOW_HIDDEN_COLLECTION_BEHAVIOR, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
-    MacosWindowFrameBackend, NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
+    MacosWindowDragStrategy, MacosWindowFrameBackend, NS_EVENT_TYPE_LEFT_MOUSE_DOWN,
+    NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
     NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY,
     NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE, NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY,
     NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, RESIZE_TRACKING_POLL_INTERVAL_SECS,
-    is_primary_mouse_button_held, logical_corner_radius, main_window_collection_behavior,
+    compute_cocoa_drag_frame, is_primary_mouse_button_held, logical_corner_radius,
+    main_window_collection_behavior, select_macos_window_drag_strategy,
     sharing_type_for_capture_protection,
 };
