@@ -334,6 +334,7 @@ pub struct EisKeyboardSession<S: Read + Write> {
     keyboard_id: u64,
     last_serial: u32,
     emulate_sequence: u32,
+    device_resumed: bool,
 }
 
 impl<S: Read + Write> EisKeyboardSession<S> {
@@ -557,6 +558,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
                         keyboard_id: kid,
                         last_serial,
                         emulate_sequence: 0,
+                        device_resumed: true,
                     });
                 }
                 continue;
@@ -584,8 +586,138 @@ impl<S: Read + Write> EisKeyboardSession<S> {
         ))
     }
 
+    /// Drains any pending server frames until the underlying stream reports `WouldBlock`/`TimedOut`,
+    /// replying to `ei_connection.ping`, tracking updated `last_serial` across `resumed`/`paused`
+    /// and `modifiers` events, and failing closed on disconnect, destruction, EOF, or paused state.
+    pub fn pump_pending_events(&mut self) -> io::Result<()> {
+        const MAX_PUMP_FRAMES: usize = 64;
+        for _ in 0..MAX_PUMP_FRAMES {
+            let Some(frame) = Self::try_read_nonblocking_frame(&mut self.stream)? else {
+                break;
+            };
+            if frame.object_id == self.connection_id {
+                match frame.opcode {
+                    EI_CONNECTION_EVT_DISCONNECTED | EI_CONNECTION_EVT_INVALID_OBJECT => {
+                        self.device_resumed = false;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "EIS server closed or invalidated cached connection",
+                        ));
+                    }
+                    EI_CONNECTION_EVT_PING => {
+                        let mut cur = EisPayloadCursor::new(&frame.payload);
+                        let ping_id = cur.take_u64()?;
+                        let _ver = cur.take_u32()?;
+                        Self::write_u64_frame(&mut self.stream, ping_id, EI_PINGPONG_REQ_DONE, 0)?;
+                        self.stream.flush()?;
+                    }
+                    _ => {}
+                }
+            } else if frame.object_id == self.seat_id {
+                if frame.opcode == EI_SEAT_EVT_DESTROYED {
+                    self.device_resumed = false;
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "EIS seat destroyed",
+                    ));
+                }
+            } else if frame.object_id == self.device_id {
+                match frame.opcode {
+                    EI_DEVICE_EVT_DESTROYED => {
+                        self.device_resumed = false;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "EIS keyboard device destroyed",
+                        ));
+                    }
+                    EI_DEVICE_EVT_RESUMED => {
+                        let mut cur = EisPayloadCursor::new(&frame.payload);
+                        self.last_serial = cur.take_u32()?;
+                        self.device_resumed = true;
+                    }
+                    EI_DEVICE_EVT_PAUSED => {
+                        let mut cur = EisPayloadCursor::new(&frame.payload);
+                        self.last_serial = cur.take_u32()?;
+                        self.device_resumed = false;
+                    }
+                    _ => {}
+                }
+            } else if frame.object_id == self.keyboard_id {
+                match frame.opcode {
+                    EI_KEYBOARD_EVT_DESTROYED => {
+                        self.device_resumed = false;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "EIS keyboard interface destroyed",
+                        ));
+                    }
+                    EI_KEYBOARD_EVT_MODIFIERS => {
+                        let mut cur = EisPayloadCursor::new(&frame.payload);
+                        if let Ok(serial) = cur.take_u32() {
+                            self.last_serial = serial;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.device_resumed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "EIS keyboard device is paused",
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_read_nonblocking_frame(reader: &mut S) -> io::Result<Option<EisFrame>> {
+        let mut header = [0u8; EIS_HEADER_BYTES];
+        match reader.read(&mut header[..1]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "EIS server closed transport stream",
+                ));
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+        reader.read_exact(&mut header[1..])?;
+        let object_id = u64::from_le_bytes([
+            header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
+        ]);
+        let msglen = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let opcode = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        if !(EIS_HEADER_BYTES..=MAX_EIS_FRAME_BYTES).contains(&msglen) || !msglen.is_multiple_of(4)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid EIS frame length {msglen}"),
+            ));
+        }
+        let payload_len = msglen - EIS_HEADER_BYTES;
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader.read_exact(&mut payload)?;
+        }
+        Ok(Some(EisFrame {
+            object_id,
+            opcode,
+            payload,
+        }))
+    }
+
     /// Emits an emulated key sequence bracketed by `start_emulating` and `stop_emulating`,
-    /// automatically releasing any pressed keys in reverse (LIFO) order if a write fails midway.
+    /// recording pressed keys as soon as the press frame is written so any subsequent frame or
+    /// flush error releases every potentially pressed key in reverse (LIFO) order.
     pub fn send_key_steps(&mut self, steps: &[EisKeyStep]) -> io::Result<()> {
         if steps.is_empty() {
             return Ok(());
@@ -600,15 +732,23 @@ impl<S: Read + Write> EisKeyboardSession<S> {
 
         let mut held_keys: Vec<u32> = Vec::with_capacity(steps.len());
         for &step in steps {
-            if let Err(write_err) = self.write_single_key_and_frame(step) {
+            if let Err(write_err) = self.write_key_raw(step.keycode, step.pressed) {
                 self.rollback_held_keys_and_stop(&held_keys);
                 return Err(write_err);
             }
-            if step.pressed {
-                if !held_keys.contains(&step.keycode) {
-                    held_keys.push(step.keycode);
-                }
-            } else if let Some(pos) = held_keys.iter().rposition(|&k| k == step.keycode) {
+            if step.pressed && !held_keys.contains(&step.keycode) {
+                held_keys.push(step.keycode);
+            }
+            let frame_res = self
+                .write_device_frame_raw(now_timestamp_micros())
+                .and_then(|()| self.stream.flush());
+            if let Err(write_err) = frame_res {
+                self.rollback_held_keys_and_stop(&held_keys);
+                return Err(write_err);
+            }
+            if !step.pressed
+                && let Some(pos) = held_keys.iter().rposition(|&k| k == step.keycode)
+            {
                 held_keys.remove(pos);
             }
         }
@@ -644,6 +784,14 @@ impl<S: Read + Write> EisKeyboardSession<S> {
 
     pub const fn keyboard_id(&self) -> u64 {
         self.keyboard_id
+    }
+
+    pub const fn last_serial(&self) -> u32 {
+        self.last_serial
+    }
+
+    pub const fn is_resumed(&self) -> bool {
+        self.device_resumed
     }
 
     pub fn into_inner(self) -> S {
@@ -717,6 +865,18 @@ impl<S: Read + Write> EisKeyboardSession<S> {
     }
 }
 
+#[cfg(unix)]
+impl EisKeyboardSession<std::os::unix::net::UnixStream> {
+    /// Temporarily switches the underlying `UnixStream` to non-blocking mode to drain and respond
+    /// to any queued server events before injecting new key steps, always restoring blocking mode.
+    pub fn pump_unix_pending_events(&mut self) -> io::Result<()> {
+        self.stream.set_nonblocking(true)?;
+        let res = self.pump_pending_events();
+        let restore_res = self.stream.set_nonblocking(false);
+        res.and(restore_res)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -735,6 +895,7 @@ mod tests {
         tx: Vec<u8>,
         fail_once_on_flush_call: Option<usize>,
         flush_calls: usize,
+        would_block_at_eof: bool,
     }
 
     impl MemoryDuplexStream {
@@ -744,13 +905,31 @@ mod tests {
                 tx: Vec::new(),
                 fail_once_on_flush_call,
                 flush_calls: 0,
+                would_block_at_eof: false,
+            }
+        }
+
+        fn new_nonblocking_tail(server_script: Vec<u8>) -> Self {
+            Self {
+                rx: Cursor::new(server_script),
+                tx: Vec::new(),
+                fail_once_on_flush_call: None,
+                flush_calls: 0,
+                would_block_at_eof: true,
             }
         }
     }
 
     impl Read for MemoryDuplexStream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.rx.read(buf)
+            let n = self.rx.read(buf)?;
+            if n == 0 && self.would_block_at_eof {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "no queued frames",
+                ));
+            }
+            Ok(n)
         }
     }
 
@@ -977,6 +1156,200 @@ mod tests {
             frames.last().map(|f| (f.object_id, f.opcode)),
             Some((TEST_DEV_ID, EI_DEVICE_REQ_STOP_EMULATING))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_eis_flush_failure_releases_already_written_current_press_key()
+    -> io::Result<()> {
+        // Flush #7 fails right after `V down` was already written into the transport stream.
+        // Rollback must release V -> Shift -> Ctrl in strict LIFO order so V is never left stuck.
+        let duplex = MemoryDuplexStream::new(build_standard_server_handshake_script(), Some(7));
+        let mut session = EisKeyboardSession::connect_and_bind(duplex)?;
+        assert!(
+            session
+                .send_key_steps(&eis_paste_steps(PasteShortcut::CtrlShiftV))
+                .is_err()
+        );
+
+        let frames = decode_all_frames(&session.into_inner().tx)?;
+        let mut key_ops: Vec<(u32, u32)> = Vec::new();
+        for f in &frames {
+            if f.object_id == TEST_KBD_ID && f.opcode == EI_KEYBOARD_REQ_KEY {
+                let mut c = EisPayloadCursor::new(&f.payload);
+                key_ops.push((c.take_u32()?, c.take_u32()?));
+            }
+        }
+        assert_eq!(
+            key_ops,
+            vec![
+                (EVDEV_KEY_LEFTCTRL, EI_KEY_STATE_PRESSED),
+                (EVDEV_KEY_LEFTSHIFT, EI_KEY_STATE_PRESSED),
+                (EVDEV_KEY_V, EI_KEY_STATE_PRESSED),
+                (EVDEV_KEY_V, EI_KEY_STATE_RELEASED),
+                (EVDEV_KEY_LEFTSHIFT, EI_KEY_STATE_RELEASED),
+                (EVDEV_KEY_LEFTCTRL, EI_KEY_STATE_RELEASED),
+            ]
+        );
+
+        // Even a failure on the very first press (`Ctrl down`, flush #5) must release Ctrl.
+        let duplex_first =
+            MemoryDuplexStream::new(build_standard_server_handshake_script(), Some(5));
+        let mut session_first = EisKeyboardSession::connect_and_bind(duplex_first)?;
+        assert!(
+            session_first
+                .send_key_steps(&eis_paste_steps(PasteShortcut::PrimaryV))
+                .is_err()
+        );
+        let frames_first = decode_all_frames(&session_first.into_inner().tx)?;
+        let mut first_ops: Vec<(u32, u32)> = Vec::new();
+        for f in &frames_first {
+            if f.object_id == TEST_KBD_ID && f.opcode == EI_KEYBOARD_REQ_KEY {
+                let mut c = EisPayloadCursor::new(&f.payload);
+                first_ops.push((c.take_u32()?, c.take_u32()?));
+            }
+        }
+        assert_eq!(
+            first_ops,
+            vec![
+                (EVDEV_KEY_LEFTCTRL, EI_KEY_STATE_PRESSED),
+                (EVDEV_KEY_LEFTCTRL, EI_KEY_STATE_RELEASED),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_eis_pump_pending_events_replies_ping_tracks_serial_and_rejects_paused_or_eof()
+    -> io::Result<()> {
+        const SECOND_PING_ID: u64 = 0xFF00_0000_0000_0099;
+
+        let mut script = build_standard_server_handshake_script();
+        // Server sends ping + paused(77) + resumed(88) while session sits cached between pastes.
+        {
+            let mut b = EisPayloadBuilder::new();
+            b.put_u64(SECOND_PING_ID);
+            b.put_u32(1);
+            append_server_frame(
+                &mut script,
+                TEST_CONN_ID,
+                EI_CONNECTION_EVT_PING,
+                &b.finish(),
+            );
+            append_server_frame(
+                &mut script,
+                TEST_DEV_ID,
+                EI_DEVICE_EVT_PAUSED,
+                &77u32.to_le_bytes(),
+            );
+            append_server_frame(
+                &mut script,
+                TEST_DEV_ID,
+                EI_DEVICE_EVT_RESUMED,
+                &88u32.to_le_bytes(),
+            );
+        }
+
+        let mut session =
+            EisKeyboardSession::connect_and_bind(MemoryDuplexStream::new_nonblocking_tail(script))?;
+        assert_eq!(session.last_serial(), 42);
+        session.pump_pending_events()?;
+        assert_eq!(session.last_serial(), 88);
+        assert!(session.is_resumed());
+        session.send_key_steps(&eis_key_tap_steps(SimulatedKey::Tab))?;
+
+        let frames = decode_all_frames(&session.into_inner().tx)?;
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.object_id == SECOND_PING_ID && f.opcode == EI_PINGPONG_REQ_DONE)
+        );
+        let start_serial = frames
+            .iter()
+            .find(|f| f.object_id == TEST_DEV_ID && f.opcode == EI_DEVICE_REQ_START_EMULATING)
+            .and_then(|f| EisPayloadCursor::new(&f.payload).take_u32().ok());
+        assert_eq!(start_serial, Some(88));
+
+        // Paused device without subsequent resumed must fail closed so caller reconnects.
+        let mut paused_script = build_standard_server_handshake_script();
+        append_server_frame(
+            &mut paused_script,
+            TEST_DEV_ID,
+            EI_DEVICE_EVT_PAUSED,
+            &99u32.to_le_bytes(),
+        );
+        let mut paused_session = EisKeyboardSession::connect_and_bind(
+            MemoryDuplexStream::new_nonblocking_tail(paused_script),
+        )?;
+        let paused_err = paused_session.pump_pending_events();
+        assert_eq!(
+            paused_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::BrokenPipe)
+        );
+        assert!(!paused_session.is_resumed());
+
+        // Server closing the socket (EOF) must fail closed instead of pretending no events arrived.
+        let mut eof_session = EisKeyboardSession::connect_and_bind(MemoryDuplexStream::new(
+            build_standard_server_handshake_script(),
+            None,
+        ))?;
+        let eof_err = eof_session.pump_pending_events();
+        assert_eq!(
+            eof_err.err().map(|e| e.kind()),
+            Some(io::ErrorKind::ConnectionReset)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn property_eis_flush_failure_at_any_step_leaves_zero_stuck_keys_in_wire_stream()
+    -> io::Result<()> {
+        let sequences = [
+            eis_paste_steps(PasteShortcut::PrimaryV),
+            eis_paste_steps(PasteShortcut::CtrlShiftV),
+            eis_key_tap_steps(SimulatedKey::Tab),
+            eis_key_tap_steps(SimulatedKey::Enter),
+        ];
+
+        for seq in &sequences {
+            // Flush #4 is start_emulating; #5..(5 + seq.len()) cover every press and release step.
+            for fail_call in 4..=(5 + seq.len()) {
+                let duplex = MemoryDuplexStream::new(
+                    build_standard_server_handshake_script(),
+                    Some(fail_call),
+                );
+                let mut session = EisKeyboardSession::connect_and_bind(duplex)?;
+                assert!(
+                    session.send_key_steps(seq).is_err(),
+                    "expected error at fail_call={fail_call}"
+                );
+
+                let frames = decode_all_frames(&session.into_inner().tx)?;
+                assert_eq!(
+                    frames.last().map(|f| (f.object_id, f.opcode)),
+                    Some((TEST_DEV_ID, EI_DEVICE_REQ_STOP_EMULATING)),
+                    "missing STOP_EMULATING at fail_call={fail_call}"
+                );
+
+                let mut pressed = std::collections::BTreeSet::new();
+                for f in &frames {
+                    if f.object_id == TEST_KBD_ID && f.opcode == EI_KEYBOARD_REQ_KEY {
+                        let mut c = EisPayloadCursor::new(&f.payload);
+                        let code = c.take_u32()?;
+                        let state = c.take_u32()?;
+                        if state == EI_KEY_STATE_PRESSED {
+                            pressed.insert(code);
+                        } else {
+                            pressed.remove(&code);
+                        }
+                    }
+                }
+                assert!(
+                    pressed.is_empty(),
+                    "keys stayed pressed after failure at fail_call={fail_call}: {pressed:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

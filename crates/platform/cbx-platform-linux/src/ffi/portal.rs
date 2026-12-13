@@ -1474,7 +1474,12 @@ mod linux_imp {
         })?;
 
         if let Some(active) = guard.as_mut() {
-            if active.eis.send_key_steps(steps).is_ok() {
+            if active
+                .eis
+                .pump_unix_pending_events()
+                .and_then(|()| active.eis.send_key_steps(steps))
+                .is_ok()
+            {
                 return Ok(());
             }
             *guard = None;
