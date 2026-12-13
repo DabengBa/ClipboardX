@@ -328,10 +328,11 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
     collect_native_raw: bool,
 ) -> (Vec<String>, Vec<CapturedNativeFormat>) {
     let mut names = Vec::new();
-    let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
+    let mut custom_candidates: Vec<(u32, String)> = Vec::new();
     let mut fmt = 0u32;
     let mut name_buf = [0u16; 256];
 
+    // Phase 1: enumerate all advertised format names without materializing any clipboard payload.
     for _ in 0..MAX_ENUMERATED_FORMATS {
         // SAFETY: `EnumClipboardFormats` iterates registered formats while clipboard is open.
         fmt = unsafe { EnumClipboardFormats(fmt) };
@@ -352,38 +353,45 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
         }
         let name = String::from_utf16_lossy(&name_buf[..len as usize]);
         names.push(name.clone());
+        if collect_native_raw {
+            custom_candidates.push((fmt, name));
+        }
+    }
 
-        if !collect_native_raw
-            || collector.remaining_budget_bytes() == 0
-            || !collector.can_accept_name(&name)
-        {
-            continue;
-        }
+    // Phase 2: materialize safe custom registered formats only when not a deferred Word link object.
+    let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
+    if collect_native_raw && !cbx_platform_shared::has_deferred_word_link_formats(&names) {
+        for (fmt, name) in custom_candidates {
+            if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(&name) {
+                continue;
+            }
 
-        // SAFETY: Clipboard is open and `name` passed `is_forbidden_native_raw_format` pre-check,
-        // avoiding hazardous OLE/GDI/Shell delayed-rendering handles.
-        let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
-            continue;
-        };
-        if handle.0.is_null() {
-            continue;
+            // SAFETY: Clipboard is open and `name` passed `is_forbidden_native_raw_format`
+            // pre-check, avoiding hazardous OLE/GDI/Shell delayed-rendering handles.
+            let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
+                continue;
+            };
+            if handle.0.is_null() {
+                continue;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            // SAFETY: `hglobal` is a live clipboard global memory block while the clipboard lock is held.
+            let total_size = unsafe { GlobalSize(hglobal) };
+            if !collector.can_accept_len(total_size) {
+                continue;
+            }
+            // SAFETY: Locks `hglobal` only after confirming `1 <= total_size <= 16 MiB` and remaining
+            // batch budget sufficiency; `GlobalLockGuard` guarantees `GlobalUnlock`.
+            let locked = unsafe { GlobalLock(hglobal) };
+            if locked.is_null() {
+                continue;
+            }
+            let _unlock_guard = GlobalLockGuard { handle: hglobal };
+            // SAFETY: `total_size` bytes are valid and pinned for the lifetime of `_unlock_guard`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), total_size).to_vec() };
+            let _ = collector.try_push(name, bytes);
         }
-        let hglobal = HGLOBAL(handle.0);
-        // SAFETY: `hglobal` is a live clipboard global memory block while the clipboard lock is held.
-        let total_size = unsafe { GlobalSize(hglobal) };
-        if !collector.can_accept_len(total_size) {
-            continue;
-        }
-        // SAFETY: Locks `hglobal` only after confirming `1 <= total_size <= 16 MiB` and remaining
-        // batch budget sufficiency; `GlobalLockGuard` guarantees `GlobalUnlock`.
-        let locked = unsafe { GlobalLock(hglobal) };
-        if locked.is_null() {
-            continue;
-        }
-        let _unlock_guard = GlobalLockGuard { handle: hglobal };
-        // SAFETY: `total_size` bytes are valid and pinned for the lifetime of `_unlock_guard`.
-        let bytes = unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), total_size).to_vec() };
-        let _ = collector.try_push(name, bytes);
     }
 
     (names, collector.finish())

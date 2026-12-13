@@ -60,8 +60,8 @@ pub use privacy_markers::{
     is_windows_confidential_format_value, is_windows_dword_flag_confidential_format,
     is_windows_presence_confidential_format, linux_x11_emitted_confidential_markers,
     macos_emitted_confidential_markers, plan_macos_pasteboard_read,
-    validate_macos_richtext_write_outcome, windows_emitted_confidential_markers,
-    windows_privacy_rule_kind,
+    should_skip_win32_dib_fallback, validate_macos_richtext_write_outcome,
+    windows_emitted_confidential_markers, windows_privacy_rule_kind,
 };
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;

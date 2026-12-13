@@ -483,6 +483,7 @@ mod tests {
             "public.utf8-plain-text".to_owned(),
             "public.rtf".to_owned(),
             "public.tiff".to_owned(),
+            "NeXT TIFF v4.0 pasteboard type".to_owned(),
             MICROSOFT_WORD_LINK_SOURCE_TYPE.to_owned(),
             MICROSOFT_WORD_OBJECT_LINK_TYPE.to_owned(),
         ];
@@ -491,17 +492,42 @@ mod tests {
         assert!(word_plan.read_plain_text);
         assert!(word_plan.read_rtf);
         assert!(!word_plan.allow_tiff_fallback);
+        assert!(
+            !word_plan.collect_native_raw,
+            "deferred Word link object must also suppress raw custom UTI materialization"
+        );
+
+        // Legacy `NeXT TIFF v4.0 pasteboard type` and `com.apple.pict` must be forbidden from
+        // `collect_native_raw` so they cannot bypass `allow_tiff_fallback == false`.
+        for legacy in [
+            "NeXT TIFF v4.0 pasteboard type",
+            "com.apple.pict",
+            "Apple PICT pasteboard type",
+            "com.microsoft.Embed-Source",
+            "com.microsoft.Owner-Link",
+            "com.microsoft.Link-Source-Descriptor",
+            "com.microsoft.Object-Descriptor",
+        ] {
+            assert!(
+                cbx_platform_shared::is_forbidden_native_raw_format(legacy),
+                "legacy/deferred macOS pasteboard format `{legacy}` must be excluded from raw native capture"
+            );
+        }
 
         // Heavy design app with text skips fallback TIFF; pure design-app image selection without
-        // text preserves TIFF capture.
+        // text preserves TIFF capture (including legacy `NeXT TIFF v4.0 pasteboard type`).
         let ps_with_text = vec![
             "Adobe Photoshop Image".to_owned(),
             "public.utf8-plain-text".to_owned(),
             "public.tiff".to_owned(),
+            "NeXT TIFF v4.0 pasteboard type".to_owned(),
         ];
         assert!(!plan_macos_pasteboard_read(&ps_with_text, true, false).allow_tiff_fallback);
 
-        let ps_pure_image = vec!["Adobe Photoshop Image".to_owned(), "public.tiff".to_owned()];
+        let ps_pure_image = vec![
+            "Adobe Photoshop Image".to_owned(),
+            "NeXT TIFF v4.0 pasteboard type".to_owned(),
+        ];
         assert!(plan_macos_pasteboard_read(&ps_pure_image, true, false).allow_tiff_fallback);
     }
 
@@ -564,6 +590,10 @@ mod tests {
                     assert!(
                         !plan.allow_tiff_fallback,
                         "deferred Word link object must never allow eager TIFF fallback for mask={mask:#012b}"
+                    );
+                    assert!(
+                        !plan.collect_native_raw,
+                        "deferred Word link object must never collect raw custom UTIs for mask={mask:#012b}"
                     );
                 }
             }

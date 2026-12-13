@@ -329,7 +329,8 @@ mod win_native {
         // SAFETY: `clip_guard` holds the Win32 clipboard open on this thread.
         let seq_before = unsafe { GetClipboardSequenceNumber() };
         // SAFETY: `clip_guard` holds the clipboard open.
-        if check_confidential && unsafe { check_confidential_unlocked() } {
+        let os_confidential = unsafe { check_confidential_unlocked() };
+        if check_confidential && os_confidential {
             return NativeClipboardProbe::ConfidentialBlocked;
         }
 
@@ -360,7 +361,20 @@ mod win_native {
                 None
             };
 
-            let raw_dib = if !deferred_word_link && native_png.is_none() {
+            let has_any_text = atomic_text
+                .plain_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || atomic_text.html_raw.is_some()
+                || atomic_text.rtf_raw.is_some();
+            let skip_dib = cbx_platform_shared::should_skip_win32_dib_fallback(
+                &formats,
+                deferred_word_link,
+                native_png.is_some(),
+                has_any_text,
+            );
+
+            let raw_dib = if !skip_dib {
                 if IsClipboardFormatAvailable(CF_DIBV5_ID).is_ok() {
                     read_clipboard_bytes_unlocked(CF_DIBV5_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
                         .or_else(|| {
@@ -427,7 +441,7 @@ mod win_native {
         NativeClipboardProbe::Ready {
             formats,
             native_formats: ready_native_formats,
-            os_confidential: false,
+            os_confidential,
             outcome,
         }
     }
@@ -1003,5 +1017,40 @@ mod tests {
         if let Ok(mut sub) = backend.start_watcher(gate, sup, probe, Box::new(|_| {})) {
             sub.stop();
         }
+    }
+
+    #[test]
+    fn counterexample_win32_dib_guard_skips_design_suite_with_text_and_preserves_pure_selection() {
+        use cbx_platform_shared::should_skip_win32_dib_fallback;
+
+        let ps_with_text = vec![
+            "Adobe Photoshop Image".to_owned(),
+            "CF_UNICODETEXT".to_owned(),
+            "CF_DIB".to_owned(),
+        ];
+        assert!(should_skip_win32_dib_fallback(
+            &ps_with_text,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_skip_win32_dib_fallback(
+            &ps_with_text,
+            false,
+            false,
+            false
+        ));
+        assert!(should_skip_win32_dib_fallback(
+            &ps_with_text,
+            false,
+            true,
+            false
+        ));
+        assert!(should_skip_win32_dib_fallback(
+            &["CF_DIB".to_owned()],
+            true,
+            false,
+            false
+        ));
     }
 }

@@ -914,37 +914,58 @@ pub(crate) fn read_pasteboard_raw(
         }
 
         let mut files = Vec::new();
-        if plan.read_files
-            && let Some(file_uti) = rust_to_nsstring("public.file-url")
-        {
-            let items = msg_ptr0(pb, sel(c"pasteboardItems"));
-            let item_count = msg_usize0(items, sel(c"count")).min(4_096);
-            let obj_at = sel(c"objectAtIndex:");
-            let str_for_type = sel(c"stringForType:");
-            let url_cls = cls(c"NSURL");
-            let url_with_str = sel(c"URLWithString:");
-            let file_path_url_sel = sel(c"filePathURL");
-            let path_sel = sel(c"path");
+        if plan.read_files {
+            if let Some(file_uti) = rust_to_nsstring("public.file-url") {
+                let items = msg_ptr0(pb, sel(c"pasteboardItems"));
+                let item_count = msg_usize0(items, sel(c"count")).min(4_096);
+                let obj_at = sel(c"objectAtIndex:");
+                let str_for_type = sel(c"stringForType:");
+                let url_cls = cls(c"NSURL");
+                let url_with_str = sel(c"URLWithString:");
+                let file_path_url_sel = sel(c"filePathURL");
+                let path_sel = sel(c"path");
 
-            for i in 0..item_count {
-                let pb_item = msg_ptr1_usize(items, obj_at, i);
-                let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
-                if url_ns_str.is_null() {
-                    continue;
+                for i in 0..item_count {
+                    let pb_item = msg_ptr1_usize(items, obj_at, i);
+                    let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
+                    if url_ns_str.is_null() {
+                        continue;
+                    }
+                    let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
+                    if ns_url.is_null() {
+                        continue;
+                    }
+                    let resolved_url = {
+                        let fp = msg_ptr0(ns_url, file_path_url_sel);
+                        if fp.is_null() { ns_url } else { fp }
+                    };
+                    let path_ns = msg_ptr0(resolved_url, path_sel);
+                    if let Some(p) = nsstring_to_rust_lossless(path_ns)
+                        && !p.trim().is_empty()
+                    {
+                        files.push(p);
+                    }
                 }
-                let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
-                if ns_url.is_null() {
-                    continue;
-                }
-                let resolved_url = {
-                    let fp = msg_ptr0(ns_url, file_path_url_sel);
-                    if fp.is_null() { ns_url } else { fp }
-                };
-                let path_ns = msg_ptr0(resolved_url, path_sel);
-                if let Some(p) = nsstring_to_rust_lossless(path_ns)
-                    && !p.trim().is_empty()
+            }
+            if files.is_empty()
+                && let Some(legacy_uti) = rust_to_nsstring("NSFilenamesPboardType")
+            {
+                let plist = msg_ptr1_ptr(pb, sel(c"propertyListForType:"), legacy_uti.cast_const());
+                let ns_array_cls = cls(c"NSArray");
+                if !plist.is_null()
+                    && !ns_array_cls.is_null()
+                    && msg_bool1_ptr(plist, sel(c"isKindOfClass:"), ns_array_cls)
                 {
-                    files.push(p);
+                    let count = msg_usize0(plist, sel(c"count")).min(4_096);
+                    let obj_at = sel(c"objectAtIndex:");
+                    for i in 0..count {
+                        let elem = msg_ptr1_usize(plist, obj_at, i);
+                        if let Some(p) = nsstring_to_rust_lossless(elem)
+                            && !p.trim().is_empty()
+                        {
+                            files.push(p);
+                        }
+                    }
                 }
             }
         }
@@ -952,56 +973,72 @@ pub(crate) fn read_pasteboard_raw(
         let str_for_type = sel(c"stringForType:");
         let data_for_type = sel(c"dataForType:");
 
+        let read_first_string = |utis: &[&str]| -> Option<String> {
+            for &uti_name in utis {
+                if let Some(uti) = rust_to_nsstring(uti_name)
+                    && let Some(val) =
+                        nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
+                    && !val.is_empty()
+                {
+                    return Some(val);
+                }
+            }
+            None
+        };
+
+        let read_first_data = |utis: &[&str], limit: usize| -> Option<Vec<u8>> {
+            for &uti_name in utis {
+                if let Some(uti) = rust_to_nsstring(uti_name)
+                    && let Some(bytes) =
+                        nsdata_to_vec(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
+                    && !bytes.is_empty()
+                {
+                    return Some(bytes);
+                }
+            }
+            None
+        };
+
         let plain_text = if plan.read_plain_text {
-            rust_to_nsstring("public.utf8-plain-text").and_then(|uti| {
-                nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
-            })
+            read_first_string(&[
+                "public.utf8-plain-text",
+                "NSStringPboardType",
+                "public.plain-text",
+                "public.utf16-plain-text",
+            ])
         } else {
             None
         };
 
         let html = if plan.read_html {
-            rust_to_nsstring("public.html")
-                .and_then(|uti| {
-                    nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
-                })
+            read_first_string(&["public.html", "Apple HTML pasteboard type"])
                 .filter(|s| s.len() <= max_text_bytes && !s.is_empty())
         } else {
             None
         };
 
         let rtf = if plan.read_rtf {
-            rust_to_nsstring("public.rtf")
-                .and_then(|uti| {
-                    nsdata_to_vec(
-                        msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                        max_text_bytes,
-                    )
-                })
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .filter(|s| !s.is_empty())
+            read_first_data(
+                &["public.rtf", "NeXT Rich Text Format v1.0 pasteboard type"],
+                max_text_bytes,
+            )
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .filter(|s| !s.is_empty())
         } else {
             None
         };
 
         let native_png = if plan.read_png {
-            rust_to_nsstring("public.png").and_then(|uti| {
-                nsdata_to_vec(
-                    msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                    max_image_bytes,
-                )
-            })
+            read_first_data(&["public.png"], max_image_bytes)
         } else {
             None
         };
 
         let raw_tiff = if native_png.is_none() && plan.allow_tiff_fallback {
-            rust_to_nsstring("public.tiff").and_then(|uti| {
-                nsdata_to_vec(
-                    msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                    max_image_bytes,
-                )
-            })
+            read_first_data(
+                &["public.tiff", "NeXT TIFF v4.0 pasteboard type"],
+                max_image_bytes,
+            )
         } else {
             None
         };

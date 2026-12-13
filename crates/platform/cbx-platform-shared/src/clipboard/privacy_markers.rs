@@ -453,6 +453,7 @@ pub const CANONICAL_HANDLED_CLIPBOARD_FORMATS: &[&str] = &[
     "image/png",
     "public.png",
     "public.tiff",
+    "NeXT TIFF v4.0 pasteboard type",
     "JFIF",
     "GIF",
     "CF_DIB",
@@ -461,6 +462,7 @@ pub const CANONICAL_HANDLED_CLIPBOARD_FORMATS: &[&str] = &[
     "text/plain",
     "text/uri-list",
     "x-special/gnome-copied-files",
+    "public.plain-text",
     "public.utf8-plain-text",
     "public.utf16-plain-text",
     "public.utf16-external-plain-text",
@@ -523,13 +525,42 @@ pub const HAZARDOUS_NATIVE_CLIPBOARD_FORMATS: &[&str] = &[
     "com.microsoft.ObjectLink",
     "com.microsoft.DataObject",
     "com.microsoft.Ole-Private-Data",
+    "com.microsoft.Embed-Source",
+    "com.microsoft.Owner-Link",
+    "com.microsoft.Link-Source-Descriptor",
+    "com.microsoft.Object-Descriptor",
+    "com.apple.pict",
+    "Apple PICT pasteboard type",
     "DELETE",
     "INSERT_SELECTION",
     "INSERT_PROPERTY",
 ];
 
+fn is_forbidden_format_token(token: &str) -> bool {
+    if CANONICAL_HANDLED_CLIPBOARD_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(token))
+    {
+        return true;
+    }
+
+    if HAZARDOUS_NATIVE_CLIPBOARD_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(token))
+    {
+        return true;
+    }
+
+    is_windows_presence_confidential_format(token)
+        || is_windows_dword_flag_confidential_format(token)
+        || is_macos_confidential_pasteboard_type(token)
+        || is_linux_confidential_target_name(token)
+        || is_heavy_deferred_design_format(token)
+}
+
 /// Returns `true` when `format_name` must be excluded from raw platform-native format capture and
-/// write-back (empty names, canonical-tier formats including `text/plain;*` and `text/html;*`,
+/// write-back (empty names, canonical-tier formats including parameterized MIME variants such as
+/// `text/plain;*`, `text/html;*`, `text/uri-list;*`, `application/rtf;*`, `image/png;*`,
 /// hazardous OLE/GDI/Shell/delayed-rendering formats, OS privacy exclusion markers, and heavy
 /// deferred CAD/design formats).
 pub fn is_forbidden_native_raw_format(format_name: &str) -> bool {
@@ -537,33 +568,16 @@ pub fn is_forbidden_native_raw_format(format_name: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-
+    if is_forbidden_format_token(trimmed) {
+        return true;
+    }
     if let Some((mime_head, _)) = trimmed.split_once(';') {
         let base = mime_head.trim();
-        if base.eq_ignore_ascii_case("text/plain") || base.eq_ignore_ascii_case("text/html") {
+        if !base.is_empty() && is_forbidden_format_token(base) {
             return true;
         }
     }
-
-    if CANONICAL_HANDLED_CLIPBOARD_FORMATS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
-    {
-        return true;
-    }
-
-    if HAZARDOUS_NATIVE_CLIPBOARD_FORMATS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
-    {
-        return true;
-    }
-
-    is_windows_presence_confidential_format(trimmed)
-        || is_windows_dword_flag_confidential_format(trimmed)
-        || is_macos_confidential_pasteboard_type(trimmed)
-        || is_linux_confidential_target_name(trimmed)
-        || is_heavy_deferred_design_format(trimmed)
+    false
 }
 
 /// Byte-budgeted collector for safe platform-native raw clipboard formats.
@@ -740,9 +754,9 @@ pub fn plan_macos_pasteboard_read(
     let read_png = has_uti("public.png");
     let has_any_text_uti = read_plain_text || read_html || read_rtf;
     let has_heavy_design = formats.iter().any(|f| is_heavy_deferred_design_format(f));
-    let allow_tiff_fallback = has_uti("public.tiff")
-        && !deferred_word_link_object
-        && !(has_heavy_design && has_any_text_uti);
+    let has_tiff_uti = has_uti("public.tiff") || has_uti("NeXT TIFF v4.0 pasteboard type");
+    let allow_tiff_fallback =
+        has_tiff_uti && !deferred_word_link_object && !(has_heavy_design && has_any_text_uti);
 
     MacosPasteboardReadPlan {
         os_confidential,
@@ -754,8 +768,25 @@ pub fn plan_macos_pasteboard_read(
         read_rtf,
         read_png,
         allow_tiff_fallback,
-        collect_native_raw,
+        collect_native_raw: collect_native_raw && !deferred_word_link_object,
     }
+}
+
+/// Returns `true` when Win32 clipboard reading should skip `GetClipboardData(CF_DIBV5 / CF_DIB)`
+/// before materializing fallback bitmaps:
+/// - Microsoft Word deferred link objects (prevents Office delayed rendering stalls);
+/// - Already captured a native `PNG` representation;
+/// - Heavy design suites (Photoshop / Illustrator) advertising text alongside deferred DIBs,
+///   while preserving pure image selections when no text representation is present.
+pub fn should_skip_win32_dib_fallback(
+    formats: &[String],
+    deferred_word_link_object: bool,
+    has_native_png: bool,
+    has_any_text: bool,
+) -> bool {
+    deferred_word_link_object
+        || has_native_png
+        || (has_any_text && formats.iter().any(|f| is_heavy_deferred_design_format(f)))
 }
 
 /// Returns `true` when `NSPasteboard.changeCount` drifted between the start and end of a read

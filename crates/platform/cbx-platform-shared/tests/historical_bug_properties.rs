@@ -16,7 +16,7 @@ use cbx_platform_shared::{
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
     mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
     resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
-    windows_emitted_confidential_markers, wrap_windows_cf_html,
+    should_skip_win32_dib_fallback, windows_emitted_confidential_markers, wrap_windows_cf_html,
 };
 use proptest::prelude::*;
 
@@ -269,14 +269,59 @@ fn counterexample_x11_icccm_side_effect_targets_are_forbidden_from_native_captur
         "INSERT_SELECTION",
         "INSERT_PROPERTY",
         "x-special/gnome-copied-files",
+        "x-special/gnome-copied-files;charset=utf-8",
+        "text/uri-list;charset=utf-8",
+        "text/rtf;charset=utf-8",
+        "application/rtf; charset=utf-8",
+        "image/png;quality=90",
+        "NeXT TIFF v4.0 pasteboard type",
+        "com.apple.pict",
         "TARGETS",
         "TIMESTAMP",
         "MULTIPLE",
     ] {
         assert!(
             is_forbidden_native_raw_format(target),
-            "X11 target `{target}` must never be captured as raw native format"
+            "target `{target}` must never be captured as raw native format"
         );
+    }
+}
+
+#[test]
+fn property_parameterized_canonical_mimes_and_win32_dib_guard_invariants() {
+    for base in [
+        "text/plain",
+        "text/html",
+        "text/uri-list",
+        "text/rtf",
+        "application/rtf",
+        "image/png",
+        "x-special/gnome-copied-files",
+    ] {
+        for param in ["", ";charset=utf-8", "; charset=UTF-8", ";foo=bar"] {
+            let full = format!("{base}{param}");
+            assert!(
+                is_forbidden_native_raw_format(&full),
+                "parameterized canonical format `{full}` must stay excluded from raw capture"
+            );
+        }
+    }
+
+    for deferred_word in [false, true] {
+        for has_png in [false, true] {
+            for has_text in [false, true] {
+                for has_design in [false, true] {
+                    let mut formats = vec!["CF_DIB".to_owned()];
+                    if has_design {
+                        formats.push("Adobe Photoshop Image".to_owned());
+                    }
+                    let skip =
+                        should_skip_win32_dib_fallback(&formats, deferred_word, has_png, has_text);
+                    let expected = deferred_word || has_png || (has_design && has_text);
+                    assert_eq!(skip, expected);
+                }
+            }
+        }
     }
 }
 
