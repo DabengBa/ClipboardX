@@ -31,8 +31,8 @@ use cbx_platform_shared::{
     classify_raw_clipboard_data, collect_wayland_probe_mimes, compute_wayland_formats_hash,
     compute_wayland_probe_fingerprint, encode_uri_list_paths, execute_suppressed_clear,
     execute_suppressed_write, is_linux_confidential_target_name,
-    normalize_html_for_clipboard_write, parse_uri_list_paths, select_advertised_mime,
-    should_resync_wayland_baseline, sleep_interruptible,
+    normalize_html_for_clipboard_write, parse_uri_list_paths,
+    select_advertised_mimes_in_priority_order, should_resync_wayland_baseline, sleep_interruptible,
 };
 
 #[cfg(target_os = "linux")]
@@ -262,6 +262,20 @@ fn read_mime_bytes(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+fn read_first_advertised_wayland_mime(
+    formats: &[String],
+    candidates: &[&str],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    for mime in select_advertised_mimes_in_priority_order(formats, candidates) {
+        if let Some(bytes) = read_mime_bytes(mime, max_bytes) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn probe_wayland_transaction(
     check_confidential: bool,
     source_app_name: Option<&str>,
@@ -283,28 +297,28 @@ fn probe_wayland_transaction(
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
-    let files = select_advertised_mime(&formats, &["text/uri-list"])
-        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
+    let files = read_first_advertised_wayland_mime(&formats, &["text/uri-list"], MAX_CLIP_TEXT_BYTES)
         .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
-    let plain_text = select_advertised_mime(
+    let plain_text = read_first_advertised_wayland_mime(
         &formats,
         &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+        MAX_CLIP_TEXT_BYTES,
     )
-    .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
     .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = select_advertised_mime(&formats, &["text/html"])
-        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
+    let html = read_first_advertised_wayland_mime(&formats, &["text/html"], MAX_CLIP_TEXT_BYTES)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = select_advertised_mime(&formats, &["text/rtf", "application/rtf"])
-        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let rtf = read_first_advertised_wayland_mime(
+        &formats,
+        &["text/rtf", "application/rtf"],
+        MAX_CLIP_TEXT_BYTES,
+    )
+    .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png = select_advertised_mime(&formats, &["image/png"])
-        .and_then(|mime| read_mime_bytes(mime, MAX_WL_IMAGE_BYTES));
+    let native_png = read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES);
     let has_image = native_png.is_some();
 
     let raw = RawClipboardData {
@@ -342,9 +356,19 @@ struct WaylandProbeSnapshot {
 fn probe_wayland_snapshot(
     previous: Option<&WaylandProbeSnapshot>,
     throttle: &mut WaylandImagePollThrottle,
+    check_confidential: bool,
 ) -> Option<WaylandProbeSnapshot> {
     let formats = list_wayland_formats().ok()?;
     let formats_hash = compute_wayland_formats_hash(&formats)?;
+    if check_confidential && formats.iter().any(|f| is_linux_confidential_target_name(f)) {
+        // Short-circuit confidential password-manager items before materializing any plaintext
+        // via `wl-paste --type ...`.
+        return Some(WaylandProbeSnapshot {
+            formats_hash,
+            light_fingerprint: None,
+            image_fingerprint: None,
+        });
+    }
     let probe_mimes = collect_wayland_probe_mimes(&formats);
 
     let mut light_buffers: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(probe_mimes.len());
@@ -355,17 +379,17 @@ fn probe_wayland_snapshot(
             has_image_png = true;
             continue;
         }
-        let actual_mime = if mime == "text/plain" {
-            select_advertised_mime(
+        let data = if mime == "text/plain" {
+            read_first_advertised_wayland_mime(
                 &formats,
                 &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+                MAX_CLIP_TEXT_BYTES,
             )
-            .unwrap_or("text/plain")
         } else {
-            select_advertised_mime(&formats, &[mime]).unwrap_or(mime)
+            read_first_advertised_wayland_mime(&formats, &[mime], MAX_CLIP_TEXT_BYTES)
         };
-        if let Some(data) = read_mime_bytes(actual_mime, MAX_CLIP_TEXT_BYTES) {
-            light_buffers.push((mime, data));
+        if let Some(bytes) = data {
+            light_buffers.push((mime, bytes));
         }
     }
 
@@ -383,18 +407,20 @@ fn probe_wayland_snapshot(
         prev.formats_hash == formats_hash && prev.light_fingerprint == light_fingerprint
     });
 
-    let png_mime = select_advertised_mime(&formats, &["image/png"]).unwrap_or("image/png");
     let image_fingerprint = if !has_image_png {
         None
     } else if !same_formats_and_light {
         throttle.reset();
-        read_mime_bytes(png_mime, MAX_WL_IMAGE_BYTES)
+        read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES)
             .and_then(|raw| compute_wayland_probe_fingerprint(&formats, &[("image/png", &raw)]))
     } else if !light_buffers.is_empty() {
         previous.and_then(|prev| prev.image_fingerprint)
     } else if throttle.should_probe_image_now() {
-        let next_img_fp = read_mime_bytes(png_mime, MAX_WL_IMAGE_BYTES)
-            .and_then(|raw| compute_wayland_probe_fingerprint(&formats, &[("image/png", &raw)]));
+        let next_img_fp =
+            read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES)
+                .and_then(|raw| {
+                    compute_wayland_probe_fingerprint(&formats, &[("image/png", &raw)])
+                });
         if previous.is_some_and(|prev| prev.image_fingerprint == next_img_fp) {
             throttle.record_image_unchanged();
         } else {
@@ -453,7 +479,7 @@ fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &
     let mut last_snapshot = if was_paused {
         None
     } else {
-        probe_wayland_snapshot(None, &mut throttle)
+        probe_wayland_snapshot(None, &mut throttle, processor.gate.ignores_confidential())
     };
 
     while !stop_worker.load(Ordering::Acquire) {
@@ -464,16 +490,18 @@ fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &
             was_paused = true;
             continue;
         }
+        let check_confidential = processor.gate.ignores_confidential();
         let current_epoch = processor.gate.resume_baseline_epoch();
         if should_resync_wayland_baseline(was_paused, seen_resume_epoch, current_epoch) {
             throttle.reset();
-            last_snapshot = probe_wayland_snapshot(None, &mut throttle);
+            last_snapshot = probe_wayland_snapshot(None, &mut throttle, check_confidential);
             was_paused = false;
             seen_resume_epoch = current_epoch;
             continue;
         }
 
-        let next_snapshot = probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle);
+        let next_snapshot =
+            probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle, check_confidential);
         if next_snapshot != last_snapshot {
             let has_content = next_snapshot.is_some();
             last_snapshot = next_snapshot;
@@ -693,12 +721,16 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                         let mut reader = BufReader::new(stdout);
                         let mut line = String::new();
                         let mut throttle = WaylandImagePollThrottle::default();
-                        let initial_snapshot = if processor.gate.is_paused() {
-                            None
+                        let mut tracker = if processor.gate.is_paused() {
+                            WaylandWatchStreamTracker::new_paused()
                         } else {
-                            probe_wayland_snapshot(None, &mut throttle)
+                            let initial_snapshot = probe_wayland_snapshot(
+                                None,
+                                &mut throttle,
+                                processor.gate.ignores_confidential(),
+                            );
+                            WaylandWatchStreamTracker::new_active(initial_snapshot)
                         };
-                        let mut tracker = WaylandWatchStreamTracker::new(initial_snapshot);
 
                         loop {
                             line.clear();
@@ -709,9 +741,14 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                                         return;
                                     }
                                     let is_paused = processor.gate.is_paused();
+                                    let check_confidential = processor.gate.ignores_confidential();
                                     let should_capture = tracker.on_stream_event(is_paused, || {
                                         throttle.reset();
-                                        probe_wayland_snapshot(None, &mut throttle)
+                                        probe_wayland_snapshot(
+                                            None,
+                                            &mut throttle,
+                                            check_confidential,
+                                        )
                                     });
                                     if should_capture {
                                         processor.process_change(0, probe_wayland_transaction);

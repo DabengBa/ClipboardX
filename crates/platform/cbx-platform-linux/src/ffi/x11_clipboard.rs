@@ -18,24 +18,27 @@ use cbx_model::{
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor,
-    classify_raw_clipboard_data, encode_gnome_copied_files_paths, encode_uri_list_paths,
-    is_forbidden_native_raw_format, is_linux_confidential_target_name,
+    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor, X11_INCR_WRITE_CHUNK_BYTES,
+    X11IncrWriteTransfer, classify_raw_clipboard_data, encode_gnome_copied_files_paths,
+    encode_uri_list_paths, has_deferred_word_link_formats, is_forbidden_native_raw_format,
+    is_linux_confidential_target_name, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    parse_uri_list_paths, select_advertised_mime, sleep_interruptible,
+    parse_uri_list_paths, select_advertised_mimes_in_priority_order, sleep_interruptible,
 };
 
 use super::x11::{
     EVENT_PROPERTY_NOTIFY, EVENT_SELECTION_CLEAR, PROP_MODE_REPLACE, PROPERTY_CHANGE_MASK,
-    PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api, XA_ATOM, XA_STRING, XEvent,
-    XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent, has_display_env, load_x11_api,
-    open_x11_display, poll_readable,
+    PROPERTY_DELETE, PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api, XA_ATOM,
+    XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent, has_display_env,
+    load_x11_api, open_x11_display, poll_readable, ulong_to_u64,
 };
 
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_X11_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const X11_COALESCE_MS: u64 = 45;
 const X11_FALLBACK_POLL_MS: u64 = 260;
+const MAX_ACTIVE_INCR_TRANSFERS: usize = 8;
+const INCR_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SELF_SELECTION_OWNER_WINDOW: AtomicUsize = AtomicUsize::new(0);
 
@@ -335,6 +338,7 @@ pub(crate) fn has_confidential_marker() -> bool {
 
 pub(crate) fn probe_x11_transaction(
     check_confidential: bool,
+    collect_native_raw: bool,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> NativeClipboardProbe {
@@ -373,9 +377,16 @@ pub(crate) fn probe_x11_transaction(
             sess.request_selection_raw(clip_atom, atom, prop_atom, incr_atom, limit)?;
         (fmt == 8 && !bytes.is_empty()).then_some(bytes)
     };
+    let read_first_advertised = |candidates: &[&str], limit: usize| -> Option<Vec<u8>> {
+        for target in select_advertised_mimes_in_priority_order(&formats, candidates) {
+            if let Some(bytes) = read_mime(target, limit) {
+                return Some(bytes);
+            }
+        }
+        None
+    };
 
-    let files = select_advertised_mime(&formats, &["text/uri-list"])
-        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
+    let files = read_first_advertised(&["text/uri-list"], MAX_CLIP_TEXT_BYTES)
         .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
@@ -384,47 +395,55 @@ pub(crate) fn probe_x11_transaction(
             .or_else(|| read_mime("text/plain", MAX_CLIP_TEXT_BYTES))
             .or_else(|| read_mime("STRING", MAX_CLIP_TEXT_BYTES))
     } else {
-        select_advertised_mime(
-            &formats,
+        read_first_advertised(
             &[
                 "UTF8_STRING",
                 "text/plain;charset=utf-8",
                 "text/plain",
                 "STRING",
             ],
+            MAX_CLIP_TEXT_BYTES,
         )
-        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
     };
     let plain_text = plain_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = select_advertised_mime(&formats, &["text/html"])
-        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
+    let html = read_first_advertised(&["text/html"], MAX_CLIP_TEXT_BYTES)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = select_advertised_mime(&formats, &["text/rtf", "application/rtf"])
-        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
+    let rtf = read_first_advertised(&["text/rtf", "application/rtf"], MAX_CLIP_TEXT_BYTES)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png = select_advertised_mime(&formats, &["image/png"])
-        .and_then(|target| read_mime(target, MAX_X11_IMAGE_BYTES));
+    let native_png = read_first_advertised(&["image/png"], MAX_X11_IMAGE_BYTES);
     let has_image = native_png.is_some();
 
+    let deferred_word_link = has_deferred_word_link_formats(&formats);
     let mut native_collector = NativeFormatBudgetCollector::new(OsKind::Linux);
-    for target in &formats {
-        if !native_collector.can_accept_name(target) {
-            continue;
-        }
-        let limit = native_collector
-            .remaining_budget_bytes()
-            .min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
-        if limit == 0 {
-            break;
-        }
-        if let Some(bytes) = read_mime(target, limit) {
-            let _ = native_collector.try_push(target.clone(), bytes);
+    if collect_native_raw && !deferred_word_link {
+        for target in &formats {
+            if !native_collector.can_accept_name(target) {
+                continue;
+            }
+            let limit = native_collector
+                .remaining_budget_bytes()
+                .min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
+            if limit == 0 {
+                break;
+            }
+            if let Some(bytes) = read_mime(target, limit) {
+                let _ = native_collector.try_push(target.clone(), bytes);
+            }
         }
     }
-    let native_formats = native_collector.finish();
+    let captured_native_formats = native_collector.finish();
+
+    // SAFETY: Re-checks selection owner after reading all targets so a concurrent external
+    // selection claim never yields a torn cross-application multi-format snapshot.
+    let owner_after = unsafe { (sess.api.get_selection_owner)(sess.dpy, clip_atom) };
+    if is_x11_selection_owner_torn(ulong_to_u64(owner), ulong_to_u64(owner_after)) {
+        return NativeClipboardProbe::Busy(
+            "X11 clipboard selection owner changed during read".to_owned(),
+        );
+    }
 
     let raw = RawClipboardData {
         formats: formats.clone(),
@@ -435,22 +454,27 @@ pub(crate) fn probe_x11_transaction(
         rtf,
         has_image,
         native_png,
-        deferred_word_link_object: false,
-        native_formats: native_formats.clone(),
+        deferred_word_link_object: deferred_word_link,
+        native_formats: captured_native_formats.clone(),
     };
     let outcome =
         classify_raw_clipboard_data(raw, source_app_name, source_app_id, || None, || None);
+    let ready_native_formats = if matches!(outcome, ClipboardReadOutcome::Captured(..)) {
+        captured_native_formats
+    } else {
+        Vec::new()
+    };
 
     NativeClipboardProbe::Ready {
         formats,
-        native_formats,
+        native_formats: ready_native_formats,
         os_confidential,
         outcome,
     }
 }
 
 pub(crate) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
-    match probe_x11_transaction(false, None, None) {
+    match probe_x11_transaction(false, false, None, None) {
         NativeClipboardProbe::Ready {
             outcome: ClipboardReadOutcome::Captured(payload, _),
             ..
@@ -461,7 +485,7 @@ pub(crate) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError>
 }
 
 pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
-    match probe_x11_transaction(false, None, None) {
+    match probe_x11_transaction(false, true, None, None) {
         NativeClipboardProbe::Ready {
             native_formats,
             outcome: ClipboardReadOutcome::Captured(payload, _),
@@ -514,10 +538,19 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     let Some(targets_atom) = sess.intern("TARGETS") else {
         return;
     };
+    let incr_atom = sess.intern("INCR");
     SELF_SELECTION_OWNER_WINDOW.store(sess.win as usize, Ordering::Release);
 
+    struct ActiveIncrEntry {
+        prop_type: c_ulong,
+        transfer: X11IncrWriteTransfer,
+        last_activity: Instant,
+    }
+
     let mut active_map: BTreeMap<c_ulong, Vec<u8>> = BTreeMap::new();
-    // SAFETY: Event loop servicing `OwnerCommand` updates and X11 `SelectionRequest` messages.
+    let mut active_incr: BTreeMap<(c_ulong, c_ulong), ActiveIncrEntry> = BTreeMap::new();
+    // SAFETY: Event loop servicing `OwnerCommand` updates, `SelectionRequest` messages, and
+    // ICCCM `INCR` chunk continuations driven by requestor `PropertyDelete` notifications.
     unsafe {
         let fd = (sess.api.connection_number)(sess.dpy);
         loop {
@@ -525,6 +558,7 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                 match cmd {
                     OwnerCommand::Claim(string_targets, reply) => {
                         active_map.clear();
+                        active_incr.clear();
                         for (mime, data) in string_targets {
                             if let Some(atom) = sess.intern(&mime) {
                                 active_map.insert(atom, data);
@@ -536,6 +570,7 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     }
                     OwnerCommand::Clear(reply) => {
                         active_map.clear();
+                        active_incr.clear();
                         let _ = (sess.api.set_selection_owner)(sess.dpy, clip_atom, 0, 0);
                         let _ = (sess.api.flush)(sess.dpy);
                         let _ = reply.send(Ok(()));
@@ -548,6 +583,34 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                 let _ = (sess.api.next_event)(sess.dpy, &mut ev);
                 if ev.event_type == EVENT_SELECTION_CLEAR && ev.sel_notify.selection == clip_atom {
                     active_map.clear();
+                    active_incr.clear();
+                } else if ev.event_type == EVENT_PROPERTY_NOTIFY
+                    && ev.property.state == PROPERTY_DELETE
+                {
+                    let key = (ev.property.window, ev.property.atom);
+                    let mut remove_done = false;
+                    if let Some(entry) = active_incr.get_mut(&key) {
+                        if let Some(chunk) = entry.transfer.next_chunk() {
+                            let _ = (sess.api.change_property)(
+                                sess.dpy,
+                                key.0,
+                                key.1,
+                                entry.prop_type,
+                                8,
+                                PROP_MODE_REPLACE,
+                                chunk.as_ptr(),
+                                chunk.len().min(i32::MAX as usize) as c_int,
+                            );
+                            let _ = (sess.api.flush)(sess.dpy);
+                            entry.last_activity = Instant::now();
+                            remove_done = entry.transfer.is_finished();
+                        } else {
+                            remove_done = true;
+                        }
+                    }
+                    if remove_done {
+                        active_incr.remove(&key);
+                    }
                 } else if ev.event_type == SELECTION_REQUEST {
                     let req = ev.sel_req;
                     let out_prop = if req.property != 0 {
@@ -579,17 +642,64 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                             } else {
                                 req.target
                             };
-                            let _ = (sess.api.change_property)(
-                                sess.dpy,
-                                req.requestor,
-                                out_prop,
-                                prop_type,
-                                8,
-                                PROP_MODE_REPLACE,
-                                bytes.as_ptr(),
-                                bytes.len().min(i32::MAX as usize) as c_int,
-                            );
-                            granted_prop = out_prop;
+                            if let Some(incr) = incr_atom
+                                && X11IncrWriteTransfer::needs_incr(
+                                    bytes.len(),
+                                    X11_INCR_WRITE_CHUNK_BYTES,
+                                )
+                            {
+                                // Subscribe to `PropertyChangeMask` on this private Display before
+                                // advertising the `INCR` property so `PropertyDelete` events drive
+                                // bounded chunk streaming.
+                                let _ = (sess.api.select_input)(
+                                    sess.dpy,
+                                    req.requestor,
+                                    PROPERTY_CHANGE_MASK,
+                                );
+                                let total_hint: c_ulong = bytes.len() as c_ulong;
+                                let _ = (sess.api.change_property)(
+                                    sess.dpy,
+                                    req.requestor,
+                                    out_prop,
+                                    incr,
+                                    32,
+                                    PROP_MODE_REPLACE,
+                                    (&total_hint as *const c_ulong).cast::<c_uchar>(),
+                                    1,
+                                );
+                                if active_incr.len() >= MAX_ACTIVE_INCR_TRANSFERS
+                                    && let Some(oldest_key) = active_incr
+                                        .iter()
+                                        .min_by_key(|(_, e)| e.last_activity)
+                                        .map(|(&k, _)| k)
+                                {
+                                    active_incr.remove(&oldest_key);
+                                }
+                                active_incr.insert(
+                                    (req.requestor, out_prop),
+                                    ActiveIncrEntry {
+                                        prop_type,
+                                        transfer: X11IncrWriteTransfer::new(
+                                            bytes.clone(),
+                                            X11_INCR_WRITE_CHUNK_BYTES,
+                                        ),
+                                        last_activity: Instant::now(),
+                                    },
+                                );
+                                granted_prop = out_prop;
+                            } else {
+                                let _ = (sess.api.change_property)(
+                                    sess.dpy,
+                                    req.requestor,
+                                    out_prop,
+                                    prop_type,
+                                    8,
+                                    PROP_MODE_REPLACE,
+                                    bytes.as_ptr(),
+                                    bytes.len().min(i32::MAX as usize) as c_int,
+                                );
+                                granted_prop = out_prop;
+                            }
                         }
                     }
 
@@ -609,6 +719,12 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     let _ = (sess.api.send_event)(sess.dpy, req.requestor, 0, 0, &mut notify);
                     let _ = (sess.api.flush)(sess.dpy);
                 }
+            }
+
+            if !active_incr.is_empty() {
+                let now = Instant::now();
+                active_incr
+                    .retain(|_, entry| now.duration_since(entry.last_activity) < INCR_TRANSFER_TIMEOUT);
             }
 
             poll_readable(fd, 45);
@@ -873,7 +989,12 @@ pub(crate) fn start_native_watcher(
                                 owner as usize,
                                 SELF_SELECTION_OWNER_WINDOW.load(Ordering::Acquire),
                             ) {
-                                processor.process_change(X11_COALESCE_MS, probe_x11_transaction);
+                                processor.process_change(
+                                    X11_COALESCE_MS,
+                                    |check_conf, app_name, app_id| {
+                                        probe_x11_transaction(check_conf, true, app_name, app_id)
+                                    },
+                                );
                             }
                         }
                     }
@@ -895,7 +1016,9 @@ pub(crate) fn start_native_watcher(
                                     SELF_SELECTION_OWNER_WINDOW.load(Ordering::Acquire),
                                 )
                             {
-                                processor.process_change(0, probe_x11_transaction);
+                                processor.process_change(0, |check_conf, app_name, app_id| {
+                                    probe_x11_transaction(check_conf, true, app_name, app_id)
+                                });
                             }
                         }
                     }

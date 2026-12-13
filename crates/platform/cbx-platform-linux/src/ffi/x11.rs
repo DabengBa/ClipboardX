@@ -26,6 +26,7 @@ pub(crate) const ANY_PROPERTY_TYPE: c_ulong = 0;
 pub(crate) const PROP_MODE_REPLACE: c_int = 0;
 pub(crate) const GRAB_MODE_ASYNC: c_int = 1;
 pub(crate) const PROPERTY_NEW_VALUE: c_int = 0;
+pub(crate) const PROPERTY_DELETE: c_int = 1;
 
 pub(crate) const XA_ATOM: c_ulong = 4;
 pub(crate) const XA_CARDINAL: c_ulong = 6;

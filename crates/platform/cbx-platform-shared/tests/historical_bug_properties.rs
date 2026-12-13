@@ -7,16 +7,18 @@ use std::time::Duration;
 use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
 use cbx_platform_shared::{
     AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES,
-    SelfWriteSuppressor, WaylandWatchStreamTracker, collect_batch_suppression_fingerprints,
-    collect_wayland_probe_mimes, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
-    encode_rgba8_to_png, encode_uri_list_paths, extract_visible_text_from_html,
-    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
-    is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
-    is_windows_confidential_format_value, is_windows_style_file_path,
+    SelfWriteSuppressor, WaylandWatchStreamTracker, X11_INCR_WRITE_CHUNK_BYTES,
+    X11IncrWriteTransfer, collect_batch_suppression_fingerprints, collect_wayland_probe_mimes,
+    encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_rgba8_to_png,
+    encode_uri_list_paths, extract_visible_text_from_html, is_forbidden_native_raw_format,
+    is_heavy_deferred_design_format, is_linux_confidential_target_name,
+    is_macos_confidential_pasteboard_type, is_windows_confidential_format_value,
+    is_windows_style_file_path, is_x11_selection_owner_torn,
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
     mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
     resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
-    should_skip_win32_dib_fallback, windows_emitted_confidential_markers, wrap_windows_cf_html,
+    select_advertised_mimes_in_priority_order, should_skip_win32_dib_fallback,
+    windows_emitted_confidential_markers, wrap_windows_cf_html,
 };
 use proptest::prelude::*;
 
@@ -256,9 +258,150 @@ fn counterexample_wayland_watch_stream_does_not_swallow_first_post_resume_copy()
 
     // 3. Start paused -> initial banner arrives after resume -> baseline recorded without capture
     //    -> subsequent copy "C" captured.
-    let mut delayed = WaylandWatchStreamTracker::new(None);
+    let mut delayed = WaylandWatchStreamTracker::new_paused();
     assert!(!delayed.on_stream_event(false, || Some("existing")));
     assert!(delayed.on_stream_event(false, || Some("C")));
+
+    // 4. Start active with empty clipboard (`new_active(None)`) -> user's very first copy "First"
+    //    MUST be captured immediately (never swallowed as an unknown baseline).
+    let mut empty_start = WaylandWatchStreamTracker::new_active(None);
+    assert!(empty_start.on_stream_event(false, || Some("First")));
+    assert!(!empty_start.on_stream_event(false, || Some("First")));
+    assert!(empty_start.on_stream_event(false, || Some("Second")));
+}
+
+#[test]
+fn counterexample_wayland_rtf_only_imageless_html_and_plain_fallback_echoes_are_suppressed() {
+    // 1. RTF-only write via `wl-copy --type text/rtf` echoes back with empty `plain`.
+    let rtf_rich = ClipboardPayload::RichText {
+        plain: "Secret Heading".to_owned(),
+        html: None,
+        rtf: Some("{\\rtf1 Secret Heading}".to_owned()),
+    };
+    let rtf_fps = collect_batch_suppression_fingerprints(&ClipboardWriteBatch::primary_only(
+        rtf_rich.clone(),
+    ));
+    let rtf_echo = ClipboardPayload::RichText {
+        plain: String::new(),
+        html: None,
+        rtf: Some("{\\rtf1 Secret Heading}".to_owned()),
+    };
+    assert!(
+        rtf_fps.contains(&payload_hash(&rtf_echo)),
+        "RTF-only echo with empty plain must be suppressed"
+    );
+
+    // 2. HTML without extractable visible text (`<hr><img ...>`) echoes back with empty `plain`.
+    let img_html_rich = ClipboardPayload::RichText {
+        plain: "Image Caption".to_owned(),
+        html: Some("<hr><img src=\"x.png\">".to_owned()),
+        rtf: None,
+    };
+    let html_fps = collect_batch_suppression_fingerprints(&ClipboardWriteBatch::primary_only(
+        img_html_rich,
+    ));
+    let empty_plain_html_echo = ClipboardPayload::RichText {
+        plain: String::new(),
+        html: Some("<hr><img src=\"x.png\">".to_owned()),
+        rtf: None,
+    };
+    assert!(
+        html_fps.contains(&payload_hash(&empty_plain_html_echo)),
+        "HTML-only echo with no extractable visible text must be suppressed"
+    );
+
+    // 3. RichText whose HTML normalizes empty degrades to plain-text write and echoes as `Text`.
+    let plain_fallback_rich = ClipboardPayload::RichText {
+        plain: "Fallback Plain".to_owned(),
+        html: Some("   ".to_owned()),
+        rtf: None,
+    };
+    let plain_fps = collect_batch_suppression_fingerprints(&ClipboardWriteBatch::primary_only(
+        plain_fallback_rich,
+    ));
+    let plain_echo = ClipboardPayload::Text {
+        plain: "Fallback Plain".to_owned(),
+    };
+    assert!(
+        plain_fps.contains(&payload_hash(&plain_echo)),
+        "Plain-text fallback echo from RichText must be suppressed"
+    );
+}
+
+#[test]
+fn counterexample_mime_priority_fallback_quoted_charset_and_utf16_rejection() {
+    // RFC 2045 quoted + spaced charset parameters must match, UTF-16 must not hijack `text/plain`
+    // ahead of `STRING`, and priority-ordered lists must retain fallback candidates.
+    let advertised = vec![
+        "text/plain;charset=utf-16".to_owned(),
+        "UTF8_STRING".to_owned(),
+        "text/plain; charset = \"UTF-8\"".to_owned(),
+        "STRING".to_owned(),
+    ];
+    assert!(mime_matches_target(
+        "text/plain; charset = \"UTF-8\"",
+        "text/plain;charset=utf-8"
+    ));
+    assert!(!mime_matches_target(
+        "text/plain;charset=utf-16",
+        "text/plain"
+    ));
+    let ordered = select_advertised_mimes_in_priority_order(
+        &advertised,
+        &[
+            "UTF8_STRING",
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "STRING",
+        ],
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            "UTF8_STRING",
+            "text/plain; charset = \"UTF-8\"",
+            "STRING",
+        ]
+    );
+}
+
+#[test]
+fn counterexample_x11_incr_write_transfer_and_owner_tear_detection() {
+    assert!(!X11IncrWriteTransfer::needs_incr(
+        X11_INCR_WRITE_CHUNK_BYTES,
+        X11_INCR_WRITE_CHUNK_BYTES
+    ));
+    assert!(X11IncrWriteTransfer::needs_incr(
+        X11_INCR_WRITE_CHUNK_BYTES + 1,
+        X11_INCR_WRITE_CHUNK_BYTES
+    ));
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(500 * 1024 + 17).collect();
+    let mut tx = X11IncrWriteTransfer::new(payload.clone(), X11_INCR_WRITE_CHUNK_BYTES);
+    assert_eq!(tx.total_bytes(), payload.len());
+    let mut rebuilt = Vec::new();
+    let mut chunks = 0usize;
+    let mut saw_empty_sentinel = false;
+    while let Some(chunk) = tx.next_chunk() {
+        assert!(chunk.len() <= X11_INCR_WRITE_CHUNK_BYTES);
+        if chunk.is_empty() {
+            saw_empty_sentinel = true;
+            assert!(tx.is_finished());
+        } else {
+            assert!(!saw_empty_sentinel);
+            rebuilt.extend_from_slice(chunk);
+        }
+        chunks += 1;
+    }
+    assert!(saw_empty_sentinel);
+    assert_eq!(chunks, 4);
+    assert_eq!(rebuilt, payload);
+    assert_eq!(tx.next_chunk(), None);
+
+    assert!(!is_x11_selection_owner_torn(0x1001, 0x1001));
+    assert!(is_x11_selection_owner_torn(0x1001, 0x2002));
+    assert!(is_x11_selection_owner_torn(0x1001, 0));
+    assert!(!is_x11_selection_owner_torn(0, 0x2002));
 }
 
 #[test]
@@ -454,5 +597,30 @@ proptest! {
                 expected_last = payload;
             }
         }
+    }
+
+    /// Proves `X11IncrWriteTransfer` slices arbitrary payloads strictly within `chunk_size`,
+    /// terminates with exactly one empty sentinel chunk, and reassembles byte-for-byte identically.
+    #[test]
+    fn property_x11_incr_write_transfer_reassembles_exact_payload_within_chunk_cap(
+        payload in prop::collection::vec(any::<u8>(), 0..4096),
+        chunk_size in 1usize..512,
+    ) {
+        let mut transfer = X11IncrWriteTransfer::new(payload.clone(), chunk_size);
+        let mut reassembled = Vec::with_capacity(payload.len());
+        let mut empty_count = 0usize;
+        while let Some(chunk) = transfer.next_chunk() {
+            prop_assert!(chunk.len() <= chunk_size);
+            if chunk.is_empty() {
+                empty_count += 1;
+                prop_assert!(transfer.is_finished());
+            } else {
+                prop_assert_eq!(empty_count, 0);
+                reassembled.extend_from_slice(chunk);
+            }
+        }
+        prop_assert_eq!(empty_count, 1);
+        prop_assert_eq!(reassembled, payload);
+        prop_assert_eq!(transfer.next_chunk(), None);
     }
 }

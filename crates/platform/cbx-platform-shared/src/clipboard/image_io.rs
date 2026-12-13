@@ -732,22 +732,40 @@ pub const fn should_resync_wayland_baseline(
 /// Pure state tracker for event-driven Wayland clipboard watch streams (`wl-paste --watch`).
 ///
 /// Unlike polling loops, an event stream wakes only when the compositor advertises a selection
-/// change. Paused events are consumed without probing clipboard data (preserving privacy) and clear
-/// the cached snapshot so the very first post-resume copy is never dropped as a stale baseline.
+/// change. Explicitly distinguishes a known-empty initial clipboard (`new_active(None)`) from a
+/// paused startup with unknown baseline (`new_paused()`), so the user's first normal copy after an
+/// empty startup is never swallowed while paused events still never probe clipboard payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandWatchStreamTracker<S> {
     first_banner_seen: bool,
+    baseline_known: bool,
     last_snapshot: Option<S>,
 }
 
 impl<S: PartialEq> WaylandWatchStreamTracker<S> {
-    /// Initializes the stream tracker with the pre-watch clipboard snapshot (`None` when starting
-    /// paused or with an empty clipboard).
-    pub const fn new(initial_snapshot: Option<S>) -> Self {
+    /// Initializes the stream tracker for an active (unpaused) watcher whose initial clipboard
+    /// snapshot is already known (`None` when the clipboard started empty).
+    pub const fn new_active(initial_snapshot: Option<S>) -> Self {
         Self {
             first_banner_seen: false,
+            baseline_known: true,
             last_snapshot: initial_snapshot,
         }
+    }
+
+    /// Initializes the stream tracker for a watcher that starts while capture is paused (so the
+    /// pre-existing clipboard contents were intentionally not probed).
+    pub const fn new_paused() -> Self {
+        Self {
+            first_banner_seen: false,
+            baseline_known: false,
+            last_snapshot: None,
+        }
+    }
+
+    /// Alias of [`Self::new_active`] initializing an active watcher with a known initial snapshot.
+    pub const fn new(initial_snapshot: Option<S>) -> Self {
+        Self::new_active(initial_snapshot)
     }
 
     /// Processes one wake-up event from the event stream and returns `true` when the watcher
@@ -758,14 +776,19 @@ impl<S: PartialEq> WaylandWatchStreamTracker<S> {
     {
         if is_paused {
             self.first_banner_seen = true;
+            self.baseline_known = true;
             self.last_snapshot = None;
             return false;
         }
         let next_snapshot = probe_snapshot();
         if !self.first_banner_seen {
             self.first_banner_seen = true;
-            if self.last_snapshot.is_none() || next_snapshot == self.last_snapshot {
+            if !self.baseline_known {
+                self.baseline_known = true;
                 self.last_snapshot = next_snapshot;
+                return false;
+            }
+            if next_snapshot == self.last_snapshot {
                 return false;
             }
         }
@@ -776,16 +799,55 @@ impl<S: PartialEq> WaylandWatchStreamTracker<S> {
     }
 }
 
-fn normalize_mime_parts(raw: &str) -> (&str, Vec<&str>) {
+fn parse_mime_param(raw_param: &str) -> (&str, Option<&str>) {
+    if let Some((k, v)) = raw_param.split_once('=') {
+        let key = k.trim();
+        let val = v.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val)
+            .trim();
+        (key, Some(unquoted))
+    } else {
+        (raw_param.trim(), None)
+    }
+}
+
+fn normalize_mime_parts(raw: &str) -> (&str, Vec<(&str, Option<&str>)>) {
     let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
     let base = parts.next().unwrap_or("");
-    let params = parts.collect();
+    let params = parts.map(parse_mime_param).collect();
     (base, params)
 }
 
-/// Returns `true` when `advertised` matches `expected_mime` (ASCII case-insensitive), matching
-/// parameterized MIME types (`text/html;charset=utf-8` matches `text/html`, and
-/// `text/plain; charset=UTF-8` matches `text/plain;charset=utf-8`).
+fn mime_param_equals(lhs: (&str, Option<&str>), rhs: (&str, Option<&str>)) -> bool {
+    lhs.0.eq_ignore_ascii_case(rhs.0)
+        && match (lhs.1, rhs.1) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn has_utf8_incompatible_wide_charset(params: &[(&str, Option<&str>)]) -> bool {
+    params.iter().any(|&(k, v)| {
+        k.eq_ignore_ascii_case("charset")
+            && v.is_some_and(|cs| {
+                let lower = cs.to_ascii_lowercase();
+                lower.starts_with("utf-16")
+                    || lower.starts_with("utf16")
+                    || lower.starts_with("ucs-2")
+                    || lower.starts_with("utf-32")
+                    || lower.starts_with("utf32")
+            })
+    })
+}
+
+/// Returns `true` when `advertised` matches `expected_mime` (ASCII case-insensitive), supporting
+/// RFC 2045 parameter whitespace and quoted values (e.g. `text/plain; charset = "UTF-8"` matches
+/// `text/plain;charset=utf-8`), while refusing to match wide UTF-16/UTF-32 charsets against
+/// UTF-8/unparameterized text targets.
 pub fn mime_matches_target(advertised: &str, expected_mime: &str) -> bool {
     let (adv_base, adv_params) = normalize_mime_parts(advertised);
     let (exp_base, exp_params) = normalize_mime_parts(expected_mime);
@@ -793,11 +855,50 @@ pub fn mime_matches_target(advertised: &str, expected_mime: &str) -> bool {
         return false;
     }
     if exp_params.is_empty() {
+        if adv_base.len() >= 5
+            && adv_base[..5].eq_ignore_ascii_case("text/")
+            && has_utf8_incompatible_wide_charset(&adv_params)
+        {
+            return false;
+        }
         return true;
     }
     exp_params
         .iter()
-        .all(|req| adv_params.iter().any(|cand| cand.eq_ignore_ascii_case(req)))
+        .all(|&req| adv_params.iter().any(|&cand| mime_param_equals(cand, req)))
+}
+
+/// Returns all matching verbatim entries from `advertised` ordered by `preferred_candidates`
+/// priority (preferring exact unparameterized matches before parameterized variants and preserving
+/// exact server/compositor casing for X11 `XInternAtom` and Wayland `wl-paste --type`).
+pub fn select_advertised_mimes_in_priority_order<'a>(
+    advertised: &'a [String],
+    preferred_candidates: &[&str],
+) -> Vec<&'a str> {
+    let mut ordered: Vec<&'a str> = Vec::new();
+    for &candidate in preferred_candidates {
+        let (exp_base, exp_params) = normalize_mime_parts(candidate);
+        if exp_base.is_empty() {
+            continue;
+        }
+        if exp_params.is_empty() {
+            for f in advertised {
+                let (adv_base, adv_params) = normalize_mime_parts(f);
+                if adv_params.is_empty()
+                    && adv_base.eq_ignore_ascii_case(exp_base)
+                    && !ordered.contains(&f.as_str())
+                {
+                    ordered.push(f.as_str());
+                }
+            }
+        }
+        for f in advertised {
+            if mime_matches_target(f, candidate) && !ordered.contains(&f.as_str()) {
+                ordered.push(f.as_str());
+            }
+        }
+    }
+    ordered
 }
 
 /// Selects the highest-priority original advertised MIME/target string matching
@@ -807,27 +908,73 @@ pub fn select_advertised_mime<'a>(
     advertised: &'a [String],
     preferred_candidates: &[&str],
 ) -> Option<&'a str> {
-    for &candidate in preferred_candidates {
-        let (exp_base, exp_params) = normalize_mime_parts(candidate);
-        if exp_base.is_empty() {
-            continue;
-        }
-        if exp_params.is_empty()
-            && let Some(exact) = advertised.iter().find(|f| {
-                let (adv_base, adv_params) = normalize_mime_parts(f);
-                adv_params.is_empty() && adv_base.eq_ignore_ascii_case(exp_base)
-            })
-        {
-            return Some(exact.as_str());
-        }
-        if let Some(matched) = advertised
-            .iter()
-            .find(|f| mime_matches_target(f, candidate))
-        {
-            return Some(matched.as_str());
+    select_advertised_mimes_in_priority_order(advertised, preferred_candidates)
+        .into_iter()
+        .next()
+}
+
+/// Default single-property chunk ceiling (`200 KiB`) for X11 `CLIPBOARD` selection writes,
+/// staying strictly below the 256 KiB baseline X11 maximum request size so large PNG/rich-text
+/// payloads switch to ICCCM `INCR` incremental transfer instead of failing with `BadLength`.
+pub const X11_INCR_WRITE_CHUNK_BYTES: usize = 200 * 1024;
+
+/// Pure ICCCM `INCR` write-side state machine slicing large X11 selection payloads into bounded
+/// property chunks terminated by an empty (`&[]`) sentinel chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11IncrWriteTransfer {
+    payload: Vec<u8>,
+    offset: usize,
+    chunk_size: usize,
+    finished: bool,
+}
+
+impl X11IncrWriteTransfer {
+    /// Returns `true` when `payload_len` exceeds `chunk_size` and must be transferred via `INCR`.
+    pub const fn needs_incr(payload_len: usize, chunk_size: usize) -> bool {
+        chunk_size > 0 && payload_len > chunk_size
+    }
+
+    /// Creates a new incremental transfer state over `payload` with the given positive `chunk_size`.
+    pub fn new(payload: Vec<u8>, chunk_size: usize) -> Self {
+        Self {
+            payload,
+            offset: 0,
+            chunk_size: chunk_size.max(1),
+            finished: false,
         }
     }
-    None
+
+    /// Advertised lower-bound byte length carried by the initial `INCR` property value.
+    pub fn total_bytes(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// Returns the next property chunk slice to send on `PropertyDelete`, ending with one final
+    /// empty slice (`Some(&[])`) before returning `None`.
+    pub fn next_chunk(&mut self) -> Option<&[u8]> {
+        if self.finished {
+            return None;
+        }
+        if self.offset >= self.payload.len() {
+            self.finished = true;
+            return Some(&[]);
+        }
+        let end = self.offset.saturating_add(self.chunk_size).min(self.payload.len());
+        let slice = &self.payload[self.offset..end];
+        self.offset = end;
+        Some(slice)
+    }
+
+    /// Returns `true` after the terminating empty chunk has been emitted.
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+/// Returns `true` when the X11 `CLIPBOARD` selection owner window changed between the start and
+/// end of a multi-target read transaction, indicating a torn cross-application read.
+pub const fn is_x11_selection_owner_torn(owner_before: u64, owner_after: u64) -> bool {
+    owner_before != 0 && owner_before != owner_after
 }
 
 /// Selects relevant canonical MIME categories to probe from an advertised Wayland format list.

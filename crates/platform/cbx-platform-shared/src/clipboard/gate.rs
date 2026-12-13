@@ -12,7 +12,7 @@ use super::privacy_markers::{
 };
 
 const MAX_TRACKED_SEQUENCES: usize = 32;
-const MAX_TRACKED_FINGERPRINTS: usize = 16;
+const MAX_TRACKED_FINGERPRINTS: usize = 32;
 const MAX_SEQUENCE_SPAN: u64 = 16;
 const DEFAULT_RESUME_SEQUENCE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 
