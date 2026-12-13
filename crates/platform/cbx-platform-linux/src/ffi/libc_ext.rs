@@ -4,7 +4,7 @@
 //! `SIGTERM` shutdown helpers.
 
 #[cfg(target_os = "linux")]
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_void};
 #[cfg(target_os = "linux")]
 use std::io;
 use std::io::BufRead;
@@ -292,8 +292,49 @@ pub(crate) fn collect_smaps_reclaim_spans<R: BufRead>(
 }
 
 #[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: c_long,
+    tv_nsec: c_long,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_CLOCK_MONOTONIC: c_int = 1;
+
+/// Converts a POSIX `(tv_sec, tv_nsec)` pair into saturated monotonic microseconds.
+pub(crate) const fn timespec_to_micros(tv_sec: i128, tv_nsec: i128) -> u64 {
+    if tv_sec < 0 {
+        return 0;
+    }
+    let nsec_us = if tv_nsec <= 0 { 0 } else { tv_nsec / 1_000 };
+    let total = tv_sec.saturating_mul(1_000_000).saturating_add(nsec_us);
+    if total >= u64::MAX as i128 {
+        u64::MAX
+    } else {
+        total as u64
+    }
+}
+
+/// Samples Linux `CLOCK_MONOTONIC` in microseconds as required by the `libei` / `EIS`
+/// `ei_device.frame` timestamp specification.
+#[cfg(target_os = "linux")]
+pub(crate) fn monotonic_clock_micros() -> u64 {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack `timespec` populated by `clock_gettime(CLOCK_MONOTONIC, ...)`.
+    let rc = unsafe { clock_gettime(LINUX_CLOCK_MONOTONIC, &raw mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    timespec_to_micros(i128::from(ts.tv_sec), i128::from(ts.tv_nsec))
+}
+
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn clock_gettime(clk_id: c_int, tp: *mut LinuxTimespec) -> c_int;
     fn signal(sig: c_int, handler: usize) -> usize;
     fn raise(sig: c_int) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
@@ -609,6 +650,17 @@ mod tests {
             out.push_str(&format!("VmFlags: {flags}\n"));
         }
         out
+    }
+
+    #[test]
+    fn timespec_to_micros_handles_bounds_and_negative_values() {
+        assert_eq!(timespec_to_micros(-1, 500_000), 0);
+        assert_eq!(timespec_to_micros(0, -100), 0);
+        assert_eq!(timespec_to_micros(12, 345_678), 12_000_345);
+        assert_eq!(
+            timespec_to_micros(i128::from(i64::MAX), 999_999_999),
+            u64::MAX
+        );
     }
 
     #[test]
