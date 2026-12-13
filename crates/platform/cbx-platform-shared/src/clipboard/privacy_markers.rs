@@ -846,6 +846,72 @@ pub const fn is_macos_nsstring_within_byte_budget(
     }
 }
 
+/// Returns `true` when `uti` is one of Apple's raw UTF-16 plain-text pasteboard UTIs whose
+/// byte-only writers may cause `-[NSPasteboard stringForType:]` to return `nil`, requiring a
+/// bounded `-[NSPasteboard dataForType:]` fallback decode.
+pub fn is_macos_utf16_pasteboard_uti(uti: &str) -> bool {
+    let trimmed = uti.trim();
+    trimmed.eq_ignore_ascii_case("public.utf16-plain-text")
+        || trimmed.eq_ignore_ascii_case("public.utf16-external-plain-text")
+}
+
+/// Upper bound on raw UTF-16 bytes (including an optional 2-byte BOM) that can possibly decode
+/// within `max_utf8_bytes`, since every UTF-16 code unit encodes to at least 1 UTF-8 byte.
+pub const fn macos_utf16_raw_byte_budget(max_utf8_bytes: usize) -> usize {
+    max_utf8_bytes.saturating_mul(2).saturating_add(2)
+}
+
+/// Decodes raw macOS `NSPasteboard` UTF-16 `NSData` bytes under a strict UTF-8 byte ceiling.
+///
+/// Honors explicit UTF-16 BOMs (`0xFF 0xFE` little-endian, `0xFE 0xFF` big-endian) and strips the
+/// leading BOM. Without a BOM, follows Apple's UTType specification: `public.utf16-external-plain-text`
+/// defaults to big-endian (network byte order), while `public.utf16-plain-text` uses native
+/// little-endian byte order.
+pub fn decode_macos_utf16_pasteboard_bytes(
+    uti: &str,
+    raw_bytes: &[u8],
+    max_utf8_bytes: usize,
+) -> MacosBoundedReadOutcome<String> {
+    if raw_bytes.len() < 2 || !raw_bytes.len().is_multiple_of(2) {
+        return MacosBoundedReadOutcome::EmptyOrInvalid;
+    }
+    let (is_big_endian, payload) = match raw_bytes {
+        [0xFF, 0xFE, rest @ ..] => (false, rest),
+        [0xFE, 0xFF, rest @ ..] => (true, rest),
+        _ => (
+            uti.trim()
+                .eq_ignore_ascii_case("public.utf16-external-plain-text"),
+            raw_bytes,
+        ),
+    };
+    if payload.is_empty() {
+        return MacosBoundedReadOutcome::EmptyOrInvalid;
+    }
+    let code_unit_count = payload.len() / 2;
+    if max_utf8_bytes == 0 || code_unit_count > max_utf8_bytes {
+        return MacosBoundedReadOutcome::Oversized;
+    }
+
+    let (pairs, _) = payload.as_chunks::<2>();
+    let mut units = Vec::with_capacity(pairs.len());
+    for &pair in pairs {
+        let unit = if is_big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        };
+        units.push(unit);
+    }
+    let decoded = String::from_utf16_lossy(&units);
+    if decoded.is_empty() {
+        return MacosBoundedReadOutcome::EmptyOrInvalid;
+    }
+    if decoded.len() > max_utf8_bytes {
+        return MacosBoundedReadOutcome::Oversized;
+    }
+    MacosBoundedReadOutcome::Ready(decoded)
+}
+
 /// Builds a pre-materialization read plan from advertised macOS `NSPasteboard` UTI names.
 pub fn plan_macos_pasteboard_read(
     formats: &[String],

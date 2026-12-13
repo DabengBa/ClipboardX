@@ -16,8 +16,9 @@ use cbx_platform_shared::{
     MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
     MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
     MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
-    MacosBoundedReadOutcome, NativeFormatBudgetCollector, is_forbidden_native_raw_format,
-    is_pasteboard_change_count_torn, macos_emitted_confidential_markers,
+    MacosBoundedReadOutcome, NativeFormatBudgetCollector, decode_macos_utf16_pasteboard_bytes,
+    is_forbidden_native_raw_format, is_macos_utf16_pasteboard_uti, is_pasteboard_change_count_torn,
+    macos_emitted_confidential_markers, macos_utf16_raw_byte_budget,
     normalize_html_for_clipboard_write, plan_macos_pasteboard_read, read_first_declared_macos_uti,
     read_png_ihdr_dimensions, select_declared_macos_pasteboard_utis, should_fallback_to_macos_tiff,
     sound_cue_wav_bytes, try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
@@ -993,16 +994,35 @@ pub(crate) fn read_pasteboard_raw(
         let str_for_type = sel(c"stringForType:");
         let data_for_type = sel(c"dataForType:");
 
-        let read_first_string = |candidates: &[&str],
-                                 limit: usize|
-         -> MacosBoundedReadOutcome<String> {
-            read_first_declared_macos_uti(&formats, candidates, |uti_name| {
-                let Some(uti) = rust_to_nsstring(uti_name) else {
-                    return MacosBoundedReadOutcome::EmptyOrInvalid;
-                };
-                nsstring_to_rust_bounded(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()), limit)
-            })
-        };
+        let read_first_string =
+            |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<String> {
+                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
+                    let Some(uti) = rust_to_nsstring(uti_name) else {
+                        return MacosBoundedReadOutcome::EmptyOrInvalid;
+                    };
+                    let str_outcome = nsstring_to_rust_bounded(
+                        msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
+                        limit,
+                    );
+                    if !matches!(str_outcome, MacosBoundedReadOutcome::EmptyOrInvalid)
+                        || !is_macos_utf16_pasteboard_uti(uti_name)
+                    {
+                        return str_outcome;
+                    }
+                    match nsdata_to_vec_bounded(
+                        msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                        macos_utf16_raw_byte_budget(limit),
+                    ) {
+                        MacosBoundedReadOutcome::Ready(raw) => {
+                            decode_macos_utf16_pasteboard_bytes(uti_name, &raw, limit)
+                        }
+                        MacosBoundedReadOutcome::Oversized => MacosBoundedReadOutcome::Oversized,
+                        MacosBoundedReadOutcome::EmptyOrInvalid => {
+                            MacosBoundedReadOutcome::EmptyOrInvalid
+                        }
+                    }
+                })
+            };
 
         let read_first_data =
             |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<Vec<u8>> {
