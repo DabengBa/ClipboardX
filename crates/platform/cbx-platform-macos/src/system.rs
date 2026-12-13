@@ -3,6 +3,7 @@
 //! with rollback fallback, native confirm dialogs, Finder/browser shell integration, and
 //! built-in macOS Vision OCR (`SystemBackend`).
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,11 @@ use cbx_model::{
     ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
     PlatformError, SecretStorePolicy, SoundCue,
 };
+#[cfg(target_os = "macos")]
+use cbx_platform_shared::spawn_detached_shell_command;
 use cbx_platform_shared::{
-    SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
-    validate_external_http_url, validate_reveal_path,
+    SystemBackend, normalize_unix_shell_path_arg, query_unix_utc_offset_seconds,
+    swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
 };
 
 #[cfg(target_os = "macos")]
@@ -130,11 +133,22 @@ fn detect_macos_secret_store_policy() -> SecretStorePolicy {
     })
 }
 
+/// Builds `/usr/bin/open` arguments for revealing a file (`-R`) or opening a directory in Finder,
+/// prefixing relative leading-`-` paths with `./` so `/usr/bin/open` never parses them as options.
+pub fn build_macos_open_path_args(path: &Path, reveal_in_finder: bool) -> Vec<OsString> {
+    let safe_path = normalize_unix_shell_path_arg(path);
+    if reveal_in_finder {
+        vec![OsString::from("-R"), safe_path]
+    } else {
+        vec![safe_path]
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn open_directory_in_finder(dir: &Path) -> Result<(), PlatformError> {
-    Command::new("/usr/bin/open")
-        .arg(dir)
-        .spawn()
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(build_macos_open_path_args(dir, false));
+    spawn_detached_shell_command(&mut cmd)
         .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
     Ok(())
 }
@@ -450,9 +464,9 @@ impl SystemBackend for MacosSystemBackend {
         let safe_url = validate_external_http_url(url)?;
         #[cfg(target_os = "macos")]
         {
-            Command::new("/usr/bin/open")
-                .arg(safe_url)
-                .spawn()
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg(safe_url);
+            spawn_detached_shell_command(&mut cmd)
                 .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
             Ok(())
         }
@@ -470,12 +484,11 @@ impl SystemBackend for MacosSystemBackend {
         #[cfg(target_os = "macos")]
         {
             if cbx_model::is_network_unc_path(trimmed) || trimmed.starts_with("/Volumes/") {
-                Command::new("/usr/bin/open")
-                    .args(["-R", trimmed])
-                    .spawn()
-                    .map_err(|err| {
-                        PlatformError::Unsupported(format!("reveal volume file failed: {err}"))
-                    })?;
+                let mut cmd = Command::new("/usr/bin/open");
+                cmd.args(build_macos_open_path_args(Path::new(trimmed), true));
+                spawn_detached_shell_command(&mut cmd).map_err(|err| {
+                    PlatformError::Unsupported(format!("reveal volume file failed: {err}"))
+                })?;
                 return Ok(());
             }
             let target = Path::new(trimmed);
@@ -490,9 +503,9 @@ impl SystemBackend for MacosSystemBackend {
             if target.is_dir() {
                 return open_directory_in_finder(target);
             }
-            Command::new("/usr/bin/open")
-                .args(["-R", trimmed])
-                .spawn()
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.args(build_macos_open_path_args(target, true));
+            spawn_detached_shell_command(&mut cmd)
                 .map_err(|err| PlatformError::Unsupported(format!("reveal file failed: {err}")))?;
             Ok(())
         }
@@ -685,5 +698,48 @@ mod tests {
             res,
             Err(OcrError::Inference(ref msg)) if msg == "macOS Vision OCR timed out"
         ));
+    }
+
+    #[test]
+    fn counterexample_macos_open_args_escape_leading_dash_relative_paths() {
+        assert_eq!(
+            build_macos_open_path_args(Path::new("-foo.png"), true),
+            vec![OsString::from("-R"), OsString::from("./-foo.png")]
+        );
+        assert_eq!(
+            build_macos_open_path_args(Path::new("-dir"), false),
+            vec![OsString::from("./-dir")]
+        );
+        assert_eq!(
+            build_macos_open_path_args(Path::new("/Users/alice/My File.png"), true),
+            vec![
+                OsString::from("-R"),
+                OsString::from("/Users/alice/My File.png")
+            ]
+        );
+    }
+
+    #[test]
+    fn property_macos_open_path_arg_never_passes_raw_leading_dash_filename() {
+        for reveal in [false, true] {
+            for raw in [
+                "-f",
+                "-a",
+                "--args",
+                "-screenshot 1.png",
+                "/Users/demo/-dash.png",
+                "folder/file.txt",
+                "",
+            ] {
+                let args = build_macos_open_path_args(Path::new(raw), reveal);
+                let expected_len = if reveal { 2 } else { 1 };
+                assert_eq!(args.len(), expected_len);
+                let path_arg = args.last().map(|s| s.to_string_lossy()).unwrap_or_default();
+                assert!(
+                    !path_arg.starts_with('-'),
+                    "leading dash path leaked to /usr/bin/open for raw={raw:?}, reveal={reveal}"
+                );
+            }
+        }
     }
 }

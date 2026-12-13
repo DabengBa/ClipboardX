@@ -2,9 +2,10 @@
 //! timezone offsets, working-set trimming, atomic directory swaps, native dialogs, external URLs,
 //! file reveals, and OS built-in native OCR providers.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -125,6 +126,97 @@ pub fn validate_reveal_path(raw_path: &str) -> Result<&str, PlatformError> {
         ));
     }
     Ok(trimmed)
+}
+
+/// Normalizes a filesystem path argument for Unix desktop launchers (`open`, `xdg-open`) so a
+/// relative filename starting with `-` is prefixed with `./` and cannot be parsed as a CLI flag.
+pub fn normalize_unix_shell_path_arg(path: &Path) -> OsString {
+    if path.as_os_str().is_empty() {
+        return OsString::from(".");
+    }
+    if path.to_string_lossy().starts_with('-') {
+        let mut prefixed = OsString::from("./");
+        prefixed.push(path.as_os_str());
+        prefixed
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
+#[cfg(unix)]
+fn enqueue_detached_unix_child_reaper(child: std::process::Child) {
+    use std::process::Child;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::thread;
+
+    const REAP_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+    static REAPER_TX: OnceLock<Option<Sender<Child>>> = OnceLock::new();
+    let tx = REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Child>();
+        thread::Builder::new()
+            .name("cbx-shell-reaper".to_owned())
+            .spawn(move || {
+                let mut active: Vec<Child> = Vec::new();
+                loop {
+                    if active.is_empty() {
+                        match rx.recv() {
+                            Ok(child) => active.push(child),
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.recv_timeout(REAP_POLL_INTERVAL) {
+                            Ok(child) => active.push(child),
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                for child in &mut active {
+                                    let _ = child.try_wait();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    while let Ok(more) = rx.try_recv() {
+                        active.push(more);
+                    }
+                    active.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+
+    let child = if let Some(sender) = tx {
+        match sender.send(child) {
+            Ok(()) => return,
+            Err(err) => err.0,
+        }
+    } else {
+        child
+    };
+
+    let _ = thread::Builder::new()
+        .name("cbx-shell-reap-fallback".to_owned())
+        .spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+}
+
+/// Spawns a fire-and-forget desktop shell command (`explorer.exe`, `/usr/bin/open`, `xdg-open`)
+/// with detached null stdio handles and automatic background `waitpid` reaping on Unix so resident
+/// tray processes never leak `<defunct>` zombie children.
+pub fn spawn_detached_shell_command(cmd: &mut Command) -> io::Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn()?;
+    #[cfg(unix)]
+    enqueue_detached_unix_child_reaper(child);
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
 }
 
 /// Parses a Unix `date +%z` timezone offset string (e.g. `"+0800"`, `"-0530"`) into signed
@@ -492,6 +584,66 @@ mod tests {
         ] {
             assert_eq!(parse_utc_offset_z_checked(bad), None);
             assert_eq!(parse_utc_offset_z(bad), 0);
+        }
+    }
+
+    #[test]
+    fn counterexample_unix_shell_path_arg_prevents_leading_dash_flag_injection() {
+        assert_eq!(
+            normalize_unix_shell_path_arg(Path::new("-report.png")),
+            OsString::from("./-report.png")
+        );
+        assert_eq!(
+            normalize_unix_shell_path_arg(Path::new("-R")),
+            OsString::from("./-R")
+        );
+        assert_eq!(
+            normalize_unix_shell_path_arg(Path::new("")),
+            OsString::from(".")
+        );
+        assert_eq!(
+            normalize_unix_shell_path_arg(Path::new("/tmp/-report.png")),
+            OsString::from("/tmp/-report.png")
+        );
+        assert_eq!(
+            normalize_unix_shell_path_arg(Path::new("sub/-file.txt")),
+            OsString::from("sub/-file.txt")
+        );
+    }
+
+    #[test]
+    fn property_unix_shell_path_arg_never_starts_with_dash_for_any_input() {
+        const CASES: &[&str] = &[
+            "",
+            "-",
+            "--",
+            "-f",
+            "-a",
+            "--help",
+            "-my file.png",
+            "./-already",
+            "/abs/path",
+            "/abs/-dash",
+            "plain.txt",
+            "dir/sub/file.png",
+            "中文/-文件.txt",
+            "-中文.png",
+        ];
+        for raw in CASES {
+            let normalized = normalize_unix_shell_path_arg(Path::new(raw));
+            let text = normalized.to_string_lossy();
+            assert!(!text.is_empty(), "empty output for input {raw:?}");
+            assert!(
+                !text.starts_with('-'),
+                "leading dash escaped normalization for {raw:?} -> {text:?}"
+            );
+            if raw.starts_with('-') {
+                assert_eq!(text, format!("./{raw}"));
+            } else if raw.is_empty() {
+                assert_eq!(text, ".");
+            } else {
+                assert_eq!(text, *raw);
+            }
         }
     }
 }

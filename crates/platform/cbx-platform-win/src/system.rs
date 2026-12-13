@@ -14,6 +14,50 @@ use cbx_platform_shared::{
     SystemBackend, swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
 };
 
+fn is_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+/// Normalizes a Windows directory path for `explorer.exe` by converting `/` to `\` and rejecting
+/// control characters or double quotes.
+pub fn normalize_windows_explorer_dir_arg(dir: &Path) -> Result<String, PlatformError> {
+    let raw = dir.to_string_lossy();
+    let trimmed = validate_reveal_path(raw.as_ref())?;
+    if trimmed.contains('"') {
+        return Err(PlatformError::Unsupported(
+            "Windows explorer directory path cannot contain double quotes".to_owned(),
+        ));
+    }
+    Ok(trimmed.replace('/', "\\"))
+}
+
+/// Formats a raw `explorer.exe` `/select,"<path>"` command-line argument so paths containing
+/// spaces (e.g. `C:\Program Files\...`) are quoted around the path rather than wrapping the
+/// `/select,` switch itself, while rejecting double quotes and control characters.
+pub fn format_windows_explorer_select_raw_arg(raw_path: &str) -> Result<String, PlatformError> {
+    let trimmed = validate_reveal_path(raw_path)?;
+    if trimmed.contains('"') {
+        return Err(PlatformError::Unsupported(
+            "Windows explorer reveal path cannot contain double quotes".to_owned(),
+        ));
+    }
+    let mut normalized = trimmed.replace('/', "\\");
+    while normalized.ends_with('\\') && !is_windows_drive_root(&normalized) && normalized != r"\\" {
+        normalized.pop();
+    }
+    if normalized.is_empty() || normalized == r"\\" {
+        return Err(PlatformError::Unsupported(
+            "Windows explorer reveal path must point to a concrete target".to_owned(),
+        ));
+    }
+    if normalized.ends_with('\\') {
+        Ok(format!("/select,{normalized}"))
+    } else {
+        Ok(format!("/select,\"{normalized}\""))
+    }
+}
+
 #[cfg(target_os = "windows")]
 const FALLBACK_MAX_OCR_DIMENSION: u32 = 2600;
 
@@ -222,10 +266,15 @@ mod win_impl {
         Ok(())
     }
 
+    use cbx_platform_shared::spawn_detached_shell_command;
+
+    use super::{format_windows_explorer_select_raw_arg, normalize_windows_explorer_dir_arg};
+
     fn open_directory_in_explorer(dir: &Path) -> Result<(), PlatformError> {
+        let normalized = normalize_windows_explorer_dir_arg(dir)?;
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(dir).creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        cmd.arg(normalized).creation_flags(CREATE_NO_WINDOW);
+        spawn_detached_shell_command(&mut cmd)
             .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
         Ok(())
     }
@@ -233,11 +282,10 @@ mod win_impl {
     pub(super) fn reveal_file_in_os(raw_path: &str) -> Result<(), PlatformError> {
         let trimmed = validate_reveal_path(raw_path)?;
         if cbx_model::is_network_unc_path(trimmed) {
-            let normalized = trimmed.replace('/', "\\");
+            let select_arg = format_windows_explorer_select_raw_arg(trimmed)?;
             let mut cmd = Command::new("explorer.exe");
-            cmd.arg(format!("/select,{normalized}"))
-                .creation_flags(CREATE_NO_WINDOW);
-            cmd.spawn().map_err(|err| {
+            cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
+            spawn_detached_shell_command(&mut cmd).map_err(|err| {
                 PlatformError::Unsupported(format!("reveal network file failed: {err}"))
             })?;
             return Ok(());
@@ -256,11 +304,10 @@ mod win_impl {
             return open_directory_in_explorer(target);
         }
 
-        let normalized = trimmed.replace('/', "\\");
+        let select_arg = format_windows_explorer_select_raw_arg(trimmed)?;
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(format!("/select,{normalized}"))
-            .creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
+        spawn_detached_shell_command(&mut cmd)
             .map_err(|err| PlatformError::Unsupported(format!("reveal file failed: {err}")))?;
         Ok(())
     }
@@ -939,5 +986,70 @@ mod tests {
         assert_eq!(scaled, Some((600, 2600)));
         let wide = compute_ocr_scaled_dimensions(3840, 2160, 2600);
         assert_eq!(wide, Some((2600, 1462)));
+    }
+
+    #[test]
+    fn counterexample_windows_explorer_select_quotes_only_path_and_normalizes_slashes() {
+        // Paths containing spaces must produce `/select,"<path>"` (never wrapping `/select,` in
+        // outer quotes) and convert `/` to `\` while stripping trailing slashes on non-root paths.
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"C:\Program Files\ClipboardX\My Shot 01.png"),
+            Ok(r#"/select,"C:\Program Files\ClipboardX\My Shot 01.png""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg("D:/My Docs/Team A/report.pdf"),
+            Ok(r#"/select,"D:\My Docs\Team A\report.pdf""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"\\nas-box\My Share\a b.txt"),
+            Ok(r#"/select,"\\nas-box\My Share\a b.txt""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg(r"C:\My Folder\"),
+            Ok(r#"/select,"C:\My Folder""#.to_owned())
+        );
+        assert_eq!(
+            format_windows_explorer_select_raw_arg("C:/"),
+            Ok(r"/select,C:\".to_owned())
+        );
+        assert!(format_windows_explorer_select_raw_arg(r#"C:\bad"quote\file.txt"#).is_err());
+        assert!(format_windows_explorer_select_raw_arg("C:\\bad\nfile.txt").is_err());
+
+        assert_eq!(
+            normalize_windows_explorer_dir_arg(Path::new("C:/Users/Alice/My Docs")),
+            Ok(r"C:\Users\Alice\My Docs".to_owned())
+        );
+        assert!(normalize_windows_explorer_dir_arg(Path::new(r#"C:\bad"dir"#)).is_err());
+    }
+
+    #[test]
+    fn property_windows_explorer_select_raw_arg_invariants_hold() {
+        const ROOTS: &[&str] = &["C:", "D:", r"\\server\share"];
+        const DIRS: &[&str] = &["Users", "Program Files", "My Docs/2026", "中文 目录"];
+        const FILES: &[&str] = &["a.png", "my file 1.txt", "a,b(1).pdf", "截图 01.png"];
+
+        for root in ROOTS {
+            for dir in DIRS {
+                for file in FILES {
+                    let forward = format!("{root}/{dir}/{file}");
+                    let formatted = format_windows_explorer_select_raw_arg(&forward);
+                    assert!(formatted.is_ok(), "unexpected error for {forward}");
+                    if let Ok(arg) = formatted {
+                        assert!(
+                            arg.starts_with(r#"/select,""#),
+                            "missing /select prefix: {arg}"
+                        );
+                        assert!(arg.ends_with('"'), "unterminated quote: {arg}");
+                        assert!(!arg.ends_with(r#"\""#), "escaped closing quote: {arg}");
+                        let path_part = &arg["/select,".len()..];
+                        assert!(
+                            !path_part.contains('/'),
+                            "forward slash leaked in path: {arg}"
+                        );
+                        assert_eq!(arg.matches('"').count(), 2, "unexpected quote count: {arg}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! `zenity`/`kdialog` confirmation alerts, `xdg-open` URL launching, and pure-Rust `zbus`
 //! `org.freedesktop.FileManager1.ShowItems` file reveal with `xdg-open` parent-directory fallback.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
@@ -14,8 +15,9 @@ use cbx_model::{
     ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
 };
 use cbx_platform_shared::{
-    SystemBackend, query_unix_utc_offset_seconds, should_use_linux_wayland_backends,
-    swap_directories_with_rollback, validate_external_http_url, validate_reveal_path,
+    SystemBackend, normalize_unix_shell_path_arg, query_unix_utc_offset_seconds,
+    should_use_linux_wayland_backends, swap_directories_with_rollback, validate_external_http_url,
+    validate_reveal_path,
 };
 
 pub use crate::ffi::dbus::{
@@ -136,6 +138,24 @@ pub const fn classify_linux_capabilities_with_portals(
     }
 }
 
+/// Builds `zenity` confirmation dialog arguments with `--no-markup` so literal `&`, `<`, and `>`
+/// characters in file paths or error messages are never parsed as Pango XML markup.
+pub fn build_zenity_confirm_args(title: &str, message: &str, confirm_label: &str) -> Vec<String> {
+    vec![
+        "--question".to_owned(),
+        "--no-markup".to_owned(),
+        format!("--title={title}"),
+        format!("--text={message}"),
+        format!("--ok-label={confirm_label}"),
+    ]
+}
+
+/// Normalizes a directory or file path passed to `xdg-open`, guarding empty paths (`"."`) and
+/// leading-`-` relative filenames (`"./-..."`) against shell-script option parsing.
+pub fn build_xdg_open_path_arg(path: &Path) -> OsString {
+    normalize_unix_shell_path_arg(path)
+}
+
 #[cfg(target_os = "linux")]
 mod linux_imp {
     use std::io;
@@ -143,7 +163,9 @@ mod linux_imp {
     use std::process::Command;
 
     use cbx_model::PlatformError;
+    use cbx_platform_shared::spawn_detached_shell_command;
 
+    use super::{build_xdg_open_path_arg, build_zenity_confirm_args};
     use crate::ffi::dbus::try_file_manager_show_item;
 
     pub(super) fn show_confirm_via_desktop_tools(
@@ -152,11 +174,7 @@ mod linux_imp {
         confirm_label: &str,
     ) -> io::Result<bool> {
         let mut zenity = Command::new("zenity");
-        zenity
-            .arg("--question")
-            .arg(format!("--title={title}"))
-            .arg(format!("--text={message}"))
-            .arg(format!("--ok-label={confirm_label}"));
+        zenity.args(build_zenity_confirm_args(title, message, confirm_label));
         match zenity.status() {
             Ok(status) => return Ok(status.success()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -189,14 +207,9 @@ mod linux_imp {
     }
 
     fn open_directory_with_xdg(dir: &Path) -> Result<(), PlatformError> {
-        let target = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        Command::new("xdg-open")
-            .arg(target)
-            .spawn()
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(build_xdg_open_path_arg(dir));
+        spawn_detached_shell_command(&mut cmd)
             .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
         Ok(())
     }
@@ -233,9 +246,9 @@ mod linux_imp {
     }
 
     pub(super) fn open_url_on_linux(validated_url: &str) -> Result<(), PlatformError> {
-        Command::new("xdg-open")
-            .arg(validated_url)
-            .spawn()
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(validated_url);
+        spawn_detached_shell_command(&mut cmd)
             .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
         Ok(())
     }
@@ -690,5 +703,58 @@ mod tests {
         assert!(forced_xwayland.foreground_window_capture);
         assert!(forced_xwayland.native_drag_out);
         assert!(forced_xwayland.confidential_marker_probe);
+    }
+
+    #[test]
+    fn counterexample_zenity_disables_pango_markup_and_xdg_open_guards_leading_dash() {
+        let args = build_zenity_confirm_args(
+            "ClipboardX & Storage",
+            "Migrate <data> from /tmp/a&b?",
+            "Continue",
+        );
+        assert!(args.iter().any(|arg| arg == "--question"));
+        assert!(
+            args.iter().any(|arg| arg == "--no-markup"),
+            "zenity must pass --no-markup so literal <, >, and & are not parsed as Pango XML"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--text=Migrate <data> from /tmp/a&b?")
+        );
+
+        assert_eq!(
+            build_xdg_open_path_arg(Path::new("-logs")),
+            OsString::from("./-logs")
+        );
+        assert_eq!(build_xdg_open_path_arg(Path::new("")), OsString::from("."));
+        assert_eq!(
+            build_xdg_open_path_arg(Path::new("/var/log/-clipboardx")),
+            OsString::from("/var/log/-clipboardx")
+        );
+    }
+
+    #[test]
+    fn property_zenity_and_xdg_open_args_preserve_literal_payloads_safely() {
+        const TEXTS: &[&str] = &[
+            "plain text",
+            "A & B < C > D",
+            "<span color=\"red\">literal</span>",
+            "-leading-dash-title",
+            "中文路径 /home/用户/a&b",
+        ];
+        for text in TEXTS {
+            let args = build_zenity_confirm_args(text, text, text);
+            assert_eq!(args[0], "--question");
+            assert_eq!(args[1], "--no-markup");
+            assert_eq!(args[2], format!("--title={text}"));
+            assert_eq!(args[3], format!("--text={text}"));
+            assert_eq!(args[4], format!("--ok-label={text}"));
+
+            let path_arg = build_xdg_open_path_arg(Path::new(text));
+            assert!(
+                !path_arg.to_string_lossy().starts_with('-'),
+                "xdg-open arg retained leading dash for {text:?}"
+            );
+        }
     }
 }
