@@ -857,7 +857,20 @@ pub fn is_network_unc_path(raw: &str) -> bool {
     }
 
     if let Some(rest) = strip_ascii_prefix_ci(trimmed, "file://") {
-        if let Some(after_third) = strip_uri_slash(rest) {
+        let normalized_rest = if let Some(after_local) = strip_ascii_prefix_ci(rest, "localhost") {
+            if after_local.is_empty() {
+                return false;
+            }
+            if strip_uri_slash(after_local).is_some() {
+                after_local
+            } else {
+                rest
+            }
+        } else {
+            rest
+        };
+
+        if let Some(after_third) = strip_uri_slash(normalized_rest) {
             if let Some(after_fourth) = strip_uri_slash(after_third) {
                 if let Some(after_fifth) = strip_uri_slash(after_fourth) {
                     if strip_uri_slash(after_fifth).is_some() {
@@ -869,44 +882,64 @@ pub fn is_network_unc_path(raw: &str) -> bool {
             }
             return false;
         }
-        let host = split_first_uri_segment(rest).0;
+        let host = split_first_uri_segment(normalized_rest).0;
         return !host.is_empty()
             && !host.eq_ignore_ascii_case("localhost")
             && !is_windows_drive_token(host);
     }
 
-    if let Some(rest) = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix("//?/"))
-    {
-        if let Some(unc_tail) =
-            strip_ascii_prefix_ci(rest, r"UNC\").or_else(|| strip_ascii_prefix_ci(rest, "UNC/"))
-        {
-            return !unc_tail.trim_matches(['\\', '/']).is_empty();
-        }
-        return false;
-    }
-
-    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") {
-        return false;
-    }
-
-    if let Some(rest) = trimmed.strip_prefix(r"\\") {
-        return !rest.is_empty() && !rest.starts_with('\\');
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("//") {
-        if rest.starts_with('/') {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && is_path_sep(bytes[0]) && is_path_sep(bytes[1]) {
+        let rest = &trimmed[2..];
+        if rest.is_empty() || rest.as_bytes().first().copied().is_some_and(is_path_sep) {
             return false;
         }
-        if let Some((host, share_rest)) = rest.split_once('/') {
+        if let Some(after_q) = rest.strip_prefix('?')
+            && after_q.as_bytes().first().copied().is_some_and(is_path_sep)
+        {
+            let device_tail = &after_q[1..];
+            if let Some(unc_tail) = strip_ascii_prefix_ci(device_tail, "UNC")
+                && unc_tail
+                    .as_bytes()
+                    .first()
+                    .copied()
+                    .is_some_and(is_path_sep)
+            {
+                return !unc_tail[1..].trim_matches(['\\', '/']).is_empty();
+            }
+            return false;
+        }
+        if let Some(after_dot) = rest.strip_prefix('.')
+            && after_dot
+                .as_bytes()
+                .first()
+                .copied()
+                .is_some_and(is_path_sep)
+        {
+            return false;
+        }
+        if bytes[0] == b'\\' && bytes[1] == b'\\' {
+            return true;
+        }
+        if let Some((host, share_rest)) = split_first_path_sep(rest) {
             return !host.is_empty()
                 && !is_windows_drive_token(host)
-                && !share_rest.trim_matches('/').is_empty();
+                && host != "."
+                && host != "?"
+                && !share_rest.trim_matches(['/', '\\']).is_empty();
         }
     }
 
     false
+}
+
+const fn is_path_sep(byte: u8) -> bool {
+    byte == b'/' || byte == b'\\'
+}
+
+fn split_first_path_sep(input: &str) -> Option<(&str, &str)> {
+    let idx = input.find(['/', '\\'])?;
+    Some((&input[..idx], &input[idx + 1..]))
 }
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -921,6 +954,12 @@ fn strip_uri_slash(input: &str) -> Option<&str> {
         .or_else(|| strip_ascii_prefix_ci(input, "%2F"))
 }
 
+fn strip_uri_backslash(input: &str) -> Option<&str> {
+    input
+        .strip_prefix('\\')
+        .or_else(|| strip_ascii_prefix_ci(input, "%5C"))
+}
+
 fn is_windows_drive_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     match bytes.len() {
@@ -928,6 +967,14 @@ fn is_windows_drive_token(token: &str) -> bool {
         4 => bytes[0].is_ascii_alphabetic() && token[1..].eq_ignore_ascii_case("%3A"),
         _ => false,
     }
+}
+
+fn is_uri_question_token(token: &str) -> bool {
+    token == "?" || token.eq_ignore_ascii_case("%3F")
+}
+
+fn is_uri_dot_token(token: &str) -> bool {
+    token == "." || token.eq_ignore_ascii_case("%2E")
 }
 
 fn split_first_uri_segment(input: &str) -> (&str, Option<&str>) {
@@ -949,10 +996,7 @@ fn split_first_uri_segment(input: &str) -> (&str, Option<&str>) {
 }
 
 fn has_non_slash_uri_content(mut input: &str) -> bool {
-    while let Some(rest) = strip_uri_slash(input)
-        .or_else(|| input.strip_prefix('\\'))
-        .or_else(|| strip_ascii_prefix_ci(input, "%5C"))
-    {
+    while let Some(rest) = strip_uri_slash(input).or_else(|| strip_uri_backslash(input)) {
         input = rest;
     }
     !input.is_empty()
@@ -962,13 +1006,10 @@ fn is_unc_remote_tail(tail: &str) -> bool {
     let (host, Some(share_rest)) = split_first_uri_segment(tail) else {
         return false;
     };
-    if host.is_empty() || is_windows_drive_token(host) {
+    if host.is_empty() || is_windows_drive_token(host) || is_uri_dot_token(host) {
         return false;
     }
-    if host == "." {
-        return false;
-    }
-    if host == "?" {
+    if is_uri_question_token(host) {
         let (sub, Some(unc_tail)) = split_first_uri_segment(share_rest) else {
             return false;
         };
@@ -1095,6 +1136,49 @@ mod tests {
         assert!(!is_network_unc_path("file://///C:/Users/Alice/a.png"));
         assert!(!is_network_unc_path("file://////Users/demo/a.png"));
         assert!(!is_network_unc_path("//C:/Users/Alice/a.png"));
+    }
+
+    #[test]
+    fn counterexample_network_unc_blocks_mixed_slashes_localhost_unc_and_encoded_separators() {
+        // Mixed forward/backslash UNC paths and mixed extended `//?\UNC\` or `\\?/UNC/` prefixes
+        // still trigger blocking Windows SMB probes and must be rejected consistently.
+        assert!(is_network_unc_path(r"//nas-offline\share\hero.png"));
+        assert!(is_network_unc_path(r"\/nas-offline\share\hero.png"));
+        assert!(is_network_unc_path(r"/\nas-offline/share/hero.png"));
+        assert!(is_network_unc_path(r"//?\UNC\nas-offline\share\a.png"));
+        assert!(is_network_unc_path(r"\\?/UNC/nas-offline/share/a.png"));
+
+        // `file://localhost//...` and `file://localhost///...` carry an RFC 8089 UNC path after
+        // stripping the local authority, and `%3F` / mixed slashes preserve UNC detection.
+        assert!(is_network_unc_path(
+            "file://localhost//nas-offline/share/a.png"
+        ));
+        assert!(is_network_unc_path(
+            "FILE://LOCALHOST///nas-offline/share/a.png"
+        ));
+        assert!(is_network_unc_path(
+            "file://localhost%2F%2Fnas-offline/share/a.png"
+        ));
+        assert!(is_network_unc_path(
+            "file://localhost//?/UNC/nas-offline/share/a.png"
+        ));
+        assert!(is_network_unc_path(
+            "file:////%3F/UNC/nas-offline/share/a.png"
+        ));
+        assert!(is_network_unc_path("file://localhost.evil.com/share/a.png"));
+
+        // Local extended-path variants, POSIX literal `%5C` filenames under `file:///`, and
+        // `%3F` / `%2E` local device encodings stay allowed.
+        assert!(!is_network_unc_path(r"//?\C:\Users\Alice\a.png"));
+        assert!(!is_network_unc_path(r"\\?/C:/Users/Alice/a.png"));
+        assert!(!is_network_unc_path(r"//.\PhysicalDrive0"));
+        assert!(!is_network_unc_path("file:////%3F/C:/Users/Alice/a.png"));
+        assert!(!is_network_unc_path("file:////%2E/PhysicalDrive0"));
+        assert!(!is_network_unc_path("file:///%5C%5C%20"));
+        assert!(!is_network_unc_path(
+            "file://localhost//?/C:/Users/Alice/a.png"
+        ));
+        assert!(!is_network_unc_path("file://%2Fnas-offline/share/a.png"));
     }
 
     #[test]

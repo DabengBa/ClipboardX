@@ -704,20 +704,35 @@ fn has_file_uri_scheme(raw: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
 }
 
+fn strip_uri_slash_prefix(input: &str) -> Option<&str> {
+    if let Some(rest) = input.strip_prefix('/') {
+        return Some(rest);
+    }
+    input
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("%2F"))
+        .map(|_| &input[3..])
+}
+
+fn split_first_path_separator(input: &str) -> Option<(&str, &str)> {
+    let idx = input.find(['/', '\\'])?;
+    Some((&input[..idx], &input[idx + 1..]))
+}
+
 fn is_decoded_unc_remote_tail(tail: &str) -> bool {
-    let Some((host, share_rest)) = tail.split_once('/') else {
+    let Some((host, share_rest)) = split_first_path_separator(tail) else {
         return false;
     };
     if host.is_empty() || is_windows_drive_path(host) || host == "." {
         return false;
     }
     if host == "?" {
-        let Some((sub, unc_tail)) = share_rest.split_once('/') else {
+        let Some((sub, unc_tail)) = split_first_path_separator(share_rest) else {
             return false;
         };
-        return sub.eq_ignore_ascii_case("UNC") && !unc_tail.trim_matches('/').is_empty();
+        return sub.eq_ignore_ascii_case("UNC") && !unc_tail.trim_matches(['/', '\\']).is_empty();
     }
-    !share_rest.trim_matches('/').is_empty()
+    !share_rest.trim_matches(['/', '\\']).is_empty()
 }
 
 fn decode_local_file_uri_body(raw_body: &str) -> String {
@@ -725,7 +740,7 @@ fn decode_local_file_uri_body(raw_body: &str) -> String {
     if is_windows_drive_path(&decoded) {
         decoded
     } else if let Some(five_slash_tail) = decoded.strip_prefix("//")
-        && !five_slash_tail.starts_with('/')
+        && !five_slash_tail.starts_with(['/', '\\'])
         && is_decoded_unc_remote_tail(five_slash_tail)
     {
         // RFC 8089 Appendix E.3.2 5-slash UNC variant (`file://///server/share/...`):
@@ -739,30 +754,42 @@ fn decode_local_file_uri_body(raw_body: &str) -> String {
 /// Decodes a single RFC 8089 `file://` URI into a local filesystem or UNC (`//host/...`) path.
 ///
 /// Matches the `file://` scheme and `localhost` authority ASCII case-insensitively, percent-decodes
-/// before checking for a strict Windows drive prefix (`[A-Za-z]:(/|\|$)` so `file:///C%3A/...`
-/// resolves to `C:/...` while POSIX names like `file:///1:2.png` or `file:///a:b` retain their
-/// leading `/`), and returns `None` when `raw_uri` is not a valid `file://` URI.
+/// before checking for a strict Windows drive prefix (`[A-Za-z]:(/|\|$)` so `file:///C%3A/...` and
+/// `file://C:/...` resolve to `C:/...` while POSIX names like `file:///1:2.png` or `file:///a:b`
+/// retain their leading `/`), rejects host-only remote authorities without a share segment, and
+/// returns `None` when `raw_uri` is not a valid `file://` URI.
 pub fn decode_file_uri_path(raw_uri: &str) -> Option<String> {
     if !has_file_uri_scheme(raw_uri) {
         return None;
     }
     let after_scheme = &raw_uri[7..];
-    if let Some(body) = after_scheme.strip_prefix('/') {
+    if let Some(body) = strip_uri_slash_prefix(after_scheme) {
         let decoded = decode_local_file_uri_body(body);
         return (!decoded.is_empty()).then_some(decoded);
     }
-    if after_scheme
-        .get(..10)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+    if let Some(prefix) = after_scheme.get(..9)
+        && prefix.eq_ignore_ascii_case("localhost")
     {
-        let decoded = decode_local_file_uri_body(&after_scheme[10..]);
-        return (!decoded.is_empty()).then_some(decoded);
+        let tail = &after_scheme[9..];
+        if tail.is_empty() {
+            return None;
+        }
+        if let Some(body) = strip_uri_slash_prefix(tail) {
+            let decoded = decode_local_file_uri_body(body);
+            return (!decoded.is_empty()).then_some(decoded);
+        }
     }
-    if after_scheme.is_empty() || after_scheme.eq_ignore_ascii_case("localhost") {
+    if after_scheme.is_empty() {
         return None;
     }
     let decoded = percent_decode_bytes(after_scheme);
-    (!decoded.is_empty()).then(|| format!("//{decoded}"))
+    if is_windows_drive_path(&decoded) {
+        return Some(decoded);
+    }
+    if !is_decoded_unc_remote_tail(&decoded) {
+        return None;
+    }
+    Some(format!("//{decoded}"))
 }
 
 /// Percent-decodes an RFC 8089 `text/uri-list` payload into local or remote file paths,
@@ -1202,43 +1229,157 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_file_uri_and_unc_agree_on_mixed_slashes_localhost_unc_and_drive_authorities()
+    {
+        use cbx_model::is_network_unc_path;
+
+        // `file://C:/...` is classified as a local drive path and must decode to `C:/...`
+        // rather than `//C:/...`.
+        assert_eq!(
+            decode_file_uri_path("file://C:/Users/Alice/My%20Pic.png"),
+            Some("C:/Users/Alice/My Pic.png".to_owned())
+        );
+        assert_eq!(
+            decode_file_uri_path("file://C%3A/Users/Alice/My%20Pic.png"),
+            Some("C:/Users/Alice/My Pic.png".to_owned())
+        );
+
+        // Bare remote authorities without a share segment cannot be opened as files and return None.
+        assert_eq!(decode_file_uri_path("file://nas-offline"), None);
+        assert_eq!(decode_file_uri_path("file://nas-offline/"), None);
+
+        // Mixed slashes, `file://localhost//...`, encoded `%5C%5C`, `%3F`, and `%2F` prefixes must
+        // preserve identical UNC classification before and after decoding.
+        let cases = [
+            (
+                "file://localhost//nas-offline/share/a.png",
+                "//nas-offline/share/a.png",
+                true,
+            ),
+            (
+                "file://localhost///nas-offline/share/a.png",
+                "//nas-offline/share/a.png",
+                true,
+            ),
+            (
+                r"file:////nas-offline\share\a.png",
+                r"//nas-offline\share\a.png",
+                true,
+            ),
+            (
+                r"file://///nas-offline\share\a.png",
+                r"//nas-offline\share\a.png",
+                true,
+            ),
+            (
+                "file:////%3F/UNC/nas-offline/share/a.png",
+                "//?/UNC/nas-offline/share/a.png",
+                true,
+            ),
+            (
+                "file://localhost.evil.com/share/a.png",
+                "//localhost.evil.com/share/a.png",
+                true,
+            ),
+            (
+                "file:////%3F/C:/Users/Alice/a.png",
+                "//?/C:/Users/Alice/a.png",
+                false,
+            ),
+            ("file:///%5C%5C%20", r"/\\ ", false),
+            (
+                "file://%2Fnas-offline/share/a.png",
+                "/nas-offline/share/a.png",
+                false,
+            ),
+            (
+                "file://%2F%2Fnas-offline/share/a.png",
+                "//nas-offline/share/a.png",
+                true,
+            ),
+        ];
+
+        for (uri, expected_decoded, expected_unc) in cases {
+            assert_eq!(
+                is_network_unc_path(uri),
+                expected_unc,
+                "raw UNC mismatch for {uri}"
+            );
+            let decoded = decode_file_uri_path(uri);
+            assert_eq!(decoded.as_deref(), Some(expected_decoded), "uri={uri}");
+            assert_eq!(
+                is_network_unc_path(expected_decoded),
+                expected_unc,
+                "decoded UNC mismatch for {expected_decoded}"
+            );
+        }
+    }
+
+    #[test]
     fn property_unc_classification_is_invariant_across_file_uri_decoding() {
         use cbx_model::is_network_unc_path;
 
-        let uris = [
-            "file:///Users/alice/shot%201.png",
-            "file:///C:/Users/alice/shot%201.png",
-            "file:///C%3A/Users/alice/shot%201.png",
-            "file://localhost/Users/alice/shot%201.png",
-            "file://localhost/D%3a/work/a.txt",
-            "file:////?/C:/Users/alice/a.png",
-            "file:////./PhysicalDrive0",
-            "file://///C:/Users/alice/a.png",
-            "file://////Users/alice/a.png",
-            "file://nas-offline/share/a.png",
-            "file:////nas-offline/share/a.png",
-            "file://///nas-offline/share/a.png",
-            "file:///%2Fnas-offline/share/a.png",
-            "file:///%2F%2Fnas-offline/share/a.png",
-            "file://[2001:db8::1]/share/a.png",
-            "file:////[2001:db8::1]/share/a.png",
-            "file://///[2001:db8::1]/share/a.png",
-            "file:////?/UNC/nas-offline/share/a.png",
-            "file://///?/UNC/nas-offline/share/a.png",
+        let schemes = ["file://", "FILE://", "File://"];
+        let authorities = ["", "localhost", "LOCALHOST"];
+        let slash_prefixes = ["/", "//", "///", "/%2F", "%2F", "%2F%2F", "/%2F%2F"];
+        let tails = [
+            "Users/alice/shot%201.png",
+            "C:/Users/alice/shot%201.png",
+            "C%3A/Users/alice/shot%201.png",
+            "?/C:/Users/alice/a.png",
+            "%3F/C:/Users/alice/a.png",
+            "./PhysicalDrive0",
+            "%2E/PhysicalDrive0",
+            "?/UNC/nas-offline/share/a.png",
+            "%3F/UNC/nas-offline/share/a.png",
+            r"?\UNC\nas-offline\share\a.png",
+            "nas-offline/share/a.png",
+            r"nas-offline\share\a.png",
+            "[2001:db8::1]/share/a.png",
+            "%5C%5Cnas-offline%5Cshare%5Ca.png",
+            "%5C%5C%3F%5CC:%5CUsers%5Ca.png",
+            "%5C%5C%3F%5CUNC%5Cnas%5Cshare%5Ca.png",
         ];
 
-        for uri in uris {
-            let raw_unc = is_network_unc_path(uri);
-            let decoded = decode_file_uri_path(uri);
-            assert!(decoded.is_some(), "expected decodable URI: {uri}");
-            if let Some(path) = decoded {
-                assert_eq!(
-                    raw_unc,
-                    is_network_unc_path(&path),
-                    "UNC classification diverged between raw `{uri}` and decoded `{path}`"
-                );
+        let mut tested = 0usize;
+        for &scheme in &schemes {
+            for &auth in &authorities {
+                for &slashes in &slash_prefixes {
+                    for &tail in &tails {
+                        let uri = format!("{scheme}{auth}{slashes}{tail}");
+                        if let Some(decoded) = decode_file_uri_path(&uri) {
+                            assert_eq!(
+                                is_network_unc_path(&uri),
+                                is_network_unc_path(&decoded),
+                                "UNC classification diverged between raw `{uri}` and decoded `{decoded}`"
+                            );
+                            tested += 1;
+                        }
+                    }
+                }
+            }
+            for &direct_tail in &[
+                "C:/Users/alice/a.png",
+                "C%3A/Users/alice/a.png",
+                "nas-offline/share/a.png",
+                r"nas-offline\share\a.png",
+                "[2001:db8::1]/share/a.png",
+                "localhost.evil.com/share/a.png",
+            ] {
+                let uri = format!("{scheme}{direct_tail}");
+                let decoded = decode_file_uri_path(&uri);
+                assert!(decoded.is_some(), "expected decodable URI: {uri}");
+                if let Some(path) = decoded {
+                    assert_eq!(
+                        is_network_unc_path(&uri),
+                        is_network_unc_path(&path),
+                        "UNC classification diverged between raw `{uri}` and decoded `{path}`"
+                    );
+                    tested += 1;
+                }
             }
         }
+        assert!(tested > 900);
     }
 
     #[test]
