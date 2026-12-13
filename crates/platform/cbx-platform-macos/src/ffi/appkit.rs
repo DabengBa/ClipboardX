@@ -244,7 +244,7 @@ unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
 // GPUI creates the ClipboardX main window as a nonactivating NSPanel.
 const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
 
-const fn is_main_panel_style(style: usize) -> bool {
+pub(crate) const fn is_main_panel_style(style: usize) -> bool {
     style & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
 }
 

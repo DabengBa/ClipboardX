@@ -56,6 +56,56 @@ pub fn compute_local_drag_frame_origin(view_x: f64, view_y: f64) -> (f64, f64) {
     compute_local_drag_frame_origin_for_dim(view_x, view_y, 32.0)
 }
 
+/// Candidate AppKit `NSWindow` metadata used to select the safe drag-out host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacosDragWindowCandidate {
+    pub handle: usize,
+    pub is_visible: bool,
+    pub is_main_panel_style: bool,
+    pub is_reserved_aux_role: bool,
+}
+
+/// Selects the safest AppKit `NSWindow` handle to host `beginDraggingSessionWithItems:event:source:`.
+///
+/// Prefers an active non-auxiliary `keyWindow`, then the registered visible `WindowRole::Main`
+/// panel (essential in non-activating hover-expand mode where the main panel is neither `keyWindow`
+/// nor `mainWindow`), then `mainWindow`, and finally the first visible non-auxiliary panel window,
+/// never picking `NSStatusBarWindow`, `HoverPreview`, or `TrayMenu` windows.
+pub fn select_macos_drag_window_handle(
+    key_window: Option<MacosDragWindowCandidate>,
+    registered_main: Option<MacosDragWindowCandidate>,
+    main_window: Option<MacosDragWindowCandidate>,
+    all_windows: &[MacosDragWindowCandidate],
+) -> Option<usize> {
+    let eligible_key =
+        |c: MacosDragWindowCandidate| c.handle != 0 && c.is_visible && !c.is_reserved_aux_role;
+    let eligible_panel = |c: MacosDragWindowCandidate| {
+        c.handle != 0 && c.is_visible && !c.is_reserved_aux_role && c.is_main_panel_style
+    };
+
+    if let Some(key) = key_window
+        && eligible_key(key)
+    {
+        return Some(key.handle);
+    }
+    if let Some(reg_main) = registered_main
+        && reg_main.handle != 0
+        && reg_main.is_visible
+    {
+        return Some(reg_main.handle);
+    }
+    if let Some(main) = main_window
+        && eligible_panel(main)
+    {
+        return Some(main.handle);
+    }
+    all_windows
+        .iter()
+        .copied()
+        .find(|&c| eligible_panel(c))
+        .map(|c| c.handle)
+}
+
 /// macOS AppKit `NSDraggingSession` backend implementing [`DragBackend`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosDragBackend;
@@ -73,6 +123,7 @@ mod macos_impl {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use cbx_model::{WindowRole, global_window_roles};
     use cbx_platform_shared::{
         DRAG_BADGE_BITMAP_DIM, DragBackend, NativeDragBadgeVisual, NativeDragData,
         NativeDragOutcome, is_http_url, mark_native_drag_finished, mark_native_drag_started,
@@ -80,11 +131,13 @@ mod macos_impl {
     };
 
     use super::{
-        MacosDragBackend, compute_local_drag_frame_origin, compute_local_drag_frame_origin_for_dim,
-        is_drag_payload_empty, source_operation_mask_for_payload,
+        MacosDragBackend, MacosDragWindowCandidate, compute_local_drag_frame_origin,
+        compute_local_drag_frame_origin_for_dim, is_drag_payload_empty,
+        select_macos_drag_window_handle, source_operation_mask_for_payload,
     };
     use crate::ffi::appkit::{
-        build_nsimage_from_premultiplied_rgba, shared_application, shared_workspace,
+        build_nsimage_from_premultiplied_rgba, is_main_panel_style, resolve_role_window,
+        shared_application, shared_workspace,
     };
     use crate::ffi::ax_cg::is_left_mouse_button_down;
     use crate::ffi::objc::{
@@ -183,28 +236,51 @@ mod macos_impl {
         }
     }
 
+    unsafe fn inspect_drag_window_candidate(win: *mut c_void) -> Option<MacosDragWindowCandidate> {
+        if win.is_null() {
+            return None;
+        }
+        let raw = win as usize;
+        let roles = global_window_roles();
+        let is_pin_sticker = roles.get(WindowRole::PinSticker) == raw;
+        let is_reserved_aux_role =
+            roles.is_reserved_for_other_role(raw, WindowRole::Main) && !is_pin_sticker;
+        // SAFETY: Caller obtained this live `NSWindow*` from `NSApplication` inside an active
+        // autorelease pool on the main thread.
+        let (is_visible, style_mask) = unsafe {
+            (
+                msg_bool0(win, sel(c"isVisible")),
+                msg_usize0(win, sel(c"styleMask")),
+            )
+        };
+        Some(MacosDragWindowCandidate {
+            handle: raw,
+            is_visible,
+            is_main_panel_style: is_main_panel_style(style_mask),
+            is_reserved_aux_role,
+        })
+    }
+
     unsafe fn resolve_drag_window(app: *mut c_void) -> *mut c_void {
-        // SAFETY: Picks `keyWindow`, falling back to `mainWindow` or first visible window.
+        // SAFETY: Inspects live AppKit windows and routes candidate selection through
+        // `select_macos_drag_window_handle` so `NSStatusBarWindow` and auxiliary popups are never
+        // picked in non-activating hover-expand mode.
         unsafe {
-            let key = msg_ptr0(app, sel(c"keyWindow"));
-            if !key.is_null() {
-                return key;
-            }
-            let main = msg_ptr0(app, sel(c"mainWindow"));
-            if !main.is_null() {
-                return main;
-            }
+            let key = inspect_drag_window_candidate(msg_ptr0(app, sel(c"keyWindow")));
+            let reg_main = resolve_role_window(WindowRole::Main)
+                .and_then(|w| inspect_drag_window_candidate(w));
+            let main = inspect_drag_window_candidate(msg_ptr0(app, sel(c"mainWindow")));
             let windows = msg_ptr0(app, sel(c"windows"));
             let count = msg_usize0(windows, sel(c"count"));
             let obj_at = sel(c"objectAtIndex:");
-            let is_vis = sel(c"isVisible");
+            let mut candidates = Vec::with_capacity(count);
             for i in 0..count {
-                let win = msg_ptr1_usize(windows, obj_at, i);
-                if !win.is_null() && msg_bool0(win, is_vis) {
-                    return win;
+                if let Some(c) = inspect_drag_window_candidate(msg_ptr1_usize(windows, obj_at, i)) {
+                    candidates.push(c);
                 }
             }
-            null_mut()
+            select_macos_drag_window_handle(key, reg_main, main, &candidates)
+                .map_or(null_mut(), |h| h as *mut c_void)
         }
     }
 
@@ -239,13 +315,17 @@ mod macos_impl {
                 }
 
                 let win_mouse_pt = msg_point0(window, sel(c"mouseLocationOutsideOfEventStream"));
+                let target_win_num = msg_isize0(window, sel(c"windowNumber"));
                 let mut event = msg_ptr0(app, sel(c"currentEvent"));
                 let ev_type = if event.is_null() {
                     0
                 } else {
                     msg_usize0(event, sel(c"type"))
                 };
+                let ev_same_window =
+                    !event.is_null() && msg_isize0(event, sel(c"windowNumber")) == target_win_num;
                 if event.is_null()
+                    || !ev_same_window
                     || (ev_type != NS_EVENT_TYPE_LEFT_MOUSE_DOWN
                         && ev_type != NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED)
                 {
@@ -484,5 +564,94 @@ mod tests {
         );
         assert_eq!(compute_local_drag_frame_origin(4.0, -5.0), (0.0, 0.0));
         assert_eq!(compute_local_drag_frame_origin(f64::NAN, 20.0), (0.0, 4.0));
+    }
+
+    #[test]
+    fn counterexample_macos_drag_window_skips_status_bar_and_hover_preview_in_passive_mode() {
+        // Reproduces non-activating hover-expand mode: `keyWindow` and `mainWindow` are both nil,
+        // and `[NSApp windows]` lists `NSStatusBarWindow` (handle 0x100, non-panel) and visible
+        // `HoverPreview` (handle 0x200, auxiliary role) ahead of the main ClipboardX panel (0x300).
+        let status_bar = MacosDragWindowCandidate {
+            handle: 0x100,
+            is_visible: true,
+            is_main_panel_style: false,
+            is_reserved_aux_role: false,
+        };
+        let hover_preview = MacosDragWindowCandidate {
+            handle: 0x200,
+            is_visible: true,
+            is_main_panel_style: true,
+            is_reserved_aux_role: true,
+        };
+        let main_panel = MacosDragWindowCandidate {
+            handle: 0x300,
+            is_visible: true,
+            is_main_panel_style: true,
+            is_reserved_aux_role: false,
+        };
+        let all = [status_bar, hover_preview, main_panel];
+
+        // Registered main panel wins immediately even when keyWindow/mainWindow are nil.
+        assert_eq!(
+            select_macos_drag_window_handle(None, Some(main_panel), None, &all),
+            Some(0x300)
+        );
+        // Even if main registration has not yet populated, fallback scan skips status bar and
+        // hover preview to pick the visible main panel.
+        assert_eq!(
+            select_macos_drag_window_handle(None, None, None, &all),
+            Some(0x300)
+        );
+        // If only status bar and auxiliary popups are visible, returns None rather than dragging
+        // from the 24x22 menu-bar status item window.
+        assert_eq!(
+            select_macos_drag_window_handle(None, None, None, &[status_bar, hover_preview]),
+            None
+        );
+    }
+
+    #[test]
+    fn property_macos_drag_window_never_selects_hidden_aux_or_status_bar_windows() {
+        let mut seed: u64 = 0xD2A6_CAFE_2026_1213;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for _ in 0..256 {
+            let mut candidates = Vec::new();
+            for i in 1..=6usize {
+                let bits = next();
+                candidates.push(MacosDragWindowCandidate {
+                    handle: i * 0x100,
+                    is_visible: (bits & 1) != 0,
+                    is_main_panel_style: (bits & 2) != 0,
+                    is_reserved_aux_role: (bits & 4) != 0,
+                });
+            }
+            let key = candidates.first().copied();
+            let reg_main = candidates
+                .iter()
+                .copied()
+                .find(|c| c.is_main_panel_style && !c.is_reserved_aux_role);
+            let main = candidates.get(1).copied();
+
+            if let Some(chosen) = select_macos_drag_window_handle(key, reg_main, main, &candidates)
+            {
+                let meta = candidates.iter().find(|c| c.handle == chosen);
+                assert!(meta.is_some());
+                if let Some(c) = meta {
+                    assert!(c.is_visible, "selected hidden window {c:?}");
+                    assert!(!c.is_reserved_aux_role, "selected auxiliary popup {c:?}");
+                    let is_valid_key = key.is_some_and(|k| k.handle == chosen);
+                    assert!(
+                        c.is_main_panel_style || is_valid_key,
+                        "selected non-panel status bar window {c:?}"
+                    );
+                }
+            }
+        }
     }
 }

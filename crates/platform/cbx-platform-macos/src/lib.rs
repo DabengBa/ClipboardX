@@ -31,9 +31,9 @@ pub use display::{
     resolve_work_area_in_space,
 };
 pub use drag::{
-    MacosDragBackend, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_GENERIC,
+    MacosDragBackend, MacosDragWindowCandidate, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_GENERIC,
     compute_local_drag_frame_origin, compute_local_drag_frame_origin_for_dim,
-    is_drag_payload_empty, source_operation_mask_for_payload,
+    is_drag_payload_empty, select_macos_drag_window_handle, source_operation_mask_for_payload,
 };
 pub use focus::{
     MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
