@@ -162,6 +162,9 @@ impl HistoryStore {
             }
         };
         let next = shift_pin_neighbors(&tx, old, requested)?;
+        if next == old {
+            return Ok(old);
+        }
         let now_ms = current_unix_ms();
         let sync_uuid = ensure_uuid(uuid, now_ms);
         let hlc = self.next_hlc_sortable(now_ms);
@@ -189,7 +192,7 @@ impl HistoryStore {
         let conn = self.lock_conn()?;
         collect_mapped_rows(
             &conn,
-            "SELECT id FROM clip_items INDEXED BY idx_items_pin_order
+            "SELECT id FROM clip_items
              WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
              ORDER BY pin_order, id",
             [],
@@ -604,7 +607,7 @@ pub(crate) fn shift_pin_neighbors(
     let next = if let Some(slot) = requested {
         let last: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(pin_order), 0) FROM clip_items INDEXED BY idx_items_pin_order
+                "SELECT COALESCE(MAX(pin_order), 0) FROM clip_items
                  WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
                 [],
                 |r| r.get(0),
@@ -627,7 +630,7 @@ pub(crate) fn shift_pin_neighbors(
         _ => return Ok(next),
     };
     tx.execute(
-        "UPDATE clip_items INDEXED BY idx_items_pin_order SET pin_order = pin_order + ?3
+        "UPDATE clip_items SET pin_order = pin_order + ?3
          WHERE lifecycle_state = 'active' AND pin_order BETWEEN ?1 AND ?2",
         params![lo, hi, delta],
     )
@@ -640,7 +643,7 @@ pub(crate) fn compact_pin_orders(conn: &Connection) -> Result<(), StorageError> 
     conn.execute(
         "WITH ranks AS (
              SELECT id, ROW_NUMBER() OVER (ORDER BY pin_order, id) AS slot
-             FROM clip_items INDEXED BY idx_items_pin_order
+             FROM clip_items
              WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
          )
          UPDATE clip_items SET pin_order = ranks.slot FROM ranks
@@ -987,6 +990,194 @@ mod tests {
                 assert_eq!(store.blobs().get_bytes(hash).is_ok(), still_used);
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_noop_pin_move_writes_zero_sync_oplog_entries() -> TestResult {
+        let dir = TempDirGuard::new("noop_pin_move_oplog")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let id1 = store.upsert_item(&sample_rec("noop_h1", "first", 1_000, None, "{}"))?;
+        let id2 = store.upsert_item(&sample_rec("noop_h2", "second", 2_000, None, "{}"))?;
+        assert_eq!(store.pin_item(id1)?, 1);
+        assert_eq!(store.pin_item(id2)?, 2);
+
+        let oplog_count = || -> Result<i64, StorageError> {
+            let conn = store.lock_conn()?;
+            conn.query_row("SELECT COUNT(*) FROM sync_oplog", [], |r| r.get(0))
+                .map_err(|err| StorageError::Database(err.to_string()))
+        };
+        let hlc_of = |id: ClipItemId| -> Result<String, StorageError> {
+            let conn = store.lock_conn()?;
+            conn.query_row(
+                "SELECT hlc_clock FROM clip_items WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .map_err(|err| StorageError::Database(err.to_string()))
+        };
+
+        let baseline_ops = oplog_count()?;
+        let baseline_hlc_1 = hlc_of(id1)?;
+        let baseline_hlc_2 = hlc_of(id2)?;
+
+        assert_eq!(store.move_pinned_item(id1, PinMoveDirection::Up)?, Some(1));
+        assert_eq!(store.move_pinned_item(id1, PinMoveDirection::Top)?, Some(1));
+        assert_eq!(store.move_pinned_to(id1, 0)?, Some(1));
+        assert_eq!(
+            store.move_pinned_item(id2, PinMoveDirection::Down)?,
+            Some(2)
+        );
+        assert_eq!(store.move_pinned_to(id2, 99)?, Some(2));
+        assert_eq!(store.pin_item(id1)?, 1);
+
+        assert_eq!(store.list_pinned_ids()?, vec![id1, id2]);
+        assert_eq!(oplog_count()?, baseline_ops);
+        assert_eq!(hlc_of(id1)?, baseline_hlc_1);
+        assert_eq!(hlc_of(id2)?, baseline_hlc_2);
+
+        // An actual slot swap still emits exactly one metadata sync_oplog record.
+        assert_eq!(store.move_pinned_item(id2, PinMoveDirection::Up)?, Some(1));
+        assert_eq!(store.list_pinned_ids()?, vec![id2, id1]);
+        assert_eq!(oplog_count()?, baseline_ops + 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn property_pin_and_paste_promote_queries_use_partial_indexes_without_hard_hint() -> TestResult
+    {
+        let dir = TempDirGuard::new("partial_indexes_resilient")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let mut ids = Vec::new();
+        for idx in 0..32usize {
+            let id = store.upsert_item(&sample_rec(
+                &format!("idx_h_{idx}"),
+                &format!("idx_text_{idx}"),
+                10_000 + idx as i64,
+                None,
+                "{}",
+            ))?;
+            if idx < 4 {
+                store.pin_item(id)?;
+            }
+            ids.push(id);
+        }
+
+        {
+            let conn = store.lock_conn()?;
+            let explain = |sql: &str| -> Result<String, Box<dyn std::error::Error>> {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.join("\n"))
+            };
+
+            let list_plan = explain(
+                "SELECT id FROM clip_items
+                 WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
+                 ORDER BY pin_order, id",
+            )?;
+            assert!(
+                list_plan.contains("COVERING INDEX idx_items_pin_order")
+                    && !list_plan.contains("SCAN clip_items")
+                    && !list_plan.contains("TEMP B-TREE"),
+                "list_pinned_ids plan should use covering idx_items_pin_order without temp sort:\n{list_plan}"
+            );
+
+            let max_plan = explain(
+                "SELECT COALESCE(MAX(pin_order), 0) FROM clip_items
+                 WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
+            )?;
+            assert!(
+                max_plan.contains("COVERING INDEX idx_items_pin_order")
+                    && !max_plan.contains("SCAN clip_items"),
+                "MAX(pin_order) plan should use covering idx_items_pin_order:\n{max_plan}"
+            );
+
+            let shift_plan = explain(
+                "UPDATE clip_items SET pin_order = pin_order + 1
+                 WHERE lifecycle_state = 'active' AND pin_order BETWEEN 1 AND 3",
+            )?;
+            assert!(
+                shift_plan.contains("idx_items_pin_order")
+                    && !shift_plan.contains("SCAN clip_items"),
+                "shift_pin_neighbors plan should use idx_items_pin_order:\n{shift_plan}"
+            );
+
+            let promote_plan = explain(&format!(
+                "SELECT updated_at FROM clip_items
+                 WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != {}
+                 ORDER BY updated_at DESC LIMIT 1",
+                ids[4].0
+            ))?;
+            assert!(
+                promote_plan.contains("idx_items_unpinned_updated")
+                    && !promote_plan.contains("SCAN clip_items")
+                    && !promote_plan.contains("TEMP B-TREE"),
+                "record_paste_usage promote plan should use idx_items_unpinned_updated without temp sort:\n{promote_plan}"
+            );
+
+            // Dropping the partial indexes must degrade gracefully instead of failing with
+            // SQLite's "no such index" error from hard INDEXED BY hints.
+            conn.execute_batch(
+                "DROP INDEX idx_items_pin_order; DROP INDEX idx_items_unpinned_updated;",
+            )?;
+        }
+
+        assert_eq!(
+            store.move_pinned_item(ids[2], PinMoveDirection::Top)?,
+            Some(1)
+        );
+        assert_eq!(
+            store.list_pinned_ids()?,
+            vec![ids[2], ids[0], ids[1], ids[3]]
+        );
+        assert!(store.unpin_item(ids[0])?);
+        assert_eq!(store.list_pinned_ids()?, vec![ids[2], ids[1], ids[3]]);
+
+        let oldest_unpinned = ids[4];
+        let promoted = store.record_paste_usage(oldest_unpinned, Some("Editor"), 50_000, true)?;
+        assert!(promoted);
+        let item = store.get_item(oldest_unpinned)?;
+        assert_eq!(item.summary.updated_at_ms, 50_000);
+
+        // Simulate a legacy database carrying old partial index definitions without leading
+        // `lifecycle_state`; reopening HistoryStore must upgrade both indexes idempotently.
+        {
+            let conn = store.lock_conn()?;
+            conn.execute_batch(
+                "CREATE INDEX idx_items_pin_order ON clip_items(pin_order ASC) WHERE pin_order IS NOT NULL;
+                 CREATE INDEX idx_items_unpinned_updated ON clip_items(updated_at DESC) WHERE lifecycle_state = 'active' AND pin_order IS NULL;",
+            )?;
+        }
+        drop(store);
+
+        let reopened_blobs: Arc<dyn BlobStorePort> =
+            Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let reopened = HistoryStore::open(&dir.path().join("history.db"), reopened_blobs)?;
+        let conn = reopened.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT id FROM clip_items
+             WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
+             ORDER BY pin_order, id",
+        )?;
+        let upgraded_plan: String = stmt
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            upgraded_plan.contains("COVERING INDEX idx_items_pin_order")
+                && !upgraded_plan.contains("TEMP B-TREE"),
+            "reopening legacy DB must upgrade idx_items_pin_order:\n{upgraded_plan}"
+        );
 
         Ok(())
     }

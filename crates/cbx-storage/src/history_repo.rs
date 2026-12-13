@@ -333,12 +333,15 @@ impl HistoryStore {
         if should_promote {
             let max_other_unpinned: Option<i64> = conn
                 .query_row(
-                    "SELECT MAX(updated_at)
-                     FROM clip_items INDEXED BY idx_items_unpinned_updated
-                     WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1",
+                    "SELECT updated_at
+                     FROM clip_items
+                     WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
                     params![id.0],
                     |r| r.get(0),
                 )
+                .optional()
                 .map_err(|err| {
                     StorageError::Database(format!("record_paste_usage max unpinned: {err}"))
                 })?;

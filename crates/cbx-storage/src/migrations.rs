@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use cbx_model::{ClipKind, HlcTimestamp, OsKind, StorageError, UuidV7};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::history_formats::derive_canonical_formats_from_columns;
 
@@ -160,9 +160,6 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
 
     conn.execute_batch(
         r#"
-        CREATE INDEX IF NOT EXISTS idx_items_pin_order
-            ON clip_items(pin_order ASC)
-            WHERE pin_order IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_items_last_pasted
             ON clip_items(last_pasted_at DESC);
         DROP TRIGGER IF EXISTS clip_items_au;
@@ -473,8 +470,6 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sync_uuid ON clip_items(sync_uuid);
         CREATE INDEX IF NOT EXISTS idx_items_lifecycle_updated
             ON clip_items(lifecycle_state, is_pinned DESC, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_items_unpinned_updated
-            ON clip_items(updated_at DESC) WHERE lifecycle_state = 'active' AND pin_order IS NULL;
         CREATE INDEX IF NOT EXISTS idx_items_blob_ref
             ON clip_items(blob_ref) WHERE blob_ref IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_items_thumb_ref
@@ -488,6 +483,52 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
         ))
     })?;
 
+    ensure_index_definition(
+        conn,
+        "idx_items_pin_order",
+        "(lifecycle_state, pin_order ASC, id ASC)",
+        "CREATE INDEX idx_items_pin_order
+            ON clip_items(lifecycle_state, pin_order ASC, id ASC)
+            WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
+    )?;
+    ensure_index_definition(
+        conn,
+        "idx_items_unpinned_updated",
+        "(lifecycle_state, updated_at DESC)",
+        "CREATE INDEX idx_items_unpinned_updated
+            ON clip_items(lifecycle_state, updated_at DESC)
+            WHERE lifecycle_state = 'active' AND pin_order IS NULL",
+    )?;
+
+    Ok(())
+}
+
+/// Ensures a named SQLite index exists with an up-to-date covering definition,
+/// rebuilding it only when missing or upgraded from an older partial-index layout.
+fn ensure_index_definition(
+    conn: &Connection,
+    index_name: &str,
+    required_fragment: &str,
+    create_sql: &str,
+) -> Result<(), StorageError> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            params![index_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| StorageError::Database(format!("inspect index {index_name}: {err}")))?;
+
+    if existing_sql
+        .as_deref()
+        .is_some_and(|sql| sql.contains(required_fragment))
+    {
+        return Ok(());
+    }
+
+    conn.execute_batch(&format!("DROP INDEX IF EXISTS {index_name}; {create_sql};"))
+        .map_err(|err| StorageError::Database(format!("upgrade index {index_name}: {err}")))?;
     Ok(())
 }
 
