@@ -29,21 +29,21 @@ pub use corruption::{
 };
 pub use gate::{CaptureGate, SelfWriteInProgressGuard, SelfWriteSuppressor};
 pub use html_codec::{
-    MAX_CLIP_TEXT_BYTES, encode_local_path_to_file_uri, encode_uri_list_paths,
-    extract_visible_text_from_html, has_substantive_html, has_substantive_rtf,
-    is_windows_style_file_path, normalize_html_for_clipboard_write, parse_uri_list_paths,
-    prefer_rich_text_over_image, wrap_windows_cf_html,
+    MAX_CLIP_TEXT_BYTES, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
+    encode_uri_list_paths, extract_visible_text_from_html, has_substantive_html,
+    has_substantive_rtf, is_windows_style_file_path, normalize_html_for_clipboard_write,
+    parse_uri_list_paths, prefer_rich_text_over_image, wrap_windows_cf_html,
 };
 pub use image_io::{
     ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION, MAX_IMAGE_DECODE_PIXELS, PNG_MAGIC_HEADER,
-    WaylandImagePollThrottle, collect_wayland_probe_mimes, compute_wayland_formats_hash,
-    compute_wayland_probe_fingerprint, decode_win32_dib_to_png, dimensions_within_decode_budget,
-    encode_png_to_win32_dib, encode_rgba8_to_png, is_file_manager_app,
-    is_supported_image_file_path, load_image_file_as_png_bytes, load_image_file_as_png_with_dims,
-    payload_hash, read_png_ihdr_dimensions, resolve_clipboard_image_payload,
-    resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint,
-    should_promote_image_file_to_image, should_resync_wayland_baseline,
-    single_image_file_path_from_payload,
+    WaylandImagePollThrottle, WaylandWatchStreamTracker, collect_wayland_probe_mimes,
+    compute_wayland_formats_hash, compute_wayland_probe_fingerprint, decode_win32_dib_to_png,
+    dimensions_within_decode_budget, encode_png_to_win32_dib, encode_rgba8_to_png,
+    is_file_manager_app, is_supported_image_file_path, load_image_file_as_png_bytes,
+    load_image_file_as_png_with_dims, mime_matches_target, payload_hash, read_png_ihdr_dimensions,
+    resolve_clipboard_image_payload, resolve_clipboard_text_or_image_payload,
+    secondary_payload_fingerprint, select_advertised_mime, should_promote_image_file_to_image,
+    should_resync_wayland_baseline, single_image_file_path_from_payload,
 };
 pub use privacy_markers::{
     CANONICAL_HANDLED_CLIPBOARD_FORMATS, EmittedConfidentialMarker,
@@ -420,13 +420,54 @@ where
     )
 }
 
+fn push_unique_fingerprint(fps: &mut Vec<String>, fp: String) {
+    if !fps.contains(&fp) {
+        fps.push(fp);
+    }
+}
+
 fn collect_payload_suppression_fingerprints(payload: &ClipboardPayload) -> Vec<String> {
-    let mut fps = Vec::with_capacity(2);
-    fps.push(payload_hash(payload));
-    if let Some(sec) = secondary_payload_fingerprint(payload)
-        && !fps.contains(&sec)
-    {
-        fps.push(sec);
+    let mut fps = Vec::with_capacity(6);
+    push_unique_fingerprint(&mut fps, payload_hash(payload));
+    if let Some(sec) = secondary_payload_fingerprint(payload) {
+        push_unique_fingerprint(&mut fps, sec);
+    }
+    if let ClipboardPayload::RichText { plain, html, rtf } = payload {
+        // Platforms without sequence numbers (such as Wayland single-MIME `wl-copy` or X11
+        // managers normalizing HTML/stripping RTF) may echo back normalized HTML with derived
+        // plain text; register those projected fingerprints to prevent self-write loops.
+        if let Some(raw_html) = html {
+            let clean = normalize_html_for_clipboard_write(raw_html);
+            if !clean.is_empty() {
+                let normalized_same_plain = ClipboardPayload::RichText {
+                    plain: plain.clone(),
+                    html: Some(clean.clone()),
+                    rtf: None,
+                };
+                push_unique_fingerprint(&mut fps, payload_hash(&normalized_same_plain));
+                if let Some(derived_plain) = extract_visible_text_from_html(&clean) {
+                    let html_only_echo = ClipboardPayload::RichText {
+                        plain: derived_plain,
+                        html: Some(clean),
+                        rtf: None,
+                    };
+                    push_unique_fingerprint(&mut fps, payload_hash(&html_only_echo));
+                    if let Some(sec) = secondary_payload_fingerprint(&html_only_echo) {
+                        push_unique_fingerprint(&mut fps, sec);
+                    }
+                }
+            }
+        }
+        if let Some(raw_rtf) = rtf
+            && !raw_rtf.is_empty()
+        {
+            let rtf_only_echo = ClipboardPayload::RichText {
+                plain: plain.clone(),
+                html: None,
+                rtf: Some(raw_rtf.clone()),
+            };
+            push_unique_fingerprint(&mut fps, payload_hash(&rtf_only_echo));
+        }
     }
     fps
 }

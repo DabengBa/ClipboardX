@@ -4,16 +4,19 @@
 
 use std::time::Duration;
 
-use cbx_model::ClipboardPayload;
+use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
 use cbx_platform_shared::{
     AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES,
-    SelfWriteSuppressor, encode_local_path_to_file_uri, encode_rgba8_to_png, encode_uri_list_paths,
-    extract_visible_text_from_html, is_heavy_deferred_design_format,
+    SelfWriteSuppressor, WaylandWatchStreamTracker, collect_batch_suppression_fingerprints,
+    collect_wayland_probe_mimes, encode_gnome_copied_files_paths, encode_local_path_to_file_uri,
+    encode_rgba8_to_png, encode_uri_list_paths, extract_visible_text_from_html,
+    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
     is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
     is_windows_confidential_format_value, is_windows_style_file_path,
     linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
-    parse_uri_list_paths, payload_hash, resolve_clipboard_text_or_image_payload,
-    secondary_payload_fingerprint, windows_emitted_confidential_markers, wrap_windows_cf_html,
+    mime_matches_target, normalize_html_for_clipboard_write, parse_uri_list_paths, payload_hash,
+    resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
+    windows_emitted_confidential_markers, wrap_windows_cf_html,
 };
 use proptest::prelude::*;
 
@@ -142,6 +145,141 @@ fn counterexample_emitted_confidential_markers_are_symmetrically_recognized_on_r
     }
 }
 
+#[test]
+fn counterexample_x11_wayland_mime_matching_preserves_exact_case_and_charset_params() {
+    let advertised = vec![
+        "text/plain;charset=UTF-8".to_owned(),
+        "TEXT/HTML; charset=utf-8".to_owned(),
+        "Application/RTF".to_owned(),
+        "IMAGE/PNG".to_owned(),
+    ];
+
+    // X11 atoms are case-sensitive: matching `text/plain;charset=utf-8` must return the exact
+    // advertised `"text/plain;charset=UTF-8"` target rather than a lowercased literal.
+    assert_eq!(
+        select_advertised_mime(&advertised, &["UTF8_STRING", "text/plain;charset=utf-8"]),
+        Some("text/plain;charset=UTF-8")
+    );
+    assert_eq!(
+        select_advertised_mime(&advertised, &["text/html"]),
+        Some("TEXT/HTML; charset=utf-8")
+    );
+    assert_eq!(
+        select_advertised_mime(&advertised, &["text/rtf", "application/rtf"]),
+        Some("Application/RTF")
+    );
+    assert_eq!(
+        select_advertised_mime(&advertised, &["image/png"]),
+        Some("IMAGE/PNG")
+    );
+
+    let probed = collect_wayland_probe_mimes(&advertised);
+    assert_eq!(
+        probed,
+        vec!["text/plain", "text/html", "application/rtf", "image/png"]
+    );
+    assert!(mime_matches_target(
+        "text/plain; charset=UTF-8",
+        "text/plain;charset=utf-8"
+    ));
+    assert!(!mime_matches_target("text/html", "text/plain"));
+}
+
+#[test]
+fn counterexample_gnome_copied_files_multi_entry_never_contains_carriage_return() {
+    let paths = vec![
+        "/tmp/first image.png".to_owned(),
+        "/tmp/second_doc.pdf".to_owned(),
+    ];
+    let raw = encode_gnome_copied_files_paths(&paths);
+    assert!(
+        !raw.contains(&b'\r'),
+        "x-special/gnome-copied-files must never contain CR bytes"
+    );
+    let text = String::from_utf8(raw).unwrap_or_default();
+    assert_eq!(
+        text,
+        "copy\nfile:///tmp/first%20image.png\nfile:///tmp/second_doc.pdf"
+    );
+    assert!(encode_gnome_copied_files_paths(&["   ".to_owned()]).is_empty());
+}
+
+#[test]
+fn counterexample_wayland_single_mime_richtext_write_suppresses_derived_html_echo() {
+    let original = ClipboardPayload::RichText {
+        plain: "Original Raw Plain".to_owned(),
+        html: Some("Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000140\r\n<!--StartFragment--><b>Hello</b> <i>World</i><!--EndFragment-->".to_owned()),
+        rtf: Some("{\\rtf1 Hello World}".to_owned()),
+    };
+    let batch = ClipboardWriteBatch::primary_only(original.clone());
+    let fps = collect_batch_suppression_fingerprints(&batch);
+
+    // Simulate Wayland single-MIME `wl-copy --type text/html` read back by `wl-paste`:
+    // RTF is dropped and plain text is re-derived via `extract_visible_text_from_html`.
+    let written_html = match &original {
+        ClipboardPayload::RichText {
+            html: Some(raw), ..
+        } => normalize_html_for_clipboard_write(raw),
+        _ => String::new(),
+    };
+    let derived_plain = extract_visible_text_from_html(&written_html).unwrap_or_default();
+    let echoed = ClipboardPayload::RichText {
+        plain: derived_plain,
+        html: Some(written_html),
+        rtf: None,
+    };
+    let echoed_hash = payload_hash(&echoed);
+    assert!(
+        fps.contains(&echoed_hash),
+        "Wayland HTML-only echo hash {echoed_hash} must be suppressed; got {fps:?}"
+    );
+}
+
+#[test]
+fn counterexample_wayland_watch_stream_does_not_swallow_first_post_resume_copy() {
+    // 1. Normal start with baseline "A", initial banner skipped, pause with no copies, resume,
+    //    then first copy "B" MUST be captured (not swallowed as a stale baseline).
+    let mut tracker = WaylandWatchStreamTracker::new(Some("A"));
+    assert!(!tracker.on_stream_event(false, || Some("A")));
+    // Pause -> resume with no event during pause -> user copies "B".
+    assert!(tracker.on_stream_event(false, || Some("B")));
+
+    // 2. Pause -> user copies secret "S" during pause (must NOT invoke probe!) -> resume ->
+    //    user copies "B" (or even re-copies "A") MUST be captured.
+    let mut probed_while_paused = false;
+    assert!(!tracker.on_stream_event(true, || {
+        probed_while_paused = true;
+        Some("S")
+    }));
+    assert!(!probed_while_paused);
+    assert!(tracker.on_stream_event(false, || Some("B")));
+
+    // 3. Start paused -> initial banner arrives after resume -> baseline recorded without capture
+    //    -> subsequent copy "C" captured.
+    let mut delayed = WaylandWatchStreamTracker::new(None);
+    assert!(!delayed.on_stream_event(false, || Some("existing")));
+    assert!(delayed.on_stream_event(false, || Some("C")));
+}
+
+#[test]
+fn counterexample_x11_icccm_side_effect_targets_are_forbidden_from_native_capture() {
+    for target in [
+        "DELETE",
+        "delete",
+        "INSERT_SELECTION",
+        "INSERT_PROPERTY",
+        "x-special/gnome-copied-files",
+        "TARGETS",
+        "TIMESTAMP",
+        "MULTIPLE",
+    ] {
+        assert!(
+            is_forbidden_native_raw_format(target),
+            "X11 target `{target}` must never be captured as raw native format"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -198,6 +336,77 @@ proptest! {
             prop_assert_eq!(fired, expected);
             if fired {
                 last_fired = Some(now);
+            }
+        }
+    }
+
+    /// Proves `select_advertised_mime` always returns a verbatim member of `advertised` regardless
+    /// of ASCII casing or `;charset=...` parameters.
+    #[test]
+    fn property_select_advertised_mime_returns_verbatim_advertised_entry(
+        upper_base in any::<bool>(),
+        upper_param in any::<bool>(),
+        with_space in any::<bool>(),
+        charset_param in prop::sample::select(vec!["", "charset=utf-8", "charset=UTF-8"]),
+    ) {
+        let base = if upper_base { "TEXT/HTML" } else { "text/html" };
+        let sep = if with_space { "; " } else { ";" };
+        let param = if upper_param {
+            charset_param.to_ascii_uppercase()
+        } else {
+            charset_param.to_owned()
+        };
+        let advertised_entry = if param.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}{sep}{param}")
+        };
+        let advertised = vec!["application/octet-stream".to_owned(), advertised_entry.clone()];
+        let picked = select_advertised_mime(&advertised, &["text/html"]);
+        prop_assert_eq!(picked, Some(advertised_entry.as_str()));
+    }
+
+    /// Proves `encode_gnome_copied_files_paths` never emits `\r` and losslessly roundtrips every
+    /// valid POSIX path via `parse_uri_list_paths`.
+    #[test]
+    fn property_gnome_copied_files_has_zero_cr_and_roundtrips_all_paths(
+        names in prop::collection::vec("[a-zA-Z0-9._ -]{1,12}", 1..5),
+    ) {
+        let paths: Vec<String> = names.into_iter().map(|n| format!("/tmp/{n}")).collect();
+        let bytes = encode_gnome_copied_files_paths(&paths);
+        prop_assert!(!bytes.contains(&b'\r'));
+        let text = String::from_utf8(bytes).unwrap_or_default();
+        prop_assert!(text.starts_with("copy\n"));
+        let decoded = parse_uri_list_paths(&text["copy\n".len()..]);
+        prop_assert_eq!(decoded, paths);
+    }
+
+    /// Proves `WaylandWatchStreamTracker` never invokes the clipboard probe while paused and
+    /// captures every post-resume distinct non-empty change.
+    #[test]
+    fn property_wayland_watch_stream_never_probes_while_paused_and_captures_post_resume_changes(
+        steps in prop::collection::vec((any::<bool>(), prop::option::of(1u8..6)), 1..30),
+    ) {
+        let mut tracker = WaylandWatchStreamTracker::new(Some(0u8));
+        // Consume initial startup banner.
+        let _ = tracker.on_stream_event(false, || Some(0u8));
+        let mut expected_last: Option<u8> = Some(0u8);
+
+        for (paused, payload) in steps {
+            let mut probed = false;
+            let captured = tracker.on_stream_event(paused, || {
+                probed = true;
+                payload
+            });
+            if paused {
+                prop_assert!(!probed, "watcher must never probe clipboard while paused");
+                prop_assert!(!captured);
+                expected_last = None;
+            } else {
+                prop_assert!(probed);
+                let expected_capture = payload.is_some() && payload != expected_last;
+                prop_assert_eq!(captured, expected_capture);
+                expected_last = payload;
             }
         }
     }

@@ -794,6 +794,26 @@ pub fn encode_uri_list_paths(paths: &[String]) -> String {
     out
 }
 
+/// Encodes file paths into GNOME / Nautilus / Nemo / Thunar `x-special/gnome-copied-files`
+/// format (`copy\nfile://...\n...`), strictly using `\n` separators without `\r` characters.
+pub fn encode_gnome_copied_files_paths(paths: &[String]) -> Vec<u8> {
+    let mut uris = Vec::with_capacity(paths.len());
+    for raw in paths {
+        if let Some(uri) = encode_local_path_to_file_uri(raw) {
+            uris.push(uri);
+        }
+    }
+    if uris.is_empty() {
+        return Vec::new();
+    }
+    let mut out = String::from("copy");
+    for uri in uris {
+        out.push('\n');
+        out.push_str(&uri);
+    }
+    out.into_bytes()
+}
+
 fn percent_encode_uri_segment(
     segment: &str,
     preserve_drive_colon: bool,

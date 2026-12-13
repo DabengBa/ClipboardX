@@ -18,10 +18,11 @@ use cbx_model::{
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data, encode_uri_list_paths,
+    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor,
+    classify_raw_clipboard_data, encode_gnome_copied_files_paths, encode_uri_list_paths,
     is_forbidden_native_raw_format, is_linux_confidential_target_name,
     linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    parse_uri_list_paths, sleep_interruptible,
+    parse_uri_list_paths, select_advertised_mime, sleep_interruptible,
 };
 
 use super::x11::{
@@ -311,6 +312,27 @@ impl Drop for X11ClipboardSession {
     }
 }
 
+pub(crate) fn has_confidential_marker() -> bool {
+    let Some(sess) = X11ClipboardSession::open() else {
+        return false;
+    };
+    let (Some(clip_atom), Some(targets_atom), Some(prop_atom), Some(incr_atom)) = (
+        sess.intern("CLIPBOARD"),
+        sess.intern("TARGETS"),
+        sess.intern("CBX_SEL_DATA"),
+        sess.intern("INCR"),
+    ) else {
+        return false;
+    };
+    // SAFETY: Queries whether any client currently owns `CLIPBOARD`.
+    let owner = unsafe { (sess.api.get_selection_owner)(sess.dpy, clip_atom) };
+    if owner == 0 {
+        return false;
+    }
+    let formats = sess.read_target_names(clip_atom, targets_atom, prop_atom, incr_atom);
+    formats.iter().any(|f| is_linux_confidential_target_name(f))
+}
+
 pub(crate) fn probe_x11_transaction(
     check_confidential: bool,
     source_app_name: Option<&str>,
@@ -340,7 +362,8 @@ pub(crate) fn probe_x11_transaction(
     }
 
     let formats = sess.read_target_names(clip_atom, targets_atom, prop_atom, incr_atom);
-    if check_confidential && formats.iter().any(|f| is_linux_confidential_target_name(f)) {
+    let os_confidential = formats.iter().any(|f| is_linux_confidential_target_name(f));
+    if check_confidential && os_confidential {
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
@@ -351,53 +374,57 @@ pub(crate) fn probe_x11_transaction(
         (fmt == 8 && !bytes.is_empty()).then_some(bytes)
     };
 
-    let has_fmt = |needle: &str| formats.iter().any(|f| f.eq_ignore_ascii_case(needle));
+    let files = select_advertised_mime(&formats, &["text/uri-list"])
+        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
+        .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
 
-    let files = if has_fmt("text/uri-list") {
-        read_mime("text/uri-list", MAX_CLIP_TEXT_BYTES)
-            .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let plain_bytes = if formats.is_empty() || has_fmt("UTF8_STRING") {
+    let plain_bytes = if formats.is_empty() {
         read_mime("UTF8_STRING", MAX_CLIP_TEXT_BYTES)
+            .or_else(|| read_mime("text/plain", MAX_CLIP_TEXT_BYTES))
+            .or_else(|| read_mime("STRING", MAX_CLIP_TEXT_BYTES))
     } else {
-        None
-    }
-    .or_else(|| {
-        has_fmt("text/plain;charset=utf-8")
-            .then(|| read_mime("text/plain;charset=utf-8", MAX_CLIP_TEXT_BYTES))
-            .flatten()
-    })
-    .or_else(|| {
-        (formats.is_empty() || has_fmt("text/plain") || has_fmt("STRING"))
-            .then(|| {
-                read_mime("text/plain", MAX_CLIP_TEXT_BYTES)
-                    .or_else(|| read_mime("STRING", MAX_CLIP_TEXT_BYTES))
-            })
-            .flatten()
-    });
+        select_advertised_mime(
+            &formats,
+            &[
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain",
+                "STRING",
+            ],
+        )
+        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
+    };
     let plain_text = plain_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = has_fmt("text/html")
-        .then(|| read_mime("text/html", MAX_CLIP_TEXT_BYTES))
-        .flatten()
+    let html = select_advertised_mime(&formats, &["text/html"])
+        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = (has_fmt("text/rtf") || has_fmt("application/rtf"))
-        .then(|| {
-            read_mime("text/rtf", MAX_CLIP_TEXT_BYTES)
-                .or_else(|| read_mime("application/rtf", MAX_CLIP_TEXT_BYTES))
-        })
-        .flatten()
+    let rtf = select_advertised_mime(&formats, &["text/rtf", "application/rtf"])
+        .and_then(|target| read_mime(target, MAX_CLIP_TEXT_BYTES))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png = has_fmt("image/png")
-        .then(|| read_mime("image/png", MAX_X11_IMAGE_BYTES))
-        .flatten();
+    let native_png = select_advertised_mime(&formats, &["image/png"])
+        .and_then(|target| read_mime(target, MAX_X11_IMAGE_BYTES));
     let has_image = native_png.is_some();
+
+    let mut native_collector = NativeFormatBudgetCollector::new(OsKind::Linux);
+    for target in &formats {
+        if !native_collector.can_accept_name(target) {
+            continue;
+        }
+        let limit = native_collector
+            .remaining_budget_bytes()
+            .min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
+        if limit == 0 {
+            break;
+        }
+        if let Some(bytes) = read_mime(target, limit) {
+            let _ = native_collector.try_push(target.clone(), bytes);
+        }
+    }
+    let native_formats = native_collector.finish();
 
     let raw = RawClipboardData {
         formats: formats.clone(),
@@ -409,15 +436,15 @@ pub(crate) fn probe_x11_transaction(
         has_image,
         native_png,
         deferred_word_link_object: false,
-        native_formats: Vec::new(),
+        native_formats: native_formats.clone(),
     };
     let outcome =
         classify_raw_clipboard_data(raw, source_app_name, source_app_id, || None, || None);
 
     NativeClipboardProbe::Ready {
         formats,
-        native_formats: Vec::new(),
-        os_confidential: false,
+        native_formats,
+        os_confidential,
         outcome,
     }
 }
@@ -428,6 +455,21 @@ pub(crate) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError>
             outcome: ClipboardReadOutcome::Captured(payload, _),
             ..
         } => Ok(Some(payload)),
+        NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => Ok(None),
+        NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+    }
+}
+
+pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+    match probe_x11_transaction(false, None, None) {
+        NativeClipboardProbe::Ready {
+            native_formats,
+            outcome: ClipboardReadOutcome::Captured(payload, _),
+            ..
+        } => Ok(Some(ClipboardWriteBatch::with_native_formats(
+            payload,
+            native_formats,
+        ))),
         NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => Ok(None),
         NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
     }
@@ -613,16 +655,22 @@ fn build_x11_claim_target_map(
             if !staged_file_paths.is_empty() {
                 let uri_list = encode_uri_list_paths(staged_file_paths);
                 if !uri_list.is_empty() {
-                    let gnome_copied = format!("copy\n{}", uri_list.trim_end()).into_bytes();
+                    let gnome_copied = encode_gnome_copied_files_paths(staged_file_paths);
                     map.insert("text/uri-list".to_owned(), uri_list.into_bytes());
-                    map.insert("x-special/gnome-copied-files".to_owned(), gnome_copied);
+                    if !gnome_copied.is_empty() {
+                        map.insert("x-special/gnome-copied-files".to_owned(), gnome_copied);
+                    }
                 }
             }
         }
         ClipboardPayload::Files { paths } => {
             let uri_list = encode_uri_list_paths(paths);
+            let gnome_copied = encode_gnome_copied_files_paths(paths);
             let joined = paths.join("\n").into_bytes();
             map.insert("text/uri-list".to_owned(), uri_list.into_bytes());
+            if !gnome_copied.is_empty() {
+                map.insert("x-special/gnome-copied-files".to_owned(), gnome_copied);
+            }
             map.insert("UTF8_STRING".to_owned(), joined.clone());
             map.insert("text/plain;charset=utf-8".to_owned(), joined);
         }
@@ -930,6 +978,20 @@ mod tests {
         );
         assert!(!dual_map.contains_key("Biff12"));
         assert!(!dual_map.contains_key("x-kde-passwordManagerHint"));
+
+        // Multi-file `Files` claims must emit LF-only `x-special/gnome-copied-files` without CR.
+        let files_payload = ClipboardPayload::Files {
+            paths: vec![
+                "/tmp/dir/first file.png".to_owned(),
+                "/tmp/dir/second.txt".to_owned(),
+            ],
+        };
+        let files_map =
+            build_x11_claim_target_map(&files_payload, &[], &[], ClipboardSensitivity::Standard);
+        assert_eq!(
+            files_map.get("x-special/gnome-copied-files"),
+            Some(&b"copy\nfile:///tmp/dir/first%20file.png\nfile:///tmp/dir/second.txt".to_vec())
+        );
 
         // Confidential text claims must atomically include `x-kde-passwordManagerHint = "secret"`.
         let secret_payload = ClipboardPayload::Text {

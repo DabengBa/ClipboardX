@@ -48,7 +48,14 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
     }
 
     fn has_confidential_marker(&self) -> bool {
-        false
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::x11_clipboard::has_confidential_marker()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn native_png_format_name(&self) -> &'static str {
@@ -63,6 +70,19 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(target_os = "linux")]
         {
             crate::ffi::x11_clipboard::read_snapshot()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
+    }
+
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::x11_clipboard::read_batch_snapshot()
         }
         #[cfg(not(target_os = "linux"))]
         {

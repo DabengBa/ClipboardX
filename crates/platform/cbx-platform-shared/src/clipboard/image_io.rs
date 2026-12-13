@@ -729,22 +729,130 @@ pub const fn should_resync_wayland_baseline(
     was_paused || current_epoch != seen_epoch
 }
 
-/// Selects relevant MIME types to probe from an advertised Wayland format list.
+/// Pure state tracker for event-driven Wayland clipboard watch streams (`wl-paste --watch`).
+///
+/// Unlike polling loops, an event stream wakes only when the compositor advertises a selection
+/// change. Paused events are consumed without probing clipboard data (preserving privacy) and clear
+/// the cached snapshot so the very first post-resume copy is never dropped as a stale baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaylandWatchStreamTracker<S> {
+    first_banner_seen: bool,
+    last_snapshot: Option<S>,
+}
+
+impl<S: PartialEq> WaylandWatchStreamTracker<S> {
+    /// Initializes the stream tracker with the pre-watch clipboard snapshot (`None` when starting
+    /// paused or with an empty clipboard).
+    pub const fn new(initial_snapshot: Option<S>) -> Self {
+        Self {
+            first_banner_seen: false,
+            last_snapshot: initial_snapshot,
+        }
+    }
+
+    /// Processes one wake-up event from the event stream and returns `true` when the watcher
+    /// should capture the live clipboard payload.
+    pub fn on_stream_event<F>(&mut self, is_paused: bool, probe_snapshot: F) -> bool
+    where
+        F: FnOnce() -> Option<S>,
+    {
+        if is_paused {
+            self.first_banner_seen = true;
+            self.last_snapshot = None;
+            return false;
+        }
+        let next_snapshot = probe_snapshot();
+        if !self.first_banner_seen {
+            self.first_banner_seen = true;
+            if self.last_snapshot.is_none() || next_snapshot == self.last_snapshot {
+                self.last_snapshot = next_snapshot;
+                return false;
+            }
+        }
+        let changed = next_snapshot != self.last_snapshot;
+        let has_content = next_snapshot.is_some();
+        self.last_snapshot = next_snapshot;
+        changed && has_content
+    }
+}
+
+fn normalize_mime_parts(raw: &str) -> (&str, Vec<&str>) {
+    let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let base = parts.next().unwrap_or("");
+    let params = parts.collect();
+    (base, params)
+}
+
+/// Returns `true` when `advertised` matches `expected_mime` (ASCII case-insensitive), matching
+/// parameterized MIME types (`text/html;charset=utf-8` matches `text/html`, and
+/// `text/plain; charset=UTF-8` matches `text/plain;charset=utf-8`).
+pub fn mime_matches_target(advertised: &str, expected_mime: &str) -> bool {
+    let (adv_base, adv_params) = normalize_mime_parts(advertised);
+    let (exp_base, exp_params) = normalize_mime_parts(expected_mime);
+    if adv_base.is_empty() || exp_base.is_empty() || !adv_base.eq_ignore_ascii_case(exp_base) {
+        return false;
+    }
+    if exp_params.is_empty() {
+        return true;
+    }
+    exp_params
+        .iter()
+        .all(|req| adv_params.iter().any(|cand| cand.eq_ignore_ascii_case(req)))
+}
+
+/// Selects the highest-priority original advertised MIME/target string matching
+/// `preferred_candidates`, preserving exact server/compositor casing and parameters for X11
+/// `XInternAtom` and Wayland `wl-paste --type`.
+pub fn select_advertised_mime<'a>(
+    advertised: &'a [String],
+    preferred_candidates: &[&str],
+) -> Option<&'a str> {
+    for &candidate in preferred_candidates {
+        let (exp_base, exp_params) = normalize_mime_parts(candidate);
+        if exp_base.is_empty() {
+            continue;
+        }
+        if exp_params.is_empty()
+            && let Some(exact) = advertised.iter().find(|f| {
+                let (adv_base, adv_params) = normalize_mime_parts(f);
+                adv_params.is_empty() && adv_base.eq_ignore_ascii_case(exp_base)
+            })
+        {
+            return Some(exact.as_str());
+        }
+        if let Some(matched) = advertised
+            .iter()
+            .find(|f| mime_matches_target(f, candidate))
+        {
+            return Some(matched.as_str());
+        }
+    }
+    None
+}
+
+/// Selects relevant canonical MIME categories to probe from an advertised Wayland format list.
 pub fn collect_wayland_probe_mimes(formats: &[String]) -> Vec<&'static str> {
     let mut selected = Vec::with_capacity(5);
-    if formats.iter().any(|f| f == "text/uri-list") {
+    if select_advertised_mime(formats, &["text/uri-list"]).is_some() {
         selected.push("text/uri-list");
     }
-    if formats.iter().any(|f| f.starts_with("text/plain")) {
+    if select_advertised_mime(
+        formats,
+        &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+    )
+    .is_some()
+    {
         selected.push("text/plain");
     }
-    if formats.iter().any(|f| f == "text/html") {
+    if select_advertised_mime(formats, &["text/html"]).is_some() {
         selected.push("text/html");
     }
-    if formats.iter().any(|f| f == "text/rtf") {
+    if select_advertised_mime(formats, &["text/rtf"]).is_some() {
         selected.push("text/rtf");
+    } else if select_advertised_mime(formats, &["application/rtf"]).is_some() {
+        selected.push("application/rtf");
     }
-    if formats.iter().any(|f| f == "image/png") {
+    if select_advertised_mime(formats, &["image/png"]).is_some() {
         selected.push("image/png");
     }
     selected

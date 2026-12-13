@@ -460,6 +460,7 @@ pub const CANONICAL_HANDLED_CLIPBOARD_FORMATS: &[&str] = &[
     "CF_HDROP",
     "text/plain",
     "text/uri-list",
+    "x-special/gnome-copied-files",
     "public.utf8-plain-text",
     "public.utf16-plain-text",
     "public.utf16-external-plain-text",
@@ -522,6 +523,9 @@ pub const HAZARDOUS_NATIVE_CLIPBOARD_FORMATS: &[&str] = &[
     "com.microsoft.ObjectLink",
     "com.microsoft.DataObject",
     "com.microsoft.Ole-Private-Data",
+    "DELETE",
+    "INSERT_SELECTION",
+    "INSERT_PROPERTY",
 ];
 
 /// Returns `true` when `format_name` must be excluded from raw platform-native format capture and

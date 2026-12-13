@@ -27,10 +27,11 @@ use cbx_platform_shared::{
 #[cfg(target_os = "linux")]
 use cbx_platform_shared::{
     ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    RawClipboardData, WaylandImagePollThrottle, classify_raw_clipboard_data,
-    collect_wayland_probe_mimes, compute_wayland_formats_hash, compute_wayland_probe_fingerprint,
-    encode_uri_list_paths, execute_suppressed_clear, execute_suppressed_write,
-    is_linux_confidential_target_name, normalize_html_for_clipboard_write, parse_uri_list_paths,
+    RawClipboardData, WaylandImagePollThrottle, WaylandWatchStreamTracker,
+    classify_raw_clipboard_data, collect_wayland_probe_mimes, compute_wayland_formats_hash,
+    compute_wayland_probe_fingerprint, encode_uri_list_paths, execute_suppressed_clear,
+    execute_suppressed_write, is_linux_confidential_target_name,
+    normalize_html_for_clipboard_write, parse_uri_list_paths, select_advertised_mime,
     should_resync_wayland_baseline, sleep_interruptible,
 };
 
@@ -179,7 +180,7 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|err| PlatformError::Clipboard(format!("spawn wl-copy failed: {err}")))?;
 
@@ -277,50 +278,33 @@ fn probe_wayland_transaction(
             outcome: ClipboardReadOutcome::Empty,
         };
     }
-    if check_confidential && formats.iter().any(|f| is_linux_confidential_target_name(f)) {
+    let os_confidential = formats.iter().any(|f| is_linux_confidential_target_name(f));
+    if check_confidential && os_confidential {
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
-    let files = if formats.iter().any(|f| f == "text/uri-list") {
-        read_mime_bytes("text/uri-list", MAX_CLIP_TEXT_BYTES)
-            .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let files = select_advertised_mime(&formats, &["text/uri-list"])
+        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
+        .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
 
-    let plain_mime = formats
-        .iter()
-        .find(|f| f.eq_ignore_ascii_case("text/plain;charset=utf-8"))
-        .map(String::as_str)
-        .or_else(|| {
-            formats
-                .iter()
-                .find(|f| f.eq_ignore_ascii_case("UTF8_STRING") || f.starts_with("text/plain"))
-                .map(String::as_str)
-        });
-    let plain_text = plain_mime
-        .and_then(|m| read_mime_bytes(m, MAX_CLIP_TEXT_BYTES))
+    let plain_text = select_advertised_mime(
+        &formats,
+        &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+    )
+    .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
+    .map(|b| String::from_utf8_lossy(&b).into_owned());
+
+    let html = select_advertised_mime(&formats, &["text/html"])
+        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = formats
-        .iter()
-        .any(|f| f.eq_ignore_ascii_case("text/html"))
-        .then(|| read_mime_bytes("text/html", MAX_CLIP_TEXT_BYTES))
-        .flatten()
+    let rtf = select_advertised_mime(&formats, &["text/rtf", "application/rtf"])
+        .and_then(|mime| read_mime_bytes(mime, MAX_CLIP_TEXT_BYTES))
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = formats
-        .iter()
-        .find(|f| f.eq_ignore_ascii_case("text/rtf") || f.eq_ignore_ascii_case("application/rtf"))
-        .and_then(|m| read_mime_bytes(m, MAX_CLIP_TEXT_BYTES))
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-
-    let native_png = formats
-        .iter()
-        .any(|f| f.eq_ignore_ascii_case("image/png"))
-        .then(|| read_mime_bytes("image/png", MAX_WL_IMAGE_BYTES))
-        .flatten();
+    let native_png = select_advertised_mime(&formats, &["image/png"])
+        .and_then(|mime| read_mime_bytes(mime, MAX_WL_IMAGE_BYTES));
     let has_image = native_png.is_some();
 
     let raw = RawClipboardData {
@@ -341,7 +325,7 @@ fn probe_wayland_transaction(
     NativeClipboardProbe::Ready {
         formats,
         native_formats: Vec::new(),
-        os_confidential: false,
+        os_confidential,
         outcome,
     }
 }
@@ -372,13 +356,13 @@ fn probe_wayland_snapshot(
             continue;
         }
         let actual_mime = if mime == "text/plain" {
-            formats
-                .iter()
-                .find(|f| f.starts_with("text/plain"))
-                .map(String::as_str)
-                .unwrap_or("text/plain")
+            select_advertised_mime(
+                &formats,
+                &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            )
+            .unwrap_or("text/plain")
         } else {
-            mime
+            select_advertised_mime(&formats, &[mime]).unwrap_or(mime)
         };
         if let Some(data) = read_mime_bytes(actual_mime, MAX_CLIP_TEXT_BYTES) {
             light_buffers.push((mime, data));
@@ -399,16 +383,17 @@ fn probe_wayland_snapshot(
         prev.formats_hash == formats_hash && prev.light_fingerprint == light_fingerprint
     });
 
+    let png_mime = select_advertised_mime(&formats, &["image/png"]).unwrap_or("image/png");
     let image_fingerprint = if !has_image_png {
         None
     } else if !same_formats_and_light {
         throttle.reset();
-        read_mime_bytes("image/png", MAX_WL_IMAGE_BYTES)
+        read_mime_bytes(png_mime, MAX_WL_IMAGE_BYTES)
             .and_then(|raw| compute_wayland_probe_fingerprint(&formats, &[("image/png", &raw)]))
     } else if !light_buffers.is_empty() {
         previous.and_then(|prev| prev.image_fingerprint)
     } else if throttle.should_probe_image_now() {
-        let next_img_fp = read_mime_bytes("image/png", MAX_WL_IMAGE_BYTES)
+        let next_img_fp = read_mime_bytes(png_mime, MAX_WL_IMAGE_BYTES)
             .and_then(|raw| compute_wayland_probe_fingerprint(&formats, &[("image/png", &raw)]));
         if previous.is_some_and(|prev| prev.image_fingerprint == next_img_fp) {
             throttle.record_image_unchanged();
@@ -708,14 +693,12 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                         let mut reader = BufReader::new(stdout);
                         let mut line = String::new();
                         let mut throttle = WaylandImagePollThrottle::default();
-                        let mut was_paused = processor.gate.is_paused();
-                        let mut seen_resume_epoch = processor.gate.resume_baseline_epoch();
-                        let mut last_snapshot = if was_paused {
+                        let initial_snapshot = if processor.gate.is_paused() {
                             None
                         } else {
                             probe_wayland_snapshot(None, &mut throttle)
                         };
-                        let mut first_banner_seen = false;
+                        let mut tracker = WaylandWatchStreamTracker::new(initial_snapshot);
 
                         loop {
                             line.clear();
@@ -725,38 +708,13 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                                     if stop_worker.load(Ordering::Acquire) {
                                         return;
                                     }
-                                    if processor.gate.is_paused() {
-                                        was_paused = true;
-                                        first_banner_seen = true;
-                                        continue;
-                                    }
-                                    let current_epoch = processor.gate.resume_baseline_epoch();
-                                    if should_resync_wayland_baseline(
-                                        was_paused,
-                                        seen_resume_epoch,
-                                        current_epoch,
-                                    ) {
+                                    let is_paused = processor.gate.is_paused();
+                                    let should_capture = tracker.on_stream_event(is_paused, || {
                                         throttle.reset();
-                                        last_snapshot = probe_wayland_snapshot(None, &mut throttle);
-                                        was_paused = false;
-                                        seen_resume_epoch = current_epoch;
-                                        first_banner_seen = true;
-                                        continue;
-                                    }
-                                    let next_snapshot =
-                                        probe_wayland_snapshot(None, &mut throttle);
-                                    let changed = next_snapshot != last_snapshot;
-                                    if !first_banner_seen && !changed {
-                                        first_banner_seen = true;
-                                        continue;
-                                    }
-                                    first_banner_seen = true;
-                                    if changed {
-                                        let has_content = next_snapshot.is_some();
-                                        last_snapshot = next_snapshot;
-                                        if has_content {
-                                            processor.process_change(0, probe_wayland_transaction);
-                                        }
+                                        probe_wayland_snapshot(None, &mut throttle)
+                                    });
+                                    if should_capture {
+                                        processor.process_change(0, probe_wayland_transaction);
                                     }
                                 }
                             }
