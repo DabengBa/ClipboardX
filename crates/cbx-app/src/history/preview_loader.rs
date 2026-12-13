@@ -149,11 +149,16 @@ pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
 
 /// Returns the localized top search input placeholder string matching `tab`.
 pub(super) fn search_placeholder_for_tab(tab: FilterTab) -> String {
-    if matches!(tab, FilterTab::Accounts) {
-        crate::t!("vault.search_placeholder").to_string()
+    search_placeholder_in_locale(tab, crate::i18n::current_locale())
+}
+
+fn search_placeholder_in_locale(tab: FilterTab, locale: &str) -> String {
+    let key = if matches!(tab, FilterTab::Accounts) {
+        "vault.search_placeholder"
     } else {
-        crate::t!("search.placeholder_slim").to_string()
-    }
+        "search.placeholder_slim"
+    };
+    crate::i18n::translate_in_locale(locale, key).into_owned()
 }
 
 impl HistoryPanel {
@@ -890,19 +895,18 @@ mod tests {
     fn counterexample_search_placeholder_syncs_across_accounts_and_history_tabs() {
         // Switching away from Accounts back to All/Text must restore the clipboard history
         // placeholder rather than leaving the vault search placeholder stuck in the search bar.
-        let vault_ph = crate::t!("vault.search_placeholder").to_string();
-        let history_ph = crate::t!("search.placeholder_slim").to_string();
-        assert_ne!(vault_ph, history_ph);
-        assert_eq!(search_placeholder_for_tab(FilterTab::Accounts), vault_ph);
-        assert_eq!(search_placeholder_for_tab(FilterTab::All), history_ph);
-        assert_eq!(search_placeholder_for_tab(FilterTab::Text), history_ph);
-        for &tab in FilterTab::ALL_FULL {
-            let expected = if tab == FilterTab::Accounts {
-                vault_ph.as_str()
-            } else {
-                history_ph.as_str()
-            };
-            assert_eq!(search_placeholder_for_tab(tab), expected);
+        for &locale in crate::i18n::available_locales() {
+            let vault = crate::i18n::translate_in_locale(locale, "vault.search_placeholder");
+            let history = crate::i18n::translate_in_locale(locale, "search.placeholder_slim");
+            assert_ne!(vault, history);
+            for &tab in FilterTab::ALL_FULL {
+                let expected = if tab == FilterTab::Accounts {
+                    &vault
+                } else {
+                    &history
+                };
+                assert_eq!(search_placeholder_in_locale(tab, locale), expected.as_ref());
+            }
         }
     }
 }
