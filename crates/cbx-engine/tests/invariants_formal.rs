@@ -1,8 +1,9 @@
-//! Formal differential proofs and zero-false-negative invariant checks for [`HotIndex`],
+//! Differential tests and zero-false-negative invariant checks for [`HotIndex`],
 //! character-mask pre-filtering, and hot-vs-cold SQLite search isomorphism.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+mod common;
+use common::TempDirGuard;
 
 use cbx_engine::hot_index::{
     HotIndex, compute_haystack_char_mask, compute_haystack_masks, compute_query_required_mask,
@@ -16,18 +17,6 @@ use cbx_model::{
 };
 use cbx_storage::{BlobStore, HistoryStore, SearchCandidate};
 use proptest::prelude::*;
-
-fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "cbx_engine_formal_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ))
-}
 
 fn make_candidate(
     id: i64,
@@ -116,7 +105,7 @@ fn counterexample_fullwidth_and_diacritic_unicode_never_trigger_char_mask_false_
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
-    /// Proves that for arbitrary ASCII, Unicode, fullwidth, accented, and tagged haystacks paired
+    /// Checks that for arbitrary ASCII, Unicode, fullwidth, accented, and tagged haystacks paired
     /// with arbitrary free-text queries, `char_masks` pre-filtering has strictly zero false
     /// negatives relative to `filter_and_rank_candidates_with_context`.
     #[test]
@@ -134,6 +123,7 @@ proptest! {
             active_app: None,
             now_ms: 1_800_000_000_000,
         };
+        prop_assert_eq!(compute_haystack_char_mask(&cand), compute_haystack_masks(&cand).0);
         let ranked = filter_and_rank_candidates_with_context(vec![cand.clone()], &parsed, ctx);
         if !ranked.is_empty() {
             let (hay_mask, hay_pair_mask) = compute_haystack_masks(&cand);
@@ -143,7 +133,43 @@ proptest! {
         }
     }
 
-    /// Proves that protected items (top-pinned, favorited, grouped, or tagged) are never evicted
+    #[test]
+    fn bulk_selection_matches_last_write_wins_and_full_sort(
+        cap in 0usize..16,
+        inputs in prop::collection::vec((0i64..24, 0i64..4, 0u8..8), 0..64),
+    ) {
+        let mut expected = std::collections::BTreeMap::new();
+        let mut rows = Vec::new();
+        for (id, ts, mode) in inputs {
+            let mut row = make_candidate(id, "row", "", "", None, None, Vec::new());
+            row.summary.updated_at_ms = ts;
+            match mode {
+                1 => row.summary.pin_order = Some(id + 1),
+                2 => row.summary.is_pinned = true,
+                3 => row.summary.group_id = Some(cbx_model::GroupId(1)),
+                4 => row.summary.tags.push("keep".to_owned()),
+                _ => {}
+            }
+            expected.insert(id, (row.summary.clone(), (1..=4).contains(&mode)));
+            rows.push(row);
+        }
+        let hot = HotIndex::from_candidates(rows, expected.len() as u64, cap);
+        prop_assert!(hot.validate_invariants().is_ok());
+        let mut rows: Vec<_> = expected.into_values().collect();
+        rows.sort_by(|(a,_), (b,_)| b.updated_at_ms.cmp(&a.updated_at_ms).then(b.id.cmp(&a.id)));
+        let mut remaining = cap.saturating_sub(rows.iter().filter(|(_,keep)| *keep).count());
+        rows.retain(|(_,keep)| {
+            if *keep { return true; }
+            if remaining == 0 { return false; }
+            remaining -= 1;
+            true
+        });
+        rows.sort_by_key(|(s,_)| s.pin_order.unwrap_or(i64::MAX));
+        let expected: Vec<_> = rows.into_iter().map(|(s,_)| s).collect();
+        prop_assert_eq!(hot.query(FilterTab::All, None, "", false, SearchContext::default(), 64), expected);
+    }
+
+    /// Checks that protected items (top-pinned, favorited, grouped, or tagged) are never evicted
     /// even when total items exceed `soft_cap`, and every SoA invariant holds after all mutations.
     #[test]
     fn property_hot_index_preserves_all_protected_items_and_soa_bijection(
@@ -185,35 +211,14 @@ proptest! {
 }
 
 #[test]
-fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters() {
-    let root = unique_temp_dir("hot_cold_iso");
-    let blobs = match BlobStore::new(root.join("blobs")) {
-        Ok(b) => Arc::new(b),
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&root);
-            assert!(err.to_string().is_empty(), "open blob store failed: {err}");
-            return;
-        }
-    };
-    let store = match HistoryStore::open(&root.join("history.db"), blobs) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&root);
-            assert!(err.to_string().is_empty(), "open store failed: {err}");
-            return;
-        }
-    };
+fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("hot_cold_iso")?;
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
     let service = ClipboardService::new(store.clone());
     let cfg = AppConfig::default();
-
-    let group_id = match service.create_group("Engineering") {
-        Ok(g) => g,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&root);
-            assert!(err.to_string().is_empty(), "create_group failed: {err}");
-            return;
-        }
-    };
+    let group_id = service.create_group("Engineering")?;
 
     let fixtures = [
         (
@@ -277,31 +282,27 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
             source_app_id: None,
             captured_at_ms: 1_750_000_000_000 + (idx as i64) * 5_000,
         };
-        let id = match service.ingest_event(ev, &cfg) {
-            Ok(Some(id)) => id,
-            other => {
-                let _ = std::fs::remove_dir_all(&root);
-                assert!(other.is_ok(), "ingest fixture failed: {other:?}");
-                return;
-            }
-        };
+        let id = service
+            .ingest_event(ev, &cfg)?
+            .ok_or("fixture was skipped")?;
         if *top_pin {
-            let _ = service.pin_item(id);
+            service.pin_item(id)?;
         }
         if *fav {
-            let _ = service.toggle_pin(id);
+            service.toggle_pin(id)?;
         }
         if *in_group {
-            let _ = service.assign_group(id, Some(group_id));
+            service.assign_group(id, Some(group_id))?;
         }
         if !tags.is_empty() {
             let owned: Vec<String> = tags.iter().map(|s| (*s).to_owned()).collect();
-            let _ = service.set_item_tags(id, &owned);
+            service.set_item_tags(id, &owned)?;
         }
     }
 
-    let total = store.total_count().unwrap_or(0);
-    let cands = store.load_hot_candidates(64).unwrap_or_default();
+    let total = store.total_count()?;
+    assert_eq!(total, fixtures.len() as u64);
+    let cands = store.load_hot_candidates(64)?;
     let hot = HotIndex::from_candidates(cands, total, 64);
     assert!(hot.is_complete_mirror());
     assert!(hot.validate_invariants().is_ok());
@@ -341,8 +342,7 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
                         .map(|s| s.id)
                         .collect();
                     let cold_ids: Vec<ClipItemId> = service
-                        .query_summaries_with_search_context(tab, gid, query, hide_fav, ctx, 25)
-                        .unwrap_or_default()
+                        .query_summaries_with_search_context(tab, gid, query, hide_fav, ctx, 25)?
                         .into_iter()
                         .map(|s| s.id)
                         .collect();
@@ -355,5 +355,43 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
         }
     }
 
-    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn fuzzy_hits_do_not_depend_on_recent_window() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("fuzzy_window")?;
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let service = ClipboardService::new(store.clone());
+    let cfg = AppConfig::default();
+    for i in 0..=245 {
+        let plain = if i == 0 || i == 245 {
+            format!("Quantum Xylophone Zebra {i}")
+        } else {
+            format!("misc note {i}")
+        };
+        let id = service.ingest_event(
+            CapturedClipboardEvent {
+                payload: ClipboardPayload::Text { plain },
+                native_formats: Vec::new(),
+                source_app_name: None,
+                source_app_id: None,
+                captured_at_ms: 1_750_000_000_000 + i * 5_000,
+            },
+            &cfg,
+        )?;
+        assert!(id.is_some());
+    }
+    let all = HotIndex::from_candidates(store.load_hot_candidates(300)?, 246, 300);
+    let ctx = SearchContext {
+        active_app: None,
+        now_ms: 1_750_100_000_000,
+    };
+    let expected = all.query(FilterTab::All, None, "qxz", false, ctx, 10);
+    assert_eq!(expected.len(), 2);
+    let actual =
+        service.query_summaries_with_search_context(FilterTab::All, None, "qxz", false, ctx, 10)?;
+    assert_eq!(actual, expected);
+    Ok(())
 }

@@ -88,8 +88,7 @@ impl ClipboardService {
     }
 
     /// Executes a SQLite-backed summary query with full `tag:` `AND/OR` pushdown, bounded `/regex/`
-    /// cursor streaming, and bitmask-accelerated subsequence fuzzy fallback so cold-storage recall
-    /// matches an unbounded in-memory [`crate::HotIndex`] identically even on 50,000+ item stores.
+    /// cursor streaming, and global subsequence fallback for short queries without direct hits.
     pub fn query_summaries_with_search_context(
         &self,
         tab: FilterTab,
@@ -137,54 +136,31 @@ impl ClipboardService {
             )?);
         }
 
-        let unbounded_scan_cap = usize::MAX / 2;
-
-        // 2. Gather candidate rows from SQLite according to active query dimensions.
-        let candidates: Vec<SearchCandidate> = if let Some(ref pat) = parsed.regex_pattern {
+        let spec = ColdSearchQuery {
+            tab: effective_tab,
+            group_id,
+            free_text: "",
+            tag_filters: &parsed.tag_filters,
+            app_filter: parsed.app_filter.as_deref(),
+            exclude_favorites,
+            limit: usize::MAX / 2,
+        };
+        let candidates = if let Some(ref pat) = parsed.regex_pattern {
             let Some(re) = compile_safe_regex(pat) else {
                 return Ok(Vec::new());
             };
-            self.store().scan_search_candidates_matching(
-                ColdSearchQuery {
-                    tab: effective_tab,
-                    group_id,
-                    free_text: "",
-                    tag_filters: &parsed.tag_filters,
-                    app_filter: parsed.app_filter.as_deref(),
-                    exclude_favorites,
-                    limit: unbounded_scan_cap,
-                },
-                |cand| regex_matches_candidate(&re, cand),
-            )?
-        } else if parsed.free_text.is_empty() {
-            let fetch_cap = if type_conflict {
-                unbounded_scan_cap
-            } else {
-                limit
-            };
             self.store()
-                .query_search_candidates_with_tags(ColdSearchQuery {
-                    tab: effective_tab,
-                    group_id,
-                    free_text: "",
-                    tag_filters: &parsed.tag_filters,
-                    app_filter: parsed.app_filter.as_deref(),
-                    exclude_favorites,
-                    limit: fetch_cap,
-                })?
+                .scan_search_candidates_matching(spec, |cand| regex_matches_candidate(&re, cand))?
+        } else if parsed.free_text.is_empty() {
+            self.store().query_direct_candidates(ColdSearchQuery {
+                limit: if type_conflict { spec.limit } else { limit },
+                ..spec
+            })?
         } else {
-            let direct = self
-                .store()
-                .query_search_candidates_with_tags(ColdSearchQuery {
-                    tab: effective_tab,
-                    group_id,
-                    free_text: &parsed.free_text,
-                    tag_filters: &parsed.tag_filters,
-                    app_filter: parsed.app_filter.as_deref(),
-                    exclude_favorites,
-                    limit: unbounded_scan_cap,
-                })?;
-
+            let direct = self.store().query_direct_candidates(ColdSearchQuery {
+                free_text: &parsed.free_text,
+                ..spec
+            })?;
             let ranked_direct = rank_cold_candidates(direct, &parsed, ctx, limit);
             if !ranked_direct.is_empty() || parsed.free_text.trim().chars().count() > 24 {
                 return Ok(ranked_direct);
@@ -203,28 +179,17 @@ impl ClipboardService {
             let mut utf32_buf = Vec::new();
             let mut haystack_buf = String::with_capacity(512);
 
-            self.store().scan_search_candidates_matching(
-                ColdSearchQuery {
-                    tab: effective_tab,
-                    group_id,
-                    free_text: "",
-                    tag_filters: &parsed.tag_filters,
-                    app_filter: parsed.app_filter.as_deref(),
-                    exclude_favorites,
-                    limit: unbounded_scan_cap,
-                },
-                |cand| {
-                    if required_mask != 0
-                        && (compute_haystack_char_mask(cand) & required_mask) != required_mask
-                    {
-                        return false;
-                    }
-                    write_fuzzy_haystack_into(cand, &mut haystack_buf);
-                    pattern
-                        .score(Utf32Str::new(&haystack_buf, &mut utf32_buf), &mut matcher)
-                        .is_some_and(|score| i64::from(score) >= min_fuzzy_score)
-                },
-            )?
+            self.store().scan_search_candidates_matching(spec, |cand| {
+                if required_mask != 0
+                    && (compute_haystack_char_mask(cand) & required_mask) != required_mask
+                {
+                    return false;
+                }
+                write_fuzzy_haystack_into(cand, &mut haystack_buf);
+                pattern
+                    .score(Utf32Str::new(&haystack_buf, &mut utf32_buf), &mut matcher)
+                    .is_some_and(|score| i64::from(score) >= min_fuzzy_score)
+            })?
         };
 
         Ok(rank_cold_candidates(candidates, &parsed, ctx, limit))

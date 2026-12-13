@@ -321,6 +321,19 @@ impl HistoryStore {
         )
     }
 
+    /// Returns SQL matches without the recent-row sample. The engine ranks fuzzy matches globally.
+    pub fn query_direct_candidates(
+        &self,
+        mut spec: ColdSearchQuery<'_>,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
+        if spec.tab == FilterTab::Accounts || spec.limit == 0 {
+            return Ok(Vec::new());
+        }
+        spec.free_text = spec.free_text.trim();
+        let conn = self.lock_conn()?;
+        self.run_candidate_query(&conn, spec)
+    }
+
     /// Streams all active candidates matching SQL-pushed structural filters (`tab`, `group_id`,
     /// `tag_filters`, `app_filter`, `exclude_favorites`) through `predicate`, collecting up to
     /// `spec.limit` matching rows without materializing non-matching candidates in memory.

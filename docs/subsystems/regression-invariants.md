@@ -23,3 +23,9 @@ cargo test -p cbx-storage --test historical_bug_properties benchmark_pin_and_pas
 ```powershell
 cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- --ignored --nocapture
 ```
+
+## 冷搜索候选
+
+[HistoryStore::query_direct_candidates](../../crates/cbx-storage/src/history_queries.rs) 只返回直接候选，避免把最近窗口的模糊命中当成全库结果。[搜索服务](../../crates/cbx-engine/src/service_tags.rs) 保留结构过滤，普通文本没有直接命中且长度不超过 24 个字符时流式扫描所有符合过滤条件的行。该路径最坏需要遍历全库。直接命中和长词不走此回退。
+
+[冷热差分测试](../../crates/cbx-engine/tests/invariants_formal.rs) 比较查询结果，并用 246 条记录验证窗口两端的子序列命中。测试范围不保证任意长词或混合直接与模糊命中时的全局等价。
