@@ -178,9 +178,12 @@ pub fn sanitize_dbus_sender_token(unique_name: &str) -> String {
         .collect()
 }
 
-/// Converts a ClipboardX shortcut specification (e.g. `"Alt+V"`, `"Ctrl+\\"`, `"Win+Shift+V"`)
-/// into an XDG Desktop Portal `GlobalShortcuts` `preferred_trigger` string (e.g. `"ALT+v"`,
-/// `"CTRL+backslash"`, `"LOGO+SHIFT+v"`).
+/// Converts a ClipboardX shortcut specification (e.g. `"Alt+V"`, `"Ctrl+\\"`, `"Win+Shift+V"`,
+/// `"F8"`) into an XDG Desktop Portal `GlobalShortcuts` `preferred_trigger` string (e.g.
+/// `"ALT+v"`, `"CTRL+backslash"`, `"LOGO+SHIFT+v"`, `"F8"`).
+///
+/// Matches the cross-platform hotkey policy: requires at least one modifier unless the key is a
+/// standalone function key (`F1..=F12`), and always rejects reserved system shortcuts.
 pub fn to_xdg_portal_preferred_trigger(spec: &str) -> Option<String> {
     if is_reserved_system_hotkey(spec) {
         return None;
@@ -200,7 +203,9 @@ pub fn to_xdg_portal_preferred_trigger(spec: &str) -> Option<String> {
     if parsed.modifiers.shift {
         parts.push("SHIFT");
     }
-    if parts.is_empty() {
+    let is_fkey =
+        key_sym.starts_with('F') && key_sym.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+    if parts.is_empty() && !is_fkey {
         return None;
     }
     parts.push(key_sym);
@@ -460,6 +465,66 @@ pub fn write_portal_restore_token_at(path: &Path, token: &str) -> io::Result<()>
     Ok(())
 }
 
+/// RAII deadline watchdog that interrupts a blocking portal wait if `timeout` elapses before
+/// the guard is dropped, waking immediately without waiting for `timeout` on normal completion.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct PortalWaitWatchdog {
+    state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PortalWaitWatchdog {
+    pub(crate) fn arm(
+        timeout: std::time::Duration,
+        on_timeout: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st_bg = std::sync::Arc::clone(&state);
+        let to_bg = std::sync::Arc::clone(&timed_out);
+        let handle = std::thread::Builder::new()
+            .name("cbx-portal-watchdog".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*st_bg;
+                if let Ok(guard) = lock.lock()
+                    && let Ok((cancelled, _)) = cvar.wait_timeout_while(guard, timeout, |c| !*c)
+                    && !*cancelled
+                {
+                    to_bg.store(true, std::sync::atomic::Ordering::Release);
+                    on_timeout();
+                }
+            })
+            .ok();
+        Self {
+            state,
+            timed_out,
+            handle,
+        }
+    }
+
+    pub(crate) fn was_timed_out(&self) -> bool {
+        self.timed_out.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for PortalWaitWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut cancelled) = lock.lock() {
+            *cancelled = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{send_wayland_portal_eis_steps, try_register_portal_hotkeys_with_queue};
 
@@ -578,6 +643,19 @@ mod linux_imp {
         ))
     }
 
+    fn subscribe_portal_signals(conn: &Connection, iface: &str) -> zbus::Result<MessageIterator> {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(iface)
+            .map(|b| b.build())
+            .unwrap_or_else(|_| {
+                zbus::MatchRule::builder()
+                    .msg_type(MessageType::Signal)
+                    .build()
+            });
+        MessageIterator::for_match_rule(rule, conn, Some(64))
+    }
+
     fn close_portal_object_best_effort(conn: &Connection, path: &str, iface: &str) {
         if let Ok(proxy) = Proxy::new(conn, PORTAL_DEST, path, iface) {
             let _: Result<(), _> = proxy.call("Close", &());
@@ -592,10 +670,17 @@ mod linux_imp {
         timeout: Duration,
     ) -> Result<(u32, HashMap<String, OwnedValue>), String> {
         let deadline = Instant::now() + timeout;
+        let conn_timeout = conn.clone();
+        let req_timeout = request_path.to_owned();
+        let watchdog = super::PortalWaitWatchdog::arm(timeout, move || {
+            close_portal_object_best_effort(&conn_timeout, &req_timeout, PORTAL_REQUEST_IFACE);
+            let _ = conn_timeout.close();
+        });
         while Instant::now() < deadline {
             if stop_flag.load(Ordering::Acquire) {
+                drop(watchdog);
                 close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
-                return Err("Wayland GlobalShortcuts portal request cancelled".to_owned());
+                return Err("Wayland portal request cancelled".to_owned());
             }
             let Some(msg_res) = iter.next() else {
                 break;
@@ -622,8 +707,14 @@ mod linux_imp {
                 return Ok((code, results));
             }
         }
+        let timed_out = watchdog.was_timed_out();
+        drop(watchdog);
+        if stop_flag.load(Ordering::Acquire) && !timed_out {
+            close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
+            return Err("Wayland portal request cancelled".to_owned());
+        }
         close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
-        Err("timed out waiting for XDG Desktop Portal GlobalShortcuts response".to_owned())
+        Err("timed out waiting for XDG Desktop Portal response".to_owned())
     }
 
     fn extract_bound_shortcut_ids(results: &HashMap<String, OwnedValue>) -> Vec<String> {
@@ -654,6 +745,7 @@ mod linux_imp {
 
     struct PortalHotkeySubscription {
         rx: Receiver<HotkeyEventKind>,
+        conn: Connection,
         stop_flag: Arc<AtomicBool>,
         toggle_held: Arc<AtomicBool>,
         active_request_path: Arc<Mutex<Option<String>>>,
@@ -682,17 +774,15 @@ mod linux_imp {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
-            if (req_path.is_some() || sess_path.is_some())
-                && has_live_dbus_session_bus()
-                && let Ok(conn) = Connection::session()
-            {
-                if let Some(req) = req_path {
-                    close_portal_object_best_effort(&conn, &req, PORTAL_REQUEST_IFACE);
-                }
-                if let Some(sess) = sess_path {
-                    close_portal_object_best_effort(&conn, &sess, PORTAL_SESSION_IFACE);
-                }
+            if let Some(req) = req_path {
+                close_portal_object_best_effort(&self.conn, &req, PORTAL_REQUEST_IFACE);
             }
+            if let Some(sess) = sess_path {
+                close_portal_object_best_effort(&self.conn, &sess, PORTAL_SESSION_IFACE);
+            }
+            // Closing the dedicated portal connection immediately terminates blocking
+            // `MessageIterator::next()` calls in the worker thread so `join()` never deadlocks.
+            let _ = self.conn.clone().close();
 
             if let Ok(mut slot) = self.worker.lock()
                 && let Some(handle) = slot.take()
@@ -775,6 +865,7 @@ mod linux_imp {
             pause_trigger,
         );
 
+        let sub_conn = conn.clone();
         let params = PortalWorkerParams {
             conn,
             specs: specs_owned,
@@ -799,6 +890,7 @@ mod linux_imp {
 
         Ok(Box::new(PortalHotkeySubscription {
             rx,
+            conn: sub_conn,
             stop_flag,
             toggle_held,
             active_request_path,
@@ -848,19 +940,7 @@ mod linux_imp {
         let Some(expected_create_req) = expected_request_path(&conn, &create_token) else {
             return;
         };
-        let Ok(mut sig_iter) = MessageIterator::for_match_rule(
-            zbus::MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .interface(PORTAL_REQUEST_IFACE)
-                .map(|b| b.build())
-                .unwrap_or_else(|_| {
-                    zbus::MatchRule::builder()
-                        .msg_type(MessageType::Signal)
-                        .build()
-                }),
-            &conn,
-            Some(64),
-        ) else {
+        let Ok(mut sig_iter) = subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE) else {
             return;
         };
 
@@ -1069,19 +1149,9 @@ mod linux_imp {
         }
 
         drop(sig_iter);
-        let Ok(mut shortcut_signals) = MessageIterator::for_match_rule(
-            zbus::MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .interface(PORTAL_GLOBAL_SHORTCUTS_IFACE)
-                .map(|b| b.build())
-                .unwrap_or_else(|_| {
-                    zbus::MatchRule::builder()
-                        .msg_type(MessageType::Signal)
-                        .build()
-                }),
-            &conn,
-            Some(64),
-        ) else {
+        let Ok(mut shortcut_signals) =
+            subscribe_portal_signals(&conn, PORTAL_GLOBAL_SHORTCUTS_IFACE)
+        else {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
             return;
         };
@@ -1196,24 +1266,12 @@ mod linux_imp {
         }
 
         let stop_never = AtomicBool::new(false);
-        let mut sig_iter = MessageIterator::for_match_rule(
-            zbus::MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .interface(PORTAL_REQUEST_IFACE)
-                .map(|b| b.build())
-                .unwrap_or_else(|_| {
-                    zbus::MatchRule::builder()
-                        .msg_type(MessageType::Signal)
-                        .build()
-                }),
-            &conn,
-            Some(64),
-        )
-        .map_err(|err| {
-            PlatformError::InputSimulation(format!(
-                "subscribe Portal Request signals failed: {err}"
-            ))
-        })?;
+        let mut sig_iter =
+            subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE).map_err(|err| {
+                PlatformError::InputSimulation(format!(
+                    "subscribe Portal Request signals failed: {err}"
+                ))
+            })?;
 
         let create_token = next_portal_token("rd_create");
         let session_token = next_portal_token("rd_sess");

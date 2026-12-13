@@ -780,4 +780,103 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn counterexample_portal_trigger_accepts_standalone_function_keys_matching_shared_policy() {
+        // Shared cross-platform hotkey policy permits standalone F1..=F12 across Windows, macOS,
+        // and X11; Wayland Portal preferred triggers must accept them consistently while still
+        // rejecting bare non-function keys and reserved system shortcuts.
+        for fkey in [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+        ] {
+            assert_eq!(
+                to_xdg_portal_preferred_trigger(fkey),
+                Some(fkey.to_owned()),
+                "standalone function key {fkey} must be accepted by Wayland Portal trigger"
+            );
+        }
+        assert_eq!(
+            to_xdg_portal_preferred_trigger("Ctrl+F8"),
+            Some("CTRL+F8".to_owned())
+        );
+        assert_eq!(to_xdg_portal_preferred_trigger("V"), None);
+        assert_eq!(to_xdg_portal_preferred_trigger("Space"), None);
+        assert_eq!(to_xdg_portal_preferred_trigger("Escape"), None);
+        assert_eq!(to_xdg_portal_preferred_trigger("Ctrl+Escape"), None);
+        assert_eq!(to_xdg_portal_preferred_trigger("Win+L"), None);
+        assert_eq!(to_xdg_portal_preferred_trigger("Ctrl+Alt+Delete"), None);
+    }
+
+    #[test]
+    fn property_portal_trigger_aligns_with_shared_hotkey_policy_across_keys_and_modifiers() {
+        use cbx_platform_shared::{parse_global_hotkey_spec, validate_hotkey_policy};
+
+        const MODIFIERS: &[&str] = &["", "Ctrl+", "Alt+", "Shift+", "Win+", "Ctrl+Shift+"];
+        const KEYS: &[&str] = &[
+            "A",
+            "V",
+            "0",
+            "9",
+            "F1",
+            "F6",
+            "F12",
+            "Space",
+            "Tab",
+            "Home",
+            "Backslash",
+        ];
+
+        for m in MODIFIERS {
+            for k in KEYS {
+                let spec = format!("{m}{k}");
+                let shared_allowed = parse_global_hotkey_spec(&spec)
+                    .and_then(|parsed| validate_hotkey_policy(&spec, &parsed))
+                    .is_ok();
+                let portal_trigger = to_xdg_portal_preferred_trigger(&spec);
+                assert_eq!(
+                    portal_trigger.is_some(),
+                    shared_allowed,
+                    "Wayland Portal trigger policy diverged from shared policy for {spec:?}: portal={portal_trigger:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_portal_wait_watchdog_fires_on_timeout_and_cancels_immediately_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::ffi::portal::PortalWaitWatchdog;
+
+        // 1. Early completion: dropping the watchdog cancels it immediately without firing the
+        //    timeout callback or waiting for the long deadline.
+        let early_fired = Arc::new(AtomicBool::new(false));
+        let early_cb = Arc::clone(&early_fired);
+        let t0 = Instant::now();
+        {
+            let guard = PortalWaitWatchdog::arm(Duration::from_secs(5), move || {
+                early_cb.store(true, Ordering::Release);
+            });
+            assert!(!guard.was_timed_out());
+        }
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(!early_fired.load(Ordering::Acquire));
+
+        // 2. Stalled portal: once the deadline expires, the watchdog fires its interrupt callback
+        //    exactly and marks `was_timed_out()`.
+        let expired_fired = Arc::new(AtomicBool::new(false));
+        let expired_cb = Arc::clone(&expired_fired);
+        let guard = PortalWaitWatchdog::arm(Duration::from_millis(25), move || {
+            expired_cb.store(true, Ordering::Release);
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !expired_fired.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(expired_fired.load(Ordering::Acquire));
+        assert!(guard.was_timed_out());
+        drop(guard);
+    }
 }
