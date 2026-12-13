@@ -123,7 +123,8 @@ fn resolve_panel_key_focus(cache: &AtomicBool, observed: Option<bool>) -> bool {
 }
 
 const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
-const NS_WINDOW_SHARING_NONE: usize = 0;
+pub(crate) const NS_WINDOW_SHARING_NONE: usize = 0;
+pub(crate) const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
 const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
 pub(crate) struct MacosRawPasteboard {
@@ -456,8 +457,9 @@ pub(crate) unsafe fn relinquish_all_own_key_windows() {
 
 /// Configures an AppKit `NSWindow` for GPUI-rendered custom drop shadows by enforcing zero-alpha
 /// `[NSColor clearColor]` background (overriding GPUI's `0.0001` alpha workaround so transparent
-/// outer shadow margins pass through mouse clicks naturally) and disabling WindowServer's native
-/// rectangular/theme-frame drop shadow (`setHasShadow: false`).
+/// outer shadow margins pass through mouse clicks naturally), clearing any residual layer clipping,
+/// and disabling WindowServer's native drop shadow (`setHasShadow: false`) so `NSWindowStyleMask::Titled`
+/// never draws a 1px dark rim border around borderless floating cards.
 pub(crate) unsafe fn apply_transparent_custom_shadow_chrome(win: *mut c_void) {
     if win.is_null() {
         return;
@@ -468,6 +470,13 @@ pub(crate) unsafe fn apply_transparent_custom_shadow_chrome(win: *mut c_void) {
         let clear = msg_ptr0(cls(c"NSColor"), sel(c"clearColor"));
         if !clear.is_null() {
             msg_void1_ptr(win, sel(c"setBackgroundColor:"), clear);
+        }
+        let content_view = msg_ptr0(win, sel(c"contentView"));
+        if !content_view.is_null() {
+            let layer = msg_ptr0(content_view, sel(c"layer"));
+            if !layer.is_null() {
+                msg_void1_bool(layer, sel(c"setMasksToBounds:"), false);
+            }
         }
         msg_void1_bool(win, sel(c"setHasShadow:"), false);
     }
@@ -644,6 +653,12 @@ pub(crate) fn main_window_corner_radius_phys_at(phys_x: i32, phys_y: i32) -> i32
     let (_, space) = snapshot_display_space();
     let dpi = dpi_at_phys_point(&space, phys_x, phys_y);
     global_window_chrome().main_corner_radius_phys(dpi)
+}
+
+pub(crate) fn main_window_resize_hit_slop_phys_at(phys_x: i32, phys_y: i32) -> i32 {
+    let (_, space) = snapshot_display_space();
+    let dpi = dpi_at_phys_point(&space, phys_x, phys_y);
+    global_window_chrome().main_resize_hit_slop_phys(dpi)
 }
 
 pub(crate) unsafe fn set_main_window_visual_bounds_phys(

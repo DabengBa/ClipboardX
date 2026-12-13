@@ -159,6 +159,10 @@ pub(crate) fn corner_radius_for_hwnd(hwnd: HWND) -> i32 {
     global_window_chrome().main_corner_radius_phys(query_window_dpi(hwnd))
 }
 
+pub(crate) fn resize_hit_slop_for_hwnd(hwnd: HWND) -> i32 {
+    global_window_chrome().main_resize_hit_slop_phys(query_window_dpi(hwnd))
+}
+
 pub(crate) fn is_hwnd_live(raw: usize) -> bool {
     if raw == 0 {
         return false;

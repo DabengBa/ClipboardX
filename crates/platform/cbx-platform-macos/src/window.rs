@@ -245,6 +245,23 @@ pub const fn decode_resize_edge(raw: usize) -> Option<WindowResizeEdge> {
     }
 }
 
+/// Idle poll interval (seconds) inside AppKit `NSEventTrackingRunLoopMode` so interactive
+/// resizing tracks `[NSEvent mouseLocation]` at ~120 Hz even when coalesced drag events pause.
+pub const RESIZE_TRACKING_POLL_INTERVAL_SECS: f64 = 0.008;
+
+/// Evaluates whether the primary (left) mouse button is still held using both AppKit's
+/// `[NSEvent pressedMouseButtons]` bitmask (bit 0) and CoreGraphics's session button query.
+///
+/// Relying solely on `CGEventSourceButtonState` can return false negatives under macOS VMs
+/// (`usb-tablet` pointer injection) or three-finger trackpad drags; combining both signals keeps
+/// active resize tracking reliable while still exiting promptly once the physical button releases.
+pub const fn is_primary_mouse_button_held(
+    pressed_mouse_buttons_mask: usize,
+    cg_left_button_down: bool,
+) -> bool {
+    (pressed_mouse_buttons_mask & 1) != 0 || cg_left_button_down
+}
+
 /// macOS AppKit backend implementing [`WindowFrameBackend`] for the main panel and pin stickers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFrameBackend;
@@ -269,9 +286,10 @@ mod macos_impl {
 
     use super::{
         CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend,
-        cocoa_frames_differ, compute_cocoa_resize_frame, content_max_size_points,
-        content_min_size_points, decode_resize_edge, encode_resize_edge,
-        main_window_collection_behavior, sharing_type_for_capture_protection,
+        RESIZE_TRACKING_POLL_INTERVAL_SECS, cocoa_frames_differ, compute_cocoa_resize_frame,
+        content_max_size_points, content_min_size_points, decode_resize_edge, encode_resize_edge,
+        is_primary_mouse_button_held, main_window_collection_behavior,
+        sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
         NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_cocoa_frame_in_ca_transaction,
@@ -333,6 +351,18 @@ mod macos_impl {
         }
     }
 
+    unsafe fn primary_mouse_button_is_held(
+        ns_event_cls: *mut c_void,
+        pressed_buttons_sel: *mut c_void,
+    ) -> bool {
+        // SAFETY: `[NSEvent pressedMouseButtons]` and `CGEventSourceButtonState` are read-only
+        // AppKit/CoreGraphics queries safe on the main thread inside an active autorelease pool.
+        let pressed_mask = unsafe { msg_usize0(ns_event_cls, pressed_buttons_sel) };
+        let cg_down =
+            unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) };
+        is_primary_mouse_button_held(pressed_mask, cg_down)
+    }
+
     /// Runs a non-reentrant AppKit `NSEventTrackingRunLoopMode` loop on the main queue after GPUI
     /// releases its `App` borrow, tracking global `[NSEvent mouseLocation]` across displays and
     /// committing each frame change synchronously via `CATransaction`.
@@ -347,9 +377,11 @@ mod macos_impl {
         let _outer_pool = AutoreleasePool::new();
 
         // SAFETY: Dispatched onto `_dispatch_main_q` outside any GPUI `App` borrow. Validates
-        // hardware left-button state and live `NSWindow*` before entering `NSEventTrackingRunLoopMode`.
+        // primary mouse button state and live `NSWindow*` before entering `NSEventTrackingRunLoopMode`.
         unsafe {
-            if !CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) {
+            let ns_event_cls = cls(c"NSEvent");
+            let pressed_buttons_sel = sel(c"pressedMouseButtons");
+            if !primary_mouse_button_is_held(ns_event_cls, pressed_buttons_sel) {
                 return;
             }
             let Some(win) = resolve_role_window(WindowRole::Main) else {
@@ -369,7 +401,7 @@ mod macos_impl {
             }
 
             let start_frame = cg_rect_to_cocoa(msg_rect0(win, sel(c"frame")));
-            let start_loc = msg_point0(cls(c"NSEvent"), sel(c"mouseLocation"));
+            let start_loc = msg_point0(ns_event_cls, sel(c"mouseLocation"));
             let start_mouse = (start_loc.x, start_loc.y);
             let (min_vis_w, min_vis_h) = global_window_chrome().main_min_visual_size_logical();
             let (max_vis_w, max_vis_h) = global_window_chrome().main_max_visual_size_logical();
@@ -380,7 +412,6 @@ mod macos_impl {
 
             let mut last_frame = start_frame;
             let ns_date_cls = cls(c"NSDate");
-            let ns_event_cls = cls(c"NSEvent");
             let date_sel = sel(c"dateWithTimeIntervalSinceNow:");
             let mouse_loc_sel = sel(c"mouseLocation");
             let event_type_sel = sel(c"type");
@@ -393,7 +424,8 @@ mod macos_impl {
                 if !is_nswindow_live(win) || !msg_bool0(win, is_visible_sel) {
                     break;
                 }
-                let deadline = msg_ptr1_f64(ns_date_cls, date_sel, 0.05);
+                let deadline =
+                    msg_ptr1_f64(ns_date_cls, date_sel, RESIZE_TRACKING_POLL_INTERVAL_SECS);
                 let event = msg_next_event_matching_mask(
                     app,
                     NS_EVENT_MASK_RESIZE_TRACKING,
@@ -402,7 +434,7 @@ mod macos_impl {
                     true,
                 );
                 if event.is_null() {
-                    if !CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) {
+                    if !primary_mouse_button_is_held(ns_event_cls, pressed_buttons_sel) {
                         break;
                     }
                     let loc = msg_point0(ns_event_cls, mouse_loc_sel);
@@ -1214,6 +1246,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_macos_resize_stays_active_when_cg_button_lags_appkit_mask() {
+        // Reproduces macOS VM (`usb-tablet`) / three-finger drag sessions where
+        // `CGEventSourceButtonState(..., 0)` briefly reports `false` while AppKit's
+        // `[NSEvent pressedMouseButtons]` bit 0 is set.
+        assert!(is_primary_mouse_button_held(0b0001, false));
+        assert!(is_primary_mouse_button_held(0b0000, true));
+        assert!(!is_primary_mouse_button_held(0b0010, false));
+        assert!(!is_primary_mouse_button_held(0b0000, false));
+        const {
+            assert!(
+                RESIZE_TRACKING_POLL_INTERVAL_SECS > 0.0
+                    && RESIZE_TRACKING_POLL_INTERVAL_SECS <= 0.016
+            );
+        }
+    }
+
+    #[test]
+    fn property_primary_mouse_button_held_matches_bit0_or_cg_signal() {
+        for mask in 0_usize..64 {
+            let bit0 = (mask & 1) != 0;
+            assert_eq!(is_primary_mouse_button_held(mask, false), bit0);
+            assert!(is_primary_mouse_button_held(mask, true));
         }
     }
 }

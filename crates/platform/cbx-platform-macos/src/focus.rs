@@ -2,6 +2,9 @@
 //! application enumeration, Accessibility caret geometry, `CGWindowListCopyWindowInfo` fullscreen
 //! detection, and auxiliary popup (`HoverPreview` / `TrayMenu`) coordination.
 
+#[cfg(target_os = "macos")]
+use cbx_model::ScreenRect;
+use cbx_model::expand_visual_bounds_by_shadow_margin;
 #[cfg(not(target_os = "macos"))]
 use cbx_model::{
     ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
@@ -33,14 +36,32 @@ pub const fn popup_collection_behavior(visible: bool) -> usize {
     }
 }
 
-/// Converts a physical popup corner radius in pixels into AppKit logical points.
-pub fn popup_logical_corner_radius(phys_radius: i32, backing_scale: f64) -> f64 {
-    let scale = if backing_scale.is_finite() && (0.5..=8.0).contains(&backing_scale) {
-        backing_scale
-    } else {
-        1.0
-    };
-    (f64::from(phys_radius.max(0)) / scale).max(0.0)
+/// Computes the outer physical window frame `(x, y, w, h)` for a macOS hover preview popup by
+/// expanding the interactive `card_rect` outward by `phys_shadow_margin` on all four sides.
+pub fn compute_hover_popup_outer_frame_phys(
+    card_rect: ScreenRect,
+    phys_shadow_margin: i32,
+) -> (i32, i32, i32, i32) {
+    let card_w = (card_rect.2 - card_rect.0).max(24);
+    let card_h = (card_rect.3 - card_rect.1).max(24);
+    expand_visual_bounds_by_shadow_margin(
+        card_rect.0,
+        card_rect.1,
+        card_w,
+        card_h,
+        phys_shadow_margin,
+    )
+}
+
+/// Returns whether macOS auxiliary popups (`HoverPreview`, `TrayMenu`, context menus, color loupe)
+/// should enable AppKit's native WindowServer drop shadow.
+///
+/// Always `false`: `gpui-pre-macos` constructs `WindowKind::PopUp` with `NSWindowStyleMask::Titled`,
+/// and enabling `setHasShadow: true` on a titled transparent window causes WindowServer /
+/// `NSThemeFrame` to synthesize a 1px dark rim border around floating cards. All macOS popups use
+/// GPUI-rendered custom shadows inside a clear outer margin instead.
+pub const fn macos_popup_uses_native_window_shadow() -> bool {
+    false
 }
 
 /// Filters degenerate or whole-container Accessibility `AXBoundsForRange` rectangles so only
@@ -95,25 +116,28 @@ mod macos_impl {
     use std::ptr::null_mut;
 
     use cbx_model::{
-        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, RoundedBox,
-        ScreenRect, WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
-        global_window_chrome, global_window_roles, point_in_rect, rect_covers_display,
+        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
+        WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
+        global_window_chrome, global_window_roles, main_window_interactive_box, point_in_rect,
+        rect_covers_display,
     };
     use cbx_platform_shared::WindowFocusBackend;
 
     use super::{
         MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
-        is_macos_target_ready_for_paste, is_valid_ax_caret_size, popup_collection_behavior,
-        popup_logical_corner_radius,
+        compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste,
+        is_valid_ax_caret_size, macos_popup_uses_native_window_shadow, popup_collection_behavior,
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
-        NS_APPLICATION_ACTIVATION_POLICY_REGULAR, NS_FLOATING_WINDOW_LEVEL,
-        apply_transparent_custom_shadow_chrome, capture_active_window_for_role,
-        cursor_screen_pos_phys, expand_bounds_by_margin, inset_rect_by_margin,
-        main_window_corner_radius_phys_at, main_window_visual_rect_phys, monitor_work_area_at_phys,
-        order_panel_front_and_make_key, own_panel_holds_key, relinquish_all_own_key_windows,
-        resolve_role_window, set_own_panel_holds_key, set_window_frame_phys, shared_application,
+        NS_APPLICATION_ACTIVATION_POLICY_REGULAR, NS_FLOATING_WINDOW_LEVEL, NS_WINDOW_SHARING_NONE,
+        NS_WINDOW_SHARING_READ_ONLY, apply_transparent_custom_shadow_chrome,
+        apply_window_sharing_type, capture_active_window_for_role, cursor_screen_pos_phys,
+        expand_bounds_by_margin, inset_rect_by_margin, main_window_corner_radius_phys_at,
+        main_window_resize_hit_slop_phys_at, main_window_visual_rect_phys,
+        monitor_work_area_at_phys, order_panel_front_and_make_key, own_panel_holds_key,
+        relinquish_all_own_key_windows, resolve_role_window, set_own_panel_holds_key,
+        set_window_becomes_key_only_if_needed, set_window_frame_phys, shared_application,
         shared_workspace, snapshot_display_space, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
@@ -128,9 +152,8 @@ mod macos_impl {
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_ptr, msg_bool1_usize,
-        msg_f64_0, msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0,
-        msg_void0, msg_void1_bool, msg_void1_f64, msg_void1_isize, msg_void1_ptr, msg_void1_usize,
-        nsstring_to_rust_trimmed, sel,
+        msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0, msg_void0,
+        msg_void1_isize, msg_void1_ptr, msg_void1_usize, nsstring_to_rust_trimmed, sel,
     };
 
     fn frontmost_application_pid() -> Option<i32> {
@@ -355,45 +378,15 @@ mod macos_impl {
         }
     }
 
-    unsafe fn window_backing_scale(win: *mut c_void, fallback_scale: f64) -> f64 {
-        // SAFETY: Caller verified `win` is a live `NSWindow*`.
-        let raw = unsafe { msg_f64_0(win, sel(c"backingScaleFactor")) };
-        if raw.is_finite() && (0.5..=8.0).contains(&raw) {
-            raw
-        } else if fallback_scale.is_finite() && (0.5..=8.0).contains(&fallback_scale) {
-            fallback_scale
-        } else {
-            1.0
-        }
-    }
-
-    unsafe fn apply_fit_to_card_native_surface(win: *mut c_void, corner_radius_pt: f64) {
-        if win.is_null() {
-            return;
-        }
-        // SAFETY: Caller verified `win` is a live `NSWindow*`; configures standard AppKit /
-        // CoreAnimation transparency, rounded layer clipping, and hardware WindowServer shadow.
+    unsafe fn apply_transparent_popup_chrome_for_role(role: WindowRole) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Applies clear background and disables native WindowServer drop shadow immediately
+        // after role registration so no titled border rim flashes on the initial frame.
         unsafe {
-            msg_void1_bool(win, sel(c"setOpaque:"), false);
-            let clear = msg_ptr0(cls(c"NSColor"), sel(c"clearColor"));
-            if !clear.is_null() {
-                msg_void1_ptr(win, sel(c"setBackgroundColor:"), clear);
+            if let Some(win) = resolve_role_window(role) {
+                debug_assert!(!macos_popup_uses_native_window_shadow());
+                apply_transparent_custom_shadow_chrome(win);
             }
-            let radius_pt = if corner_radius_pt.is_finite() {
-                corner_radius_pt.max(0.0)
-            } else {
-                0.0
-            };
-            let content_view = msg_ptr0(win, sel(c"contentView"));
-            if !content_view.is_null() {
-                msg_void1_bool(content_view, sel(c"setWantsLayer:"), true);
-                let layer = msg_ptr0(content_view, sel(c"layer"));
-                if !layer.is_null() {
-                    msg_void1_f64(layer, sel(c"setCornerRadius:"), radius_pt);
-                    msg_void1_bool(layer, sel(c"setMasksToBounds:"), true);
-                }
-            }
-            msg_void1_bool(win, sel(c"setHasShadow:"), true);
         }
     }
 
@@ -649,6 +642,11 @@ mod macos_impl {
 
         fn register_hover_preview_window(&self) {
             capture_active_window_for_role(WindowRole::HoverPreview);
+            // SAFETY: Runs on the main thread during GPUI window creation; clears native shadow
+            // without changing window frame or triggering resize callbacks.
+            unsafe {
+                apply_transparent_popup_chrome_for_role(WindowRole::HoverPreview);
+            }
         }
 
         fn reset_hover_preview_window(&self) {
@@ -658,6 +656,11 @@ mod macos_impl {
 
         fn register_tray_popup_window(&self) {
             capture_active_window_for_role(WindowRole::TrayMenu);
+            // SAFETY: Runs on the main thread during GPUI window creation; clears native shadow
+            // without changing window frame or triggering resize callbacks.
+            unsafe {
+                apply_transparent_popup_chrome_for_role(WindowRole::TrayMenu);
+            }
         }
 
         fn reset_tray_popup_window(&self) {
@@ -690,7 +693,8 @@ mod macos_impl {
                 work,
                 phys_shadow_margin.max(8),
             );
-            // SAFETY: Positions the registered tray/context menu `NSWindow` floating beside the anchor.
+            // SAFETY: Positions the registered tray/context menu `NSWindow` floating beside the
+            // anchor with transparent GPUI-rendered shadows and native shadow disabled.
             unsafe {
                 if let Some(win) = resolve_role_window(WindowRole::TrayMenu) {
                     msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL + 1);
@@ -699,24 +703,69 @@ mod macos_impl {
                         sel(c"setCollectionBehavior:"),
                         POPUP_VISIBLE_COLLECTION_BEHAVIOR,
                     );
-                    if phys_shadow_margin > 0 {
-                        apply_transparent_custom_shadow_chrome(win);
-                        let (ox, oy, ow, oh) = expand_bounds_by_margin(
-                            x,
-                            y,
-                            phys_visual_w,
-                            phys_visual_h,
-                            phys_shadow_margin,
-                        );
-                        set_window_frame_phys(win, ox, oy, ow, oh);
-                    } else {
-                        apply_fit_to_card_native_surface(win, 12.0);
-                        set_window_frame_phys(win, x, y, phys_visual_w, phys_visual_h);
-                        msg_void0(win, sel(c"invalidateShadow"));
-                    }
+                    apply_transparent_custom_shadow_chrome(win);
+                    let (ox, oy, ow, oh) = expand_bounds_by_margin(
+                        x,
+                        y,
+                        phys_visual_w,
+                        phys_visual_h,
+                        phys_shadow_margin,
+                    );
+                    set_window_frame_phys(win, ox, oy, ow, oh);
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
                     set_own_panel_holds_key(true);
                 }
+            }
+        }
+
+        fn place_transient_popup_exact(
+            &self,
+            phys_vis_x: i32,
+            phys_vis_y: i32,
+            phys_vis_w: i32,
+            phys_vis_h: i32,
+            phys_shadow_margin: i32,
+            activate: bool,
+            exclude_from_capture: bool,
+        ) -> bool {
+            global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Positions the registered transient popup (`ExternalContextPopupView` or
+            // `ColorLoupePopupView`) at exact visual coordinates expanded by `phys_shadow_margin`,
+            // disables native WindowServer shadows to prevent titled rim borders, and applies
+            // optional `NSWindowSharingNone` screen-capture exclusion.
+            unsafe {
+                let Some(win) = resolve_role_window(WindowRole::TrayMenu) else {
+                    return false;
+                };
+                msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL + 1);
+                msg_void1_usize(
+                    win,
+                    sel(c"setCollectionBehavior:"),
+                    POPUP_VISIBLE_COLLECTION_BEHAVIOR,
+                );
+                apply_transparent_custom_shadow_chrome(win);
+                let sharing = if exclude_from_capture {
+                    NS_WINDOW_SHARING_NONE
+                } else {
+                    NS_WINDOW_SHARING_READ_ONLY
+                };
+                apply_window_sharing_type(win, sharing);
+                let (ox, oy, ow, oh) = expand_bounds_by_margin(
+                    phys_vis_x,
+                    phys_vis_y,
+                    phys_vis_w,
+                    phys_vis_h,
+                    phys_shadow_margin,
+                );
+                set_window_frame_phys(win, ox, oy, ow, oh);
+                if activate {
+                    order_panel_front_and_make_key(win);
+                } else {
+                    set_window_becomes_key_only_if_needed(win, true);
+                    msg_void0(win, sel(c"orderFrontRegardless"));
+                }
+                exclude_from_capture
             }
         }
 
@@ -733,16 +782,13 @@ mod macos_impl {
             let (_, on_left, card_rect) = compute_hover_popup_layout(main_rect, work, placement);
             global_window_chrome().set_hover_card_rect_phys(Some(card_rect));
 
-            let card_w = (card_rect.2 - card_rect.0).max(24);
-            let card_h = (card_rect.3 - card_rect.1).max(24);
-            let (_, display_space) = snapshot_display_space();
-            let fallback_scale = display_space
-                .scale_for_point_phys(card_rect.0 + card_w / 2, card_rect.1 + card_h / 2);
+            let (ox, oy, ow, oh) =
+                compute_hover_popup_outer_frame_phys(card_rect, placement.phys_shadow_margin);
 
             let _pool = AutoreleasePool::new();
-            // SAFETY: Fits the hover preview `NSWindow` tightly to `card_rect` with clipped rounded
-            // corners, recomputes native WindowServer drop shadow via `invalidateShadow`, and orders
-            // the window front without stealing main-panel focus.
+            // SAFETY: Sizes the hover preview `NSWindow` around `card_rect` expanded by its
+            // transparent custom-shadow margin, disables native WindowServer shadows to eliminate
+            // titled border rims, and orders the popup front without stealing main-panel focus.
             unsafe {
                 if let Some(win) = resolve_role_window(WindowRole::HoverPreview) {
                     msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL + 1);
@@ -751,11 +797,8 @@ mod macos_impl {
                         sel(c"setCollectionBehavior:"),
                         popup_collection_behavior(true),
                     );
-                    let scale = window_backing_scale(win, fallback_scale);
-                    let radius_pt = popup_logical_corner_radius(placement.phys_card_radius, scale);
-                    apply_fit_to_card_native_surface(win, radius_pt);
-                    set_window_frame_phys(win, card_rect.0, card_rect.1, card_w, card_h);
-                    msg_void0(win, sel(c"invalidateShadow"));
+                    apply_transparent_custom_shadow_chrome(win);
+                    set_window_frame_phys(win, ox, oy, ow, oh);
                     msg_void0(win, sel(c"orderFrontRegardless"));
                 }
             }
@@ -803,24 +846,22 @@ mod macos_impl {
         fn is_cursor_over_main_window(&self) -> Option<bool> {
             let (cx, cy) = cursor_screen_pos_phys()?;
             let _pool = AutoreleasePool::new();
-            // SAFETY: Checks main `NSWindow` visibility and tests cursor against its rounded inner
-            // visual card bounds (excluding the 14pt transparent custom shadow margin).
+            // SAFETY: Checks main `NSWindow` visibility and tests cursor against its interactive
+            // rounded box (visual card bounds plus any active full-panel outward resize hit-slop).
             unsafe {
                 let win = resolve_role_window(WindowRole::Main)?;
                 if !msg_bool0(win, sel(c"isVisible")) {
                     return Some(false);
                 }
-                let (l, t, r, b) = main_window_visual_rect_phys(win);
-                let radius = main_window_corner_radius_phys_at(l + (r - l) / 2, t + (b - t) / 2);
+                let visual_rect = main_window_visual_rect_phys(win);
+                let (l, t, r, b) = visual_rect;
+                let center_x = l + (r - l) / 2;
+                let center_y = t + (b - t) / 2;
+                let radius = main_window_corner_radius_phys_at(center_x, center_y);
+                let slop = main_window_resize_hit_slop_phys_at(center_x, center_y);
                 Some(
-                    RoundedBox {
-                        left: l,
-                        top: t,
-                        right: r,
-                        bottom: b,
-                        radius,
-                    }
-                    .contains_point(cx, cy, true),
+                    main_window_interactive_box(visual_rect, radius, slop)
+                        .contains_point(cx, cy, true),
                 )
             }
         }
@@ -954,14 +995,17 @@ mod tests {
     }
 
     #[test]
-    fn popup_collection_behavior_and_corner_radius_remain_consistent() {
+    fn popup_collection_behavior_and_custom_shadow_outer_frame_remain_consistent() {
         let vis = popup_collection_behavior(true);
         let hid = popup_collection_behavior(false);
         assert_ne!(vis, hid);
         assert_eq!(vis & NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE, 0);
         assert_eq!(hid & NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES, 0);
-        assert_eq!(popup_logical_corner_radius(24, 2.0), 12.0);
-        assert_eq!(popup_logical_corner_radius(12, 0.0), 12.0);
+        assert!(!macos_popup_uses_native_window_shadow());
+        assert_eq!(
+            compute_hover_popup_outer_frame_phys((200, 120, 480, 320), 28),
+            (172, 92, 336, 256)
+        );
     }
 
     #[test]
@@ -1003,5 +1047,35 @@ mod tests {
             self_pid,
             editor_pid,
         ));
+    }
+
+    #[test]
+    fn counterexample_macos_hover_preview_disables_native_shadow_and_expands_frame() {
+        // Reproduces the macOS titled-popup 1px black rim border bug: enabling native WindowServer
+        // shadows on GPUI's `NSWindowStyleMask::Titled` PopUp produced a visible dark outline.
+        assert!(!macos_popup_uses_native_window_shadow());
+        let card = (320, 180, 620, 420);
+        let (ox, oy, ow, oh) = compute_hover_popup_outer_frame_phys(card, 28);
+        assert_eq!((ox, oy, ow, oh), (292, 152, 356, 296));
+    }
+
+    #[test]
+    fn property_hover_popup_outer_frame_insets_symmetrically_back_to_card_rect() {
+        for margin in [0_i32, 14, 21, 28, 42] {
+            for (l, t, w, h) in [
+                (-1600, 80, 320, 220),
+                (0, 0, 240, 160),
+                (960, 420, 440, 520),
+                (2560, -240, 300, 260),
+            ] {
+                let card = (l, t, l + w, t + h);
+                let (ox, oy, ow, oh) = compute_hover_popup_outer_frame_phys(card, margin);
+                let inset = cbx_model::inset_visual_rect_by_shadow_margin(
+                    (ox, oy, ox + ow, oy + oh),
+                    margin,
+                );
+                assert_eq!(inset, card);
+            }
+        }
     }
 }

@@ -23,7 +23,8 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::{
-    hover_popup_canvas_size, hover_popup_shadow_margin, uses_fixed_hover_popup_canvas,
+    hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
+    uses_fixed_hover_popup_canvas,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{
@@ -285,14 +286,15 @@ impl Render for HoverPreviewPopupView {
         };
 
         let fixed_canvas = uses_fixed_hover_popup_canvas();
+        let custom_shadow = uses_custom_hover_popup_shadow();
         let on_left = self.spec.opened_on_left;
         let slide_from = if on_left {
             MotionSpec::IMAGE_HOVER_SLIDE_X
         } else {
             -MotionSpec::IMAGE_HOVER_SLIDE_X
         };
-        // Offset horizontally only inside a fixed oversized canvas so fit-to-card native-shadow
-        // windows never clip against tight OS layer boundaries.
+        // Offset horizontally only inside a fixed oversized canvas so card-fitted windows never
+        // clip card edges or shadows against tight outer bounds.
         let slide_x = if fixed_canvas {
             lerp_f32(slide_from, 0.0, p)
         } else {
@@ -353,7 +355,7 @@ impl Render for HoverPreviewPopupView {
                     .opacity(cur_opacity)
                     .rounded(px(geom.card_radius))
                     .bg(palette.bg_window)
-                    .when(fixed_canvas, |d| d.shadow(palette.popover_shadows()))
+                    .when(custom_shadow, |d| d.shadow(palette.popover_shadows()))
                     .child(
                         div()
                             .size_full()

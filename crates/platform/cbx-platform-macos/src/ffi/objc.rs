@@ -377,17 +377,6 @@ pub(crate) unsafe fn msg_void1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_
     unsafe { f(obj, s, a1) };
 }
 
-pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: Exact non-variadic Objective-C message send `(CGFloat) -> void`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    // SAFETY: Caller guarantees `obj` and `s` match `(CGFloat) -> void`.
-    unsafe { f(obj, s, a1) };
-}
-
 pub(crate) unsafe fn msg_void1_isize(obj: *mut c_void, s: *mut c_void, a1: isize) {
     if obj.is_null() {
         return;

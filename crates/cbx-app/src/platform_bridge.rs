@@ -10,11 +10,12 @@ use cbx_model::{
 };
 pub use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{
-    hover_popup_canvas_size_for, is_panel_initially_focused_for, needs_window_active_poll_for,
-    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
-    resolve_panel_focus_for, should_poll_hover_preview_activation_for,
+    hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
+    needs_window_active_poll_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
+    resolve_main_panel_app_id, resolve_panel_focus_for, should_poll_hover_preview_activation_for,
     should_remember_window_on_launch_for, should_restore_server_decorations_after_open,
-    uses_fixed_hover_popup_canvas_for, uses_wayland_initial_client_decorations,
+    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
+    uses_wayland_initial_client_decorations,
 };
 use cbx_ui_primitives::ui_weight_bold_for;
 use gpui_kit::{
@@ -62,19 +63,20 @@ pub fn window_shadow_margin() -> f32 {
 }
 
 /// Returns the outer transparent shadow margin for the hover preview popup window (`14.0` on
-/// fixed-canvas platforms with hit-test passthrough; `0.0` on `FitToCardNativeShadow` platforms).
+/// custom-shadow platforms such as Windows and macOS; `0.0` on `FitToCardNativeShadow` platforms).
 pub fn hover_popup_shadow_margin() -> f32 {
-    if uses_fixed_hover_popup_canvas() {
-        window_shadow_margin()
-    } else {
-        0.0
-    }
+    hover_popup_shadow_margin_for(static_capabilities())
 }
 
 /// Returns whether the hover preview popup uses a fixed maximum-size canvas with transparent
 /// hit-test passthrough outside the card.
 pub fn uses_fixed_hover_popup_canvas() -> bool {
     uses_fixed_hover_popup_canvas_for(static_capabilities())
+}
+
+/// Returns whether the hover preview popup renders GPUI custom shadows inside its outer margin.
+pub fn uses_custom_hover_popup_shadow() -> bool {
+    uses_custom_hover_popup_shadow_for(static_capabilities())
 }
 
 /// Resolves the logical visual canvas `(width, height)` for a hover preview popup card according

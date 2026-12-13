@@ -9,7 +9,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::{ScreenRect, logical_x100_to_phys, phys_to_logical_x100};
+use crate::{
+    RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, RoundedBox, ScreenRect, logical_x100_to_phys,
+    phys_to_logical_x100,
+};
 
 /// Desktop-entry identity emitted on native Wayland so compositors match `clipboardx.desktop`
 /// (`StartupWMClass=clipboardx`) and user window rules before windows map.
@@ -271,12 +274,97 @@ pub fn expand_visual_bounds_by_shadow_margin(
     )
 }
 
+/// Positive host-relative geometry for the 8-direction borderless resize handles rendered inside
+/// the outer shadow-host container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResizeHandleLayout {
+    /// Outward hit-slop extending beyond the visible panel border into the transparent shadow margin.
+    pub outer_hit_slop: f32,
+    /// Host-relative inset (`shadow_margin - outer_hit_slop`, always `>= 0.0`) for all 8 handles.
+    pub handle_inset: f32,
+    /// Total hit-target width/height of the 4 edge strips (`outer_hit_slop + edge_inner`).
+    pub edge_thickness: f32,
+    /// Total square hit-target span of the 4 corner handles (`outer_hit_slop + corner_inner`).
+    pub corner_span: f32,
+    /// Host-relative start/end offset for the 4 edge strips so edges abut corners without overlap.
+    pub edge_clear: f32,
+    /// Whether outer-extended handles require a minimal non-zero alpha hit-surface on transparent
+    /// compositors (such as macOS WindowServer) to receive hover cursors and mouse-down events.
+    pub needs_alpha_hit_surface: bool,
+}
+
+/// Computes non-overlapping, strictly positive host-relative geometry for the 8 borderless resize
+/// handles from `shadow_margin_logical`.
+///
+/// On custom-shadow hosts (`shadow_margin_logical > 0.0`, e.g. `14.0pt` on Windows and macOS),
+/// handles straddle the visual card border (`6.0px` outward into the transparent shadow band plus
+/// `5.0px` inward along edges and `10.0px` inward at corners), avoiding interior toolbar buttons
+/// and scrollbars while giving an `11px` edge band and `16x16px` corner grip over the `r=14px` arc.
+/// On zero-margin hosts (Linux), handles stay flush inside the window edge (`6px` edge, `12x12px`
+/// corner) with zero outward slop.
+pub fn compute_resize_handle_layout(shadow_margin_logical: f32) -> ResizeHandleLayout {
+    let margin = if shadow_margin_logical.is_finite() {
+        shadow_margin_logical.max(0.0)
+    } else {
+        0.0
+    };
+    let outer = margin.min(RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL);
+    let has_outer_band = outer > 0.0;
+    let edge_inner = if has_outer_band { 5.0 } else { 6.0 };
+    let corner_inner = if has_outer_band { 10.0 } else { 12.0 };
+    let handle_inset = (margin - outer).max(0.0);
+    let corner_span = outer + corner_inner;
+    ResizeHandleLayout {
+        outer_hit_slop: outer,
+        handle_inset,
+        edge_thickness: outer + edge_inner,
+        corner_span,
+        edge_clear: handle_inset + corner_span,
+        needs_alpha_hit_surface: has_outer_band,
+    }
+}
+
+/// Builds the interactive hit-test [`RoundedBox`] for the main floating window by optionally
+/// expanding `visual_rect` outward by `resize_hit_slop_phys` during full-panel resize mode.
+///
+/// When `resize_hit_slop_phys == 0` (mini-capsule standby or zero-margin hosts), the returned box
+/// matches `visual_rect` and `corner_radius_phys` verbatim so transparent capsule corners remain
+/// click-through. When `resize_hit_slop_phys > 0`, the box expands outward on all four sides and
+/// halves the corner radius so the outer arc of the `16x16` corner resize handles remains hittable
+/// and never falsely triggers outside-click dismissal or hover-collapse.
+pub fn main_window_interactive_box(
+    visual_rect: ScreenRect,
+    corner_radius_phys: i32,
+    resize_hit_slop_phys: i32,
+) -> RoundedBox {
+    let (l, t, r, b) = visual_rect;
+    let radius = corner_radius_phys.max(0);
+    let slop = resize_hit_slop_phys.max(0);
+    if slop == 0 {
+        return RoundedBox {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+            radius,
+        };
+    }
+    RoundedBox {
+        left: l.saturating_sub(slop),
+        top: t.saturating_sub(slop),
+        right: r.saturating_add(slop),
+        bottom: b.saturating_add(slop),
+        radius: radius / 2,
+    }
+}
+
 /// Shared DPI-aware custom shadow margins, corner radii, stage-aware minimum visual dimensions,
 /// capture-protection flag, and active popup card hit-test bounds coordinated across
 /// `window-frame` and `window-focus` backends.
 pub struct WindowChromeMetrics {
     shadow_margin_logical_x100: AtomicI32,
     corner_radius_logical_x100: AtomicI32,
+    resize_hit_slop_logical_x100: AtomicI32,
     shadow_margin_fallback_phys: AtomicI32,
     corner_radius_fallback_phys: AtomicI32,
     min_visual_w_logical_x100: AtomicI32,
@@ -299,6 +387,7 @@ impl WindowChromeMetrics {
         Self {
             shadow_margin_logical_x100: AtomicI32::new(-1),
             corner_radius_logical_x100: AtomicI32::new(-1),
+            resize_hit_slop_logical_x100: AtomicI32::new(0),
             shadow_margin_fallback_phys: AtomicI32::new(0),
             corner_radius_fallback_phys: AtomicI32::new(0),
             min_visual_w_logical_x100: AtomicI32::new(3800),
@@ -362,6 +451,34 @@ impl WindowChromeMetrics {
             logical_x100_to_phys(logical, dpi)
         } else {
             self.corner_radius_fallback_phys.load(Ordering::Acquire)
+        }
+    }
+
+    /// Sets the outward logical resize hit-slop extending beyond the visible panel edge (`0.0` in
+    /// mini-capsule mode, [`RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL`] in full-panel mode on
+    /// custom-shadow hosts).
+    pub fn set_main_resize_hit_slop_logical(&self, slop_logical: f32) {
+        let slop_x100 = if slop_logical.is_finite() {
+            (slop_logical.clamp(0.0, RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL) * 100.0).round() as i32
+        } else {
+            0
+        };
+        self.resize_hit_slop_logical_x100
+            .store(slop_x100, Ordering::Release);
+    }
+
+    /// Returns the active outward resize hit-slop in physical pixels at `dpi`, always bounded by
+    /// the current physical shadow margin so hit-testing never exceeds the native window frame.
+    pub fn main_resize_hit_slop_phys(&self, dpi: u32) -> i32 {
+        let margin = self.main_shadow_margin_phys(dpi);
+        if margin <= 0 {
+            return 0;
+        }
+        let slop_x100 = self.resize_hit_slop_logical_x100.load(Ordering::Acquire);
+        if slop_x100 <= 0 {
+            0
+        } else {
+            logical_x100_to_phys(slop_x100, dpi).min(margin)
         }
     }
 
@@ -684,5 +801,101 @@ mod tests {
                 assert_eq!(inner, (vx, vy, vx + vw, vy + vh));
             }
         }
+    }
+
+    #[test]
+    fn counterexample_outer_resize_handle_band_straddles_border_and_prevents_outside_click_miss() {
+        let layout = compute_resize_handle_layout(crate::CUSTOM_SHADOW_MARGIN_LOGICAL);
+        assert_eq!(layout.outer_hit_slop, RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL);
+        assert_eq!(layout.handle_inset, 8.0);
+        assert_eq!(layout.edge_thickness, 11.0);
+        assert_eq!(layout.corner_span, 16.0);
+        assert_eq!(layout.edge_clear, 24.0);
+        assert!(layout.needs_alpha_hit_surface);
+        // Inner edge intrusion stays <= 5px so 10px panel padding and close buttons stay clear.
+        assert!(layout.edge_thickness - layout.outer_hit_slop <= 5.0);
+
+        let visual_rect = (100, 100, 436, 540);
+        let full_panel_box = main_window_interactive_box(visual_rect, 14, 6);
+        let capsule_box = main_window_interactive_box(visual_rect, 14, 0);
+
+        // Grabbing 2px outside the top/right border or on the rounded visual corner tip (100, 100)
+        // previously missed the strict visual RoundedBox and dismissed/passed through on macOS.
+        for pt in [(268, 98), (438, 320), (100, 100), (436, 540), (98, 98)] {
+            assert!(
+                !capsule_box.contains_point(pt.0, pt.1, true),
+                "strict visual box rejects outer point {pt:?}"
+            );
+            assert!(
+                full_panel_box.contains_point(pt.0, pt.1, true),
+                "full-panel interactive box must accept resize handle point {pt:?}"
+            );
+        }
+        // Far outside the 6px resize band must still pass through cleanly.
+        assert!(!full_panel_box.contains_point(268, 90, true));
+        assert!(!full_panel_box.contains_point(88, 88, true));
+    }
+
+    #[test]
+    fn property_resize_handle_layout_and_interactive_box_preserve_invariants() {
+        for margin in [
+            f32::NAN,
+            f32::INFINITY,
+            -8.0_f32,
+            0.0,
+            2.0,
+            6.0,
+            10.0,
+            14.0,
+            24.0,
+        ] {
+            let layout = compute_resize_handle_layout(margin);
+            let safe_margin = if margin.is_finite() {
+                margin.max(0.0)
+            } else {
+                0.0
+            };
+            assert!(layout.outer_hit_slop >= 0.0);
+            assert!(layout.outer_hit_slop <= safe_margin);
+            assert!(layout.outer_hit_slop <= RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL);
+            assert!(layout.handle_inset >= 0.0);
+            assert!(layout.edge_thickness >= 6.0);
+            assert!(layout.corner_span >= 12.0);
+            assert!((layout.edge_clear - (layout.handle_inset + layout.corner_span)).abs() < 1e-5);
+            assert_eq!(layout.needs_alpha_hit_surface, safe_margin > 0.0);
+        }
+
+        let chrome = WindowChromeMetrics::new();
+        chrome.record_main_chrome_logical(14.0, 14.0);
+        chrome.set_main_resize_hit_slop_logical(RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL);
+        for dpi in [96_u32, 120, 144, 192, 288] {
+            let margin_phys = chrome.main_shadow_margin_phys(dpi);
+            let slop_phys = chrome.main_resize_hit_slop_phys(dpi);
+            assert!(slop_phys > 0);
+            assert!(slop_phys <= margin_phys);
+            let visual_rect = (
+                200,
+                160,
+                200 + 336 * (dpi as i32) / 96,
+                160 + 440 * (dpi as i32) / 96,
+            );
+            let radius_phys = chrome.main_corner_radius_phys(dpi);
+            let ibox = main_window_interactive_box(visual_rect, radius_phys, slop_phys);
+            let mid_x = (visual_rect.0 + visual_rect.2) / 2;
+            let mid_y = (visual_rect.1 + visual_rect.3) / 2;
+            assert!(ibox.contains_point(mid_x, visual_rect.1 - slop_phys, true));
+            assert!(ibox.contains_point(mid_x, visual_rect.3 + slop_phys - 1, true));
+            assert!(ibox.contains_point(visual_rect.0 - slop_phys, mid_y, true));
+            assert!(ibox.contains_point(visual_rect.2 + slop_phys - 1, mid_y, true));
+            assert!(!ibox.contains_point(mid_x, visual_rect.1 - slop_phys - 1, true));
+            assert!(!ibox.contains_point(mid_x, visual_rect.3 + slop_phys, true));
+            assert!(!ibox.contains_point(visual_rect.0 - slop_phys - 1, mid_y, true));
+            assert!(!ibox.contains_point(visual_rect.2 + slop_phys, mid_y, true));
+        }
+
+        // Zero shadow margin must clamp physical resize hit-slop to zero (fail-closed on Linux).
+        chrome.record_main_chrome_logical(0.0, 14.0);
+        assert_eq!(chrome.main_resize_hit_slop_phys(96), 0);
+        assert_eq!(chrome.main_resize_hit_slop_phys(192), 0);
     }
 }

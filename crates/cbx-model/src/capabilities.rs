@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// Logical shadow expansion margin reserved around transparent custom-shadow windows (Windows / macOS).
 pub const CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 14.0;
 
+/// Outward logical hit-slop extending full-panel borderless resize handles into the transparent
+/// custom-shadow margin so edge and corner drags trigger reliably without stealing interior controls.
+pub const RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL: f32 = 6.0;
+
 /// Target operating system family (SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -332,7 +336,12 @@ impl SecretStorePolicy {
 /// Host window sizing and shadow strategy for the hover preview popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HoverPopupSurfaceStrategy {
+    /// Fixed maximum-size canvas with GPUI custom shadow and native hit-test passthrough outside the card.
     FixedCanvasWithHitTestPassthrough,
+    /// Card-fitted window expanded by the transparent custom-shadow margin with GPUI-rendered shadow
+    /// and native WindowServer shadow disabled (avoids `NSWindowStyleMask::Titled` rim borders on macOS).
+    FitToCardCustomShadow,
+    /// Card-fitted zero-margin window relying on the desktop compositor's native drop shadow.
     FitToCardNativeShadow,
 }
 
@@ -424,7 +433,7 @@ impl PlatformCapabilities {
             edge_capsule_docking: true,
             foreground_caret_tracking: accessibility_granted,
             custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
-            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardCustomShadow,
             native_window_resize: true,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -596,6 +605,16 @@ impl PlatformCapabilities {
         matches!(
             self.hover_popup_strategy,
             HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough
+        )
+    }
+
+    /// Returns `true` when the hover preview popup reserves the transparent custom-shadow margin
+    /// and renders GPUI popover shadows instead of relying on native OS window shadows.
+    pub const fn uses_custom_hover_popup_shadow(&self) -> bool {
+        matches!(
+            self.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough
+                | HoverPopupSurfaceStrategy::FitToCardCustomShadow
         )
     }
 
@@ -850,6 +869,11 @@ mod tests {
         assert!(untrusted.requires_accessibility_permission());
         assert!(untrusted.has_custom_shadow_margin());
         assert!(!untrusted.uses_fixed_hover_popup_canvas());
+        assert!(untrusted.uses_custom_hover_popup_shadow());
+        assert_eq!(
+            untrusted.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FitToCardCustomShadow
+        );
 
         let tahoe_ask = PlatformCapabilities::macos_cocoa(true)
             .with_clipboard_access_permission(ClipboardAccessPermission::PromptOnBackgroundRead);

@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, WindowResizeEdge};
+use cbx_model::{
+    AppConfig, CapsuleExpandTrigger, LayoutSpec, ResizeHandleLayout, WindowResizeEdge,
+    compute_resize_handle_layout, global_window_chrome,
+};
 use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, ScreenRect, clamp_height_to_work_area,
     compute_capsule_snap_after_drag_with_velocity, snap_to_physical_px,
@@ -1039,6 +1042,16 @@ impl Render for AppWorkspaceView {
         let shell_bg = blended_glass.bg;
         let shell_shadows = blended_glass.shadows;
 
+        let resize_handles_active =
+            !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none();
+        let shadow_margin = window_shadow_margin();
+        let resize_layout = compute_resize_handle_layout(shadow_margin);
+        global_window_chrome().set_main_resize_hit_slop_logical(if resize_handles_active {
+            resize_layout.outer_hit_slop
+        } else {
+            0.0
+        });
+
         let mut shell_el = div()
             .id("clipboardx-window-shell")
             .font_family(ui_font_family())
@@ -1071,10 +1084,6 @@ impl Render for AppWorkspaceView {
                     .rounded(px(shell_radius))
                     .overflow_hidden()
                     .child(body),
-            )
-            .when(
-                !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none(),
-                |el| el.children(window_resize_handles(cx)),
             );
 
         shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
@@ -1179,7 +1188,7 @@ impl Render for AppWorkspaceView {
             .id("clipboardx-shadow-host")
             .relative()
             .size_full()
-            .p(px(window_shadow_margin()))
+            .p(px(shadow_margin))
             .bg(gpui_kit::transparent_black())
             .on_mouse_move(cx.listener(Self::handle_blind_drag_move))
             .on_mouse_up(
@@ -1189,75 +1198,117 @@ impl Render for AppWorkspaceView {
                 }),
             )
             .child(shell_el)
+            .when(resize_handles_active, |el| {
+                el.children(window_resize_handles(resize_layout, cx))
+            })
     }
 }
 
-fn window_resize_handles(cx: &mut Context<'_, AppWorkspaceView>) -> Vec<AnyElement> {
-    const E: f32 = 4.0;
-    const C: f32 = 10.0;
+fn window_resize_handles(
+    layout: ResizeHandleLayout,
+    cx: &mut Context<'_, AppWorkspaceView>,
+) -> Vec<AnyElement> {
+    let inset = layout.handle_inset;
+    let edge_t = layout.edge_thickness;
+    let corner = layout.corner_span;
+    let clear = layout.edge_clear;
+    let alpha_hit = layout.needs_alpha_hit_surface;
     use CursorStyle as Cs;
     use ResizeEdge as Re;
     use WindowResizeEdge as We;
 
     vec![
-        resize_handle("resize-n", We::Top, Re::Top, Cs::ResizeUpDown, cx, |d| {
-            d.top_0().left(px(C)).right(px(C)).h(px(E))
-        }),
+        resize_handle(
+            "resize-n",
+            We::Top,
+            Re::Top,
+            Cs::ResizeUpDown,
+            alpha_hit,
+            cx,
+            |d| {
+                d.top(px(inset))
+                    .left(px(clear))
+                    .right(px(clear))
+                    .h(px(edge_t))
+            },
+        ),
         resize_handle(
             "resize-s",
             We::Bottom,
             Re::Bottom,
             Cs::ResizeUpDown,
+            alpha_hit,
             cx,
-            |d| d.bottom_0().left(px(C)).right(px(C)).h(px(E)),
+            |d| {
+                d.bottom(px(inset))
+                    .left(px(clear))
+                    .right(px(clear))
+                    .h(px(edge_t))
+            },
         ),
         resize_handle(
             "resize-w",
             We::Left,
             Re::Left,
             Cs::ResizeLeftRight,
+            alpha_hit,
             cx,
-            |d| d.left_0().top(px(C)).bottom(px(C)).w(px(E)),
+            |d| {
+                d.left(px(inset))
+                    .top(px(clear))
+                    .bottom(px(clear))
+                    .w(px(edge_t))
+            },
         ),
         resize_handle(
             "resize-e",
             We::Right,
             Re::Right,
             Cs::ResizeLeftRight,
+            alpha_hit,
             cx,
-            |d| d.right_0().top(px(C)).bottom(px(C)).w(px(E)),
+            |d| {
+                d.right(px(inset))
+                    .top(px(clear))
+                    .bottom(px(clear))
+                    .w(px(edge_t))
+            },
         ),
         resize_handle(
             "resize-nw",
             We::TopLeft,
             Re::TopLeft,
             Cs::ResizeUpLeftDownRight,
+            alpha_hit,
             cx,
-            |d| d.top_0().left_0().size(px(C)),
+            |d| d.top(px(inset)).left(px(inset)).size(px(corner)),
         ),
         resize_handle(
             "resize-ne",
             We::TopRight,
             Re::TopRight,
             Cs::ResizeUpRightDownLeft,
+            alpha_hit,
             cx,
-            |d| d.top_0().right_0().size(px(C)),
+            |d| d.top(px(inset)).right(px(inset)).size(px(corner)),
         ),
         resize_handle(
             "resize-sw",
             We::BottomLeft,
             Re::BottomLeft,
             Cs::ResizeUpRightDownLeft,
+            alpha_hit,
             cx,
-            |d| d.bottom_0().left_0().size(px(C)),
+            |d| d.bottom(px(inset)).left(px(inset)).size(px(corner)),
         ),
         resize_handle(
             "resize-se",
             We::BottomRight,
             Re::BottomRight,
             Cs::ResizeUpLeftDownRight,
+            alpha_hit,
             cx,
-            |d| d.bottom_0().right_0().size(px(C)),
+            |d| d.bottom(px(inset)).right(px(inset)).size(px(corner)),
         ),
     ]
 }
@@ -1267,10 +1318,16 @@ fn resize_handle(
     native_edge: WindowResizeEdge,
     gpui_edge: ResizeEdge,
     cursor: CursorStyle,
+    needs_alpha_hit_surface: bool,
     cx: &mut Context<'_, AppWorkspaceView>,
     position: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
 ) -> AnyElement {
     position(div().id(id).absolute().cursor(cursor))
+        // Minimal 1/255 alpha (`0.004`) keeps outer border-straddling strips invisible while
+        // preventing macOS WindowServer from passing hover cursors and clicks through clear pixels.
+        .when(needs_alpha_hit_surface, |d| {
+            d.bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.004))
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {

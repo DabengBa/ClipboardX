@@ -8,6 +8,7 @@ mod imp {
     use cbx_model::{
         HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin,
         global_subclass_chain_table, global_window_chrome, global_window_roles,
+        main_window_interactive_box,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -27,8 +28,8 @@ mod imp {
         compute_visual_rect_for_main_hwnd, corner_radius_for_hwnd, forward_to_original_wndproc,
         install_wndproc_subclass, is_hwnd_live, is_layered_window, is_no_activate_click_mode,
         is_substantial_visible_hwnd, monitor_work_area_at_point, monitor_work_area_for_window,
-        non_client_size_delta, resolve_registered_main_hwnd, shadow_margin_for_hwnd,
-        suppress_dwm_frame_and_shadow,
+        non_client_size_delta, resize_hit_slop_for_hwnd, resolve_registered_main_hwnd,
+        shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
     static TRANSIENT_POPUP_NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
@@ -535,20 +536,21 @@ mod imp {
         let hwnd = resolve_registered_main_hwnd()?;
         let margin = shadow_margin_for_hwnd(hwnd);
         let radius = corner_radius_for_hwnd(hwnd);
+        let slop = resize_hit_slop_for_hwnd(hwnd);
         // SAFETY: `hwnd` was validated by `IsWindow`; `GetCursorPos` and `GetWindowRect`
         // are read-only Win32 queries populating stack structs.
         unsafe {
             let mut pt = POINT::default();
             let mut rect = RECT::default();
             if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                let hit = RoundedBox {
-                    left: rect.left + margin,
-                    top: rect.top + margin,
-                    right: rect.right - margin,
-                    bottom: rect.bottom - margin,
-                    radius,
-                }
-                .contains_point(pt.x, pt.y, true);
+                let visual_rect = (
+                    rect.left + margin,
+                    rect.top + margin,
+                    rect.right - margin,
+                    rect.bottom - margin,
+                );
+                let hit = main_window_interactive_box(visual_rect, radius, slop)
+                    .contains_point(pt.x, pt.y, true);
                 Some(hit)
             } else {
                 None

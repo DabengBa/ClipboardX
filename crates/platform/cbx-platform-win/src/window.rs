@@ -19,7 +19,7 @@ mod frame {
     use cbx_model::{
         BASE_DPI, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
         clamp_origin_in_work_area, compute_min_track_outer_size, global_subclass_chain_table,
-        global_window_chrome, global_window_roles,
+        global_window_chrome, global_window_roles, main_window_interactive_box,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
@@ -43,8 +43,8 @@ mod frame {
         corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
         is_hwnd_live, is_layered_window, is_no_activate_click_mode, is_substantial_visible_hwnd,
         monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
-        query_window_dpi, remember_main_window_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
-        shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
+        query_window_dpi, remember_main_window_hwnd, resize_hit_slop_for_hwnd, resolve_main_hwnd,
+        set_no_activate_click_mode, shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
@@ -78,13 +78,17 @@ mod frame {
         screen_y: i32,
     ) -> bool {
         let margin = shadow_margin_for_hwnd(hwnd);
-        RoundedBox {
-            left: rect.left + margin,
-            top: rect.top + margin,
-            right: rect.right - margin,
-            bottom: rect.bottom - margin,
-            radius: corner_radius_for_hwnd(hwnd),
-        }
+        let visual_rect = (
+            rect.left + margin,
+            rect.top + margin,
+            rect.right - margin,
+            rect.bottom - margin,
+        );
+        main_window_interactive_box(
+            visual_rect,
+            corner_radius_for_hwnd(hwnd),
+            resize_hit_slop_for_hwnd(hwnd),
+        )
         .contains_point(screen_x, screen_y, true)
     }
 

@@ -1,6 +1,7 @@
 //! Focus arbitration, caret-follow screen probing, blur-to-standby lifecycle, and
 //! progressive two-tier standby memory reclamation (`10s` light / `60s` deep).
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
@@ -31,7 +32,7 @@ use crate::platform_bridge::{
 use crate::shell::effect_executor::{
     MainWindowShowAction, schedule_hover_popup_restore_main_focus, schedule_main_window_placement,
 };
-use crate::shell::{FloatingStage, ShellController};
+use crate::shell::{FloatingStage, ShellController, USER_RESIZE_ARMED};
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
 /// popup positioning is configured.
@@ -755,7 +756,9 @@ impl ShellController {
 
         let in_open_blur_suppress_window =
             self.suppress_blur_until.is_some_and(|until| now < until);
-        let clicked_outside = cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+        let resize_armed = USER_RESIZE_ARMED.load(Ordering::Acquire);
+        let clicked_outside =
+            !resize_armed && cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
         let passive_hook_supported = static_capabilities().supports_passive_overlay_key_hook();
         let anchor_switch_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
             now.duration_since(opened)

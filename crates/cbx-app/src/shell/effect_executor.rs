@@ -203,7 +203,14 @@ pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
             (logical_margin * safe_scale).round() as i32,
             (visual_radius * safe_scale).round() as i32,
         );
-    cbx_model::global_window_chrome().record_main_chrome_logical(logical_margin, visual_radius);
+    let chrome = cbx_model::global_window_chrome();
+    chrome.record_main_chrome_logical(logical_margin, visual_radius);
+    let resize_slop = if visual_radius <= cbx_model::LayoutSpec::WINDOW_RADIUS + 0.5 {
+        cbx_model::compute_resize_handle_layout(logical_margin).outer_hit_slop
+    } else {
+        0.0
+    };
+    chrome.set_main_resize_hit_slop_logical(resize_slop);
 }
 
 /// Resizes `window`'s outer GPUI bounds to fit `(visual_w, visual_h)` plus the custom shadow margin.

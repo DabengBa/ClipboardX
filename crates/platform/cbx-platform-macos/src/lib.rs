@@ -34,8 +34,8 @@ pub use drag::{
 };
 pub use focus::{
     MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
-    is_macos_target_ready_for_paste, is_valid_ax_caret_size, popup_collection_behavior,
-    popup_logical_corner_radius,
+    compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste, is_valid_ax_caret_size,
+    macos_popup_uses_native_window_shadow, popup_collection_behavior,
 };
 pub use input::{
     ACCESSIBILITY_PROMPT_COOLDOWN, K_CG_EVENT_FILTER_MASK_PERMIT_LOCAL_KEYBOARD_EVENTS,
@@ -59,6 +59,7 @@ pub use window::{
     MacosWindowFrameBackend, NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
     NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY,
     NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE, NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY,
-    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, logical_corner_radius,
-    main_window_collection_behavior, sharing_type_for_capture_protection,
+    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, RESIZE_TRACKING_POLL_INTERVAL_SECS,
+    is_primary_mouse_button_held, logical_corner_radius, main_window_collection_behavior,
+    sharing_type_for_capture_protection,
 };

@@ -28,6 +28,21 @@ pub const fn uses_fixed_hover_popup_canvas_for(caps: &PlatformCapabilities) -> b
     caps.uses_fixed_hover_popup_canvas()
 }
 
+/// Returns whether the hover preview popup renders GPUI custom shadows inside a transparent outer
+/// margin instead of enabling native compositor window shadows.
+pub const fn uses_custom_hover_popup_shadow_for(caps: &PlatformCapabilities) -> bool {
+    caps.uses_custom_hover_popup_shadow()
+}
+
+/// Resolves the logical transparent outer shadow margin reserved around the hover preview card.
+pub const fn hover_popup_shadow_margin_for(caps: &PlatformCapabilities) -> f32 {
+    if caps.uses_custom_hover_popup_shadow() {
+        caps.custom_shadow_margin_logical
+    } else {
+        0.0
+    }
+}
+
 /// Resolves the logical visual canvas `(width, height)` for a hover preview popup card according
 /// to [`PlatformCapabilities::hover_popup_strategy`].
 pub fn hover_popup_canvas_size_for(
@@ -571,6 +586,22 @@ mod tests {
         assert!(!uses_fixed_hover_popup_canvas_for(&linux_x11));
         assert!(!uses_fixed_hover_popup_canvas_for(&linux_wayland));
 
+        assert!(uses_custom_hover_popup_shadow_for(&win));
+        assert!(uses_custom_hover_popup_shadow_for(&mac));
+        assert!(!uses_custom_hover_popup_shadow_for(&linux_x11));
+        assert!(!uses_custom_hover_popup_shadow_for(&linux_wayland));
+
+        assert_eq!(
+            hover_popup_shadow_margin_for(&win),
+            cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        );
+        assert_eq!(
+            hover_popup_shadow_margin_for(&mac),
+            cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        );
+        assert_eq!(hover_popup_shadow_margin_for(&linux_x11), 0.0);
+        assert_eq!(hover_popup_shadow_margin_for(&linux_wayland), 0.0);
+
         assert_eq!(
             hover_popup_canvas_size_for(&win, 260.0, 146.0, 340.0, 560.0),
             (340.0, 560.0)
@@ -583,6 +614,55 @@ mod tests {
             hover_popup_canvas_size_for(&linux_x11, 260.0, 146.0, 340.0, 560.0),
             (260.0, 146.0)
         );
+    }
+
+    #[test]
+    fn counterexample_macos_hover_popup_reserves_custom_shadow_margin_without_fixed_canvas() {
+        let mac = PlatformCapabilities::macos_cocoa(true);
+        assert_eq!(
+            mac.hover_popup_strategy,
+            cbx_model::HoverPopupSurfaceStrategy::FitToCardCustomShadow
+        );
+        assert!(!uses_fixed_hover_popup_canvas_for(&mac));
+        assert!(uses_custom_hover_popup_shadow_for(&mac));
+        assert_eq!(
+            hover_popup_shadow_margin_for(&mac),
+            cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        );
+        assert_eq!(
+            hover_popup_canvas_size_for(&mac, 280.0, 180.0, 520.0, 520.0),
+            (280.0, 180.0)
+        );
+    }
+
+    #[test]
+    fn property_hover_popup_shadow_margin_matches_surface_strategy_invariants() {
+        let presets = [
+            PlatformCapabilities::windows_desktop(),
+            PlatformCapabilities::macos_cocoa(true),
+            PlatformCapabilities::macos_cocoa(false),
+            PlatformCapabilities::linux_x11(),
+            PlatformCapabilities::linux_wayland(
+                true,
+                ClipboardWatchMode::WaylandDataControlPolling,
+            ),
+            PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable),
+        ];
+        for caps in presets {
+            let margin = hover_popup_shadow_margin_for(&caps);
+            if uses_custom_hover_popup_shadow_for(&caps) {
+                assert_eq!(margin, caps.custom_shadow_margin_logical);
+                assert!(margin > 0.0);
+            } else {
+                assert_eq!(margin, 0.0);
+            }
+            let (cw, ch) = hover_popup_canvas_size_for(&caps, 240.0, 160.0, 520.0, 520.0);
+            if uses_fixed_hover_popup_canvas_for(&caps) {
+                assert_eq!((cw, ch), (520.0, 520.0));
+            } else {
+                assert_eq!((cw, ch), (240.0, 160.0));
+            }
+        }
     }
 
     #[test]
