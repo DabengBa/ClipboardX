@@ -10,6 +10,19 @@ use cbx_platform_shared::DisplayBackend;
 
 pub use crate::ffi::resolve_linux_monitor_work_areas;
 
+/// Decides whether the X11 root-window `XGetImage` screen color picker may be advertised and used
+/// on Linux.
+///
+/// Native Wayland compositors isolate compositor surfaces from XWayland's X11 root window, so
+/// `XGetImage(root)` returns solid-black frames even when `DISPLAY` is exported alongside
+/// `WAYLAND_DISPLAY`. Keep the picker disabled whenever Wayland backends are active.
+pub const fn should_enable_linux_x11_color_picker(
+    use_wayland_backends: bool,
+    x11_get_image_available: bool,
+) -> bool {
+    !use_wayland_backends && x11_get_image_available
+}
+
 /// Isolated Linux display geometry and pointer coordinate backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxDisplayBackend;
@@ -52,7 +65,8 @@ mod imp {
     }
 
     pub(super) fn supports_screen_color_picker() -> bool {
-        supports_x11_screen_color_picker()
+        let use_wayland = cbx_platform_shared::should_use_linux_wayland_backends_from_process();
+        super::should_enable_linux_x11_color_picker(use_wayland, supports_x11_screen_color_picker())
     }
 
     pub(super) fn sample_screen_pixel_grid(
@@ -60,6 +74,9 @@ mod imp {
         center_y: i32,
         radius: u32,
     ) -> Option<ScreenPixelGrid> {
+        if cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
+            return None;
+        }
         sample_x11_root_pixel_grid(center_x, center_y, radius)
     }
 }
@@ -174,6 +191,41 @@ mod tests {
         assert!(!should_use_x11_own_window_bridge(Some("wayland-1")));
         assert!(should_use_x11_own_window_bridge(None));
         assert!(should_use_x11_own_window_bridge(Some("")));
+    }
+
+    #[test]
+    fn counterexample_wayland_with_xwayland_disables_black_frame_x11_color_picker() {
+        use cbx_platform_shared::should_use_linux_wayland_backends;
+
+        // Native Wayland session exporting XWayland (`DISPLAY=:0`) still runs Wayland backends
+        // where `XGetImage(root)` captures black frames; color picker must stay disabled.
+        let native_wayland_with_xwayland = should_use_linux_wayland_backends(true, true, true);
+        assert!(native_wayland_with_xwayland);
+        assert!(!should_enable_linux_x11_color_picker(
+            native_wayland_with_xwayland,
+            true
+        ));
+
+        // Forced XWayland launch (`WAYLAND_DISPLAY=""`, `DISPLAY=":0"`) routes to X11 backends.
+        let forced_xwayland = should_use_linux_wayland_backends(false, true, true);
+        assert!(!forced_xwayland);
+        assert!(should_enable_linux_x11_color_picker(forced_xwayland, true));
+        assert!(!should_enable_linux_x11_color_picker(
+            forced_xwayland,
+            false
+        ));
+    }
+
+    #[test]
+    fn property_linux_color_picker_only_enabled_on_non_wayland_with_x11_get_image() {
+        for use_wayland in [false, true] {
+            for x11_available in [false, true] {
+                assert_eq!(
+                    should_enable_linux_x11_color_picker(use_wayland, x11_available),
+                    !use_wayland && x11_available
+                );
+            }
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

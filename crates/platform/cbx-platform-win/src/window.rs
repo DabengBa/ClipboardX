@@ -20,6 +20,16 @@ pub const fn should_realign_win32_mixed_dpi(pre_dpi: u32, post_dpi: u32) -> bool
     post_dpi != pre_dpi
 }
 
+/// Computes the Win32 outer `(x, y)` origin for moving a visual top-left point `(vis_x, vis_y)`
+/// given the active physical shadow margin.
+pub const fn compute_win32_outer_origin_for_visual(
+    vis_x: i32,
+    vis_y: i32,
+    shadow_pad: i32,
+) -> (i32, i32) {
+    (vis_x - shadow_pad, vis_y - shadow_pad)
+}
+
 /// Computes the Win32 outer `(x, y, w, h)` frame around a visual rectangle `(vis_x, vis_y, vis_w,
 /// vis_h)` given the active physical shadow margin and non-client delta.
 pub const fn compute_win32_outer_frame_for_visual(
@@ -31,9 +41,10 @@ pub const fn compute_win32_outer_frame_for_visual(
     nc_w: i32,
     nc_h: i32,
 ) -> (i32, i32, i32, i32) {
+    let (ox, oy) = compute_win32_outer_origin_for_visual(vis_x, vis_y, shadow_pad);
     (
-        vis_x - shadow_pad,
-        vis_y - shadow_pad,
+        ox,
+        oy,
         vis_w + shadow_pad * 2 + nc_w,
         vis_h + shadow_pad * 2 + nc_h,
     )
@@ -348,20 +359,45 @@ mod frame {
         let Some(hwnd) = resolve_main_hwnd() else {
             return false;
         };
+        let pre_dpi = query_window_dpi(hwnd);
         let shadow_pad = shadow_margin_for_hwnd(hwnd);
+        let (outer_x, outer_y) =
+            super::compute_win32_outer_origin_for_visual(phys_visual_x, phys_visual_y, shadow_pad);
         // SAFETY: `hwnd` was validated by `IsWindow`; `SetWindowPos` translates the outer window
-        // origin without altering size, z-order, or active focus.
+        // origin without altering size, z-order, or active focus. If crossing onto a mixed-DPI
+        // monitor changes the window's effective DPI, re-aligns outer shadow origin once.
         unsafe {
-            SetWindowPos(
+            let ok = SetWindowPos(
                 hwnd,
                 None,
-                phys_visual_x - shadow_pad,
-                phys_visual_y - shadow_pad,
+                outer_x,
+                outer_y,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )
-            .is_ok()
+            .is_ok();
+            if ok {
+                let post_dpi = query_window_dpi(hwnd);
+                if super::should_realign_win32_mixed_dpi(pre_dpi, post_dpi) {
+                    let post_pad = shadow_margin_for_hwnd(hwnd);
+                    let (rx, ry) = super::compute_win32_outer_origin_for_visual(
+                        phys_visual_x,
+                        phys_visual_y,
+                        post_pad,
+                    );
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rx,
+                        ry,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            ok
         }
     }
 
@@ -1002,6 +1038,14 @@ mod tests {
         let post = compute_win32_outer_frame_for_visual(1920, 100, 700, 500, 28, 0, 0);
         assert_eq!(pre, (1906, 86, 728, 528));
         assert_eq!(post, (1892, 72, 756, 556));
+        assert_eq!(
+            compute_win32_outer_origin_for_visual(1920, 100, 14),
+            (1906, 86)
+        );
+        assert_eq!(
+            compute_win32_outer_origin_for_visual(1920, 100, 28),
+            (1892, 72)
+        );
     }
 
     #[test]

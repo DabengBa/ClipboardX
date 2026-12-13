@@ -1,11 +1,14 @@
 //! Linux X11 [`InputBackend`] implementation (`XTestFakeKeyEvent`, `XQueryKeymap`, `XQueryPointer`, `global-hotkey`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+#[cfg(test)]
+use cbx_platform_shared::GlobalHotkeyDispatchSlot;
+pub use cbx_platform_shared::HotkeyDispatchGenerationGuard;
 use cbx_platform_shared::{
-    GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
-    PasteShortcut,
+    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, PasteShortcut,
 };
 
 /// Standard evdev X11 keycode (`KEY_V (47) + 8 = 55`) used when a non-Latin XKB keyboard layout
@@ -110,47 +113,6 @@ where
         ))
     } else {
         Ok(())
-    }
-}
-
-/// Generation-tracked RAII guard over a [`GlobalHotkeyDispatchSlot`] ensuring that dropping a
-/// replaced hotkey subscription never releases the active dispatcher slot of a newer subscription.
-pub struct HotkeyDispatchGenerationGuard<'a> {
-    slot: &'a GlobalHotkeyDispatchSlot,
-    active_gen: &'a AtomicU64,
-    generation: u64,
-}
-
-impl<'a> HotkeyDispatchGenerationGuard<'a> {
-    pub fn claim(
-        slot: &'a GlobalHotkeyDispatchSlot,
-        active_gen: &'a AtomicU64,
-        next_gen: &AtomicU64,
-    ) -> Self {
-        let generation = next_gen.fetch_add(1, Ordering::AcqRel);
-        active_gen.store(generation, Ordering::Release);
-        let _ = slot.ensure_single_dispatcher();
-        Self {
-            slot,
-            active_gen,
-            generation,
-        }
-    }
-
-    pub fn is_current(&self) -> bool {
-        self.active_gen.load(Ordering::Acquire) == self.generation
-    }
-}
-
-impl Drop for HotkeyDispatchGenerationGuard<'_> {
-    fn drop(&mut self) {
-        if self
-            .active_gen
-            .compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.slot.release_dispatcher();
-        }
     }
 }
 

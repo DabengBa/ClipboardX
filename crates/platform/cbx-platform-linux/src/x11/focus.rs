@@ -22,6 +22,18 @@ impl LinuxX11WindowFocusBackend {
     }
 }
 
+/// Validates an X11 `restore_foreground_window` token so zero or negative XID tokens fail fast
+/// with [`PlatformError::Window`] consistently with Windows and macOS instead of silently
+/// returning `Ok(())` and stalling downstream focus verification.
+pub fn validate_x11_restore_token(token: ForegroundWindowToken) -> Result<usize, PlatformError> {
+    if token.0 <= 0 {
+        return Err(PlatformError::Window(
+            "invalid non-positive X11 target window token".to_owned(),
+        ));
+    }
+    Ok(token.0 as usize)
+}
+
 /// Resolves canonical `(app_name, app_id)` from `WM_CLASS` and `/proc/<pid>/comm`.
 pub fn resolve_x11_app_identity(
     instance: Option<String>,
@@ -46,7 +58,7 @@ mod imp {
         select_work_area_for_point,
     };
 
-    use super::{parse_wm_class_bytes, resolve_x11_app_identity};
+    use super::{parse_wm_class_bytes, resolve_x11_app_identity, validate_x11_restore_token};
     use crate::ffi::x11::{XA_WINDOW, u64_to_ulong, ulong_to_usize, usize_to_ulong, with_x11};
 
     fn read_proc_comm(pid: u32) -> Option<String> {
@@ -92,21 +104,22 @@ mod imp {
     pub(super) fn restore_foreground_window(
         token: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
-        let raw = token.0 as usize;
-        if raw == 0 {
-            return Ok(());
-        }
+        let raw = validate_x11_restore_token(token)?;
         let win = usize_to_ulong(raw);
-        let restored = with_x11(|conn| {
+        let outcome = with_x11(|conn| {
+            if conn.window_rect(win).is_none() {
+                return Err(PlatformError::Window(
+                    "target X11 window no longer exists".to_owned(),
+                ));
+            }
             conn.activate_window(win);
-        })
-        .is_some();
-        if restored {
             Ok(())
-        } else {
-            Err(PlatformError::Unsupported(
+        });
+        match outcome {
+            Some(res) => res,
+            None => Err(PlatformError::Unsupported(
                 "X11 display unavailable for focus restoration".to_owned(),
-            ))
+            )),
         }
     }
 
@@ -422,13 +435,10 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            if token.0 == 0 {
-                Ok(())
-            } else {
-                Err(PlatformError::Unsupported(
-                    "Linux X11 focus restoration unavailable on non-Linux target".to_owned(),
-                ))
-            }
+            let _ = validate_x11_restore_token(token)?;
+            Err(PlatformError::Unsupported(
+                "Linux X11 focus restoration unavailable on non-Linux target".to_owned(),
+            ))
         }
     }
 
@@ -622,10 +632,17 @@ mod tests {
         assert_eq!(backend.foreground_caret_screen_rect(), None);
         assert!(!backend.is_foreground_target_elevated(ForegroundWindowToken(42)));
         assert!(!backend.is_foreground_window(ForegroundWindowToken(0)));
-        assert!(
-            backend
-                .restore_foreground_window(ForegroundWindowToken(0))
-                .is_ok()
+        assert!(matches!(
+            backend.restore_foreground_window(ForegroundWindowToken(0)),
+            Err(PlatformError::Window(_))
+        ));
+        assert!(matches!(
+            backend.restore_foreground_window(ForegroundWindowToken(-7)),
+            Err(PlatformError::Window(_))
+        ));
+        assert_eq!(
+            validate_x11_restore_token(ForegroundWindowToken(0x1234)),
+            Ok(0x1234)
         );
 
         global_window_roles().register(WindowRole::HoverPreview, 0x2222);
@@ -640,5 +657,37 @@ mod tests {
         backend.reset_tray_popup_window();
         assert_eq!(global_window_roles().get(WindowRole::TrayMenu), 0);
         assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
+    }
+
+    #[test]
+    fn counterexample_x11_restore_rejects_zero_and_negative_tokens() {
+        for invalid in [0_isize, -1, -42, isize::MIN] {
+            assert!(matches!(
+                validate_x11_restore_token(ForegroundWindowToken(invalid)),
+                Err(PlatformError::Window(_))
+            ));
+        }
+        assert_eq!(validate_x11_restore_token(ForegroundWindowToken(1)), Ok(1));
+        assert_eq!(
+            validate_x11_restore_token(ForegroundWindowToken(0x0400_0001)),
+            Ok(0x0400_0001)
+        );
+    }
+
+    #[test]
+    fn property_x11_restore_token_only_accepts_positive_window_ids() {
+        let mut seed: u64 = 0x7110_FACE_2026_0019;
+        for _ in 0..512 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let raw = (seed as i32) as isize;
+            let res = validate_x11_restore_token(ForegroundWindowToken(raw));
+            if raw > 0 {
+                assert_eq!(res, Ok(raw as usize));
+            } else {
+                assert!(matches!(res, Err(PlatformError::Window(_))));
+            }
+        }
     }
 }

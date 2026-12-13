@@ -44,6 +44,21 @@ fn is_true_fullscreen_foreground(
         && window_rect.3 >= monitor_rect.3
 }
 
+/// Filters raw Win32 foreground window probes so ClipboardX never captures null handles or its
+/// own process/registered windows as external paste targets (matching macOS and Linux X11).
+pub const fn should_capture_win32_foreground_token(
+    hwnd_raw: usize,
+    fg_pid: u32,
+    self_pid: u32,
+    is_registered_own_role: bool,
+) -> Option<ForegroundWindowToken> {
+    if hwnd_raw == 0 || fg_pid == self_pid || is_registered_own_role {
+        None
+    } else {
+        Some(ForegroundWindowToken(hwnd_raw as isize))
+    }
+}
+
 /// Returns `true` when `class_name` identifies a Windows desktop host or taskbar shell surface
 /// whose bounds span the monitor without constituting a user fullscreen application.
 #[cfg(any(target_os = "windows", test))]
@@ -280,13 +295,18 @@ mod foreground {
     }
 
     pub(super) fn capture_foreground_window() -> Option<ForegroundWindowToken> {
-        // SAFETY: `GetForegroundWindow` safely returns the current foreground HWND.
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
-            None
-        } else {
-            Some(ForegroundWindowToken(hwnd.0 as isize))
-        }
+        // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` are read-only Win32 queries.
+        let (raw, pid) = unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+            (hwnd.0 as usize, fg_pid)
+        };
+        let is_own_role = global_window_roles().role_of(raw).is_some();
+        super::should_capture_win32_foreground_token(raw, pid, std::process::id(), is_own_role)
     }
 
     pub(super) fn restore_foreground_window(
@@ -1063,6 +1083,56 @@ mod tests {
             } else {
                 let covers = win.0 <= 0 && win.1 <= 0 && win.2 >= 1920 && win.3 >= 1080;
                 assert_eq!(detected, covers);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_win32_capture_foreground_filters_own_pid_and_roles() {
+        assert_eq!(
+            should_capture_win32_foreground_token(0, 4000, 1234, false),
+            None
+        );
+        assert_eq!(
+            should_capture_win32_foreground_token(0x1024, 1234, 1234, false),
+            None
+        );
+        assert_eq!(
+            should_capture_win32_foreground_token(0x1024, 4000, 1234, true),
+            None
+        );
+        assert_eq!(
+            should_capture_win32_foreground_token(0x1024, 4000, 1234, false),
+            Some(ForegroundWindowToken(0x1024))
+        );
+    }
+
+    #[test]
+    fn property_win32_capture_foreground_never_captures_null_own_pid_or_own_role() {
+        let mut seed: u64 = 0xC0DE_51A7_2026_4411;
+        for _ in 0..512 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let hwnd_raw = if (seed & 0x7) == 0 {
+                0
+            } else {
+                ((seed >> 8) as usize) & 0x7FFF_FFFF
+            };
+            let self_pid = (((seed >> 24) as u32) % 64_000).saturating_add(1);
+            let fg_pid = if ((seed >> 40) & 0x3) == 0 {
+                self_pid
+            } else {
+                (((seed >> 42) as u32) % 64_000).saturating_add(1)
+            };
+            let is_own_role = ((seed >> 60) & 1) != 0;
+
+            let captured =
+                should_capture_win32_foreground_token(hwnd_raw, fg_pid, self_pid, is_own_role);
+            let should_accept = hwnd_raw != 0 && fg_pid != self_pid && !is_own_role;
+            assert_eq!(captured.is_some(), should_accept);
+            if let Some(token) = captured {
+                assert_eq!(token.0, hwnd_raw as isize);
             }
         }
     }

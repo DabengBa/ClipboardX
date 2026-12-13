@@ -5,7 +5,7 @@ pub mod keymap;
 pub mod quirks;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
@@ -84,6 +84,48 @@ impl GlobalHotkeyDispatchSlot {
 
     pub fn release_dispatcher(&self) {
         self.claimed.store(false, Ordering::Release);
+    }
+}
+
+/// Generation-tracked RAII guard over a [`GlobalHotkeyDispatchSlot`] ensuring that replacing an
+/// active hotkey subscription never fails with a spurious `already active` error and dropping the
+/// superseded subscription never releases the newer instance's dispatch slot.
+pub struct HotkeyDispatchGenerationGuard<'a> {
+    slot: &'a GlobalHotkeyDispatchSlot,
+    active_gen: &'a AtomicU64,
+    generation: u64,
+}
+
+impl<'a> HotkeyDispatchGenerationGuard<'a> {
+    pub fn claim(
+        slot: &'a GlobalHotkeyDispatchSlot,
+        active_gen: &'a AtomicU64,
+        next_gen: &AtomicU64,
+    ) -> Self {
+        let generation = next_gen.fetch_add(1, Ordering::AcqRel);
+        active_gen.store(generation, Ordering::Release);
+        let _ = slot.ensure_single_dispatcher();
+        Self {
+            slot,
+            active_gen,
+            generation,
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.generation
+    }
+}
+
+impl Drop for HotkeyDispatchGenerationGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .active_gen
+            .compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.slot.release_dispatcher();
+        }
     }
 }
 
@@ -942,5 +984,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn property_hotkey_dispatch_generation_guard_tracks_latest_and_releases_only_when_empty() {
+        let slot = GlobalHotkeyDispatchSlot::new();
+        let active_gen = AtomicU64::new(0);
+        let next_gen = AtomicU64::new(1);
+
+        let mut live: Vec<HotkeyDispatchGenerationGuard<'_>> = Vec::new();
+        let mut latest_alive = false;
+        let mut seed: u64 = 0x6E12_45AB_2026_1213;
+
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let should_claim = live.is_empty() || ((seed & 1) == 0 && live.len() < 6);
+            if should_claim {
+                let guard = HotkeyDispatchGenerationGuard::claim(&slot, &active_gen, &next_gen);
+                for older in &live {
+                    assert!(!older.is_current());
+                }
+                assert!(guard.is_current());
+                live.push(guard);
+                latest_alive = true;
+                assert!(!slot.ensure_single_dispatcher());
+            } else {
+                let idx = ((seed >> 8) as usize) % live.len();
+                let was_latest = latest_alive && idx + 1 == live.len();
+                let removed = live.remove(idx);
+                drop(removed);
+                if was_latest {
+                    latest_alive = false;
+                }
+                if latest_alive {
+                    assert!(
+                        live.last()
+                            .is_some_and(HotkeyDispatchGenerationGuard::is_current)
+                    );
+                    assert!(!slot.ensure_single_dispatcher());
+                } else {
+                    assert!(live.iter().all(|g| !g.is_current()));
+                    assert!(slot.ensure_single_dispatcher());
+                    slot.release_dispatcher();
+                }
+            }
+        }
+
+        while let Some(guard) = live.pop() {
+            drop(guard);
+        }
+        assert!(slot.ensure_single_dispatcher());
+        slot.release_dispatcher();
     }
 }

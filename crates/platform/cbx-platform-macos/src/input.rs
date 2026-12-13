@@ -4,13 +4,16 @@
 
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
-    GlobalHotkeyDispatchSlot, HotkeySlotSpecsWithQueue, MACOS_VK_ANSI_V, macos_virtual_keycode,
-    parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
+    GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, HotkeySlotSpecsWithQueue,
+    MACOS_VK_ANSI_V, macos_virtual_keycode, parse_hotkey_spec,
+    plan_and_register_hotkey_slots_with_queue,
 };
 use cbx_platform_shared::{
     HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
@@ -57,6 +60,10 @@ pub const ACCESSIBILITY_PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
+#[cfg(target_os = "macos")]
+static ACTIVE_HOTKEY_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static NEXT_HOTKEY_GEN: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "macos")]
 static LAST_AX_PROMPT_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -134,37 +141,6 @@ pub const fn check_macos_accessibility_for_input(trusted: bool) -> Result<(), Pl
 }
 
 #[cfg(target_os = "macos")]
-struct DispatchSlotGuard {
-    active: bool,
-}
-
-#[cfg(target_os = "macos")]
-impl DispatchSlotGuard {
-    fn acquire() -> Result<Self, PlatformError> {
-        if HOTKEY_DISPATCH_SLOT.ensure_single_dispatcher() {
-            Ok(Self { active: true })
-        } else {
-            Err(PlatformError::Hotkey(
-                "global hotkey subscription is already active".to_owned(),
-            ))
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for DispatchSlotGuard {
-    fn drop(&mut self) {
-        if self.active {
-            HOTKEY_DISPATCH_SLOT.release_dispatcher();
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 struct MacosHotkeySubscription {
     manager: GlobalHotKeyManager,
     toggle_id: u32,
@@ -172,11 +148,15 @@ struct MacosHotkeySubscription {
     pause_id: u32,
     queue_id: Option<u32>,
     registered: Vec<HotKey>,
+    guard: HotkeyDispatchGenerationGuard<'static>,
 }
 
 #[cfg(target_os = "macos")]
 impl HotkeySubscription for MacosHotkeySubscription {
     fn poll_event(&self) -> Option<HotkeyEventKind> {
+        if !self.guard.is_current() {
+            return None;
+        }
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
             if ev.state != HotKeyState::Pressed {
                 continue;
@@ -202,7 +182,6 @@ impl HotkeySubscription for MacosHotkeySubscription {
 impl Drop for MacosHotkeySubscription {
     fn drop(&mut self) {
         let _ = self.manager.unregister_all(&self.registered);
-        HOTKEY_DISPATCH_SLOT.release_dispatcher();
     }
 }
 
@@ -215,11 +194,8 @@ fn register_hotkey_slots(
     required_slot: Option<HotkeyEventKind>,
     on_issue: HotkeyRegistrationIssueCallback,
 ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-    let mut slot_guard = DispatchSlotGuard::acquire()?;
     let manager = GlobalHotKeyManager::new()
         .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
-
-    while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
 
     let plan = plan_and_register_hotkey_slots_with_queue(
         HotkeySlotSpecsWithQueue {
@@ -237,11 +213,17 @@ fn register_hotkey_slots(
         },
     )?;
 
+    let guard = HotkeyDispatchGenerationGuard::claim(
+        &HOTKEY_DISPATCH_SLOT,
+        &ACTIVE_HOTKEY_GEN,
+        &NEXT_HOTKEY_GEN,
+    );
+    while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+
     tracing::debug!(
         registered_slots = plan.registered.len(),
         "registered macOS global hotkeys"
     );
-    slot_guard.disarm();
     Ok(Box::new(MacosHotkeySubscription {
         manager,
         toggle_id: plan.toggle_id,
@@ -249,6 +231,7 @@ fn register_hotkey_slots(
         pause_id: plan.pause_id,
         queue_id: plan.queue_id,
         registered: plan.registered,
+        guard,
     }))
 }
 
@@ -673,5 +656,27 @@ mod tests {
             Err(PlatformError::AccessibilityPermissionDenied)
         );
         assert_eq!(check_macos_accessibility_for_input(true), Ok(()));
+    }
+
+    #[test]
+    fn counterexample_macos_hotkey_generation_guard_supports_overlapping_reregistration() {
+        use std::sync::atomic::AtomicU64;
+
+        use cbx_platform_shared::{GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard};
+
+        let slot = GlobalHotkeyDispatchSlot::new();
+        let active_gen = AtomicU64::new(0);
+        let next_gen = AtomicU64::new(1);
+
+        let old_sub = HotkeyDispatchGenerationGuard::claim(&slot, &active_gen, &next_gen);
+        assert!(old_sub.is_current());
+        let new_sub = HotkeyDispatchGenerationGuard::claim(&slot, &active_gen, &next_gen);
+        assert!(!old_sub.is_current());
+        assert!(new_sub.is_current());
+        drop(old_sub);
+        assert!(new_sub.is_current());
+        assert!(!slot.ensure_single_dispatcher());
+        drop(new_sub);
+        assert!(slot.ensure_single_dispatcher());
     }
 }
