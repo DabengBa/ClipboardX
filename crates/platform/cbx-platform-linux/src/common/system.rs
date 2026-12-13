@@ -150,6 +150,16 @@ pub fn build_zenity_confirm_args(title: &str, message: &str, confirm_label: &str
     ]
 }
 
+/// Builds `kdialog` confirmation dialog arguments using Qt `QCommandLineParser` `--option=value`
+/// assignment syntax so payloads starting with `-` are never misinterpreted as extra CLI switches.
+pub fn build_kdialog_confirm_args(title: &str, message: &str, confirm_label: &str) -> Vec<String> {
+    vec![
+        format!("--title={title}"),
+        format!("--yes-label={confirm_label}"),
+        format!("--yesno={message}"),
+    ]
+}
+
 /// Normalizes a directory or file path passed to `xdg-open`, guarding empty paths (`"."`) and
 /// leading-`-` relative filenames (`"./-..."`) against shell-script option parsing.
 pub fn build_xdg_open_path_arg(path: &Path) -> OsString {
@@ -165,7 +175,7 @@ mod linux_imp {
     use cbx_model::PlatformError;
     use cbx_platform_shared::spawn_detached_shell_command;
 
-    use super::{build_xdg_open_path_arg, build_zenity_confirm_args};
+    use super::{build_kdialog_confirm_args, build_xdg_open_path_arg, build_zenity_confirm_args};
     use crate::ffi::dbus::try_file_manager_show_item;
 
     pub(super) fn show_confirm_via_desktop_tools(
@@ -184,13 +194,7 @@ mod linux_imp {
         }
 
         let mut kdialog = Command::new("kdialog");
-        kdialog
-            .arg("--title")
-            .arg(title)
-            .arg("--yes-label")
-            .arg(confirm_label)
-            .arg("--yesno")
-            .arg(message);
+        kdialog.args(build_kdialog_confirm_args(title, message, confirm_label));
         match kdialog.status() {
             Ok(status) => return Ok(status.success()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -734,12 +738,31 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_kdialog_binds_option_values_inline_against_leading_hyphens() {
+        let args = build_kdialog_confirm_args("-ClipboardX", "--reset all data?", "-Continue");
+        assert_eq!(
+            args,
+            vec![
+                "--title=-ClipboardX".to_owned(),
+                "--yes-label=-Continue".to_owned(),
+                "--yesno=--reset all data?".to_owned(),
+            ]
+        );
+        assert!(
+            args.iter()
+                .all(|arg| arg.contains('=') && !arg.ends_with("--title")),
+            "kdialog must bind every text payload with `--opt=val` instead of bare positional args"
+        );
+    }
+
+    #[test]
     fn property_zenity_and_xdg_open_args_preserve_literal_payloads_safely() {
         const TEXTS: &[&str] = &[
             "plain text",
             "A & B < C > D",
             "<span color=\"red\">literal</span>",
             "-leading-dash-title",
+            "--version",
             "中文路径 /home/用户/a&b",
         ];
         for text in TEXTS {
@@ -749,6 +772,12 @@ mod tests {
             assert_eq!(args[2], format!("--title={text}"));
             assert_eq!(args[3], format!("--text={text}"));
             assert_eq!(args[4], format!("--ok-label={text}"));
+
+            let kdialog_args = build_kdialog_confirm_args(text, text, text);
+            assert_eq!(kdialog_args.len(), 3);
+            assert_eq!(kdialog_args[0], format!("--title={text}"));
+            assert_eq!(kdialog_args[1], format!("--yes-label={text}"));
+            assert_eq!(kdialog_args[2], format!("--yesno={text}"));
 
             let path_arg = build_xdg_open_path_arg(Path::new(text));
             assert!(
