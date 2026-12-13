@@ -51,13 +51,15 @@
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略 | `crates/platform/cbx-platform-macos/src/window.rs` |
 | macOS 屏幕放大镜像素网格 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
+| macOS `NSPasteboard` 剪贴板读写（`isKindOfClass:` 类型防护、`max_text_bytes` 有界文本、按已声明 UTI 过滤读取与单次事务隐私标记发射） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc}.rs` |
 | macOS `NonactivatingPanel` 被动 keyWindow 追踪、`yieldActivationToApplication:` 焦点排空栅栏与悬停预览/托盘/右键/取色浮窗透明自绘阴影（禁用 `Titled` 原生黑线） | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 | `crates/platform/cbx-platform-macos/src/system.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |
-| Linux X11 粘贴注入或 XDND 拖拽 | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
-| Linux Wayland 剪贴板受控探针读写、`data-control` 能力探测与读侧隐私探测（写入侧受 `wl-copy` 单 MIME 限制，机密复制由自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
-| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴与 `restore_token` | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
+| Linux X11 剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、读侧 600ms 块间刷新 + 5s 总上限与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/x11_clipboard.rs` |
+| Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
+| Linux Wayland 剪贴板受控探针读写、`wl-paste --watch` 基于 `resume_baseline_epoch` 的暂停/恢复基线重建、`wl-copy` 后台防僵尸回收、`write_batch` 抑制上下文与读侧隐私探测（写入侧受 `wl-copy` 单 MIME 限制，机密复制由延长自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
+| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴、`restore_token` 与原生 Wayland 拖拽诚实能力降级（含 XWayland 存在时仍返回 `Unsupported` 并与 `PlatformCapabilities::native_drag_out = false` 对齐） | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
 | 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
 | 局域网扫码秒传（按需随机端口 + 一次性 Token）与客户端 E2EE WebDAV 增量同步 | `crates/cbx-sync/src/` |
 | 全局界面等比缩放与无描边色阶 | `crates/cbx-ui-primitives` + `crates/cbx-model/src/settings.rs` |

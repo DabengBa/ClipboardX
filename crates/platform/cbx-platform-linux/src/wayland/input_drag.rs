@@ -754,4 +754,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn counterexample_wayland_drag_backend_matches_honest_capability_table() {
+        use cbx_model::{
+            CapabilityBlockReason, CapabilityState, ClipboardWatchMode, PlatformCapabilities,
+        };
+
+        let drag = LinuxWaylandDragBackend::new();
+        for has_xwayland in [false, true] {
+            let caps = PlatformCapabilities::linux_wayland(
+                has_xwayland,
+                ClipboardWatchMode::WaylandDataControlEventStream,
+            );
+            assert!(!caps.native_drag_out);
+            assert_eq!(
+                caps.native_drag_state(),
+                CapabilityState::Unsupported {
+                    reason: CapabilityBlockReason::WaylandDragProtocolUnavailable,
+                }
+            );
+            assert_eq!(
+                drag.start_native_drag(&NativeDragData::Text("sample".to_owned())),
+                NativeDragOutcome::Unsupported
+            );
+        }
+    }
 }

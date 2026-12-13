@@ -503,7 +503,10 @@ impl PlatformCapabilities {
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
             passive_overlay_key_hook: false,
-            native_drag_out: has_xwayland,
+            // Native Wayland clients bind `wl_surface` + `LinuxWaylandDragBackend`, which cannot
+            // drive cross-compositor X11 XDND even when XWayland is present. Only native X11 or
+            // explicit XWayland-forced launches wire `LinuxX11DragBackend` and enable drag-out.
+            native_drag_out: false,
             absolute_screen_coords: has_xwayland,
             edge_capsule_docking: false,
             foreground_caret_tracking: false,
@@ -907,10 +910,11 @@ mod tests {
             true,
             ClipboardWatchMode::WaylandDataControlPolling,
         );
+        assert!(!xwayland.native_drag_out);
         assert_eq!(
             xwayland.native_drag_state(),
-            CapabilityState::Degraded {
-                reason: CapabilityDegradeReason::WaylandXWaylandBridge
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable
             }
         );
         assert_eq!(
@@ -1006,5 +1010,56 @@ mod tests {
         let xwayland_unavailable =
             PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::Unavailable);
         assert!(!xwayland_unavailable.confidential_marker_probe);
+    }
+
+    #[test]
+    fn counterexample_wayland_with_xwayland_reports_native_drag_unsupported_matching_backend() {
+        let caps = PlatformCapabilities::linux_wayland(
+            true,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+        );
+        assert_eq!(caps.session, DisplaySession::LinuxWaylandWithXWayland);
+        assert!(
+            !caps.native_drag_out,
+            "native Wayland process wires LinuxWaylandDragBackend and must not claim native_drag_out"
+        );
+        assert_eq!(
+            caps.native_drag_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable
+            }
+        );
+    }
+
+    #[test]
+    fn property_wayland_capabilities_never_claim_native_drag_out_without_wayland_drag_protocol() {
+        let watch_modes = [
+            ClipboardWatchMode::EventDriven,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+            ClipboardWatchMode::WaylandDataControlPolling,
+            ClipboardWatchMode::WaylandCompositorRestricted,
+            ClipboardWatchMode::Unavailable,
+        ];
+        for has_xwayland in [false, true] {
+            for mode in watch_modes {
+                for portal_shortcuts in [false, true] {
+                    for portal_auto_paste in [false, true] {
+                        let caps = PlatformCapabilities::linux_wayland(has_xwayland, mode)
+                            .with_portal_global_shortcuts(portal_shortcuts)
+                            .with_wayland_portal_auto_paste(portal_auto_paste);
+                        assert!(
+                            !caps.native_drag_out,
+                            "Wayland preset unexpectedly claimed native_drag_out (has_xwayland={has_xwayland}, mode={mode:?})"
+                        );
+                        assert_eq!(
+                            caps.native_drag_state(),
+                            CapabilityState::Unsupported {
+                                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable
+                            }
+                        );
+                    }
+                }
+            }
+        }
     }
 }

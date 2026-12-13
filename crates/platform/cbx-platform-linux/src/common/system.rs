@@ -488,7 +488,13 @@ mod tests {
             ClipboardWatchMode::WaylandDataControlEventStream
         );
         assert!(!xwayland.auto_paste);
-        assert!(xwayland.native_drag_out);
+        assert!(!xwayland.native_drag_out);
+        assert_eq!(
+            xwayland.native_drag_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable,
+            }
+        );
 
         let pure_wayland = classify_linux_capabilities(true, true, false, false, false);
         assert_eq!(pure_wayland.session, DisplaySession::LinuxWaylandPure);
@@ -646,12 +652,23 @@ mod tests {
                 );
                 assert_eq!(caps.portal_global_shortcuts, portal_shortcuts);
                 assert_eq!(caps.auto_paste, portal_remote_desktop);
+                assert!(
+                    !caps.native_drag_out,
+                    "native Wayland backend routing uses LinuxWaylandDragBackend (Unsupported) and must not advertise native_drag_out"
+                );
+                assert_eq!(
+                    caps.native_drag_state(),
+                    CapabilityState::Unsupported {
+                        reason: CapabilityBlockReason::WaylandDragProtocolUnavailable,
+                    }
+                );
             } else {
                 assert_eq!(caps.session, DisplaySession::LinuxX11);
                 assert_eq!(caps.auto_paste, has_x11_bridge && has_xtest);
                 assert_eq!(caps.global_hotkey_supported, has_x11_bridge);
                 assert_eq!(caps.foreground_window_capture, has_x11_bridge);
                 assert_eq!(caps.confidential_marker_probe, has_x11_bridge);
+                assert_eq!(caps.native_drag_out, has_x11_bridge);
             }
         }
     }
