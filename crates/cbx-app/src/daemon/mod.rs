@@ -3,6 +3,7 @@
 
 pub mod host;
 pub mod ipc;
+pub(crate) mod launch;
 pub(crate) mod paste_worker;
 pub(crate) mod shared;
 #[cfg(feature = "gui")]
@@ -10,14 +11,14 @@ pub mod worker_bridge;
 
 use std::path::{Path, PathBuf};
 
+pub use cbx_engine::paths::OPEN_SETTINGS_CLI_FLAG;
+use cbx_engine::paths::cli_options;
 use cbx_model::{PlatformCapabilities, SettingsTab};
 
 /// CLI flag invoking the ephemeral GPUI UI worker spawned by the resident thin daemon.
 pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
 /// CLI flag instructing the thin daemon to run an automated standby + worker-cycle memory check.
 pub const DAEMON_SMOKE_CLI_FLAG: &str = "--daemon-smoke-test";
-/// CLI flag requesting the UI worker to open directly into a specific settings tab.
-pub const OPEN_SETTINGS_CLI_FLAG: &str = "--open-settings";
 /// CLI flag instructing the ephemeral UI worker to use isolated local key storage (smoke tests).
 pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
 /// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
@@ -36,16 +37,14 @@ pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
     let mut is_ui_worker = false;
     let mut isolated_local_secret = false;
     let mut initial_settings_tab = None;
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
+    for (arg, value) in cli_options(args) {
         if arg == UI_WORKER_CLI_FLAG {
             is_ui_worker = true;
         } else if arg == ISOLATED_SECRET_CLI_FLAG {
             isolated_local_secret = true;
         } else if arg == OPEN_SETTINGS_CLI_FLAG {
-            initial_settings_tab = iter
-                .next()
-                .and_then(|raw| parse_settings_tab_arg(raw))
+            initial_settings_tab = value
+                .and_then(parse_settings_tab_arg)
                 .or(Some(SettingsTab::GeneralPaste));
         } else if let Some(val) = arg.strip_prefix("--open-settings=") {
             initial_settings_tab = parse_settings_tab_arg(val).or(Some(SettingsTab::GeneralPaste));
@@ -60,7 +59,7 @@ pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
 
 /// Returns `true` when `--daemon-smoke-test` was explicitly requested on the command line.
 pub fn is_daemon_smoke_requested(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| arg == DAEMON_SMOKE_CLI_FLAG)
+    has_flag(args, DAEMON_SMOKE_CLI_FLAG)
 }
 
 /// Returns `true` when the primary instance should enter the zero-GPU thin daemon host loop
@@ -156,51 +155,24 @@ pub enum EarlyCliAction {
     Version,
 }
 
-fn option_consumes_separate_value(arg: &str) -> bool {
-    matches!(arg, "--data-dir" | OPEN_SETTINGS_CLI_FLAG)
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
+    cli_options(args).any(|(arg, _)| arg == flag)
 }
 
-/// Detects `-h` / `--help` or `-V` / `--version` across command-line arguments while skipping
-/// values attached to `--data-dir <PATH>` or `--open-settings <TAB>` and stopping at `--`.
+/// Detects the first help or version option in command-line order.
 pub fn detect_early_cli_action(args: &[String]) -> Option<EarlyCliAction> {
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if option_consumes_separate_value(arg) {
-            let _ = iter.next();
-            continue;
-        }
-        match arg.as_str() {
-            "-h" | "--help" => return Some(EarlyCliAction::Help),
-            "-V" | "--version" => return Some(EarlyCliAction::Version),
-            _ => {}
-        }
-    }
-    None
+    cli_options(args).find_map(|(arg, _)| match arg {
+        "-h" | "--help" => Some(EarlyCliAction::Help),
+        "-V" | "--version" => Some(EarlyCliAction::Version),
+        _ => None,
+    })
 }
 
-/// Returns `true` when background silent launch (`--minimized`, `--silent`, or `--background`)
-/// was requested and `--toggle` did not override it.
+/// A toggle takes precedence over all silent launch aliases.
 pub fn is_start_minimized_requested(args: &[String], toggle_requested: bool) -> bool {
-    if toggle_requested {
-        return false;
-    }
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if option_consumes_separate_value(arg) {
-            let _ = iter.next();
-            continue;
-        }
-        if matches!(arg.as_str(), "--minimized" | "--silent" | "--background") {
-            return true;
-        }
-    }
-    false
+    !toggle_requested
+        && cli_options(args)
+            .any(|(arg, _)| matches!(arg, "--minimized" | "--silent" | "--background"))
 }
 
 /// Extracts a clean executable basename from `args[0]`, falling back to `default_name`.
@@ -269,6 +241,31 @@ mod tests {
         ));
         assert!(!should_use_ephemeral_ui_worker(&linux_wl, Some("1")));
         assert!(!should_use_ephemeral_ui_worker(&linux_wl, Some("true")));
+    }
+
+    #[test]
+    fn property_worker_and_smoke_flags_only_apply_in_option_position() {
+        for flag in [
+            UI_WORKER_CLI_FLAG,
+            ISOLATED_SECRET_CLI_FLAG,
+            DAEMON_SMOKE_CLI_FLAG,
+            "--open-settings=vault",
+        ] {
+            for prefix in ["--data-dir", OPEN_SETTINGS_CLI_FLAG, "--"] {
+                let args = ["cbx", prefix, flag].map(String::from);
+                let parsed = parse_ui_worker_args(&args);
+                assert!(
+                    !parsed.is_ui_worker && !parsed.isolated_local_secret,
+                    "{args:?}"
+                );
+                assert!(!is_daemon_smoke_requested(&args), "{args:?}");
+                assert_eq!(
+                    parsed.initial_settings_tab,
+                    (prefix == OPEN_SETTINGS_CLI_FLAG).then_some(SettingsTab::GeneralPaste),
+                    "{args:?}"
+                );
+            }
+        }
     }
 
     #[test]

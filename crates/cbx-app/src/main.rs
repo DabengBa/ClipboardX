@@ -28,76 +28,29 @@ pub mod shell;
 pub mod vault;
 pub mod view_types;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cbx_engine::AppPaths;
-use cbx_model::{
-    AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, SingleInstanceWakeup,
-};
-use cbx_platform::send_single_instance_wakeup;
+use cbx_model::{AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec};
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered};
-use cbx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
+use cbx_updater::{begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
     AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
+use crate::daemon::launch;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, global_platform_bundle, resolve_window_role_app_id,
     restore_borderless_window_decorations, should_remember_window_on_launch, window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::{AppWorkspaceView, ShellController};
-
-fn run_native_ocr_worker_and_exit() -> ! {
-    let mut png_bytes = Vec::new();
-    let provider = global_platform_bundle().system.native_ocr_provider();
-    let exit_code = match std::io::stdin().read_to_end(&mut png_bytes) {
-        Ok(_) => match provider.recognize_png(&png_bytes, None) {
-            Ok(output) => {
-                let _ = std::io::stdout().write_all(output.full_text.as_bytes());
-                let _ = std::io::stdout().flush();
-                0
-            }
-            Err(err) => {
-                let _ = writeln!(std::io::stderr(), "{err}");
-                1
-            }
-        },
-        Err(err) => {
-            let _ = writeln!(std::io::stderr(), "read stdin failed: {err}");
-            1
-        }
-    };
-    std::process::exit(exit_code);
-}
-
-fn present_update_recovery_notice(notice: &UpdateRecoveryNotice) {
-    let title = crate::t!("settings.about.recovery_title");
-    let message = crate::t!(
-        "settings.about.recovery_message",
-        error = notice.error_message,
-        path = notice.retained_previous_path.display()
-    );
-    let reveal = crate::t!("settings.about.recovery_reveal");
-    let system = global_platform_bundle().system.as_ref();
-    match system.show_native_confirm_dialog(&title, &message, &reveal) {
-        Ok(true) => {
-            if let Err(err) = notice.reveal_retained_backup(system) {
-                tracing::warn!(error = %err, "could not reveal previous ClipboardX application");
-            }
-        }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(error = %err, "could not display ClipboardX update recovery dialog");
-        }
-    }
-}
 
 fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -168,7 +121,7 @@ fn present_bootstrap_failure_dialog(paths: &AppPaths, error_message: &str) {
 }
 
 fn is_update_handoff_launch(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| arg == "--start-macos-update")
+    daemon::has_flag(args, "--start-macos-update")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,7 +135,7 @@ fn parse_smoke_launch_config(
     env_smoke: Option<&str>,
     env_data_dir: Option<&str>,
 ) -> SmokeLaunchConfig {
-    let cli_smoke = args.iter().skip(1).any(|arg| arg == "--smoke-test");
+    let cli_smoke = daemon::has_flag(args, "--smoke-test");
     let env_smoke_on = env_smoke.is_some_and(|v| {
         let trimmed = v.trim();
         trimmed == "1"
@@ -203,44 +156,13 @@ fn parse_smoke_launch_config(
     }
 }
 
-struct TempSmokeDirGuard(Option<PathBuf>);
-
-impl Drop for TempSmokeDirGuard {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
 fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
-    let (data_dir, _cleanup_guard) = match data_dir_override {
-        Some(dir) => (dir, TempSmokeDirGuard(None)),
-        None => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir()
-                .join(format!("clipboardx_smoke_{}_{nanos}", std::process::id()));
-            (dir.clone(), TempSmokeDirGuard(Some(dir)))
-        }
-    };
-
-    let completed = Arc::new(AtomicBool::new(false));
-    let watchdog_done = Arc::clone(&completed);
-    let _ = std::thread::Builder::new()
-        .name("clipboardx-smoke-watchdog".to_owned())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(25));
-            if !watchdog_done.load(Ordering::Acquire) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CLIPBOARDX_SMOKE_TIMEOUT: native startup smoke test did not finish within 25s"
-                );
-                std::process::exit(2);
-            }
-        });
+    let (data_dir, _cleanup_guard) = launch::smoke_dir(data_dir_override, "clipboardx_smoke");
+    let completed = launch::smoke_watchdog(
+        "clipboardx-smoke-watchdog",
+        25,
+        "CLIPBOARDX_SMOKE_TIMEOUT: native startup smoke test did not finish within 25s",
+    );
 
     let paths = AppPaths::from_root(data_dir);
     let runtime = match AppRuntime::bootstrap_smoke(paths) {
@@ -488,79 +410,23 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 }
 
 fn should_preinit_logging_for_cli(args: &[String]) -> bool {
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--data-dir" {
-            let _ = iter.next();
-            continue;
-        }
-        if arg == "--minimized"
-            || arg == "--silent"
-            || arg == "--toggle"
-            || arg == "--diagnose"
-            || arg == "--smoke-test"
-            || arg == daemon::UI_WORKER_CLI_FLAG
-            || arg == daemon::DAEMON_SMOKE_CLI_FLAG
-            || arg == daemon::ISOLATED_SECRET_CLI_FLAG
-            || arg.starts_with("--data-dir=")
-            || arg.starts_with("--open-settings=")
-        {
-            continue;
-        }
-        if arg == daemon::OPEN_SETTINGS_CLI_FLAG {
-            let _ = iter.next();
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-fn build_relaunch_args(args: &[String]) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--data-dir" {
-            if let Some(val) = iter.next() {
-                kept.push("--data-dir".to_owned());
-                kept.push(val.clone());
-            }
-        } else if arg.starts_with("--data-dir=") {
-            kept.push(arg.clone());
-        }
-    }
-    kept
-}
-
-fn resolve_relaunch_executable() -> Option<PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(appimage);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    std::env::current_exe().ok()
-}
-
-fn spawn_relaunch_after_lock_release(cli_args: &[String]) {
-    let Some(exe) = resolve_relaunch_executable() else {
-        return;
-    };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(build_relaunch_args(cli_args));
-    let _ = cmd.spawn();
-}
-
-fn is_diagnose_cli_requested(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| arg == "--diagnose")
-}
-
-const fn wakeup_signal_kind(toggle_requested: bool) -> SingleInstanceWakeup {
-    if toggle_requested {
-        SingleInstanceWakeup::Toggle
-    } else {
-        SingleInstanceWakeup::Wake
-    }
+    cbx_engine::paths::cli_options(args).any(|(arg, _)| {
+        !matches!(
+            arg,
+            "--data-dir"
+                | "--minimized"
+                | "--silent"
+                | "--background"
+                | "--toggle"
+                | "--diagnose"
+                | "--smoke-test"
+                | daemon::UI_WORKER_CLI_FLAG
+                | daemon::DAEMON_SMOKE_CLI_FLAG
+                | daemon::ISOLATED_SECRET_CLI_FLAG
+                | daemon::OPEN_SETTINGS_CLI_FLAG
+        ) && !arg.starts_with("--data-dir=")
+            && !arg.starts_with("--open-settings=")
+    })
 }
 
 fn build_gpui_application() -> gpui_kit::Application {
@@ -571,54 +437,6 @@ fn build_gpui_application() -> gpui_kit::Application {
         app.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {
         app
-    }
-}
-
-fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
-    let (data_dir, _cleanup_guard) = match data_dir_override {
-        Some(dir) => (dir, TempSmokeDirGuard(None)),
-        None => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir().join(format!(
-                "clipboardx_daemon_smoke_{}_{nanos}",
-                std::process::id()
-            ));
-            (dir.clone(), TempSmokeDirGuard(Some(dir)))
-        }
-    };
-
-    let completed = Arc::new(AtomicBool::new(false));
-    let watchdog_done = Arc::clone(&completed);
-    let _ = std::thread::Builder::new()
-        .name("clipboardx-daemon-smoke-watchdog".to_owned())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(30));
-            if !watchdog_done.load(Ordering::Acquire) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CLIPBOARDX_DAEMON_SMOKE_TIMEOUT: thin daemon smoke test did not finish within 30s"
-                );
-                std::process::exit(2);
-            }
-        });
-
-    let paths = AppPaths::from_root(data_dir.clone());
-    let _log_guard = logging::init_logging_at(&paths.logs_dir);
-    let outcome =
-        daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, || Ok(()), || {});
-    completed.store(true, Ordering::Release);
-    match outcome {
-        Ok(code) => {
-            let _ = writeln!(std::io::stdout(), "CLIPBOARDX_DAEMON_SMOKE_OK");
-            code
-        }
-        Err(err) => {
-            let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_ERR: {err}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -660,33 +478,9 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
-        run_native_ocr_worker_and_exit();
-    }
-
-    let cli_args: Vec<String> = std::env::args().collect();
-    if let Some(early) = daemon::detect_early_cli_action(&cli_args) {
-        let bin_name = daemon::cli_binary_display_name(&cli_args, "clipboardx");
-        let text = match early {
-            daemon::EarlyCliAction::Help => {
-                daemon::format_cli_help(&bin_name, env!("CARGO_PKG_VERSION"))
-            }
-            daemon::EarlyCliAction::Version => {
-                daemon::format_cli_version(&bin_name, env!("CARGO_PKG_VERSION"))
-            }
-        };
-        let _ = writeln!(std::io::stdout(), "{text}");
-        let _ = std::io::stdout().flush();
+    let Some(cli_args) = launch::startup_args() else {
         return ExitCode::SUCCESS;
-    }
-    if is_diagnose_cli_requested(&cli_args) {
-        let paths = AppPaths::resolve_default().ok();
-        let report = diagnose::collect_diagnostic_report(global_platform_bundle(), paths.as_ref());
-        let markdown = diagnose::format_diagnostic_markdown(&report);
-        let _ = writeln!(std::io::stdout(), "{markdown}");
-        let _ = std::io::stdout().flush();
-        return ExitCode::SUCCESS;
-    }
+    };
 
     let worker_args = daemon::parse_ui_worker_args(&cli_args);
     if worker_args.is_ui_worker {
@@ -699,7 +493,7 @@ fn main() -> ExitCode {
         std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
     );
     if daemon::is_daemon_smoke_requested(&cli_args) {
-        return run_daemon_smoke_test(smoke_cfg.data_dir);
+        return launch::run_daemon_smoke_test(smoke_cfg.data_dir);
     }
     if smoke_cfg.enabled {
         return run_smoke_test(smoke_cfg.data_dir);
@@ -715,16 +509,10 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
-    let toggle_requested = cli_args.iter().skip(1).any(|arg| arg == "--toggle");
+    let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
     let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
 
-    let Some(instance_guard) = platform.desktop.try_acquire_single_instance() else {
-        if let Ok(paths) = AppPaths::resolve_default() {
-            let sig = wakeup_signal_kind(toggle_requested);
-            if !platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
-                let _ = send_single_instance_wakeup(&paths.data_dir, sig);
-            }
-        }
+    let Some(instance_guard) = launch::acquire_or_wake(platform, toggle_requested) else {
         return ExitCode::SUCCESS;
     };
 
@@ -777,33 +565,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(&cli_args);
-        let recovery_notice = startup_guard.take_recovery_notice();
-        let startup_guard_cell = std::cell::RefCell::new(startup_guard);
-        let daemon_result = daemon::host::run_thin_daemon(
+        let exit_code = match launch::run_daemon(
             paths.clone(),
             cli_data_dir.as_deref(),
             start_minimized,
-            false,
-            || {
-                startup_guard_cell
-                    .borrow_mut()
-                    .mark_opening_data()
-                    .map_err(cbx_model::ClipboardXError::from)
-            },
-            || {
-                startup_guard_cell.borrow_mut().confirm_startup_ready();
-                if let Some(notice) = recovery_notice {
-                    std::thread::spawn(move || present_update_recovery_notice(&notice));
-                }
-            },
-        );
-        let exit_code = match daemon_result {
+            &mut startup_guard,
+            &platform.system,
+        ) {
             Ok(code) => code,
             Err(err) => {
                 let err_text = err.to_string();
-                startup_guard_cell
-                    .borrow_mut()
-                    .mark_startup_failed(&err_text);
                 tracing::error!(error = %err, "ClipboardX thin daemon bootstrap failed");
                 let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
                 if !is_update_handoff_launch(&cli_args) {
@@ -814,9 +585,7 @@ fn main() -> ExitCode {
         };
         drop(log_guard);
         drop(instance_guard);
-        if runtime::take_relaunch_on_exit() {
-            spawn_relaunch_after_lock_release(&cli_args);
-        }
+        launch::relaunch_if_requested(&cli_args);
         return exit_code;
     }
 
@@ -854,19 +623,14 @@ fn main() -> ExitCode {
         }
         runtime.emit_startup_migration_toast_if_any();
         ShellController::start(runtime, start_minimized, cx);
-        startup_guard.confirm_startup_ready();
-        if let Some(notice) = recovery_notice {
-            std::thread::spawn(move || present_update_recovery_notice(&notice));
-        }
+        launch::confirm_startup(&mut startup_guard, &platform.system, recovery_notice);
     });
 
     // Release log file handles and the OS single-instance lock BEFORE spawning any requested
     // relaunch process so the successor acquires the lock and migrates files with zero contention.
     drop(log_guard);
     drop(instance_guard);
-    if runtime::take_relaunch_on_exit() {
-        spawn_relaunch_after_lock_release(&cli_args);
-    }
+    launch::relaunch_if_requested(&cli_args);
 
     ExitCode::SUCCESS
 }
@@ -878,10 +642,44 @@ mod tests {
     use cbx_model::SingleInstanceWakeup;
 
     #[test]
+    fn property_cli_values_never_change_launch_mode_or_relaunch_arguments() {
+        for prefix in ["--data-dir", "--open-settings", "--"] {
+            for value in [
+                "--toggle",
+                "--diagnose",
+                "--smoke-test",
+                "--start-macos-update",
+                "--data-dir=wrong",
+            ] {
+                let args = ["cbx", prefix, value].map(String::from);
+                assert!(!super::daemon::has_flag(&args, value), "{args:?}");
+                assert!(
+                    !super::parse_smoke_launch_config(&args, None, None).enabled,
+                    "{args:?}"
+                );
+                assert!(!super::is_update_handoff_launch(&args), "{args:?}");
+                let expected = if prefix == "--data-dir" {
+                    &args[1..]
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    super::launch::build_relaunch_args(&args),
+                    expected,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_wakeup_signal_and_helper_logging_heuristics_work() {
-        assert_eq!(super::wakeup_signal_kind(false), SingleInstanceWakeup::Wake);
         assert_eq!(
-            super::wakeup_signal_kind(true),
+            super::launch::wakeup_signal_kind(false),
+            SingleInstanceWakeup::Wake
+        );
+        assert_eq!(
+            super::launch::wakeup_signal_kind(true),
             SingleInstanceWakeup::Toggle
         );
 
@@ -897,14 +695,14 @@ mod tests {
             "clipboardx".to_owned(),
             "--diagnose".to_owned(),
         ]));
-        assert!(super::is_diagnose_cli_requested(&[
-            "clipboardx".to_owned(),
-            "--diagnose".to_owned(),
-        ]));
-        assert!(!super::is_diagnose_cli_requested(&[
-            "clipboardx".to_owned(),
-            "--toggle".to_owned(),
-        ]));
+        assert!(super::daemon::has_flag(
+            &["clipboardx".to_owned(), "--diagnose".to_owned(),],
+            "--diagnose"
+        ));
+        assert!(!super::daemon::has_flag(
+            &["clipboardx".to_owned(), "--toggle".to_owned(),],
+            "--diagnose"
+        ));
         assert!(super::should_preinit_logging_for_cli(&[
             "clipboardx".to_owned(),
             "--install-macos-update".to_owned(),
@@ -1002,7 +800,7 @@ mod tests {
             "--minimized".to_owned(),
         ]));
         assert_eq!(
-            super::build_relaunch_args(&[
+            super::launch::build_relaunch_args(&[
                 "clipboardx".to_owned(),
                 "--minimized".to_owned(),
                 "--data-dir".to_owned(),

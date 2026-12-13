@@ -193,26 +193,36 @@ impl AppPaths {
     }
 }
 
-/// Extracts `--data-dir=<PATH>` or `--data-dir <PATH>` from command-line arguments.
+/// Launch option taking a settings tab as a separate or inline value.
+pub const OPEN_SETTINGS_CLI_FLAG: &str = "--open-settings";
+
+/// Walks options after argv[0] up to the first unbound `--`. A separate option value
+/// travels with its flag even if it resembles another flag. Inline assignments stay intact.
+pub fn cli_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut tokens = args.iter().skip(1).map(String::as_str);
+    std::iter::from_fn(move || {
+        let arg = tokens.next()?;
+        let value = match arg {
+            "--" => return None,
+            "--data-dir" | OPEN_SETTINGS_CLI_FLAG => tokens.next(),
+            _ => None,
+        };
+        Some((arg, value))
+    })
+    .fuse()
+}
+
+/// Returns the last nonempty `--data-dir=<PATH>` or `--data-dir <PATH>` override.
 pub fn extract_cli_data_dir_arg(args: &[String]) -> Option<PathBuf> {
-    let mut found: Option<PathBuf> = None;
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if let Some(val) = arg.strip_prefix("--data-dir=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                found = Some(PathBuf::from(trimmed));
-            }
-        } else if arg == "--data-dir"
-            && let Some(next) = iter.next()
-        {
-            let trimmed = next.trim();
-            if !trimmed.is_empty() {
-                found = Some(PathBuf::from(trimmed));
-            }
-        }
-    }
-    found
+    cli_options(args)
+        .filter_map(|(arg, value)| match arg {
+            "--data-dir" => value,
+            _ => arg.strip_prefix("--data-dir="),
+        })
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .last()
+        .map(PathBuf::from)
 }
 
 fn dir_has_portable_marker(dir: &Path) -> bool {
@@ -371,6 +381,29 @@ mod tests {
         let dir = env::temp_dir().join(format!("cbx_paths_{tag}_{}_{nanos}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         (dir.clone(), TempDirGuard(dir))
+    }
+
+    #[test]
+    fn property_data_dir_ignores_bound_values_and_terminated_options() {
+        for prefix in ["--", "--open-settings"] {
+            for fake in ["--data-dir=wrong", "--data-dir"] {
+                let args = ["cbx", "--data-dir=expected", prefix, fake, "wrong"].map(String::from);
+                assert_eq!(
+                    extract_cli_data_dir_arg(&args),
+                    Some(PathBuf::from("expected")),
+                    "{args:?}"
+                );
+            }
+        }
+        for value in ["--", "--help", "--toggle", "path with spaces", "a=b"] {
+            let split = ["cbx", "--data-dir", value].map(String::from);
+            let joined = ["cbx".to_owned(), format!("--data-dir={value}")];
+            assert_eq!(extract_cli_data_dir_arg(&split), Some(PathBuf::from(value)));
+            assert_eq!(
+                extract_cli_data_dir_arg(&split),
+                extract_cli_data_dir_arg(&joined)
+            );
+        }
     }
 
     #[test]
