@@ -465,65 +465,8 @@ pub fn write_portal_restore_token_at(path: &Path, token: &str) -> io::Result<()>
     Ok(())
 }
 
-/// RAII deadline watchdog that interrupts a blocking portal wait if `timeout` elapses before
-/// the guard is dropped, waking immediately without waiting for `timeout` on normal completion.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) struct PortalWaitWatchdog {
-    state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl PortalWaitWatchdog {
-    pub(crate) fn arm(
-        timeout: std::time::Duration,
-        on_timeout: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        let state = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let st_bg = std::sync::Arc::clone(&state);
-        let to_bg = std::sync::Arc::clone(&timed_out);
-        let handle = std::thread::Builder::new()
-            .name("cbx-portal-watchdog".to_owned())
-            .spawn(move || {
-                let (lock, cvar) = &*st_bg;
-                if let Ok(guard) = lock.lock()
-                    && let Ok((cancelled, _)) = cvar.wait_timeout_while(guard, timeout, |c| !*c)
-                    && !*cancelled
-                {
-                    to_bg.store(true, std::sync::atomic::Ordering::Release);
-                    on_timeout();
-                }
-            })
-            .ok();
-        Self {
-            state,
-            timed_out,
-            handle,
-        }
-    }
-
-    pub(crate) fn was_timed_out(&self) -> bool {
-        self.timed_out.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-impl Drop for PortalWaitWatchdog {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut cancelled) = lock.lock() {
-            *cancelled = true;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take()
-            && handle.thread().id() != std::thread::current().id()
-        {
-            let _ = handle.join();
-        }
-    }
-}
+pub(crate) use super::portal_watchdog::PortalWaitWatchdog;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{send_wayland_portal_eis_steps, try_register_portal_hotkeys_with_queue};
@@ -672,14 +615,16 @@ mod linux_imp {
         let deadline = Instant::now() + timeout;
         let conn_timeout = conn.clone();
         let req_timeout = request_path.to_owned();
-        let watchdog = super::PortalWaitWatchdog::arm(timeout, move || {
+        let mut watchdog = super::PortalWaitWatchdog::arm(timeout, move || {
             close_portal_object_best_effort(&conn_timeout, &req_timeout, PORTAL_REQUEST_IFACE);
             let _ = conn_timeout.close();
         });
         while Instant::now() < deadline {
             if stop_flag.load(Ordering::Acquire) {
-                drop(watchdog);
-                close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
+                let cancelled = watchdog.disarm();
+                if cancelled {
+                    close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
+                }
                 return Err("Wayland portal request cancelled".to_owned());
             }
             let Some(msg_res) = iter.next() else {
@@ -704,16 +649,20 @@ mod linux_imp {
                     .body()
                     .deserialize::<(u32, HashMap<String, OwnedValue>)>()
             {
+                if !watchdog.disarm() {
+                    return Err("timed out waiting for XDG Desktop Portal response".to_owned());
+                }
                 return Ok((code, results));
             }
         }
-        let timed_out = watchdog.was_timed_out();
-        drop(watchdog);
-        if stop_flag.load(Ordering::Acquire) && !timed_out {
+        let cancelled = watchdog.disarm();
+        if stop_flag.load(Ordering::Acquire) && cancelled {
             close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
             return Err("Wayland portal request cancelled".to_owned());
         }
-        close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
+        if cancelled {
+            close_portal_object_best_effort(conn, request_path, PORTAL_REQUEST_IFACE);
+        }
         Err("timed out waiting for XDG Desktop Portal response".to_owned())
     }
 

@@ -879,4 +879,86 @@ mod tests {
         assert!(guard.was_timed_out());
         drop(guard);
     }
+
+    #[test]
+    fn counterexample_portal_wait_watchdog_runs_timeout_outside_lock_and_disarm_detects_expiry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::ffi::portal::PortalWaitWatchdog;
+
+        // 1. Timeout callback must execute outside the watchdog state mutex so querying state
+        //    never blocks/deadlocks while D-Bus close IPC is in flight, and `disarm()` must
+        //    return `false` so callers never return `Ok` on a connection closed by timeout.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let mut guard = PortalWaitWatchdog::arm(Duration::from_millis(15), move || {
+            calls_bg.fetch_add(1, Ordering::AcqRel);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_millis(800));
+        });
+        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        // Must acquire the state lock immediately even though `on_timeout` is still blocked!
+        let t_query = std::time::Instant::now();
+        assert!(guard.was_timed_out());
+        assert!(
+            t_query.elapsed() < Duration::from_millis(300),
+            "was_timed_out() blocked on state lock while on_timeout was running"
+        );
+        let _ = release_tx.send(());
+        assert!(!guard.disarm());
+        assert!(!guard.disarm());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // 2. Clean early disarm returns `true` idempotently and guarantees `on_timeout` never runs.
+        let early_calls = Arc::new(AtomicUsize::new(0));
+        let early_bg = Arc::clone(&early_calls);
+        let mut early = PortalWaitWatchdog::arm(Duration::from_secs(5), move || {
+            early_bg.fetch_add(1, Ordering::AcqRel);
+        });
+        assert!(early.disarm());
+        assert!(early.disarm());
+        assert!(!early.was_timed_out());
+        assert_eq!(early_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn property_portal_wait_watchdog_disarm_and_timeout_are_strictly_mutually_exclusive() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use crate::ffi::portal::PortalWaitWatchdog;
+
+        for iter in 0..32u64 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_bg = Arc::clone(&calls);
+            let timeout_ms = 1 + (iter % 4);
+            let mut guard = PortalWaitWatchdog::arm(Duration::from_millis(timeout_ms), move || {
+                calls_bg.fetch_add(1, Ordering::AcqRel);
+            });
+            if iter % 2 == 0 {
+                std::thread::sleep(Duration::from_millis(timeout_ms));
+            }
+            let disarmed = guard.disarm();
+            let fired = calls.load(Ordering::Acquire);
+            if disarmed {
+                assert_eq!(
+                    fired, 0,
+                    "disarm() returned true yet timeout callback still fired (iter={iter})"
+                );
+                assert!(!guard.was_timed_out());
+            } else {
+                assert_eq!(
+                    fired, 1,
+                    "disarm() returned false yet timeout callback ran {fired} times (iter={iter})"
+                );
+                assert!(guard.was_timed_out());
+            }
+        }
+    }
 }
