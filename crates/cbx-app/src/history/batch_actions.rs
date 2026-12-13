@@ -241,7 +241,7 @@ impl HistoryPanel {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
-                        panel.runtime.reconcile_paste_queue_against_snapshot();
+                        panel.runtime.reconcile_paste_queue();
                         if reset_scroll {
                             panel.refresh_items_with_scroll(cx, true);
                         } else {

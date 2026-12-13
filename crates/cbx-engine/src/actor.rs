@@ -1,6 +1,7 @@
 //! Background single-writer engine actor ([`CoreEngineActor`]) decoupling UI threads from
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -437,6 +438,29 @@ impl CoreEngineActor {
 
     pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ColdClipDetail, ClipboardXError> {
         self.exec(move |e| e.load_cold_clip(id))
+    }
+
+    /// Checks membership independently of the current view filters and snapshot limit.
+    pub fn missing_clip_ids(
+        &self,
+        ids: HashSet<ClipItemId>,
+    ) -> Result<HashSet<ClipItemId>, ClipboardXError> {
+        self.exec(move |engine| {
+            let mut missing = HashSet::new();
+            for id in ids {
+                if engine.hot_index().contains(id) {
+                    continue;
+                }
+                match engine.service().load_hot_candidate_by_id(id) {
+                    Ok(_) => {}
+                    Err(ClipboardXError::Storage(StorageError::NotFound(_))) => {
+                        missing.insert(id);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(missing)
+        })
     }
 
     pub fn load_paste_payload(

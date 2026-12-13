@@ -481,7 +481,7 @@ impl SettingsView {
                                 .spawn(async move { engine.clear_unpinned().unwrap_or(0) })
                                 .await;
                             let _ = this.update(cx, |view, cx| {
-                                rt_bg.reconcile_paste_queue_against_snapshot();
+                                rt_bg.reconcile_paste_queue();
                                 let msg = crate::t!(
                                     "settings.storage.clear_unpinned_msg",
                                     count = removed

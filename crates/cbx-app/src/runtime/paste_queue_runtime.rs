@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-use cbx_model::{ClipItemId, PasteActionMode};
+use cbx_model::{ClipItemId, ClipboardWriteBatch, ClipboardXError, PasteActionMode, PlatformError};
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 use super::paste_executor::attach_dual_channel_staged_image;
 use super::{AppRuntime, UiEvent};
 
 impl AppRuntime {
-    /// Returns a lock-free point-in-time snapshot of the sequential paste queue for history chrome
+    /// Returns a point-in-time snapshot of the sequential paste queue for history chrome
     /// and standby floating capsule progress badges.
     pub fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
         self.paste_queue
@@ -86,55 +86,49 @@ impl AppRuntime {
         }
     }
 
-    /// Reconciles queued item IDs against the current live history snapshot after bulk pruning.
-    pub fn reconcile_paste_queue_against_snapshot(&self) {
-        let snap = self.render_snapshot();
-        let changed = self
-            .paste_queue
-            .lock()
-            .map(|mut q| {
-                if q.items().is_empty() {
-                    return false;
-                }
-                let missing: Vec<ClipItemId> = q
-                    .items()
-                    .iter()
-                    .copied()
-                    .filter(|qid| !snap.clips.iter().any(|row| row.id == *qid))
-                    .collect();
-                let mut removed = false;
-                for id in missing {
-                    if q.remove_deleted_item(id) {
-                        removed = true;
-                    }
-                }
-                removed
-            })
-            .unwrap_or(false);
-        if changed {
+    /// Only a confirmed deletion removes an item. Visible rows may be filtered or truncated.
+    pub fn reconcile_paste_queue(&self) {
+        let ids = {
+            let Ok(queue) = self.paste_queue.lock() else {
+                return;
+            };
+            if queue.items().is_empty() {
+                return;
+            }
+            queue.items().iter().copied().collect()
+        };
+        let Ok(missing) = self.engine.missing_clip_ids(ids) else {
+            tracing::warn!("could not verify paste queue membership");
+            return;
+        };
+        if !missing.is_empty()
+            && self
+                .paste_queue
+                .lock()
+                .is_ok_and(|mut q| q.retain_items(|id| !missing.contains(&id)))
+        {
             self.notify_ui(UiEvent::HistoryUpdated);
         }
     }
 
-    /// Pops and pastes the next item in the sequential paste queue directly into the active
-    /// external target window, updating the capsule progress badge and emitting a completion Toast
-    /// once the final queued item is dispatched.
-    pub fn advance_sequential_paste_queue(&self) -> QueueAdvanceOutcome {
-        let outcome = self
-            .paste_queue
-            .lock()
-            .map(|mut q| q.advance())
-            .unwrap_or(QueueAdvanceOutcome::Empty);
+    /// Commit progress only after the clipboard accepts the batch. OS paste verification is asynchronous.
+    pub fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        self.advance_sequential_paste_queue_with(|batch| self.write_clipboard_batch_checked(batch))
+    }
 
-        let (item_id, completed_total) = match outcome {
-            QueueAdvanceOutcome::Empty => return QueueAdvanceOutcome::Empty,
-            QueueAdvanceOutcome::Advanced { item_id, .. } => (item_id, None),
-            QueueAdvanceOutcome::Completed {
-                item_id,
-                completed_total,
-            } => (item_id, Some(completed_total)),
+    pub(crate) fn advance_sequential_paste_queue_with(
+        &self,
+        write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        let queue = || {
+            self.paste_queue
+                .lock()
+                .map_err(|_| ClipboardXError::Validation("paste queue unavailable".into()))
         };
-
+        // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
+        let Some(item_id) = queue()?.peek() else {
+            return Ok(QueueAdvanceOutcome::Empty);
+        };
         let token = if !self.platform.window_focus.is_own_process_foreground() {
             let live_tok = self.platform.window_focus.capture_foreground_window();
             if live_tok.is_some()
@@ -152,64 +146,184 @@ impl AppRuntime {
         } else {
             self.current_foreground_target()
         };
-
         let cfg = self.snapshot_config();
         let effective_plain = self.resolve_effective_paste_plain(&cfg, false, false);
-        match self.engine.load_write_batch(
-            item_id,
-            effective_plain,
-            Some(self.cached_capabilities.os_kind()),
-        ) {
-            Ok(mut batch) => {
+        self.engine
+            .load_write_batch(
+                item_id,
+                effective_plain,
+                Some(self.cached_capabilities.os_kind()),
+            )
+            .and_then(|mut batch| {
                 attach_dual_channel_staged_image(
                     &mut batch,
                     cfg.dual_channel_image_paste,
                     effective_plain,
                     &self.data_dir.join("paste_staging"),
                 );
-                if let Err(err) = self.write_clipboard_batch_checked(&batch) {
-                    tracing::warn!(
-                        error = %err,
-                        item_id = item_id.0,
-                        "sequential queue clipboard write failed"
-                    );
-                } else {
-                    let active_app = self.last_foreground_app_name();
-                    let _ =
-                        self.engine
-                            .record_paste_usage(item_id, active_app, cfg.move_to_top_on_use);
-                    self.emit_paste_or_copy_sound_cue(&cfg, false);
-                    let should_auto_paste = cfg.paste_mode == PasteActionMode::AutoPaste
-                        && self.capabilities().auto_paste;
-                    if should_auto_paste {
-                        if let Some(ipc) = self.worker_ipc.as_ref() {
-                            ipc.auto_paste(token, "sequential-queue-paste");
-                        } else {
-                            self.paste_executor.enqueue_verify_and_paste(
-                                Arc::clone(&self.platform),
-                                token,
-                                "sequential-queue-paste",
-                                Arc::clone(&self.pending_toast),
-                                self.ui_tx.clone(),
-                                Arc::clone(&self.ui_wakeup),
-                            );
-                        }
-                    }
-                }
-            }
-            Err(err) => {
+                write(&batch).map_err(ClipboardXError::from)
+            })
+            .inspect_err(|_| {
                 tracing::warn!(
-                    error = %err,
                     item_id = item_id.0,
-                    "sequential queue clip load failed"
+                    "sequential queue clipboard preparation failed"
+                );
+                self.push_toast(crate::t!("queue.failed_toast").into_owned());
+            })?;
+
+        let outcome = {
+            let mut q = queue()?;
+            if q.peek() != Some(item_id) {
+                return Err(ClipboardXError::Validation(
+                    "paste queue head changed".into(),
+                ));
+            }
+            q.advance()
+        };
+        let _ = self.engine.record_paste_usage(
+            item_id,
+            self.last_foreground_app_name(),
+            cfg.move_to_top_on_use,
+        );
+        self.emit_paste_or_copy_sound_cue(&cfg, false);
+        if cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
+            if let Some(ipc) = self.worker_ipc.as_ref() {
+                ipc.auto_paste(token, "sequential-queue-paste");
+            } else {
+                self.paste_executor.enqueue_verify_and_paste(
+                    Arc::clone(&self.platform),
+                    token,
+                    "sequential-queue-paste",
+                    Arc::clone(&self.pending_toast),
+                    self.ui_tx.clone(),
+                    Arc::clone(&self.ui_wakeup),
                 );
             }
         }
-
-        if let Some(total) = completed_total {
-            self.push_toast(crate::t!("queue.completed_toast", total = total).into_owned());
+        if let QueueAdvanceOutcome::Completed {
+            completed_total, ..
+        } = outcome
+        {
+            self.push_toast(
+                crate::t!("queue.completed_toast", total = completed_total).into_owned(),
+            );
         }
         self.notify_ui(UiEvent::HistoryUpdated);
-        outcome
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
+
+    fn with_queue(test: impl FnOnce(&AppRuntime)) -> Result<(), ClipboardXError> {
+        let _guard = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("paste_queue");
+        let rt = AppRuntime::new_for_headless_ui_test(dir.path())?;
+        rt.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+        test(&rt);
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_and_deleted_clips_have_distinct_queue_membership() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
+            ingest_text(rt, "beta", "Editor", 1_700_000_102_000);
+            let rows = rt.render_snapshot();
+            let keep = rows.clips[0].id;
+            let delete = rows.clips[1].id;
+            rt.enqueue_sequential_paste(vec![delete, keep, delete]);
+            assert!(rt.engine.set_search_query("unmatched").is_ok());
+            assert!(rt.engine.delete_item(delete).is_ok());
+            assert!(rt.render_snapshot().clips.is_empty());
+            rt.reconcile_paste_queue();
+            let remaining = rt.paste_queue.lock().map(|q| q.items().to_vec()).ok();
+            assert_eq!(remaining, Some(vec![keep]));
+        })
+    }
+
+    #[test]
+    fn unavailable_engine_does_not_imply_deleted_items() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            rt.enqueue_sequential_paste(vec![ClipItemId(10), ClipItemId(20)]);
+            rt.engine.shutdown();
+            rt.reconcile_paste_queue();
+            assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 2));
+        })
+    }
+
+    #[test]
+    fn failed_load_leaves_last_queue_slot_for_retry() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            rt.enqueue_sequential_paste(vec![ClipItemId(123)]);
+            let result = rt.advance_sequential_paste_queue_with(|_| unreachable!());
+            assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
+            assert!(matches!(
+                result,
+                Err(ClipboardXError::Storage(cbx_model::StorageError::NotFound(
+                    _
+                )))
+            ));
+        })
+    }
+
+    #[test]
+    fn failed_write_preserves_queue_until_successful_retry() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let failure = rt.advance_sequential_paste_queue_with(|_| {
+                Err(PlatformError::Clipboard("busy".into()))
+            });
+            assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
+            assert!(matches!(
+                failure,
+                Err(ClipboardXError::Platform(PlatformError::Clipboard(_)))
+            ));
+            assert_eq!(
+                rt.take_pending_toast(),
+                Some(crate::t!("queue.failed_toast").into_owned())
+            );
+            let retry = rt.advance_sequential_paste_queue_with(|_| Ok(()));
+            assert!(
+                matches!(retry, Ok(QueueAdvanceOutcome::Completed { item_id, completed_total: 1 }) if item_id == id)
+            );
+        })
+    }
+
+    #[test]
+    fn capture_during_write_can_compact_only_the_consumed_prefix() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
+            let id = rt.render_snapshot().clips[0].id;
+            let cap = cbx_shell_fsm::SequentialPasteQueue::MAX_QUEUE_ITEMS;
+            rt.enqueue_sequential_paste(vec![id; cap]);
+            rt.toggle_sequential_queue_recording();
+            assert!(rt.advance_sequential_paste_queue_with(|_| Ok(())).is_ok());
+            let next = ClipItemId(20);
+            let result = rt.advance_sequential_paste_queue_with(|_| {
+                assert!(
+                    rt.paste_queue
+                        .try_lock()
+                        .is_ok_and(|mut q| q.on_captured_clip(next))
+                );
+                Ok(())
+            });
+            assert!(
+                matches!(result, Ok(QueueAdvanceOutcome::Advanced { item_id, .. }) if item_id == id)
+            );
+            assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (2, cap));
+            assert!(
+                rt.paste_queue
+                    .lock()
+                    .is_ok_and(|q| q.items().last() == Some(&next))
+            );
+        })
     }
 }

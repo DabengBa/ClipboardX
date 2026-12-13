@@ -292,6 +292,7 @@ queue:
   enqueued_toast: "已加入顺序粘贴队列（共 %{total} 条）· 按 %{hotkey} 逐格粘贴"
   recording_on_toast: "已开启连续复制入队：新复制的条目将自动按序入队"
   completed_toast: "顺序粘贴队列已全部贴完（共 %{total} 条）"
+  failed_toast: "未能将当前条目写入剪贴板，已保留队列进度。请重试。"
   cleared_toast: "已清空并退出顺序粘贴队列"
 transform:
   section_clean_ext: "清洗扩展"

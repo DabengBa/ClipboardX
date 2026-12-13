@@ -272,7 +272,7 @@ impl HistoryPanel {
                 .spawn(async move { engine.clear_unpinned().unwrap_or(0) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
-                panel.runtime.reconcile_paste_queue_against_snapshot();
+                panel.runtime.reconcile_paste_queue();
                 panel.item_cache.clear();
                 panel.refresh_items_with_scroll(cx, true);
                 panel.show_toast(

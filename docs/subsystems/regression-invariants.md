@@ -33,3 +33,11 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 ## 启动与重启
 
 [cli_options](../../crates/cbx-engine/src/paths.rs) 跳过可执行文件名，独立的 `--data-dir`、`--open-settings` 各绑定下一词，即使该词以连字符开头。未绑定的 `--` 结束解析。目录采用最后一个非空覆盖值。[模式识别](../../crates/cbx-app/src/daemon/mod.rs) 与 [重启参数构造](../../crates/cbx-app/src/daemon/launch.rs) 共用该规则，两个可执行入口复用启动流程。
+
+## 顺序粘贴队列
+
+[SequentialPasteQueue](../../crates/cbx-shell-fsm/src/paste_queue.rs) 使用 `peek` 读取待贴项，满载时可以回收已消费前缀。`retain_items` 稳定过滤并修正游标。停止已耗尽的录制后，下次从空队列开始。
+
+[AppRuntime](../../crates/cbx-app/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可以追加和回收已消费前缀。加载和剪贴板写入期间释放队列锁，写入成功并复核队首后再推进。`advance_sequential_paste_queue` 用 Result 返回失败，加载或写入失败保留重试位置。成功仅表示剪贴板已接受写入，系统粘贴仍异步执行。
+
+`reconcile_paste_queue` 经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理。搜索结果不可见、分页截断或引擎不可用均不能作为已删除的依据。无头测试使用临时存储和可控写入结果。

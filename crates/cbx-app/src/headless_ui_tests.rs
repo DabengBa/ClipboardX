@@ -726,7 +726,6 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
         c.paste_mode = PasteActionMode::CopyOnly;
     });
@@ -879,10 +878,10 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     assert!(vcx.debug_bounds("history-paste-queue-banner").is_some());
     assert!(vcx.debug_bounds("queue-banner-advance-btn").is_some());
 
-    let first_out = runtime.advance_sequential_paste_queue();
+    let first_out = runtime.advance_sequential_paste_queue_with(|_| Ok(()));
     assert!(matches!(
         first_out,
-        QueueAdvanceOutcome::Advanced { item_id, .. } if item_id == clip_ids[0]
+        Ok(QueueAdvanceOutcome::Advanced { item_id, .. }) if item_id == clip_ids[0]
     ));
     assert_eq!(runtime.paste_queue_snapshot().badge_fraction(), (2, 3));
 
@@ -999,9 +998,6 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     });
     assert!(runtime.snapshot_config().mouse_trigger_button.is_enabled());
 
-    if let Some(prev) = prior_clip {
-        let _ = runtime.platform.write_clipboard(&prev);
-    }
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }

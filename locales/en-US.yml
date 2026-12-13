@@ -292,6 +292,7 @@ queue:
   enqueued_toast: "Queued %{total} items · Press %{hotkey} to paste sequentially"
   recording_on_toast: "Sequential copy-to-queue armed: newly copied items append in order"
   completed_toast: "Sequential paste queue finished (%{total} items)"
+  failed_toast: "Could not copy this item to the clipboard. Queue progress was saved. Try again."
   cleared_toast: "Cleared sequential paste queue"
 transform:
   section_clean_ext: "Clean Plus"

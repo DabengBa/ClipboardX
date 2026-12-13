@@ -9,7 +9,7 @@ use cbx_model::ClipItemId;
 pub struct PasteQueueSnapshot {
     /// Whether continuous copy-capture enqueue mode is currently armed.
     pub capture_recording: bool,
-    /// Zero-based index of the next item to paste (`0..total`).
+    /// Next slot, equal to `total` while recording waits for another capture.
     pub cursor: usize,
     /// Total number of items currently loaded in the queue.
     pub total: usize,
@@ -81,12 +81,8 @@ impl SequentialPasteQueue {
     /// Replaces the queue with an ordered batch of selected clip IDs and resets `cursor = 0`.
     pub fn load_batch(&mut self, ordered_ids: impl IntoIterator<Item = ClipItemId>) -> usize {
         self.items.clear();
-        for id in ordered_ids {
-            if self.items.len() >= Self::MAX_QUEUE_ITEMS {
-                break;
-            }
-            self.items.push(id);
-        }
+        self.items
+            .extend(ordered_ids.into_iter().take(Self::MAX_QUEUE_ITEMS));
         self.cursor = 0;
         self.items.len()
     }
@@ -94,17 +90,25 @@ impl SequentialPasteQueue {
     /// Toggles continuous copy-capture enqueue mode, returning the new recording flag.
     pub fn set_capture_recording(&mut self, enabled: bool) -> bool {
         self.capture_recording = enabled;
+        if !enabled && self.cursor == self.items.len() {
+            self.clear();
+        }
         self.capture_recording
     }
 
     /// Appends a newly captured clipboard item when `capture_recording` is active, suppressing
     /// immediate back-to-back duplicate IDs caused by multi-phase OS clipboard updates.
     pub fn on_captured_clip(&mut self, id: ClipItemId) -> bool {
-        if !self.capture_recording || self.items.len() >= Self::MAX_QUEUE_ITEMS {
+        if !self.capture_recording || self.items.last().copied() == Some(id) {
             return false;
         }
-        if self.items.last().copied() == Some(id) {
-            return false;
+        // Keep badge progress until the bounded buffer needs the consumed slots.
+        if self.items.len() == Self::MAX_QUEUE_ITEMS {
+            if self.cursor == 0 {
+                return false;
+            }
+            self.items.drain(..self.cursor);
+            self.cursor = 0;
         }
         self.items.push(id);
         true
@@ -112,25 +116,31 @@ impl SequentialPasteQueue {
 
     /// Removes a deleted item ID from the queue while keeping `cursor` aligned.
     pub fn remove_deleted_item(&mut self, deleted_id: ClipItemId) -> bool {
-        let mut removed_any = false;
-        let mut idx = 0usize;
-        while idx < self.items.len() {
-            if self.items[idx] == deleted_id {
-                let _ = self.items.remove(idx);
-                if idx < self.cursor {
-                    self.cursor = self.cursor.saturating_sub(1);
-                }
-                removed_any = true;
-            } else {
-                idx += 1;
+        self.retain_items(|id| id != deleted_id)
+    }
+
+    /// Stable filtering keeps consumed and pending slots on their respective sides of the cursor.
+    pub fn retain_items(&mut self, keep: impl Fn(ClipItemId) -> bool) -> bool {
+        let old_len = self.items.len();
+        let mut index = 0;
+        let old_cursor = self.cursor;
+        self.items.retain(|&id| {
+            let retain = keep(id);
+            if index < old_cursor && !retain {
+                self.cursor -= 1;
             }
-        }
-        if self.items.is_empty() {
-            self.cursor = 0;
-        } else if self.cursor >= self.items.len() && !self.capture_recording {
+            index += 1;
+            retain
+        });
+        if self.cursor == self.items.len() && !self.capture_recording {
             self.clear();
         }
-        removed_any
+        old_len != self.items.len()
+    }
+
+    /// Inspects the next slot without consuming it before a fallible clipboard write.
+    pub fn peek(&self) -> Option<ClipItemId> {
+        self.items.get(self.cursor).copied()
     }
 
     /// Pops the current item at `cursor` and advances to the next slot.
@@ -228,24 +238,76 @@ mod tests {
         assert!(!q.snapshot().is_active());
     }
 
+    #[test]
+    fn recording_reuses_consumed_capacity_at_every_cursor_without_replaying_items() {
+        let cap = SequentialPasteQueue::MAX_QUEUE_ITEMS;
+        let ids: Vec<_> = (0..cap * 2).map(|i| ClipItemId(i as i64)).collect();
+        for consumed in 0..=cap {
+            let mut q = SequentialPasteQueue::new();
+            q.set_capture_recording(true);
+            q.load_batch(ids[..cap].iter().copied());
+            for _ in 0..consumed {
+                q.advance();
+            }
+            assert!(!q.on_captured_clip(ids[cap - 1]));
+            for &id in &ids[cap..cap + consumed] {
+                assert!(q.on_captured_clip(id), "consumed={consumed}, id={id:?}");
+            }
+            assert!(!q.on_captured_clip(ClipItemId(-1)));
+            assert_eq!(q.snapshot().total, cap);
+            assert_eq!(
+                &q.items()[q.snapshot().cursor..],
+                &ids[consumed..cap + consumed]
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_after_drain_starts_a_clean_recording_session() {
+        for size in 1..=SequentialPasteQueue::MAX_QUEUE_ITEMS {
+            let mut q = SequentialPasteQueue::new();
+            q.set_capture_recording(true);
+            q.load_batch(std::iter::repeat_n(ClipItemId(1), size));
+            for _ in 0..size {
+                q.advance();
+            }
+            q.set_capture_recording(false);
+            assert_eq!(q.snapshot(), PasteQueueSnapshot::default());
+            q.set_capture_recording(true);
+            assert!(q.on_captured_clip(ClipItemId(1)));
+        }
+    }
+
     proptest! {
         #[test]
         fn proptest_queue_cursor_never_exceeds_len_and_deletions_preserve_order(
             ops in proptest::collection::vec((0u8..5, 1i64..12), 1..80)
         ) {
             let mut q = SequentialPasteQueue::new();
+            let mut pending = std::collections::VecDeque::new();
             for (kind, raw_id) in ops {
                 let id = ClipItemId(raw_id);
                 match kind {
                     0 => { q.set_capture_recording(true); }
                     1 => { q.set_capture_recording(false); }
-                    2 => { let _ = q.on_captured_clip(id); }
-                    3 => { let _ = q.advance(); }
-                    _ => { let _ = q.remove_deleted_item(id); }
+                    2 => if q.on_captured_clip(id) { pending.push_back(id); },
+                    3 => {
+                        let pasted = match q.advance() {
+                            QueueAdvanceOutcome::Empty => None,
+                            QueueAdvanceOutcome::Advanced { item_id, .. }
+                            | QueueAdvanceOutcome::Completed { item_id, .. } => Some(item_id),
+                        };
+                        prop_assert_eq!(pasted, pending.pop_front());
+                    }
+                    _ => {
+                        q.remove_deleted_item(id);
+                        pending.retain(|&queued| queued != id);
+                    }
                 }
                 let snap = q.snapshot();
                 prop_assert!(snap.cursor <= snap.total);
                 prop_assert!(snap.total <= SequentialPasteQueue::MAX_QUEUE_ITEMS);
+                prop_assert_eq!(&q.items()[snap.cursor..], pending.make_contiguous());
             }
         }
     }
