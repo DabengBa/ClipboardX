@@ -711,23 +711,26 @@ impl<S: Read + Write> EisKeyboardSession<S> {
         set_nonblocking: &mut impl FnMut(&mut S, bool) -> io::Result<()>,
     ) -> io::Result<Option<EisFrame>> {
         let mut header = [0u8; EIS_HEADER_BYTES];
-        match reader.read(&mut header[..1]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "EIS server closed transport stream",
-                ));
+        loop {
+            match reader.read(&mut header[..1]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "EIS server closed transport stream",
+                    ));
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
             }
-            Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
         }
         // First byte arrived: switch to timeout-bounded blocking mode so a split header/payload
         // never triggers a spurious `WouldBlock` that desynchronizes the wire stream.
@@ -776,8 +779,10 @@ impl<S: Read + Write> EisKeyboardSession<S> {
 
         let mut held_keys: Vec<u32> = Vec::with_capacity(steps.len());
         for &step in steps {
-            if let Err(write_err) = self.write_key_step_bundle_unflushed(step) {
-                self.rollback_held_keys_and_stop(&held_keys);
+            if let Err((write_err, wrote_partial)) = self.write_key_step_bundle_tracked(step) {
+                if !wrote_partial {
+                    self.rollback_held_keys_and_stop(&held_keys);
+                }
                 return Err(write_err);
             }
             if step.pressed && !held_keys.contains(&step.keycode) {
@@ -794,13 +799,16 @@ impl<S: Read + Write> EisKeyboardSession<S> {
             }
         }
 
-        if !held_keys.is_empty() {
-            for &lingering in held_keys.iter().rev() {
-                if let Err(err) = self.write_single_key_and_frame(EisKeyStep::release(lingering)) {
+        for &lingering in held_keys.iter().rev() {
+            let res = self
+                .write_key_step_bundle_tracked(EisKeyStep::release(lingering))
+                .and_then(|()| self.stream.flush().map_err(|e| (e, false)));
+            if let Err((err, wrote_partial)) = res {
+                if !wrote_partial {
                     let _ = self.write_stop_emulating();
                     let _ = self.stream.flush();
-                    return Err(err);
                 }
+                return Err(err);
             }
         }
 
@@ -849,42 +857,57 @@ impl<S: Read + Write> EisKeyboardSession<S> {
     fn encode_key_step_bundle(&mut self, step: EisKeyStep) -> io::Result<Vec<u8>> {
         let mut key_payload = EisPayloadBuilder::new();
         key_payload.put_u32(step.keycode);
-        key_payload.put_u32(if step.pressed {
+        let state = if step.pressed {
             EI_KEY_STATE_PRESSED
         } else {
             EI_KEY_STATE_RELEASED
-        });
+        };
+        key_payload.put_u32(state);
         let key_frame =
             encode_eis_frame(self.keyboard_id, EI_KEYBOARD_REQ_KEY, &key_payload.finish())?;
-
         let mut frame_payload = EisPayloadBuilder::new();
         frame_payload.put_u32(self.last_serial);
         frame_payload.put_u64(self.next_monotonic_timestamp_us());
         let dev_frame =
             encode_eis_frame(self.device_id, EI_DEVICE_REQ_FRAME, &frame_payload.finish())?;
-
         let mut bundle = Vec::with_capacity(key_frame.len() + dev_frame.len());
         bundle.extend_from_slice(&key_frame);
         bundle.extend_from_slice(&dev_frame);
         Ok(bundle)
     }
 
-    fn write_key_step_bundle_unflushed(&mut self, step: EisKeyStep) -> io::Result<()> {
-        let bundle = self.encode_key_step_bundle(step)?;
-        self.stream.write_all(&bundle)
+    fn write_key_step_bundle_tracked(&mut self, step: EisKeyStep) -> Result<(), (io::Error, bool)> {
+        let bundle = self.encode_key_step_bundle(step).map_err(|e| (e, false))?;
+        let (mut slice, mut wrote_any) = (bundle.as_slice(), false);
+        while !slice.is_empty() {
+            match self.stream.write(slice) {
+                Ok(0) => {
+                    return Err((
+                        io::Error::new(io::ErrorKind::WriteZero, "EIS short write"),
+                        wrote_any,
+                    ));
+                }
+                Ok(n) => {
+                    wrote_any = true;
+                    slice = &slice[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((e, wrote_any)),
+            }
+        }
+        Ok(())
     }
 
     fn rollback_held_keys_and_stop(&mut self, held_keys: &[u32]) {
         for &held_code in held_keys.iter().rev() {
-            let _ = self.write_key_step_bundle_unflushed(EisKeyStep::release(held_code));
+            if let Err((_, true)) =
+                self.write_key_step_bundle_tracked(EisKeyStep::release(held_code))
+            {
+                return;
+            }
         }
         let _ = self.write_stop_emulating();
         let _ = self.stream.flush();
-    }
-
-    fn write_single_key_and_frame(&mut self, step: EisKeyStep) -> io::Result<()> {
-        self.write_key_step_bundle_unflushed(step)?;
-        self.stream.flush()
     }
 
     fn write_start_emulating(&mut self, sequence: u32) -> io::Result<()> {
