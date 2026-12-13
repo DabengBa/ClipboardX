@@ -88,13 +88,15 @@ proptest! {
 
         let work = (wl, wt, wl + ww, wt + wh);
         let (cx, cy) = clamp_origin_in_work_area(work, vw, vh, (px, py), 8);
-        prop_assert!(cx >= wl + 8);
-        prop_assert!(cy >= wt + 8);
-        if ww >= vw + 16 {
-            prop_assert!(cx + vw <= wl + ww - 8);
-        }
-        if wh >= vh + 16 {
-            prop_assert!(cy + vh <= wt + wh - 8);
+        for (pos, start, span, size, requested) in [(cx, wl, ww, vw, px), (cy, wt, wh, vh, py)] {
+            if size > span {
+                prop_assert_eq!(pos, start);
+            } else {
+                let padding = 8.min((span - size) / 2);
+                prop_assert!(pos >= start + padding);
+                prop_assert!(pos + size <= start + span - padding);
+                prop_assert_eq!(pos, requested.clamp(start + padding, start + span - padding - size));
+            }
         }
     }
 

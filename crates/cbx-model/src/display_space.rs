@@ -178,10 +178,31 @@ pub fn select_work_area_for_point(areas: &[ScreenRect], px: i32, py: i32) -> Opt
         return Some(hit);
     }
     areas.iter().copied().min_by_key(|&(l, t, r, b)| {
-        let cx = px.clamp(l, r.max(l));
-        let cy = py.clamp(t, b.max(t));
-        i64::from((px - cx).abs()) + i64::from((py - cy).abs())
+        let cx = px.clamp(l, r.saturating_sub(1).max(l));
+        let cy = py.clamp(t, b.saturating_sub(1).max(t));
+        u64::from(px.abs_diff(cx)) + u64::from(py.abs_diff(cy))
     })
+}
+
+/// Computes overflow-safe `(min_pos, max_pos)` bounds along a single monitor work-area axis.
+///
+/// Automatically scales down `margin` when `span_end - span_start` can fit `size` without the full
+/// two-sided margin, guaranteeing that `pos >= span_start` and `pos + size <= span_end` whenever
+/// the monitor span is at least `size`.
+pub fn work_span_bounds(span_start: i32, span_end: i32, size: i32, margin: i32) -> (i32, i32) {
+    let start = i64::from(span_start);
+    let end = i64::from(span_end);
+    let sz = i64::from(size.max(0));
+    let m = i64::from(margin.max(0));
+    let avail = end - start - sz;
+    if avail <= 0 {
+        (span_start, span_start)
+    } else {
+        let eff_m = m.min(avail / 2);
+        let min_pos = start + eff_m;
+        let max_pos = (end - sz - eff_m).max(min_pos);
+        (min_pos as i32, max_pos as i32)
+    }
 }
 
 /// Clamps a desired `(visual_w, visual_h)` visual origin strictly within `work_area` with `edge_margin`.
@@ -193,11 +214,8 @@ pub fn clamp_origin_in_work_area(
     edge_margin: i32,
 ) -> ScreenPoint {
     let (wl, wt, wr, wb) = work_area;
-    let margin = edge_margin.max(0);
-    let min_x = wl + margin;
-    let max_x = (wr - visual_w - margin).max(min_x);
-    let min_y = wt + margin;
-    let max_y = (wb - visual_h - margin).max(min_y);
+    let (min_x, max_x) = work_span_bounds(wl, wr, visual_w, edge_margin);
+    let (min_y, max_y) = work_span_bounds(wt, wb, visual_h, edge_margin);
     (
         preferred.0.clamp(min_x, max_x),
         preferred.1.clamp(min_y, max_y),
@@ -281,15 +299,14 @@ pub fn compute_transient_popup_origin(
 ) -> ScreenPoint {
     let (wl, wt, wr, wb) = work_area;
     let margin = margin.max(4);
-    let min_x = wl + margin;
-    let max_x = (wr - visual_w - margin).max(min_x);
-    let min_y = wt + margin;
-    let max_y = (wb - visual_h - margin).max(min_y);
-    let x = (anchor_x - visual_w / 2).clamp(min_x, max_x);
-    let y = if anchor_y - visual_h - margin >= min_y {
-        (anchor_y - visual_h - margin).clamp(min_y, max_y)
+    let (min_x, max_x) = work_span_bounds(wl, wr, visual_w, margin);
+    let (min_y, max_y) = work_span_bounds(wt, wb, visual_h, margin);
+    let x = anchor_x.saturating_sub(visual_w / 2).clamp(min_x, max_x);
+    let above = i64::from(anchor_y) - i64::from(visual_h) - i64::from(margin);
+    let y = if above >= i64::from(min_y) {
+        above.min(i64::from(max_y)) as i32
     } else {
-        (anchor_y + margin).clamp(min_y, max_y)
+        anchor_y.saturating_add(margin).clamp(min_y, max_y)
     };
     (x, y)
 }
@@ -715,6 +732,50 @@ impl CocoaMultiDisplaySpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_work_area_matches_minimum_pixel_distance_at_coordinate_limits() {
+        let areas = [(-8, -3, -4, 3), (0, 0, 5, 5), (6, 0, 10, 5)];
+        for x in (-10..14).chain([i32::MIN, i32::MAX]) {
+            for y in [i32::MIN, -4, 0, 3, 5, i32::MAX] {
+                let nearest = areas.iter().copied().min_by_key(|&(l, t, r, b)| {
+                    (l..r)
+                        .flat_map(|u| {
+                            (t..b).map(move |v| u64::from(x.abs_diff(u)) + u64::from(y.abs_diff(v)))
+                        })
+                        .min()
+                });
+                assert_eq!(
+                    select_work_area_for_point(&areas, x, y),
+                    nearest,
+                    "{x}, {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitting_popups_keep_as_much_margin_as_the_work_area_allows() {
+        assert_eq!(
+            clamp_origin_in_work_area((0, 0, 320, 240), 100, 226, (0, 0), 8),
+            (8, 7)
+        );
+        for extra in 0..=24 {
+            let work = (-204 - extra, -210 - extra, 0, 0);
+            for p in [0, i32::MIN, i32::MAX] {
+                for margin in [8, i32::MAX] {
+                    let pad = margin.min(extra / 2);
+                    for (x, y) in [
+                        clamp_origin_in_work_area(work, 204, 210, (p, p), margin),
+                        compute_transient_popup_origin(p, p, 204, 210, work, margin),
+                    ] {
+                        assert!((work.0 + pad..=-204 - pad).contains(&x), "{x}, {work:?}");
+                        assert!((work.1 + pad..=-210 - pad).contains(&y), "{y}, {work:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dpi_logical_shadow_margin_converts_accurately_across_monitors() {

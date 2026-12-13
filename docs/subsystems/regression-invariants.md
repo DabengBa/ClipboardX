@@ -41,3 +41,9 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 [AppRuntime](../../crates/cbx-app/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可以追加和回收已消费前缀。加载和剪贴板写入期间释放队列锁，写入成功并复核队首后再推进。`advance_sequential_paste_queue` 用 Result 返回失败，加载或写入失败保留重试位置。成功仅表示剪贴板已接受写入，系统粘贴仍异步执行。
 
 `reconcile_paste_queue` 经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理。搜索结果不可见、分页截断或引擎不可用均不能作为已删除的依据。无头测试使用临时存储和可控写入结果。
+
+## 显示器与弹窗
+
+[work_span_bounds](../../crates/cbx-model/src/display_space.rs) 在可容纳窗口时优先保持请求边距，空间不足则取剩余空间的一半向下取整。工作区为半开区间，最近像素按右端点和下端点减一计算。跨极端坐标使用无符号距离并扩宽累加。
+
+[停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 和 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。托盘初始视觉位置和物理位置须一致，插入点屏幕提示失效时使用在线显示器。240 像素工作区容纳 226 像素窗口时，两端各留 7 像素。

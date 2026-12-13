@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::popup_geometry::work_span_bounds;
 pub use crate::popup_geometry::*;
+use cbx_model::work_span_bounds;
 
 /// Logical width of the vertical idle mini-capsule docked along left or right screen edges.
 pub const CAPSULE_IDLE_WIDTH: f32 = 38.0;

@@ -1,37 +1,14 @@
 //! Multi-monitor work-area clamping, popup invocation positioning, DPI scale estimation,
 //! drawer expand/collapse origin planning, and toolkit-agnostic logical popup bounds.
 
-use cbx_model::{AppConfig, WindowPopupPosition, select_work_area_for_point};
+use cbx_model::{
+    AppConfig, WindowPopupPosition, compute_transient_popup_origin, select_work_area_for_point,
+    work_span_bounds,
+};
 
 use crate::dock_geometry::{
     DOCK_MARGIN_LOGICAL, HOVER_CARD_GAP, LogicalRect, TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH,
 };
-
-/// Computes overflow-safe `(min_pos, max_pos)` bounds along a single monitor work-area axis.
-///
-/// Automatically scales down `margin` when `span_end - span_start` can fit `size` without the full
-/// two-sided margin, guaranteeing that `pos >= span_start` and `pos + size <= span_end` whenever
-/// the monitor span is at least `size`.
-pub(crate) fn work_span_bounds(
-    span_start: i32,
-    span_end: i32,
-    size: i32,
-    margin: i32,
-) -> (i32, i32) {
-    let start = i64::from(span_start);
-    let end = i64::from(span_end);
-    let sz = i64::from(size.max(0));
-    let m = i64::from(margin.max(0));
-    let avail = end - start - sz;
-    if avail <= 0 {
-        (span_start, span_start)
-    } else {
-        let eff_m = m.min(avail / 2);
-        let min_pos = start + eff_m;
-        let max_pos = (end - sz - eff_m).max(min_pos);
-        (min_pos as i32, max_pos as i32)
-    }
-}
 
 fn centered_origin_in_work_area(
     work: (i32, i32, i32, i32),
@@ -223,13 +200,15 @@ pub fn resolve_popup_target_work_area(
         }
         WindowPopupPosition::FollowCaret => {
             if let Some((cl, ct, cr, cb)) = caret_rect {
-                let caret_match = caret_work_area.or_else(|| {
-                    select_work_area_for_point(
-                        all_work_areas,
-                        cl.saturating_add(cr.saturating_sub(cl) / 2),
-                        ct.saturating_add(cb.saturating_sub(ct) / 2),
-                    )
-                });
+                let caret_match = caret_work_area
+                    .filter(|area| all_work_areas.is_empty() || all_work_areas.contains(area))
+                    .or_else(|| {
+                        select_work_area_for_point(
+                            all_work_areas,
+                            cl.saturating_add(cr.saturating_sub(cl) / 2),
+                            ct.saturating_add(cb.saturating_sub(ct) / 2),
+                        )
+                    });
                 if caret_match.is_some() {
                     return caret_match;
                 }
@@ -288,7 +267,7 @@ where
         cursor_pos: target_input.cursor_pos,
         cursor_work_area: target_input.cursor_work_area,
         caret_rect: target_input.caret_rect,
-        caret_work_area: target_input.caret_work_area,
+        caret_work_area: initial_work,
         remembered_origin: target_input.remembered_origin,
         fallback_work_area: target_work.or(target_input.fallback_work_area),
         all_work_areas: target_input.all_work_areas,
@@ -396,7 +375,7 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
 
     let follow_cursor_or_center = || {
         if let Some((cx, cy)) = cursor_pos {
-            let offset = (margin.max(8) + 6).min(24);
+            let offset = margin.clamp(8, 18) + 6;
             let x = cx.saturating_add(offset).clamp(min_x, max_x);
             let y = cy.saturating_add(offset).clamp(min_y, max_y);
             (x, y)
@@ -629,7 +608,7 @@ pub fn compute_initial_tray_menu_logical_rect(
     scale: f32,
     shadow_margin: f32,
 ) -> Option<LogicalRect> {
-    let (wl, wt, wr, wb) = work_area?;
+    let work = work_area?;
     let scale = if scale.is_finite() {
         scale.clamp(1.0, 4.0)
     } else {
@@ -643,15 +622,8 @@ pub fn compute_initial_tray_menu_logical_rect(
     let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
     let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
-    let (min_x, max_x) = work_span_bounds(wl, wr, phys_w, margin);
-    let (min_y, max_y) = work_span_bounds(wt, wb, phys_h, margin);
-    let vis_x = anchor_x.saturating_sub(phys_w / 2).clamp(min_x, max_x);
-    let above_y = i64::from(anchor_y) - i64::from(phys_h) - i64::from(margin);
-    let vis_y = if above_y >= i64::from(min_y) {
-        above_y as i32
-    } else {
-        anchor_y.saturating_add(margin).clamp(min_y, max_y)
-    };
+    let (vis_x, vis_y) =
+        compute_transient_popup_origin(anchor_x, anchor_y, phys_w, phys_h, work, margin);
     let pad = shadow * 2.0;
     Some(LogicalRect {
         x: vis_x as f32 / scale - shadow,
@@ -703,6 +675,57 @@ pub fn compute_logical_hover_popup_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_menu_initial_visual_bounds_stay_above_taskbar_at_all_scales() {
+        for work in [(0, 0, 1920, 1040), (-1920, -1080, 0, -40)] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0] {
+                for y in work.3..=work.3 + 40 {
+                    let rect = compute_initial_tray_menu_logical_rect(
+                        work.2 - 16,
+                        y,
+                        Some(work),
+                        scale,
+                        52.0,
+                    );
+                    assert!(
+                        rect.is_some_and(|r| ((r.y + 52.0) * scale).round()
+                            + (TRAY_MENU_HEIGHT * scale).round()
+                            <= work.3 as f32),
+                        "anchor={y}, scale={scale}, rect={rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follow_caret_uses_online_monitor_when_hint_is_missing_or_stale() {
+        let screens = [(-2560, 0, 0, 1440), (0, 0, 1920, 1040)];
+        for caret_area in screens {
+            let cursor = screens[usize::from(caret_area == screens[0])];
+            for caret_work_area in [None, Some((3000, 0, 4000, 800)), Some(caret_area)] {
+                let x = caret_area.0 + 110;
+                let placement = resolve_popup_physical_placement(
+                    TargetMonitorInput {
+                        mode: WindowPopupPosition::FollowCaret,
+                        cursor_pos: Some((cursor.0 + 100, 500)),
+                        cursor_work_area: Some(cursor),
+                        caret_rect: Some((x, 400, x + 1, 422)),
+                        caret_work_area,
+                        remembered_origin: None,
+                        fallback_work_area: Some(cursor),
+                        all_work_areas: &screens,
+                    },
+                    336.0,
+                    440.0,
+                    |work| if work == Some(screens[0]) { 2.0 } else { 1.0 },
+                );
+                assert_eq!(placement.target_work_area, Some(caret_area));
+                assert_eq!(placement.visual_origin.map(|p| p.0), Some(x));
+            }
+        }
+    }
 
     #[test]
     fn external_monitor_unplug_reclamps_remembered_origin_onto_active_work_area() {
