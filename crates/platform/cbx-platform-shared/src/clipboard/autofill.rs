@@ -146,9 +146,7 @@ pub fn execute_secret_autofill(
         suppressor.suppress_all_for(Duration::from_millis(800));
         match action {
             AutofillAction::UsernameOnly => {
-                driver.write_clipboard(&ClipboardPayload::Text {
-                    plain: secret.username.clone(),
-                })?;
+                driver.write_confidential_text(&secret.username)?;
             }
             AutofillAction::FullSequence | AutofillAction::PasswordOnly => {
                 driver.write_confidential_text(&secret.password)?;
@@ -574,6 +572,96 @@ mod tests {
                     !ops.iter().any(|op| op == "write:s3cr3t-password"),
                     "password must never be written via standard unmarked clipboard (auto_paste={auto_paste}, action={action:?}): {ops:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_degraded_username_only_autofill_uses_confidential_channel() {
+        let driver = FakeDriver::new(Some(ClipboardPayload::Text {
+            plain: "prior-item".to_owned(),
+        }))
+        .with_caps(PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+        ));
+        let suppressor = SelfWriteSuppressor::new();
+        let entry = sample_entry(false);
+
+        assert!(
+            execute_account_autofill(
+                &driver,
+                &suppressor,
+                Some(ForegroundWindowToken(42)),
+                &entry,
+                AutofillAction::UsernameOnly,
+                true,
+            )
+            .is_ok()
+        );
+        let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(ops, vec!["write_confidential:dev@clipboardx.io"]);
+    }
+
+    #[test]
+    fn property_autofill_all_credential_writes_use_confidential_channel_across_modes_and_actions() {
+        for auto_paste in [true, false] {
+            for action in [
+                AutofillAction::UsernameOnly,
+                AutofillAction::PasswordOnly,
+                AutofillAction::FullSequence,
+            ] {
+                for restore_clipboard in [true, false] {
+                    let caps = if auto_paste {
+                        PlatformCapabilities::windows_desktop()
+                    } else {
+                        PlatformCapabilities::linux_wayland(
+                            false,
+                            ClipboardWatchMode::WaylandDataControlPolling,
+                        )
+                    };
+                    let driver = FakeDriver::new(Some(ClipboardPayload::Text {
+                        plain: "ordinary-user-clip".to_owned(),
+                    }))
+                    .with_caps(caps);
+                    let suppressor = SelfWriteSuppressor::new();
+                    let entry = sample_entry(false);
+                    assert!(
+                        execute_account_autofill(
+                            &driver,
+                            &suppressor,
+                            Some(ForegroundWindowToken(7)),
+                            &entry,
+                            action,
+                            restore_clipboard,
+                        )
+                        .is_ok()
+                    );
+                    let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+                    let expected_user_conf = format!("write_confidential:{}", entry.username);
+                    let expected_pass_conf = format!("write_confidential:{}", entry.password);
+                    let forbidden_user_plain = format!("write:{}", entry.username);
+                    let forbidden_pass_plain = format!("write:{}", entry.password);
+
+                    assert!(
+                        !ops.iter()
+                            .any(|op| op == &forbidden_user_plain || op == &forbidden_pass_plain),
+                        "vault credentials must never be written via unmarked standard clipboard (auto_paste={auto_paste}, action={action:?}, restore={restore_clipboard}): {ops:?}"
+                    );
+                    match (auto_paste, action) {
+                        (_, AutofillAction::UsernameOnly) => {
+                            assert!(ops.contains(&expected_user_conf));
+                        }
+                        (_, AutofillAction::PasswordOnly)
+                        | (false, AutofillAction::FullSequence) => {
+                            assert!(ops.contains(&expected_pass_conf));
+                        }
+                        (true, AutofillAction::FullSequence) => {
+                            assert!(ops.contains(&expected_user_conf));
+                            assert!(ops.contains(&expected_pass_conf));
+                        }
+                    }
+                }
             }
         }
     }
