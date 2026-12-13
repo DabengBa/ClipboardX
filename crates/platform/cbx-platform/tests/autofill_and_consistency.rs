@@ -490,3 +490,59 @@ fn property_autofill_paste_and_key_tap_enforce_identical_permission_and_security
         }
     }
 }
+
+#[test]
+fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_focus_injection() {
+    // 1. `chrome-remote-desktop` triggers `focus_bounce_before_paste` during autofill restore.
+    let mut bounce_state = MockState::new(PlatformCapabilities::macos_cocoa(true));
+    if let Some(m) = Arc::get_mut(&mut bounce_state) {
+        m.foreground_app = Some("chrome-remote-desktop".to_owned());
+    }
+    let bounce_bundle = bundle_from(Arc::clone(&bounce_state));
+    assert_eq!(
+        bounce_bundle.restore_and_verify_autofill_target(ForegroundWindowToken(55)),
+        Ok(())
+    );
+    let restore_count = bounce_state
+        .events
+        .lock()
+        .map(|g| g.iter().filter(|e| e.as_str() == "restore").count())
+        .unwrap_or(0);
+    assert_eq!(restore_count, 2);
+
+    // 2. If ClipboardX regains focus while waiting for modifiers to release, both synthetic paste
+    //    and synthetic key tap abort instead of injecting credentials into our own panel.
+    let paste_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Ok(mut q) = paste_state.own_focus_checks.lock() {
+        *q = VecDeque::from([true]);
+    }
+    let paste_bundle = bundle_from(Arc::clone(&paste_state));
+    assert!(matches!(
+        paste_bundle.simulate_paste_for_foreground(),
+        Err(PlatformError::Window(_))
+    ));
+    assert!(
+        paste_state
+            .pastes
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or(false)
+    );
+
+    let key_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Ok(mut q) = key_state.own_focus_checks.lock() {
+        *q = VecDeque::from([true]);
+    }
+    let key_bundle = bundle_from(Arc::clone(&key_state));
+    assert!(matches!(
+        key_bundle.simulate_key_tap(SimulatedKey::Tab),
+        Err(PlatformError::Window(_))
+    ));
+    assert!(
+        key_state
+            .key_taps
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or(false)
+    );
+}
