@@ -12,6 +12,7 @@ pub(crate) mod gpu_affinity;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;
+pub(crate) mod portal_desktop;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal_watchdog;
 #[cfg(target_os = "linux")]

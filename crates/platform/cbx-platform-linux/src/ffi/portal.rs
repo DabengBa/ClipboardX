@@ -10,163 +10,20 @@ use cbx_platform_shared::{
     CanonicalKey, HotkeyRegistrationIssue, is_reserved_system_hotkey, parse_hotkey_spec,
 };
 
-pub const PORTAL_APP_ID: &str = "dev.clipboardx.ClipboardX";
-pub const PORTAL_HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
+pub use super::portal_desktop::{
+    PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_REGISTER_RETRY_DELAYS_AFTER_WRITE,
+    PORTAL_REGISTER_RETRY_DELAYS_EXISTING, PortalRegisterOutcome,
+    desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
+    format_desktop_entry_exec_arg, is_portal_registry_already_registered,
+    is_retryable_portal_registry_error, is_valid_portal_app_id, portal_registry_retry_delays,
+    render_portal_desktop_entry, resolve_user_desktop_entry_path_from_env,
+    run_portal_register_with_retry, should_retry_portal_session_once,
+};
+
 pub const PORTAL_SHORTCUT_ID_TOGGLE: &str = "toggle_panel";
 pub const PORTAL_SHORTCUT_ID_COMPACT: &str = "toggle_compact";
 pub const PORTAL_SHORTCUT_ID_PAUSE: &str = "toggle_pause";
 pub const PORTAL_SHORTCUT_ID_QUEUE: &str = "clipboardx-queue-advance";
-
-const PORTAL_DESKTOP_FILENAME: &str = "dev.clipboardx.ClipboardX.desktop";
-const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
-
-/// Validates that `app_id` satisfies Freedesktop / `xdg-desktop-portal` reverse-DNS application ID
-/// rules (at least two dot-separated segments, ASCII identifier characters, `<= 255` bytes).
-pub fn is_valid_portal_app_id(app_id: &str) -> bool {
-    if app_id.is_empty() || app_id.len() > 255 || !app_id.contains('.') {
-        return false;
-    }
-    let mut segments = 0usize;
-    for seg in app_id.split('.') {
-        let mut bytes = seg.bytes();
-        let Some(first) = bytes.next() else {
-            return false;
-        };
-        if !(first.is_ascii_alphabetic() || first == b'_') {
-            return false;
-        }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-            return false;
-        }
-        segments += 1;
-    }
-    segments >= 2
-}
-
-/// Resolves the user-level `.desktop` entry path for [`PORTAL_APP_ID`] under
-/// `$XDG_DATA_HOME/applications/` or `$HOME/.local/share/applications/`.
-pub fn resolve_user_desktop_entry_path_from_env(
-    xdg_data_home: Option<&str>,
-    home: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(xdg)
-                .join("applications")
-                .join(PORTAL_DESKTOP_FILENAME),
-        );
-    }
-    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(h)
-                .join(".local")
-                .join("share")
-                .join("applications")
-                .join(PORTAL_DESKTOP_FILENAME),
-        );
-    }
-    None
-}
-
-/// Builds the ordered XDG desktop-entry search paths for [`PORTAL_APP_ID`] across user and system
-/// data directories.
-pub fn desktop_entry_search_paths_from_env(
-    xdg_data_home: Option<&str>,
-    home: Option<&str>,
-    xdg_data_dirs: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(user_path) = resolve_user_desktop_entry_path_from_env(xdg_data_home, home) {
-        paths.push(user_path);
-    }
-    let dirs = xdg_data_dirs
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_XDG_DATA_DIRS);
-    for dir in dirs.split(':') {
-        let trimmed = dir.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let candidate = PathBuf::from(trimmed)
-            .join("applications")
-            .join(PORTAL_DESKTOP_FILENAME);
-        if !paths.contains(&candidate) {
-            paths.push(candidate);
-        }
-    }
-    paths
-}
-
-/// Formats an executable path for a Freedesktop Desktop Entry `Exec=` value, rejecting control
-/// characters and applying Desktop Entry quoting and `%` escaping when needed.
-pub fn format_desktop_entry_exec_arg(exec_path: &Path) -> Option<String> {
-    cbx_platform_shared::format_freedesktop_desktop_exec_arg(exec_path)
-}
-
-const PORTAL_MANAGED_DESKTOP_MARKER: &str = "# Managed by ClipboardX";
-
-/// Renders a hidden (`NoDisplay=true`) user-level Freedesktop `.desktop` file so bare tarballs and
-/// AppImages can register [`PORTAL_APP_ID`] with `org.freedesktop.portal.Registry` without
-/// polluting the desktop launcher menu.
-pub fn render_portal_desktop_entry(exec_path: &Path) -> Option<String> {
-    let exec_arg = format_desktop_entry_exec_arg(exec_path)?;
-    Some(format!(
-        "[Desktop Entry]\n{PORTAL_MANAGED_DESKTOP_MARKER}\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass=clipboardx\nNoDisplay=true\nCategories=Utility;\n"
-    ))
-}
-
-/// Ensures a `.desktop` entry for [`PORTAL_APP_ID`] exists in `search_paths`.
-///
-/// - Never creates or modifies a user entry when a system-level entry already exists in another
-///   XDG data directory.
-/// - Never overwrites a hand-authored or externally managed `user_target` lacking the managed
-///   marker comment (fail-closed on unreadable files).
-/// - Atomically refreshes a ClipboardX-managed `user_target` when the executable path changes
-///   (e.g. moving a portable tarball or upgrading a versioned `.AppImage`).
-pub fn ensure_portal_desktop_entry_in(
-    search_paths: &[PathBuf],
-    user_target: &Path,
-    exec_path: &Path,
-) -> io::Result<bool> {
-    if search_paths.iter().any(|p| p != user_target && p.is_file()) {
-        return Ok(false);
-    }
-    let Some(content) = render_portal_desktop_entry(exec_path) else {
-        return Ok(false);
-    };
-    if user_target.is_file() {
-        let Ok(existing) = fs::read_to_string(user_target) else {
-            return Ok(false);
-        };
-        if !existing.contains(PORTAL_MANAGED_DESKTOP_MARKER) || existing == content {
-            return Ok(false);
-        }
-    }
-    if let Some(parent) = user_target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = user_target.with_extension(format!("desktop.tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)?;
-    if let Err(err) = file
-        .write_all(content.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-    if let Err(err) = fs::rename(&tmp_path, user_target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(true)
-}
 
 /// Sanitizes a D-Bus unique connection name (e.g. `":1.142"`) into the XDG Portal sender token
 /// format (`"1_142"`).
@@ -497,6 +354,12 @@ mod linux_imp {
         to_xdg_portal_preferred_trigger,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
+    use crate::ffi::portal_desktop::{
+        PortalRegisterOutcome, refresh_desktop_entry_caches_best_effort,
+        run_portal_register_with_retry, should_retry_portal_session_once,
+    };
+
+    type HotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
 
     const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
     const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -504,14 +367,14 @@ mod linux_imp {
     const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
     const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
-    fn ensure_default_portal_desktop_entry() {
+    fn ensure_default_portal_desktop_entry() -> bool {
         let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
         let home = std::env::var("HOME").ok();
         let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
         let Some(user_target) =
             resolve_user_desktop_entry_path_from_env(xdg_data_home.as_deref(), home.as_deref())
         else {
-            return;
+            return false;
         };
         let search_paths = desktop_entry_search_paths_from_env(
             xdg_data_home.as_deref(),
@@ -524,48 +387,88 @@ mod linux_imp {
             .filter(|p| p.is_file())
             .or_else(|| std::env::current_exe().ok());
         let Some(exec_path) = exec_path else {
-            return;
+            return false;
         };
         match ensure_portal_desktop_entry_in(&search_paths, &user_target, &exec_path) {
-            Ok(true) => tracing::debug!(
-                app_id = PORTAL_APP_ID,
-                "created user-level desktop entry for XDG Portal app_id registration"
-            ),
-            Ok(false) => {}
-            Err(err) => tracing::debug!(
-                error = %err,
-                "skipped user-level desktop entry creation for XDG Portal"
-            ),
+            Ok(true) => {
+                if let Some(apps_dir) = user_target.parent() {
+                    refresh_desktop_entry_caches_best_effort(apps_dir);
+                }
+                tracing::debug!(
+                    app_id = PORTAL_APP_ID,
+                    "created user-level desktop entry for XDG Portal app_id registration"
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "skipped user-level desktop entry creation for XDG Portal"
+                );
+                false
+            }
         }
     }
 
     /// Registers [`PORTAL_APP_ID`] with `org.freedesktop.host.portal.Registry` on `conn` before
     /// the first portal method call so unsandboxed tarballs/AppImages satisfy `xdg-desktop-portal`
     /// 1.18+ `GlobalShortcuts` / `RemoteDesktop` app-id checks.
-    fn register_portal_app_id_best_effort(conn: &Connection) {
-        ensure_default_portal_desktop_entry();
+    ///
+    /// Returns `true` when the user-level `.desktop` file was freshly created or updated during
+    /// this invocation.
+    fn register_portal_app_id_best_effort(conn: &Connection) -> bool {
+        let desktop_entry_changed = ensure_default_portal_desktop_entry();
         let Ok(registry_proxy) = Proxy::new(
             conn,
             PORTAL_DEST,
             PORTAL_OBJECT_PATH,
             PORTAL_HOST_REGISTRY_IFACE,
         ) else {
-            return;
+            return desktop_entry_changed;
         };
-        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-        match registry_proxy.call::<_, _, ()>("Register", &(PORTAL_APP_ID, opts)) {
-            Ok(()) => tracing::info!(
+        let outcome = run_portal_register_with_retry(
+            desktop_entry_changed,
+            || {
+                let opts: HashMap<&str, Value<'_>> = HashMap::new();
+                registry_proxy
+                    .call::<_, _, ()>("Register", &(PORTAL_APP_ID, opts))
+                    .map_err(|err| err.to_string())
+            },
+            thread::sleep,
+        );
+        match outcome {
+            PortalRegisterOutcome::Registered { attempts } => tracing::info!(
                 app_id = PORTAL_APP_ID,
                 interface = PORTAL_HOST_REGISTRY_IFACE,
+                attempts,
                 "registered application ID with XDG Host Portal Registry"
             ),
-            Err(err) => tracing::warn!(
+            PortalRegisterOutcome::AlreadyRegistered { attempts } => tracing::debug!(
                 app_id = PORTAL_APP_ID,
                 interface = PORTAL_HOST_REGISTRY_IFACE,
-                error = %err,
+                attempts,
+                "application ID already registered with XDG Host Portal Registry"
+            ),
+            PortalRegisterOutcome::PermanentError { attempts, error } => tracing::warn!(
+                app_id = PORTAL_APP_ID,
+                interface = PORTAL_HOST_REGISTRY_IFACE,
+                attempts,
+                error = %error,
                 "XDG Host Portal Registry.Register returned error"
             ),
+            PortalRegisterOutcome::RetryExhausted {
+                attempts,
+                last_error,
+            } => tracing::warn!(
+                app_id = PORTAL_APP_ID,
+                interface = PORTAL_HOST_REGISTRY_IFACE,
+                attempts,
+                error = %last_error,
+                "XDG Host Portal Registry.Register failed after retries"
+            ),
         }
+        desktop_entry_changed
     }
 
     const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(4);
@@ -694,17 +597,27 @@ mod linux_imp {
 
     struct PortalHotkeySubscription {
         rx: Receiver<HotkeyEventKind>,
-        conn: Connection,
+        active_conn: Arc<Mutex<Connection>>,
         stop_flag: Arc<AtomicBool>,
         toggle_held: Arc<AtomicBool>,
         active_request_path: Arc<Mutex<Option<String>>>,
         active_session_path: Arc<Mutex<Option<String>>>,
+        wakeup: HotkeyWakeupSlot,
         worker: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl HotkeySubscription for PortalHotkeySubscription {
         fn poll_event(&self) -> Option<HotkeyEventKind> {
             self.rx.try_recv().ok()
+        }
+
+        fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+            if let Ok(mut slot) = self.wakeup.lock() {
+                *slot = Some(callback);
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -723,15 +636,18 @@ mod linux_imp {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
-            if let Some(req) = req_path {
-                close_portal_object_best_effort(&self.conn, &req, PORTAL_REQUEST_IFACE);
+            let conn_snap = self.active_conn.lock().ok().map(|g| g.clone());
+            if let Some(conn) = conn_snap {
+                if let Some(req) = req_path {
+                    close_portal_object_best_effort(&conn, &req, PORTAL_REQUEST_IFACE);
+                }
+                if let Some(sess) = sess_path {
+                    close_portal_object_best_effort(&conn, &sess, PORTAL_SESSION_IFACE);
+                }
+                // Closing the dedicated portal connection immediately terminates blocking
+                // `MessageIterator::next()` calls in the worker thread so `join()` never deadlocks.
+                let _ = conn.close();
             }
-            if let Some(sess) = sess_path {
-                close_portal_object_best_effort(&self.conn, &sess, PORTAL_SESSION_IFACE);
-            }
-            // Closing the dedicated portal connection immediately terminates blocking
-            // `MessageIterator::next()` calls in the worker thread so `join()` never deadlocks.
-            let _ = self.conn.clone().close();
 
             if let Ok(mut slot) = self.worker.lock()
                 && let Some(handle) = slot.take()
@@ -776,7 +692,7 @@ mod linux_imp {
         let conn = Connection::session().map_err(|err| {
             PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
-        register_portal_app_id_best_effort(&conn);
+        let desktop_entry_changed = register_portal_app_id_best_effort(&conn);
         let portal_proxy = Proxy::new(
             &conn,
             PORTAL_DEST,
@@ -814,9 +730,12 @@ mod linux_imp {
             pause_trigger,
         );
 
-        let sub_conn = conn.clone();
+        let active_conn = Arc::new(Mutex::new(conn.clone()));
+        let wakeup: HotkeyWakeupSlot = Arc::new(Mutex::new(None));
         let params = PortalWorkerParams {
             conn,
+            active_conn: Arc::clone(&active_conn),
+            desktop_entry_changed,
             specs: specs_owned,
             queue: queue_pair,
             required_slot,
@@ -825,6 +744,7 @@ mod linux_imp {
             toggle_held: worker_held,
             active_request_path: worker_req,
             active_session_path: worker_sess,
+            wakeup: Arc::clone(&wakeup),
             on_issue,
         };
 
@@ -839,17 +759,20 @@ mod linux_imp {
 
         Ok(Box::new(PortalHotkeySubscription {
             rx,
-            conn: sub_conn,
+            active_conn,
             stop_flag,
             toggle_held,
             active_request_path,
             active_session_path,
+            wakeup,
             worker: Mutex::new(Some(worker)),
         }))
     }
 
     struct PortalWorkerParams {
         conn: Connection,
+        active_conn: Arc<Mutex<Connection>>,
+        desktop_entry_changed: bool,
         specs: (String, String, String, String, String, String),
         queue: Option<(String, String)>,
         required_slot: Option<HotkeyEventKind>,
@@ -858,40 +781,72 @@ mod linux_imp {
         toggle_held: Arc<AtomicBool>,
         active_request_path: Arc<Mutex<Option<String>>>,
         active_session_path: Arc<Mutex<Option<String>>>,
+        wakeup: HotkeyWakeupSlot,
         on_issue: HotkeyRegistrationIssueCallback,
     }
 
-    fn run_portal_session_worker(params: PortalWorkerParams) {
-        let PortalWorkerParams {
+    struct PortalSessionBindCtx<'a> {
+        conn: &'a Connection,
+        specs: &'a (String, String, String, String, String, String),
+        queue: Option<&'a (String, String)>,
+        required_slot: Option<HotkeyEventKind>,
+        stop_flag: &'a AtomicBool,
+        active_request_path: &'a Mutex<Option<String>>,
+        active_session_path: &'a Mutex<Option<String>>,
+    }
+
+    fn sleep_interruptible(total: Duration, stop_flag: &AtomicBool) -> bool {
+        let deadline = Instant::now() + total;
+        while Instant::now() < deadline {
+            if stop_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !stop_flag.load(Ordering::Acquire)
+    }
+
+    fn try_create_and_bind_portal_session(
+        ctx: PortalSessionBindCtx<'_>,
+    ) -> Result<(String, Vec<HotkeyRegistrationIssue>), HotkeyRegistrationIssue> {
+        let PortalSessionBindCtx {
             conn,
             specs,
             queue,
             required_slot,
-            tx,
             stop_flag,
-            toggle_held,
             active_request_path,
             active_session_path,
-            on_issue,
-        } = params;
+        } = ctx;
         let (toggle_spec, toggle_trig, compact_spec, compact_trig, pause_spec, pause_trig) = specs;
-        let Ok(portal_proxy) = Proxy::new(
-            &conn,
+        let portal_proxy = Proxy::new(
+            conn,
             PORTAL_DEST,
             PORTAL_OBJECT_PATH,
             PORTAL_GLOBAL_SHORTCUTS_IFACE,
-        ) else {
-            return;
-        };
+        )
+        .map_err(|err| HotkeyRegistrationIssue {
+            slot: required_slot,
+            shortcut: toggle_spec.clone(),
+            reason: format!("Portal proxy failed: {err}"),
+        })?;
 
         let create_token = next_portal_token("req_create");
         let session_token = next_portal_token("sess");
-        let Some(expected_create_req) = expected_request_path(&conn, &create_token) else {
-            return;
+        let Some(expected_create_req) = expected_request_path(conn, &create_token) else {
+            return Err(HotkeyRegistrationIssue {
+                slot: required_slot,
+                shortcut: toggle_spec.clone(),
+                reason: "D-Bus connection lacks unique sender name".to_owned(),
+            });
         };
-        let Ok(mut sig_iter) = subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE) else {
-            return;
-        };
+        let mut sig_iter = subscribe_portal_signals(conn, PORTAL_REQUEST_IFACE).map_err(|err| {
+            HotkeyRegistrationIssue {
+                slot: required_slot,
+                shortcut: toggle_spec.clone(),
+                reason: format!("Portal signal subscription failed: {err}"),
+            }
+        })?;
 
         if let Ok(mut g) = active_request_path.lock() {
             *g = Some(expected_create_req);
@@ -901,57 +856,48 @@ mod linux_imp {
         create_opts.insert("handle_token", Value::from(create_token.as_str()));
         create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
-        let actual_create_path =
-            match portal_proxy.call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,)) {
-                Ok(p) => p.as_str().to_owned(),
-                Err(err) => {
-                    on_issue(HotkeyRegistrationIssue {
-                        slot: required_slot,
-                        shortcut: toggle_spec,
-                        reason: format!("Portal CreateSession failed: {err}"),
-                    });
-                    return;
-                }
-            };
+        let actual_create_path = portal_proxy
+            .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
+            .map(|p| p.as_str().to_owned())
+            .map_err(|err| HotkeyRegistrationIssue {
+                slot: required_slot,
+                shortcut: toggle_spec.clone(),
+                reason: format!("Portal CreateSession failed: {err}"),
+            })?;
         if let Ok(mut g) = active_request_path.lock() {
             *g = Some(actual_create_path.clone());
         }
 
         let session_path = match wait_for_portal_response(
-            &conn,
+            conn,
             &mut sig_iter,
             &actual_create_path,
-            &stop_flag,
+            stop_flag,
             CREATE_SESSION_TIMEOUT,
         ) {
             Ok((0, results)) => match extract_session_handle(&results) {
                 Some(s) => s,
                 None => {
-                    on_issue(HotkeyRegistrationIssue {
+                    return Err(HotkeyRegistrationIssue {
                         slot: required_slot,
-                        shortcut: toggle_spec,
+                        shortcut: toggle_spec.clone(),
                         reason: "Portal CreateSession returned empty session_handle".to_owned(),
                     });
-                    return;
                 }
             },
             Ok((code, _)) => {
-                on_issue(HotkeyRegistrationIssue {
+                return Err(HotkeyRegistrationIssue {
                     slot: required_slot,
-                    shortcut: toggle_spec,
+                    shortcut: toggle_spec.clone(),
                     reason: format!("Portal CreateSession rejected (code {code})"),
                 });
-                return;
             }
             Err(err) => {
-                if !stop_flag.load(Ordering::Acquire) {
-                    on_issue(HotkeyRegistrationIssue {
-                        slot: required_slot,
-                        shortcut: toggle_spec,
-                        reason: err,
-                    });
-                }
-                return;
+                return Err(HotkeyRegistrationIssue {
+                    slot: required_slot,
+                    shortcut: toggle_spec.clone(),
+                    reason: err,
+                });
             }
         };
 
@@ -959,15 +905,19 @@ mod linux_imp {
             *g = None;
         }
         if stop_flag.load(Ordering::Acquire) {
-            close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return;
+            close_portal_object_best_effort(conn, &session_path, PORTAL_SESSION_IFACE);
+            return Err(HotkeyRegistrationIssue {
+                slot: required_slot,
+                shortcut: toggle_spec.clone(),
+                reason: "Wayland portal request cancelled".to_owned(),
+            });
         }
         if let Ok(mut g) = active_session_path.lock() {
             *g = Some(session_path.clone());
         }
 
         let bind_token = next_portal_token("req_bind");
-        if let Some(exp_bind) = expected_request_path(&conn, &bind_token)
+        if let Some(exp_bind) = expected_request_path(conn, &bind_token)
             && let Ok(mut g) = active_request_path.lock()
         {
             *g = Some(exp_bind);
@@ -982,18 +932,18 @@ mod linux_imp {
         let mut shortcuts_arg = vec![
             (
                 PORTAL_SHORTCUT_ID_TOGGLE,
-                build_entry("Toggle ClipboardX Panel", &toggle_trig),
+                build_entry("Toggle ClipboardX Panel", toggle_trig),
             ),
             (
                 PORTAL_SHORTCUT_ID_COMPACT,
-                build_entry("Toggle Compact Mode", &compact_trig),
+                build_entry("Toggle Compact Mode", compact_trig),
             ),
             (
                 PORTAL_SHORTCUT_ID_PAUSE,
-                build_entry("Pause or Resume Capture", &pause_trig),
+                build_entry("Pause or Resume Capture", pause_trig),
             ),
         ];
-        if let Some((_, ref queue_trig)) = queue {
+        if let Some((_, queue_trig)) = queue {
             shortcuts_arg.push((
                 PORTAL_SHORTCUT_ID_QUEUE,
                 build_entry("Advance Paste Queue", queue_trig),
@@ -1004,8 +954,12 @@ mod linux_imp {
 
         let Ok(session_obj_path) = zbus::zvariant::ObjectPath::try_from(session_path.as_str())
         else {
-            close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return;
+            close_portal_object_best_effort(conn, &session_path, PORTAL_SESSION_IFACE);
+            return Err(HotkeyRegistrationIssue {
+                slot: required_slot,
+                shortcut: toggle_spec.clone(),
+                reason: "invalid Portal session object path".to_owned(),
+            });
         };
 
         let actual_bind_path = match portal_proxy.call::<_, _, OwnedObjectPath>(
@@ -1014,13 +968,12 @@ mod linux_imp {
         ) {
             Ok(p) => p.as_str().to_owned(),
             Err(err) => {
-                on_issue(HotkeyRegistrationIssue {
+                close_portal_object_best_effort(conn, &session_path, PORTAL_SESSION_IFACE);
+                return Err(HotkeyRegistrationIssue {
                     slot: required_slot,
-                    shortcut: toggle_spec,
+                    shortcut: toggle_spec.clone(),
                     reason: format!("Portal BindShortcuts failed: {err}"),
                 });
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return;
             }
         };
         if let Ok(mut g) = active_request_path.lock() {
@@ -1028,10 +981,10 @@ mod linux_imp {
         }
 
         let bind_outcome = wait_for_portal_response(
-            &conn,
+            conn,
             &mut sig_iter,
             &actual_bind_path,
-            &stop_flag,
+            stop_flag,
             BIND_SHORTCUTS_TIMEOUT,
         );
         if let Ok(mut g) = active_request_path.lock() {
@@ -1055,7 +1008,7 @@ mod linux_imp {
                 pause_spec.as_str(),
             ),
         ];
-        if let Some((ref queue_spec, _)) = queue {
+        if let Some((queue_spec, _)) = queue {
             requested_table.push((
                 PORTAL_SHORTCUT_ID_QUEUE,
                 HotkeyEventKind::AdvancePasteQueuePressed,
@@ -1068,36 +1021,101 @@ mod linux_imp {
                 let bound_owned = extract_bound_shortcut_ids(&results);
                 let bound_refs: Vec<&str> = bound_owned.iter().map(String::as_str).collect();
                 match evaluate_portal_bound_shortcuts(&requested_table, &bound_refs, code) {
-                    Ok(partial_issues) => {
-                        for issue in partial_issues {
-                            on_issue(issue);
-                        }
-                    }
+                    Ok(partial_issues) => Ok((session_path, partial_issues)),
                     Err((slot, shortcut, reason)) => {
-                        on_issue(HotkeyRegistrationIssue {
+                        close_portal_object_best_effort(conn, &session_path, PORTAL_SESSION_IFACE);
+                        Err(HotkeyRegistrationIssue {
                             slot: slot.or(required_slot),
                             shortcut,
                             reason,
-                        });
-                        close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                        return;
+                        })
                     }
                 }
             }
             Err(reason) => {
-                if !stop_flag.load(Ordering::Acquire) {
-                    on_issue(HotkeyRegistrationIssue {
-                        slot: required_slot,
-                        shortcut: toggle_spec,
-                        reason,
-                    });
-                }
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return;
+                close_portal_object_best_effort(conn, &session_path, PORTAL_SESSION_IFACE);
+                Err(HotkeyRegistrationIssue {
+                    slot: required_slot,
+                    shortcut: toggle_spec.clone(),
+                    reason,
+                })
             }
         }
+    }
 
-        drop(sig_iter);
+    fn run_portal_session_worker(params: PortalWorkerParams) {
+        let PortalWorkerParams {
+            mut conn,
+            active_conn,
+            desktop_entry_changed,
+            specs,
+            queue,
+            required_slot,
+            tx,
+            stop_flag,
+            toggle_held,
+            active_request_path,
+            active_session_path,
+            wakeup,
+            on_issue,
+        } = params;
+
+        let mut attempt = 0usize;
+        let session_path = loop {
+            match try_create_and_bind_portal_session(PortalSessionBindCtx {
+                conn: &conn,
+                specs: &specs,
+                queue: queue.as_ref(),
+                required_slot,
+                stop_flag: &stop_flag,
+                active_request_path: &active_request_path,
+                active_session_path: &active_session_path,
+            }) {
+                Ok((path, partial_issues)) => {
+                    for issue in partial_issues {
+                        on_issue(issue);
+                    }
+                    break path;
+                }
+                Err(issue) => {
+                    if let Ok(mut g) = active_request_path.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = active_session_path.lock() {
+                        *g = None;
+                    }
+                    if stop_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if should_retry_portal_session_once(
+                        attempt,
+                        desktop_entry_changed,
+                        &issue.reason,
+                    ) {
+                        attempt += 1;
+                        tracing::info!(
+                            attempt,
+                            reason = %issue.reason,
+                            "retrying XDG Desktop Portal GlobalShortcuts bind after desktop entry refresh"
+                        );
+                        if !sleep_interruptible(Duration::from_millis(500), &stop_flag) {
+                            return;
+                        }
+                        if let Ok(fresh_conn) = Connection::session() {
+                            let _ = register_portal_app_id_best_effort(&fresh_conn);
+                            if let Ok(mut slot) = active_conn.lock() {
+                                *slot = fresh_conn.clone();
+                            }
+                            conn = fresh_conn;
+                            continue;
+                        }
+                    }
+                    on_issue(issue);
+                    return;
+                }
+            }
+        };
+
         let Ok(mut shortcut_signals) =
             subscribe_portal_signals(&conn, PORTAL_GLOBAL_SHORTCUTS_IFACE)
         else {
@@ -1134,6 +1152,10 @@ mod linux_imp {
                 }
                 if let Some(ev) = map_portal_shortcut_signal(&shortcut_id, is_activated) {
                     let _ = tx.try_send(ev);
+                    let cb = wakeup.lock().ok().and_then(|g| g.clone());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
                 }
             }
         }
@@ -1194,7 +1216,7 @@ mod linux_imp {
         let conn = Connection::session().map_err(|err| {
             PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
-        register_portal_app_id_best_effort(&conn);
+        let _ = register_portal_app_id_best_effort(&conn);
         let rd_proxy = Proxy::new(
             &conn,
             PORTAL_DEST,

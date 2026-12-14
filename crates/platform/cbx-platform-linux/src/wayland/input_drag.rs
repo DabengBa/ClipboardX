@@ -21,14 +21,17 @@ pub use crate::ffi::eis::{
     encode_eis_frame, read_eis_frame,
 };
 pub use crate::ffi::portal::{
-    PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_SHORTCUT_ID_COMPACT,
-    PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE,
+    PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_REGISTER_RETRY_DELAYS_AFTER_WRITE,
+    PORTAL_REGISTER_RETRY_DELAYS_EXISTING, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE,
+    PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE, PortalRegisterOutcome,
     default_portal_restore_token_path, desktop_entry_search_paths_from_env,
     ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg,
-    is_private_portal_token_mode, is_valid_portal_app_id, map_portal_shortcut_signal,
-    read_portal_restore_token_at, render_portal_desktop_entry,
+    is_portal_registry_already_registered, is_private_portal_token_mode,
+    is_retryable_portal_registry_error, is_valid_portal_app_id, map_portal_shortcut_signal,
+    portal_registry_retry_delays, read_portal_restore_token_at, render_portal_desktop_entry,
     resolve_portal_restore_token_path_from_env, resolve_user_desktop_entry_path_from_env,
-    sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
+    run_portal_register_with_retry, sanitize_dbus_sender_token, should_retry_portal_session_once,
+    to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
 };
 
 const WAYLAND_HOTKEY_LIMITATION_REASON: &str = "Wayland compositor lacks GlobalShortcuts portal support; bind `clipboardx --toggle` in your desktop shortcut settings";

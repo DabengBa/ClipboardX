@@ -136,6 +136,7 @@ impl Drop for TrayDispatchGenerationGuard<'_> {
 mod ksni_imp {
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
 
     use cbx_model::{NativeTrayLabels, PlatformError, TrayAction};
     use cbx_platform_shared::{
@@ -148,14 +149,24 @@ mod ksni_imp {
         decode_brand_tray_icon_argb32,
     };
 
+    type WakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
     static TRAY_DISPATCH_SLOT: TrayCallbackDispatchSlot = TrayCallbackDispatchSlot::new();
     static ACTIVE_TRAY_GEN: AtomicU64 = AtomicU64::new(0);
     static NEXT_TRAY_GEN: AtomicU64 = AtomicU64::new(1);
+
+    fn trigger_wakeup(slot: &WakeupSlot) {
+        let cb = slot.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
 
     struct KsniClipboardTray {
         labels: NativeTrayLabels,
         icon: ksni::Icon,
         tx: Sender<TrayAction>,
+        wakeup: WakeupSlot,
     }
 
     impl ksni::Tray for KsniClipboardTray {
@@ -186,6 +197,7 @@ mod ksni_imp {
 
         fn activate(&mut self, _x: i32, _y: i32) {
             let _ = self.tx.send(TrayAction::ShowOrHide);
+            trigger_wakeup(&self.wakeup);
         }
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -197,6 +209,7 @@ mod ksni_imp {
                             label,
                             activate: Box::new(move |tray: &mut Self| {
                                 let _ = tray.tx.send(action);
+                                trigger_wakeup(&tray.wakeup);
                             }),
                             ..Default::default()
                         })
@@ -210,6 +223,7 @@ mod ksni_imp {
     struct KsniTrayController {
         handle: Handle<KsniClipboardTray>,
         rx: Receiver<TrayAction>,
+        wakeup: WakeupSlot,
         guard: TrayDispatchGenerationGuard<'static>,
     }
 
@@ -232,6 +246,15 @@ mod ksni_imp {
                 }
             });
         }
+
+        fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+            if let Ok(mut slot) = self.wakeup.lock() {
+                *slot = Some(callback);
+                true
+            } else {
+                false
+            }
+        }
     }
 
     impl Drop for KsniTrayController {
@@ -250,10 +273,12 @@ mod ksni_imp {
             data,
         };
         let (tx, rx) = mpsc::channel();
+        let wakeup: WakeupSlot = Arc::new(Mutex::new(None));
         let tray = KsniClipboardTray {
             labels: initial_labels.clone(),
             icon,
             tx,
+            wakeup: Arc::clone(&wakeup),
         };
         let handle = tray
             .assume_sni_available(true)
@@ -264,7 +289,12 @@ mod ksni_imp {
             &ACTIVE_TRAY_GEN,
             &NEXT_TRAY_GEN,
         );
-        Ok(Box::new(KsniTrayController { handle, rx, guard }))
+        Ok(Box::new(KsniTrayController {
+            handle,
+            rx,
+            wakeup,
+            guard,
+        }))
     }
 }
 

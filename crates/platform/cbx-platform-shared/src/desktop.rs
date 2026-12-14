@@ -241,6 +241,12 @@ pub trait TrayController {
 
     /// Updates localized menu item labels on platforms using OS-native tray menus.
     fn sync_labels(&self, labels: &NativeTrayLabels);
+
+    /// Installs an optional wake callback invoked whenever a tray action is queued, returning
+    /// `true` when the backend pushes wakeups instead of requiring periodic polling.
+    fn set_wakeup_callback(&self, _callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+        false
+    }
 }
 
 /// Ensures at most one active tray event consumer drains global static tray receivers at a time.

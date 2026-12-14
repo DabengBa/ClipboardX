@@ -53,6 +53,12 @@ pub trait HotkeySubscription {
     fn is_system_hook_active(&self) -> bool {
         false
     }
+
+    /// Installs an optional wake callback invoked whenever a hotkey event is queued, returning
+    /// `true` when the backend pushes wakeups instead of requiring periodic polling.
+    fn set_wakeup_callback(&self, _callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+        false
+    }
 }
 
 /// Short-lived Settings hotkey recording subscription handle.
