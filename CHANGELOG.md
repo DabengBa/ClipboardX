@@ -4,6 +4,25 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.11-beta.1] - 2026-12-14
+
+### ⚡ macOS 默认零 Metal 纯 2D `IOSurface` 渲染引擎（展开期内存大幅骤降，#36）
+- **macOS GPUI 全面切换默认零 Metal 纯 2D 软件光栅后端（`IOSurface` + `CALayer`）**：
+  - 将已验证成熟的纯 CPU 2D 软件光栅引擎与图集抽取为 Linux/macOS 共享核心 `gpui-pre-swrast`，支持任意行对齐步幅（`stride_pixels`）、macOS CoreText 线性单色字形混合（像素级对齐原 Metal 字重）及 `NativeViews` 透明洞切；
+  - macOS 的 `ClipboardX-ui` 默认直接向 BGRA `IOSurfaceRef` 光栅绘制并零拷贝提交给 `CALayer.contents` 合成，**彻底跳过 `MTLDevice`、Apple AGX GPU 驱动、Metal 着色器管线与 `CAMetalLayer` 三重纹理的初始化**；
+  - 新增主队列 GCD 定时与遮挡态 `IOSurfaceSetPurgeable(kIOSurfacePurgeableVolatile)` 回收（空闲 `100 ms` 回收多余缓冲、`2 s` 回收备用缓冲，窗口隐藏/遮挡瞬间全量标为可回收并在恢复显示被系统回收时自动触发重绘）；
+  - 实测 macOS 虚拟机前景展开 `ClipboardX-ui` 仅 **`16 ~ 17 MB`**（`IOSurface` 展开仅 `2.4 MB`、遮挡瞬间回落 **`116 KB`**，`IOAccelerator = 0 B`），配合零 GPU 守护进程（`~7.4 MB`），有望将 Apple Silicon 真机展开活跃期内存从 `v0.8.10` 的 `99.6 MB`（专用 `234.1 MB`）大幅压低至约 **`25 ~ 40 MB`**；
+  - 保留一键逃生舱：设置环境变量 **`GPUI_MACOS_RENDERER=metal`** 可随时切回原生 Metal 渲染后端以便真机 A/B 对比。
+
+---
+
+### ⚡ macOS Default Zero-Metal 2D `IOSurface` Renderer Preview (English)
+- **Zero-Metal CPU 2D `IOSurface` + `CALayer` Default Renderer on macOS (#36)**:
+  - Extracted the shared platform-independent CPU 2D rasterizer and sprite atlas (`gpui-pre-swrast`) used by both Linux and macOS, adding aligned row-stride support, linear CoreText glyph compositing matching `shaders.metal`, and `NativeViews` transparent cutout support.
+  - macOS `ClipboardX-ui` now renders directly into BGRA `IOSurfaceRef` buffers presented zero-copy via `CALayer.contents` by default, bypassing `MTLDevice`, Apple GPU driver initialization, Metal shader pipelines, and `CAMetalLayer` drawables.
+  - Added main-queue GCD idle reclamation (`100 ms` extra / `2 s` spare) and immediate occlusion-driven `IOSurfaceSetPurgeable(PurgeableVolatile)` on `windowDidChangeOcclusionState:`, automatically triggering redraws when reclaimed surfaces become visible again.
+  - Retains full `GPUI_MACOS_RENDERER=metal` opt-in fallback for side-by-side comparison.
+
 ## [v0.8.10] - 2026-12-14
 
 ### ⚡ macOS 双进程零 GPU 守护、纯原生液态玻璃小胶囊与极速内存革命（#36）
