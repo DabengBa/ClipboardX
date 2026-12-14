@@ -6,17 +6,27 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cbx_model::{ClipItemId, ClipKind, ClipRowMeta, ClipSummary};
+use cbx_storage::downscale_image_for_gpu_budget;
 use gpui_kit::{Image, ImageFormat};
 
 use crate::runtime::AppRuntime;
 
-pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 24;
-/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`16 MiB`).
-pub const MAX_SHARED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Strict entry cap for the dedicated full-resolution main preview image cache.
-pub const MAX_FULL_IMAGE_CACHE: usize = 3;
-/// Upper bound on decoded RGBA texture + encoded byte budget for full-resolution preview images (`24 MiB`).
-pub const MAX_FULL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum longest-edge pixel bound for list and hover thumbnail GPU textures (`<= 256 KiB` RGBA).
+pub const THUMB_GPU_MAX_EDGE: u32 = 256;
+/// Maximum longest-edge pixel bound for standard fit-to-pane right preview GPU textures.
+pub const PREVIEW_GPU_MAX_EDGE: u32 = 1024;
+/// Maximum longest-edge pixel bound for zoomed `1:1` inspection and floating desktop stickers.
+pub const FULL_GPU_MAX_EDGE: u32 = 2048;
+/// Raw payload threshold above which downscaling trims process allocator caches immediately.
+const LARGE_IMAGE_DECODE_TRIM_THRESHOLD_BYTES: usize = 512 * 1024;
+
+pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 16;
+/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`4 MiB`).
+pub const MAX_SHARED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Strict entry cap for the dedicated main preview image cache (only one active preview is visible).
+pub const MAX_FULL_IMAGE_CACHE: usize = 1;
+/// Upper bound on decoded RGBA texture + encoded byte budget for the active main preview image (`8 MiB`).
+pub const MAX_FULL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads width and height directly from a PNG IHDR chunk header with zero external dependencies.
 pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -60,6 +70,7 @@ pub struct CachedImageThumb {
     pub orig_w: u32,
     pub orig_h: u32,
     pub estimated_bytes: usize,
+    pub is_full_res: bool,
 }
 
 /// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted `Arc<Image>`
@@ -195,6 +206,60 @@ impl AppRuntime {
         std::mem::take(&mut *pending)
     }
 
+    /// Enqueues a detached `Arc<Image>` (such as a replaced Data URI or switched preview bitmap)
+    /// for explicit GPU sprite atlas eviction on the next UI render frame.
+    pub fn enqueue_evicted_gpu_image(&self, image: Arc<Image>) {
+        self.evicted_gpu_images.borrow_mut().push(image);
+    }
+
+    fn prepare_gpu_bounded_png(
+        &self,
+        raw_bytes: Vec<u8>,
+        fallback_w: u32,
+        fallback_h: u32,
+        max_edge: u32,
+        is_full_res: bool,
+    ) -> CachedImageThumb {
+        let raw_len = raw_bytes.len();
+        let (final_bytes, orig_w, orig_h, out_w, out_h, was_resized) =
+            if let Some(bounded) = downscale_image_for_gpu_budget(&raw_bytes, max_edge) {
+                let ow = if fallback_w > 0 {
+                    fallback_w
+                } else {
+                    bounded.orig_w
+                };
+                let oh = if fallback_h > 0 {
+                    fallback_h
+                } else {
+                    bounded.orig_h
+                };
+                (
+                    bounded.bytes,
+                    ow,
+                    oh,
+                    bounded.out_w,
+                    bounded.out_h,
+                    bounded.was_resized,
+                )
+            } else {
+                let (pw, ph) = png_dimensions(&raw_bytes).unwrap_or((fallback_w, fallback_h));
+                let ow = if fallback_w > 0 { fallback_w } else { pw };
+                let oh = if fallback_h > 0 { fallback_h } else { ph };
+                (raw_bytes, ow, oh, pw, ph, false)
+            };
+        if was_resized && raw_len >= LARGE_IMAGE_DECODE_TRIM_THRESHOLD_BYTES {
+            self.platform.system.trim_allocator_caches();
+        }
+        let estimated_bytes = estimate_image_memory_bytes(&final_bytes, out_w, out_h);
+        CachedImageThumb {
+            image: Arc::new(Image::from_bytes(ImageFormat::Png, final_bytes)),
+            orig_w,
+            orig_h,
+            estimated_bytes,
+            is_full_res,
+        }
+    }
+
     /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache.
     pub fn flush_evicted_gpu_images(
         &self,
@@ -252,13 +317,7 @@ impl AppRuntime {
                     .and_then(|it| it.blob_ref)
                     .and_then(|r| self.engine.load_blob_png(r).ok())
             })?;
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
+        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(summary.id, entry.clone());
         Some(entry)
     }
@@ -287,51 +346,53 @@ impl AppRuntime {
                     .as_deref()
                     .and_then(|r| self.engine.load_blob_png(r).ok())
             })?;
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
+        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(id, entry.clone());
         Some(entry)
     }
 
-    /// Resolves a cached or freshly decrypted full-resolution `CachedImageThumb` for the main
-    /// preview canvas and desktop stickers, preferring the original encrypted `blob_ref` payload
-    /// and falling back to `thumb_ref` only when the full blob is unavailable.
-    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+    /// Resolves a fit-to-pane main preview texture bounded by [`PREVIEW_GPU_MAX_EDGE`] (`1024px`)
+    /// so default preview rendering stays crisp on Retina displays while capping unified GPU VRAM.
+    pub fn get_or_load_image_preview(&self, id: ClipItemId) -> Option<CachedImageThumb> {
         if let Some(hit) = self.cached_image_full(id) {
             return Some(hit);
         }
+        self.load_main_image_with_edge_cap(id, PREVIEW_GPU_MAX_EDGE, false)
+    }
+
+    /// Resolves a high-resolution `CachedImageThumb` bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
+    /// for `1:1` zoomed inspection and floating desktop stickers. Paste, drag, and save-to-disk
+    /// always read the untouched lossless `blob_ref` directly from storage.
+    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+        if let Some(hit) = self.cached_image_full(id)
+            && hit.is_full_res
+        {
+            return Some(hit);
+        }
+        self.load_main_image_with_edge_cap(id, FULL_GPU_MAX_EDGE, true)
+    }
+
+    fn load_main_image_with_edge_cap(
+        &self,
+        id: ClipItemId,
+        max_edge: u32,
+        is_full_res: bool,
+    ) -> Option<CachedImageThumb> {
         let item = self.engine.load_cold_clip(id).ok()?;
         if item.summary.kind != ClipKind::Image {
             return None;
         }
         let meta: serde_json::Value =
             serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
-        let mut orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
-        let mut orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
+        let orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
+        let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
 
         let bytes = resolve_full_image_bytes(
             item.blob_ref.as_deref(),
             item.summary.thumb_ref.as_deref(),
             |hash| self.engine.load_blob_png(hash).ok(),
         )?;
-        if (orig_w == 0 || orig_h == 0)
-            && let Some((pw, ph)) = png_dimensions(&bytes)
-        {
-            orig_w = pw;
-            orig_h = ph;
-        }
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
+        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, max_edge, is_full_res);
         self.insert_full_image_cache(id, entry.clone());
         Some(entry)
     }
@@ -347,6 +408,7 @@ mod tests {
             orig_w: 100,
             orig_h: 100,
             estimated_bytes,
+            is_full_res: false,
         }
     }
 
@@ -450,31 +512,34 @@ mod tests {
         let mut cache = BoundedImageLruCache::new(MAX_FULL_IMAGE_CACHE, MAX_FULL_IMAGE_BYTES);
         assert!(
             cache
-                .insert(ClipItemId(1), dummy_thumb(7 * 1024 * 1024))
-                .is_empty()
-        );
-        assert!(
-            cache
-                .insert(ClipItemId(2), dummy_thumb(7 * 1024 * 1024))
-                .is_empty()
-        );
-        assert!(
-            cache
-                .insert(ClipItemId(3), dummy_thumb(7 * 1024 * 1024))
+                .insert(ClipItemId(1), dummy_thumb(3 * 1024 * 1024))
                 .is_empty()
         );
         assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
 
-        let evicted = cache.insert(ClipItemId(4), dummy_thumb(7 * 1024 * 1024));
+        let evicted = cache.insert(ClipItemId(2), dummy_thumb(3 * 1024 * 1024));
         assert_eq!(evicted.len(), 1);
         assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
 
-        let evicted_for_4k = cache.insert(ClipItemId(5), dummy_thumb(32 * 1024 * 1024));
-        assert_eq!(evicted_for_4k.len(), 3);
+        let evicted_for_4k = cache.insert(ClipItemId(3), dummy_thumb(16 * 1024 * 1024));
+        assert_eq!(evicted_for_4k.len(), 1);
         assert_eq!(cache.len(), 1);
 
         assert_eq!(cache.drain().len(), 1);
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn counterexample_gpu_texture_tiers_are_strictly_ordered_and_bounded() {
+        const {
+            assert!(THUMB_GPU_MAX_EDGE < PREVIEW_GPU_MAX_EDGE);
+            assert!(PREVIEW_GPU_MAX_EDGE < FULL_GPU_MAX_EDGE);
+            assert!(MAX_FULL_IMAGE_CACHE == 1);
+        }
+        // A 16:9 1024x576 fit preview stays well under 3 MiB decoded RGBA (vs 8.3 MiB at 1080p
+        // and 33.2 MiB at 4K).
+        let preview_rgba = (PREVIEW_GPU_MAX_EDGE as usize) * 576 * 4;
+        assert!(preview_rgba < 3 * 1024 * 1024);
     }
 }

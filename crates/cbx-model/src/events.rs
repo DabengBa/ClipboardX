@@ -74,6 +74,16 @@ pub trait BlobStorePort: Send + Sync {
         &self,
         png_bytes: &[u8],
     ) -> Result<(String, u64, &'static str), StorageError>;
+    /// Stores the optimized lossless image payload and its thumbnail in a single decode pass
+    /// whenever supported by the backend, halving peak memory during large screenshot capture.
+    fn put_optimized_image_with_thumbnail(
+        &self,
+        png_bytes: &[u8],
+    ) -> Result<(String, u64, &'static str, Option<String>), StorageError> {
+        let (blob_ref, stored_size, format_tag) = self.put_optimized_image(png_bytes)?;
+        let thumb_ref = self.put_image_thumbnail(png_bytes).ok();
+        Ok((blob_ref, stored_size, format_tag, thumb_ref))
+    }
     fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError>;
     fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError>;
     fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError>;

@@ -13,7 +13,7 @@ use cbx_model::{
 };
 use zeroize::Zeroizing;
 
-use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
+use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::{TransientBorrowTracker, is_safe_to_retract_transient};
 use crate::search::{SearchContext, parse_query};
 use crate::service::{ClipboardService, DeletedClipSnapshot};
@@ -1305,16 +1305,22 @@ fn hydrate_hot_index_from_service(
     soft_cap: usize,
 ) -> Result<HotIndex, ClipboardXError> {
     let total_count = service.total_count()?;
-    let candidates = service.load_hot_candidates(soft_cap)?;
-    if total_count <= soft_cap as u64 {
-        return Ok(HotIndex::from_candidates(candidates, total_count, soft_cap));
+    let candidates = service.load_hot_candidates_budgeted(soft_cap, DEFAULT_HOT_INDEX_MAX_BYTES)?;
+    if candidates.len() as u64 >= total_count {
+        return Ok(HotIndex::from_candidates_with_byte_budget(
+            candidates,
+            total_count,
+            soft_cap,
+            DEFAULT_HOT_INDEX_MAX_BYTES,
+        ));
     }
     let protected = service.store().load_protected_hot_candidates()?;
-    Ok(HotIndex::from_prefix(
+    Ok(HotIndex::from_prefix_with_byte_budget(
         candidates,
         protected,
         total_count,
         soft_cap,
+        DEFAULT_HOT_INDEX_MAX_BYTES,
     ))
 }
 

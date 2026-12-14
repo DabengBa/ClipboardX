@@ -2,17 +2,22 @@
 //! two-tier standby cache reclamation, hover-preview resolution, active entry loading,
 //! and transient feedback for [`HistoryPanel`].
 
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
-use cbx_model::{ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultFilterTab, VaultRowMeta};
+use cbx_model::{
+    ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultFilterTab, VaultRowMeta,
+};
+use cbx_storage::downscale_image_for_gpu_budget;
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, Image, ImageFormat, Window, px};
 
 use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
+use crate::image_registry::{PREVIEW_GPU_MAX_EDGE, THUMB_GPU_MAX_EDGE};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
 use super::{
@@ -20,6 +25,137 @@ use super::{
     INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, PanelRequest, RowEntry, SLIM_LIST_TOP_LOGICAL_Y,
     ToastBanner, WARM_THUMB_BATCH,
 };
+
+/// Maximum number of prepared clip preview pairs retained in [`BoundedPreviewCache`].
+pub(crate) const MAX_ITEM_CACHE_ENTRIES: usize = 8;
+/// Maximum total estimated RAM bytes retained across [`BoundedPreviewCache`] (`2 MiB`).
+pub(crate) const MAX_ITEM_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Single items larger than `512 KiB` bypass preview caching so switching away frees their heap
+/// payload immediately rather than pinning megabytes of raw logs or JSON in RAM.
+pub(crate) const MAX_SINGLE_CACHED_ITEM_BYTES: usize = 512 * 1024;
+/// Maximum encoded Base64 payload size accepted for inline `data:image/*` preview rendering.
+const MAX_DATA_URI_IMAGE_CHARS: usize = 16 * 1024 * 1024;
+
+/// Estimates the heap footprint in bytes of a cached `(ClipItem, PreparedPreview)` pair.
+pub(crate) fn estimate_cached_preview_bytes(item: &ClipItem, prep: &PreparedPreview) -> usize {
+    let format_bytes: usize = item
+        .formats
+        .iter()
+        .map(|f| f.format_name.len().saturating_add(64))
+        .sum();
+    item.full_text
+        .len()
+        .saturating_add(item.payload_inline.as_deref().map_or(0, str::len))
+        .saturating_add(format_bytes)
+        .saturating_add(item.summary.preview_text.len())
+        .saturating_add(item.summary.ocr_text.len())
+        .saturating_add(item.summary.meta_json.len())
+        .saturating_add(prep.plain_truncated.len())
+        .saturating_add(prep.code_formatted.len())
+        .saturating_add(prep.code_visible.len())
+        .saturating_add(prep.json_minified.as_deref().map_or(0, str::len))
+        .saturating_add(prep.base64_decoded_full.as_deref().map_or(0, str::len))
+        .saturating_add(512)
+}
+
+/// Dual-bounded (entry count + estimated byte budget) LRU cache for cold clip previews.
+/// Oversized single payloads (`> MAX_SINGLE_CACHED_ITEM_BYTES`) are intentionally not cached.
+pub(crate) struct BoundedPreviewCache {
+    entries: HashMap<ClipItemId, (ClipItem, PreparedPreview, usize)>,
+    order: VecDeque<ClipItemId>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    max_single_bytes: usize,
+}
+
+impl BoundedPreviewCache {
+    pub(super) fn new() -> Self {
+        Self::with_limits(
+            MAX_ITEM_CACHE_ENTRIES,
+            MAX_ITEM_CACHE_BYTES,
+            MAX_SINGLE_CACHED_ITEM_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        max_entries: usize,
+        max_bytes: usize,
+        max_single_bytes: usize,
+    ) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            max_single_bytes,
+        }
+    }
+
+    pub(super) fn get(&mut self, id: &ClipItemId) -> Option<(&ClipItem, &PreparedPreview)> {
+        if !self.entries.contains_key(id) {
+            return None;
+        }
+        if self.order.back() != Some(id) {
+            self.order.retain(|x| x != id);
+            self.order.push_back(*id);
+        }
+        self.entries.get(id).map(|(it, prep, _)| (it, prep))
+    }
+
+    pub(super) fn insert(&mut self, id: ClipItemId, value: (ClipItem, PreparedPreview)) {
+        let est = estimate_cached_preview_bytes(&value.0, &value.1);
+        if est > self.max_single_bytes || est > self.max_bytes {
+            self.remove(&id);
+            return;
+        }
+        self.remove(&id);
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(est) > self.max_bytes)
+        {
+            if let Some(old_id) = self.order.pop_front() {
+                if let Some((_, _, old_bytes)) = self.entries.remove(&old_id) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(est);
+        self.entries.insert(id, (value.0, value.1, est));
+        self.order.push_back(id);
+    }
+
+    pub(super) fn remove(&mut self, id: &ClipItemId) {
+        if let Some((_, _, old_bytes)) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            self.order.retain(|x| x != id);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
 
 /// Resolves the active row index after a list refresh while locking onto `anchored_clip_id`
 /// whenever present (so `move_to_top_on_use` or background reorders never silently shift focus
@@ -134,7 +270,10 @@ pub(crate) fn filter_vault_rows_for_all_tab(
         .collect()
 }
 
-pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
+pub(crate) fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<Arc<Image>> {
+    if raw.len() > MAX_DATA_URI_IMAGE_CHARS {
+        return None;
+    }
     let (mime_sub, b64) = parse_data_image_uri(raw)?;
     let bytes = decode_base64_bytes(b64)?;
     let fmt = match mime_sub {
@@ -144,7 +283,17 @@ pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
         "gif" => ImageFormat::Gif,
         _ => return None,
     };
-    Some(Arc::new(Image::from_bytes(fmt, bytes)))
+    if fmt == ImageFormat::Gif {
+        if let Some(bounded) = downscale_image_for_gpu_budget(&bytes, max_edge) {
+            if !bounded.was_resized {
+                return Some(Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)));
+            }
+            return Some(Arc::new(Image::from_bytes(ImageFormat::Png, bounded.bytes)));
+        }
+        return None;
+    }
+    let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bounded.bytes)))
 }
 
 /// Returns the localized top search input placeholder string matching `tab`.
@@ -264,6 +413,10 @@ impl HistoryPanel {
             self.runtime.sync_daemon_vault_dek_after_unlock();
         }
 
+        if !query.trim().is_empty() || self.fetch_limit > 200 {
+            self.runtime.expand_hot_index_if_needed();
+        }
+
         let _ = self.runtime.engine.set_filter(ViewFilterState {
             active_tab: tab,
             active_group_id: group,
@@ -271,9 +424,9 @@ impl HistoryPanel {
             active_app: self.runtime.last_foreground_app_name(),
             limit: self.fetch_limit,
         });
-        // Synchronize with the FIFO single-writer actor queue so the snapshot read below
-        // deterministically reflects any preceding `SetFilter` or `LockVault` command.
-        let _ = self.runtime.engine.cas_thumb_bytes();
+        // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
+        // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
+        let _ = self.runtime.engine.sync_barrier();
 
         let snap = self.runtime.render_snapshot();
         self.groups = snap.groups.to_vec();
@@ -339,7 +492,7 @@ impl HistoryPanel {
             self.selected_vault = None;
             self.revealed_vault_secret = None;
             self.vault_ui.reveal_password = false;
-            self.cached_image = None;
+            self.replace_cached_image(None, false);
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
@@ -418,7 +571,7 @@ impl HistoryPanel {
                 loaded_thumbs += 1;
                 let _ = self.runtime.warm_image_thumb_from_row(summary);
             }
-            if loaded_previews < 2 {
+            if loaded_previews < 2 && summary.byte_size <= MAX_SINGLE_CACHED_ITEM_BYTES as u64 {
                 loaded_previews += 1;
                 let valid_cached = self.item_cache.get(&summary.id).is_some_and(|(it, _)| {
                     it.summary.updated_at_ms == summary.updated_at_ms
@@ -431,12 +584,38 @@ impl HistoryPanel {
                 });
                 if !valid_cached && let Ok(item) = self.runtime.engine.load_cold_clip(summary.id) {
                     let prep = PreparedPreview::from_item(&item);
-                    if self.item_cache.len() >= 16 {
-                        self.item_cache.clear();
-                    }
                     self.item_cache.insert(summary.id, (item, prep));
                 }
             }
+        }
+    }
+
+    /// Replaces the currently bound preview image handle, enqueueing any replaced GPU image for
+    /// immediate atlas eviction on the next UI render pass.
+    fn replace_cached_image(&mut self, next: Option<(ClipItemId, Arc<Image>)>, full_res: bool) {
+        let same_ptr = match (&self.cached_image, &next) {
+            (Some((_, old_img)), Some((_, new_img))) => Arc::ptr_eq(old_img, new_img),
+            _ => false,
+        };
+        if let Some((_, old_img)) = self.cached_image.take()
+            && !same_ptr
+        {
+            self.runtime.enqueue_evicted_gpu_image(old_img);
+        }
+        self.cached_image = next;
+        self.cached_image_full_res = full_res && self.cached_image.is_some();
+    }
+
+    fn replace_selected_item(&mut self, next: Option<ClipItem>) {
+        let dropped_large = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| it.full_text.len() >= MAX_SINGLE_CACHED_ITEM_BYTES)
+            && self.selected_item.as_ref().map(|it| it.summary.id)
+                != next.as_ref().map(|it| it.summary.id);
+        self.selected_item = next;
+        if dropped_large {
+            self.runtime.platform.system.trim_allocator_caches();
         }
     }
 
@@ -450,6 +629,7 @@ impl HistoryPanel {
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
+        self.cached_image_full_res = false;
         self.cached_image.take().map(|(_, img)| img)
     }
 
@@ -463,8 +643,9 @@ impl HistoryPanel {
     ) -> Option<Arc<Image>> {
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
         self.prepared_preview = None;
-        self.selected_item = None;
+        self.replace_selected_item(None);
         self.selected_vault = None;
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
@@ -481,6 +662,7 @@ impl HistoryPanel {
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);
         }
+        self.cached_image_full_res = false;
         self.cached_image.take().map(|(_, img)| img)
     }
 
@@ -552,7 +734,7 @@ impl HistoryPanel {
                     RowEntry::Clip(s) if s.id == id => Some(s),
                     _ => None,
                 });
-                let (item, prepared) = if let Some(cached) =
+                let (item, prepared) = if let Some((it, prep)) =
                     self.item_cache.get(&id).filter(|(it, _)| {
                         summary_hint.is_none_or(|s| {
                             it.summary.updated_at_ms == s.updated_at_ms
@@ -565,13 +747,10 @@ impl HistoryPanel {
                                 && it.summary.tags == s.tags
                         })
                     }) {
-                    cached.clone()
+                    (it.clone(), prep.clone())
                 } else {
                     let fetched = self.runtime.engine.load_cold_clip(id).ok()?;
                     let prep = PreparedPreview::from_item(&fetched);
-                    if self.item_cache.len() >= 16 {
-                        self.item_cache.clear();
-                    }
                     self.item_cache.insert(id, (fetched.clone(), prep.clone()));
                     (fetched, prep)
                 };
@@ -586,7 +765,10 @@ impl HistoryPanel {
                         )
                     }
                 } else if item.summary.subtype == SmartSubtype::Base64 {
-                    (load_data_uri_image(item.full_text.trim()), (0, 0))
+                    (
+                        load_data_uri_image(item.full_text.trim(), THUMB_GPU_MAX_EDGE),
+                        (0, 0),
+                    )
                 } else {
                     (None, (0, 0))
                 };
@@ -629,11 +811,13 @@ impl HistoryPanel {
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
+                let want_full_res = self.image_actual_size;
                 let image_ready = summary.kind != ClipKind::Image
-                    || self
+                    || (self
                         .cached_image
                         .as_ref()
-                        .is_some_and(|(cached_id, _)| *cached_id == id);
+                        .is_some_and(|(cached_id, _)| *cached_id == id)
+                        && (!want_full_res || self.cached_image_full_res));
                 if self.selected_item.as_ref().is_some_and(|it| {
                     it.summary.id == id
                         && it.summary.updated_at_ms == summary.updated_at_ms
@@ -647,23 +831,21 @@ impl HistoryPanel {
                 {
                     return;
                 }
-                let resolved = if let Some(cached) = self.item_cache.get(&id).filter(|(it, _)| {
-                    it.summary.updated_at_ms == summary.updated_at_ms
-                        && it.summary.is_pinned == summary.is_pinned
-                        && it.summary.pin_order == summary.pin_order
-                        && it.summary.group_id == summary.group_id
-                        && it.summary.alias == summary.alias
-                        && it.summary.ocr_text == summary.ocr_text
-                        && it.summary.derived_text == summary.derived_text
-                        && it.summary.tags == summary.tags
-                }) {
-                    Some(cached.clone())
+                let resolved = if let Some((it, prep)) =
+                    self.item_cache.get(&id).filter(|(it, _)| {
+                        it.summary.updated_at_ms == summary.updated_at_ms
+                            && it.summary.is_pinned == summary.is_pinned
+                            && it.summary.pin_order == summary.pin_order
+                            && it.summary.group_id == summary.group_id
+                            && it.summary.alias == summary.alias
+                            && it.summary.ocr_text == summary.ocr_text
+                            && it.summary.derived_text == summary.derived_text
+                            && it.summary.tags == summary.tags
+                    }) {
+                    Some((it.clone(), prep.clone()))
                 } else {
                     self.runtime.engine.load_cold_clip(id).ok().map(|item| {
                         let prep = PreparedPreview::from_item(&item);
-                        if self.item_cache.len() >= 16 {
-                            self.item_cache.clear();
-                        }
                         self.item_cache.insert(id, (item.clone(), prep.clone()));
                         (item, prep)
                     })
@@ -673,40 +855,59 @@ impl HistoryPanel {
                         let same_cached = self
                             .cached_image
                             .as_ref()
-                            .is_some_and(|(cached_id, _)| *cached_id == id);
+                            .is_some_and(|(cached_id, _)| *cached_id == id)
+                            && (item.summary.kind != ClipKind::Image
+                                || !want_full_res
+                                || self.cached_image_full_res);
                         if !same_cached {
-                            self.cached_image = if item.summary.kind == ClipKind::Image {
-                                self.runtime.get_or_load_image_full(id).map(|entry| {
-                                    if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
-                                        && entry.orig_w > 0
-                                        && entry.orig_h > 0
-                                    {
-                                        prep.image_dims =
-                                            (u64::from(entry.orig_w), u64::from(entry.orig_h));
+                            let (next_img, next_full) = if item.summary.kind == ClipKind::Image {
+                                let loaded = if want_full_res {
+                                    self.runtime.get_or_load_image_full(id)
+                                } else {
+                                    self.runtime.get_or_load_image_preview(id)
+                                };
+                                match loaded {
+                                    Some(entry) => {
+                                        if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
+                                            && entry.orig_w > 0
+                                            && entry.orig_h > 0
+                                        {
+                                            prep.image_dims =
+                                                (u64::from(entry.orig_w), u64::from(entry.orig_h));
+                                        }
+                                        (Some((id, entry.image)), entry.is_full_res)
                                     }
-                                    (id, entry.image)
-                                })
+                                    None => (None, false),
+                                }
                             } else if item.summary.subtype == SmartSubtype::Base64 {
-                                load_data_uri_image(item.full_text.trim())
-                                    .map(|decoded| (id, decoded))
+                                (
+                                    load_data_uri_image(
+                                        item.full_text.trim(),
+                                        PREVIEW_GPU_MAX_EDGE,
+                                    )
+                                    .map(|decoded| (id, decoded)),
+                                    false,
+                                )
                             } else {
-                                None
+                                (None, false)
                             };
+                            self.replace_cached_image(next_img, next_full);
                         }
-                        self.selected_item = Some(item);
+                        self.replace_selected_item(Some(item));
                         self.prepared_preview = Some(prep);
                     }
                     None => {
-                        self.selected_item = None;
+                        self.replace_selected_item(None);
                         self.prepared_preview = None;
-                        self.cached_image = None;
+                        self.replace_cached_image(None, false);
                     }
                 }
             }
             Some(RowEntry::Vault(entry)) => {
-                self.selected_item = None;
+                let entry = entry.clone();
+                self.replace_selected_item(None);
                 self.prepared_preview = None;
-                self.cached_image = None;
+                self.replace_cached_image(None, false);
                 self.image_actual_size = false;
                 self.image_zoom_factor = 1.0;
                 self.image_pan = (0.0, 0.0);
@@ -716,16 +917,16 @@ impl HistoryPanel {
                     self.vault_ui.reveal_password = false;
                     self.vault_ui.confirm_delete_id = None;
                 }
-                self.selected_vault = Some(entry.clone());
+                self.selected_vault = Some(entry);
             }
             None => {
-                self.selected_item = None;
+                self.replace_selected_item(None);
                 self.prepared_preview = None;
                 self.selected_vault = None;
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
-                self.cached_image = None;
+                self.replace_cached_image(None, false);
                 self.image_actual_size = false;
                 self.image_zoom_factor = 1.0;
                 self.image_pan = (0.0, 0.0);
@@ -733,6 +934,34 @@ impl HistoryPanel {
             }
         }
         self.sync_lan_drop_shared_clip();
+    }
+
+    /// Upgrades the active preview image to [`crate::image_registry::FULL_GPU_MAX_EDGE`] when
+    /// entering `1:1` / zoomed inspection and drops back to the compact preview texture when
+    /// returning to fit-to-pane mode.
+    pub(super) fn sync_active_image_resolution(&mut self) {
+        let Some(item) = self.selected_item.as_ref() else {
+            return;
+        };
+        if item.summary.kind != ClipKind::Image {
+            return;
+        }
+        let id = item.summary.id;
+        if self.image_actual_size {
+            if !self.cached_image_full_res
+                && let Some(entry) = self.runtime.get_or_load_image_full(id)
+            {
+                self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+            }
+        } else if self.cached_image_full_res {
+            let drained = self.runtime.drain_full_image_cache();
+            for img in drained {
+                self.runtime.enqueue_evicted_gpu_image(img);
+            }
+            if let Some(entry) = self.runtime.get_or_load_image_preview(id) {
+                self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+            }
+        }
     }
 
     pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
@@ -908,5 +1137,90 @@ mod tests {
                 assert_eq!(search_placeholder_in_locale(tab, locale), expected.as_ref());
             }
         }
+    }
+
+    fn dummy_clip_item(id: i64, text_len: usize) -> ClipItem {
+        let text = "x".repeat(text_len);
+        ClipItem {
+            summary: cbx_model::ClipSummary {
+                id: ClipItemId(id),
+                content_hash: format!("h_{id}"),
+                kind: ClipKind::Text,
+                subtype: SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: "preview".to_owned(),
+                alias: String::new(),
+                ocr_text: String::new(),
+                meta_json: "{}".to_owned(),
+                thumb_ref: None,
+                source_app_name: None,
+                use_count: 0,
+                byte_size: text_len as u64,
+                is_pinned: false,
+                pin_order: None,
+                group_id: None,
+                created_at_ms: id,
+                updated_at_ms: id,
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
+                match_snippet: None,
+            },
+            full_text: text,
+            payload_inline: None,
+            blob_ref: None,
+            formats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn counterexample_bounded_preview_cache_rejects_oversized_item_and_evicts_by_byte_budget() {
+        let mut cache = BoundedPreviewCache::with_limits(
+            MAX_ITEM_CACHE_ENTRIES,
+            MAX_ITEM_CACHE_BYTES,
+            MAX_SINGLE_CACHED_ITEM_BYTES,
+        );
+
+        let huge = dummy_clip_item(1, 600 * 1024);
+        let huge_prep = PreparedPreview::from_item(&huge);
+        cache.insert(ClipItemId(1), (huge, huge_prep));
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+
+        for id in 2..=10 {
+            let item = dummy_clip_item(id, 350 * 1024);
+            let prep = PreparedPreview::from_item(&item);
+            cache.insert(ClipItemId(id), (item, prep));
+            assert!(cache.len() <= MAX_ITEM_CACHE_ENTRIES);
+            assert!(cache.total_bytes() <= MAX_ITEM_CACHE_BYTES);
+        }
+        assert!(cache.get(&ClipItemId(2)).is_none());
+        assert!(cache.get(&ClipItemId(10)).is_some());
+    }
+
+    #[test]
+    fn property_bounded_preview_cache_never_exceeds_count_or_byte_budget() {
+        let mut cache = BoundedPreviewCache::with_limits(4, 160 * 1024, 64 * 1024);
+        for step in 1..=30_i64 {
+            let payload_len = match step % 5 {
+                0 => 80 * 1024,
+                1 => 40 * 1024,
+                2 => 20 * 1024,
+                3 => 10 * 1024,
+                _ => 50 * 1024,
+            };
+            let item = dummy_clip_item(step, payload_len);
+            let prep = PreparedPreview::from_item(&item);
+            cache.insert(ClipItemId(step), (item, prep));
+            assert!(cache.len() <= 4);
+            assert!(cache.total_bytes() <= 160 * 1024);
+            if step % 3 == 0 {
+                cache.remove(&ClipItemId(step - 1));
+            }
+        }
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
     }
 }

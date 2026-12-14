@@ -18,7 +18,6 @@ mod shared_ui;
 mod tag_editor;
 mod undo;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +48,7 @@ use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
 use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
-use crate::history::preview_loader::search_placeholder_for_tab;
+use crate::history::preview_loader::{BoundedPreviewCache, search_placeholder_for_tab};
 use crate::history::undo::DeletedClipUndoStack;
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
@@ -286,12 +285,13 @@ pub struct HistoryPanel {
     pub(super) external_context_anchor_row: Option<usize>,
     pub(super) selected_item: Option<ClipItem>,
     pub(super) prepared_preview: Option<PreparedPreview>,
-    pub(super) item_cache: HashMap<ClipItemId, (ClipItem, PreparedPreview)>,
+    pub(super) item_cache: BoundedPreviewCache,
     pub(super) selected_vault: Option<VaultRowMeta>,
     pub(super) revealed_vault_secret: Option<(VaultEntryId, Zeroizing<String>)>,
     pub(super) vault_initialized: bool,
     pub(super) vault_has_passphrase: bool,
     pub(super) cached_image: Option<(ClipItemId, Arc<Image>)>,
+    pub(super) cached_image_full_res: bool,
     pub(super) copied_feedback: Option<(String, Instant)>,
     pub(super) copied_clear_task: Option<Task<()>>,
     pub(super) toast_banner: Option<ToastBanner>,
@@ -447,12 +447,13 @@ impl HistoryPanel {
             external_context_anchor_row: None,
             selected_item: None,
             prepared_preview: None,
-            item_cache: HashMap::new(),
+            item_cache: BoundedPreviewCache::new(),
             selected_vault: None,
             revealed_vault_secret: None,
             vault_initialized: false,
             vault_has_passphrase: false,
             cached_image: None,
+            cached_image_full_res: false,
             copied_feedback: None,
             copied_clear_task: None,
             toast_banner: None,

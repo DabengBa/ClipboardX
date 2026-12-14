@@ -31,7 +31,8 @@ pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
 
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{
-    BlobStore, CryptoKeys, decrypt_legacy_cxb_bytes, generate_strong_password, sha256_hex,
+    BlobStore, BoundedPreviewImage, CryptoKeys, compute_downscaled_dimensions,
+    decrypt_legacy_cxb_bytes, downscale_image_for_gpu_budget, generate_strong_password, sha256_hex,
     write_legacy_encrypted_blob_fixture,
 };
 pub use ditto::{
@@ -44,7 +45,7 @@ pub use history_eviction_pool::{
 };
 pub use history_formats::{NewFormatRecord, SyncOplogRecord};
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
-pub use history_queries::{ColdSearchQuery, SearchCandidate};
+pub use history_queries::{ColdSearchQuery, SearchCandidate, estimate_search_candidate_bytes};
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
 pub use history_sync::{
     SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, SyncFormatPayload,

@@ -330,6 +330,12 @@ impl CoreEngineActor {
         self.fire_logged("expand_hot_index", move |e| e.expand_hot_index(soft_cap))
     }
 
+    /// Zero-I/O FIFO round-trip barrier ensuring all previously queued fire-and-forget commands
+    /// (such as `set_filter` or `lock_vault`) have been applied to the published snapshot.
+    pub fn sync_barrier(&self) -> Result<(), ClipboardXError> {
+        self.exec(|_| Ok(()))
+    }
+
     /// Updates UI panel visibility so background captures skip snapshot materialization while
     /// hidden and materialize synchronously once when the panel opens.
     pub fn set_ui_visible(&self, visible: bool) {

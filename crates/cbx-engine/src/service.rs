@@ -345,15 +345,12 @@ impl ClipboardService {
                         captured_at_ms,
                     }));
                 }
-                let (blob_ref, stored_size, format_tag) =
-                    run_isolated_parser("ingest_image_optimize", || {
-                        self.store.blobs().put_optimized_image(&png_bytes)
+                let (blob_ref, stored_size, format_tag, thumb_ref) =
+                    run_isolated_parser("ingest_image_optimize_and_thumb", || {
+                        self.store
+                            .blobs()
+                            .put_optimized_image_with_thumbnail(&png_bytes)
                     })??;
-                let thumb_ref = run_isolated_parser("ingest_image_thumbnail", || {
-                    self.store.blobs().put_image_thumbnail(&png_bytes)
-                })
-                .ok()
-                .and_then(Result::ok);
 
                 let mut formats = vec![NewFormatRecord::canonical_blob(
                     CANONICAL_MIME_IMAGE_PNG,
@@ -510,6 +507,14 @@ impl ClipboardService {
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
         Ok(self.store.load_hot_candidates(limit)?)
+    }
+
+    pub fn load_hot_candidates_budgeted(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
+        Ok(self.store.load_hot_candidates_budgeted(limit, max_bytes)?)
     }
 
     pub fn load_hot_candidate_by_id(

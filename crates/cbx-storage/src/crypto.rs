@@ -11,7 +11,9 @@ use cbx_model::{BlobStorePort, StorageError};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use image::ImageFormat;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::imageops::FilterType;
+use image::{ImageEncoder, ImageFormat, ImageReader};
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -22,7 +24,7 @@ const LEGACY_BLOB_MAGIC_V1: &[u8; 4] = b"CXB1";
 const LEGACY_BLOB_MAGIC_V2_COMPRESSED: &[u8; 4] = b"CXB2";
 const PLAIN_COMPRESSED_MAGIC: &[u8; 4] = b"CXPZ";
 const NONCE_LEN: usize = 24;
-const THUMB_MAX_EDGE: u32 = 320;
+const THUMB_MAX_EDGE: u32 = 256;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
@@ -55,6 +57,113 @@ impl CryptoKeys {
             blob_key,
         })
     }
+}
+
+/// Result of preparing an image payload for bounded GPU texture upload.
+#[derive(Debug, Clone)]
+pub struct BoundedPreviewImage {
+    pub bytes: Vec<u8>,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub was_resized: bool,
+}
+
+/// Computes aspect-preserving target dimensions bounded by `max_edge` without ever upscaling.
+pub fn compute_downscaled_dimensions(orig_w: u32, orig_h: u32, max_edge: u32) -> (u32, u32) {
+    if orig_w == 0 || orig_h == 0 || max_edge == 0 {
+        return (orig_w, orig_h);
+    }
+    let longest = orig_w.max(orig_h);
+    if longest <= max_edge {
+        return (orig_w, orig_h);
+    }
+    let scaled_w = ((u64::from(orig_w) * u64::from(max_edge) + u64::from(longest) / 2)
+        / u64::from(longest))
+    .clamp(1, u64::from(max_edge)) as u32;
+    let scaled_h = ((u64::from(orig_h) * u64::from(max_edge) + u64::from(longest) / 2)
+        / u64::from(longest))
+    .clamp(1, u64::from(max_edge)) as u32;
+    (scaled_w, scaled_h)
+}
+
+fn encode_fast_png(img: &image::DynamicImage) -> Result<Vec<u8>, StorageError> {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::NoFilter);
+    encoder
+        .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|err| StorageError::BlobIo(format!("encode fast png failed: {err}")))?;
+    Ok(out)
+}
+
+/// Downscales an encoded image payload (PNG/JPEG/WebP/GIF/BMP) into a fast PNG bounded by
+/// `max_edge` on its longest side so GPU texture atlases never allocate unbounded 4K/8K surfaces.
+///
+/// PNG inputs that already fit within `max_edge` pass through with zero pixel decoding.
+pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<BoundedPreviewImage> {
+    if bytes.is_empty() || max_edge == 0 {
+        return None;
+    }
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1A\n");
+    if let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+        && let Ok((orig_w, orig_h)) = reader.into_dimensions()
+        && orig_w > 0
+        && orig_h > 0
+    {
+        if is_png && orig_w <= max_edge && orig_h <= max_edge {
+            return Some(BoundedPreviewImage {
+                bytes: bytes.to_vec(),
+                orig_w,
+                orig_h,
+                out_w: orig_w,
+                out_h: orig_h,
+                was_resized: false,
+            });
+        }
+        let (target_w, target_h) = compute_downscaled_dimensions(orig_w, orig_h, max_edge);
+        let decoded = image::load_from_memory(bytes).ok()?;
+        let resized = if target_w < orig_w || target_h < orig_h {
+            decoded.resize_exact(target_w, target_h, FilterType::Triangle)
+        } else {
+            decoded
+        };
+        let out_w = resized.width();
+        let out_h = resized.height();
+        let encoded = encode_fast_png(&resized).ok()?;
+        return Some(BoundedPreviewImage {
+            bytes: encoded,
+            orig_w,
+            orig_h,
+            out_w,
+            out_h,
+            was_resized: out_w < orig_w || out_h < orig_h,
+        });
+    }
+
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let orig_w = decoded.width();
+    let orig_h = decoded.height();
+    let (target_w, target_h) = compute_downscaled_dimensions(orig_w, orig_h, max_edge);
+    let resized = if target_w < orig_w || target_h < orig_h {
+        decoded.resize_exact(target_w, target_h, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let out_w = resized.width();
+    let out_h = resized.height();
+    let encoded = encode_fast_png(&resized).ok()?;
+    Some(BoundedPreviewImage {
+        bytes: encoded,
+        orig_w,
+        orig_h,
+        out_w,
+        out_h,
+        was_resized: out_w < orig_w || out_h < orig_h,
+    })
 }
 
 /// Computes lowercase hex-encoded SHA-256 digest of arbitrary bytes.
@@ -297,6 +406,51 @@ impl BlobStore {
         Ok((hash, stored_len, format_tag))
     }
 
+    /// Stores the lossless optimized image payload and its `THUMB_MAX_EDGE` PNG thumbnail while
+    /// decoding the source image at most once, avoiding dual full-frame RGBA spikes on 4K captures.
+    pub fn put_optimized_image_with_thumbnail(
+        &self,
+        png_bytes: &[u8],
+    ) -> Result<(String, u64, &'static str, Option<String>), StorageError> {
+        let can_slim =
+            png_bytes.len() >= IMAGE_SLIM_MIN_BYTES && png_bytes.starts_with(b"\x89PNG\r\n\x1A\n");
+        let decoded = image::load_from_memory(png_bytes).ok();
+
+        let (blob_ref, stored_len, format_tag) = if can_slim && let Some(ref img) = decoded {
+            let mut webp_buf = Cursor::new(Vec::new());
+            if img.write_to(&mut webp_buf, ImageFormat::WebP).is_ok() {
+                let webp_bytes = webp_buf.into_inner();
+                if !webp_bytes.is_empty() && webp_bytes.len() * 10 < png_bytes.len() * 9 {
+                    let len = webp_bytes.len() as u64;
+                    let hash = self.put_bytes(&webp_bytes)?;
+                    (hash, len, "WEBP")
+                } else {
+                    let hash = self.put_bytes(png_bytes)?;
+                    (hash, png_bytes.len() as u64, "PNG")
+                }
+            } else {
+                let hash = self.put_bytes(png_bytes)?;
+                (hash, png_bytes.len() as u64, "PNG")
+            }
+        } else {
+            let hash = self.put_bytes(png_bytes)?;
+            (hash, png_bytes.len() as u64, "PNG")
+        };
+
+        let thumb_ref = decoded.and_then(|img| {
+            let (tw, th) = compute_downscaled_dimensions(img.width(), img.height(), THUMB_MAX_EDGE);
+            let thumb = if tw < img.width() || th < img.height() {
+                img.resize_exact(tw, th, FilterType::Triangle)
+            } else {
+                img
+            };
+            let encoded = encode_fast_png(&thumb).ok()?;
+            self.put_bytes(&encoded).ok()
+        });
+
+        Ok((blob_ref, stored_len, format_tag, thumb_ref))
+    }
+
     /// Reads an image blob and guarantees PNG output bytes.
     /// Already-PNG blobs pass through with zero re-encoding; lossless WebP-slimmed blobs
     /// are decoded and losslessly re-encoded back to PNG so downstream PNG consumers
@@ -318,16 +472,19 @@ impl BlobStore {
         Ok(out.into_inner())
     }
 
-    /// Generates and stores a PNG thumbnail (max edge 320px) for image payloads.
+    /// Generates and stores a fast PNG thumbnail (max edge 256px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
         let decoded = image::load_from_memory(png_bytes)
             .map_err(|err| StorageError::BlobIo(format!("decode image for thumb failed: {err}")))?;
-        let thumb = decoded.thumbnail(THUMB_MAX_EDGE, THUMB_MAX_EDGE);
-        let mut out = Cursor::new(Vec::new());
-        thumb
-            .write_to(&mut out, ImageFormat::Png)
-            .map_err(|err| StorageError::BlobIo(format!("encode thumb failed: {err}")))?;
-        self.put_bytes(out.get_ref())
+        let (tw, th) =
+            compute_downscaled_dimensions(decoded.width(), decoded.height(), THUMB_MAX_EDGE);
+        let thumb = if tw < decoded.width() || th < decoded.height() {
+            decoded.resize_exact(tw, th, FilterType::Triangle)
+        } else {
+            decoded
+        };
+        let encoded = encode_fast_png(&thumb)?;
+        self.put_bytes(&encoded)
     }
 
     /// Deletes a blob file (and any leftover legacy `.enc` file) if present on disk.
@@ -496,6 +653,13 @@ impl BlobStorePort for BlobStore {
         png_bytes: &[u8],
     ) -> Result<(String, u64, &'static str), StorageError> {
         Self::put_optimized_image(self, png_bytes)
+    }
+
+    fn put_optimized_image_with_thumbnail(
+        &self,
+        png_bytes: &[u8],
+    ) -> Result<(String, u64, &'static str, Option<String>), StorageError> {
+        Self::put_optimized_image_with_thumbnail(self, png_bytes)
     }
 
     fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
@@ -778,6 +942,91 @@ mod tests {
             })
             .map_err(|err| std::io::Error::other(err.to_string()))?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn property_compute_downscaled_dimensions_bounds_both_axes_and_never_upscales() {
+        for &max_edge in &[64_u32, 256, 1024, 2048] {
+            for &(w, h) in &[
+                (1, 1),
+                (32, 32),
+                (256, 256),
+                (1920, 1080),
+                (3840, 2160),
+                (7680, 4320),
+                (100, 6000),
+                (6000, 100),
+                (1280, 720),
+            ] {
+                let (ow, oh) = compute_downscaled_dimensions(w, h, max_edge);
+                assert!(ow >= 1 && oh >= 1);
+                assert!(ow <= max_edge && oh <= max_edge);
+                assert!(ow <= w && oh <= h);
+                if w <= max_edge && h <= max_edge {
+                    assert_eq!((ow, oh), (w, h));
+                } else {
+                    assert_eq!(ow.max(oh), max_edge);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_downscale_image_for_gpu_budget_bounds_large_png_and_passthroughs_small()
+    -> TestResult {
+        let dir = TempDirGuard::new("downscale_gpu_budget")?;
+        let store = BlobStore::new(dir.path().to_path_buf())?;
+
+        // Build a 1600x900 PNG and verify thumb/preview downscaling + single-decode ingest.
+        let large_img =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(1600, 900, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255])
+            }));
+        let large_png = encode_fast_png(&large_img)?;
+
+        let thumb = downscale_image_for_gpu_budget(&large_png, 256)
+            .ok_or("expected thumb downscale result")?;
+        assert!(thumb.was_resized);
+        assert_eq!((thumb.orig_w, thumb.orig_h), (1600, 900));
+        assert!(thumb.out_w <= 256 && thumb.out_h <= 256);
+        assert_eq!(thumb.out_w.max(thumb.out_h), 256);
+
+        let preview = downscale_image_for_gpu_budget(&large_png, 1024)
+            .ok_or("expected preview downscale result")?;
+        assert!(preview.was_resized);
+        assert_eq!((preview.orig_w, preview.orig_h), (1600, 900));
+        assert!(preview.out_w <= 1024 && preview.out_h <= 1024);
+
+        // Small PNG must pass through untouched without re-encoding.
+        let small_img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            120,
+            80,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        let small_png = encode_fast_png(&small_img)?;
+        let passthrough =
+            downscale_image_for_gpu_budget(&small_png, 256).ok_or("expected passthrough result")?;
+        assert!(!passthrough.was_resized);
+        assert_eq!(passthrough.bytes, small_png);
+
+        // Single-decode ingest stores lossless full payload plus bounded thumbnail.
+        let (blob_hash, stored_size, _tag, thumb_hash) =
+            store.put_optimized_image_with_thumbnail(&large_png)?;
+        assert!(stored_size > 0);
+        let restored = store.get_image_png_bytes(&blob_hash)?;
+        let restored_decoded = image::load_from_memory(&restored)?;
+        assert_eq!(
+            (restored_decoded.width(), restored_decoded.height()),
+            (1600, 900)
+        );
+
+        let thumb_ref = thumb_hash.ok_or("expected generated thumbnail ref")?;
+        let thumb_bytes = store.get_bytes(&thumb_ref)?;
+        let thumb_decoded = image::load_from_memory(&thumb_bytes)?;
+        assert!(
+            thumb_decoded.width() <= THUMB_MAX_EDGE && thumb_decoded.height() <= THUMB_MAX_EDGE
+        );
         Ok(())
     }
 }

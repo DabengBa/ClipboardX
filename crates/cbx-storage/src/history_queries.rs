@@ -145,11 +145,39 @@ impl PreparedStructuralFilters {
     }
 }
 
+/// Estimates the heap footprint in bytes of a resident [`SearchCandidate`] for bounded hot-index
+/// hydration and eviction.
+pub fn estimate_search_candidate_bytes(cand: &SearchCandidate) -> usize {
+    let summary = &cand.summary;
+    let tag_bytes: usize = summary.tags.iter().map(String::len).sum();
+    cand.search_text
+        .len()
+        .saturating_add(cand.pinyin_index.len())
+        .saturating_add(summary.preview_text.len())
+        .saturating_add(summary.ocr_text.len())
+        .saturating_add(summary.meta_json.len())
+        .saturating_add(summary.alias.len())
+        .saturating_add(summary.derived_text.as_deref().map_or(0, str::len))
+        .saturating_add(tag_bytes)
+        .saturating_add(256)
+}
+
 impl HistoryStore {
     /// Efficiently loads up to `limit` active hot-index candidates ordered by independent top-pin
     /// order first and then `updated_at DESC`, omitting cold `payload_inline` columns for fast
     /// startup hydration.
     pub fn load_hot_candidates(&self, limit: usize) -> Result<Vec<SearchCandidate>, StorageError> {
+        self.load_hot_candidates_budgeted(limit, usize::MAX)
+    }
+
+    /// Streams active hot-index candidates ordered by `ACTIVE_ORDER_BY`, stopping as soon as
+    /// `limit` rows have been collected or the accumulated estimated candidate heap size reaches
+    /// `max_bytes` (always retaining at least one ordinary row when present).
+    pub fn load_hot_candidates_budgeted(
+        &self,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -162,14 +190,33 @@ impl HistoryStore {
              {ACTIVE_ORDER_BY}
              LIMIT ?1"
         );
-        collect_mapped_rows(
-            &conn,
-            &sql,
-            params![limit as i64],
-            "load_hot_candidates",
-            limit.min(512),
-            map_search_candidate_row,
-        )
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| StorageError::Database(format!("load_hot_candidates failed: {err}")))?;
+        let rows = stmt
+            .query_map(params![limit as i64], map_search_candidate_row)
+            .map_err(|err| StorageError::Database(format!("load_hot_candidates failed: {err}")))?;
+
+        let mut out = Vec::with_capacity(limit.min(512));
+        let mut used_bytes = 0usize;
+        let mut ordinary_count = 0usize;
+        for row in rows {
+            let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let is_ordinary = cand.summary.pin_order.is_none()
+                && !cand.summary.is_pinned
+                && cand.summary.group_id.is_none()
+                && cand.summary.tags.is_empty();
+            let est = estimate_search_candidate_bytes(&cand);
+            if is_ordinary && ordinary_count >= 1 && used_bytes.saturating_add(est) > max_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(est);
+            if is_ordinary {
+                ordinary_count += 1;
+            }
+            out.push(cand);
+        }
+        Ok(out)
     }
 
     /// Loads every protected active candidate (top-pinned, favorited, grouped, or `#tagged`) in a
@@ -943,6 +990,33 @@ mod tests {
         // with zero direct FTS/LIKE hits; global fuzzy recall belongs to cbx-engine.
         let hits = store.query_search_candidates(FilterTab::All, None, "qxz", false, 10)?;
         assert!(hits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_load_hot_candidates_budgeted_stops_streaming_at_byte_cap() -> TestResult {
+        let dir = TempDirGuard::new("budgeted_hot_stream")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let huge_payload = "A".repeat(16 * 1024);
+        for i in 1..=20_i64 {
+            store.upsert_item(&sample_text_rec(
+                &format!("h_big_{i}"),
+                &format!("{i:04}_{huge_payload}"),
+                1_000 + i,
+            ))?;
+        }
+
+        // Budget of 40 KiB allows at most two ~16 KiB candidates while streaming stops early.
+        let budgeted = store.load_hot_candidates_budgeted(100, 40 * 1024)?;
+        assert!(
+            budgeted.len() <= 3 && !budgeted.is_empty(),
+            "expected streaming byte cap to stop early, got {} rows",
+            budgeted.len()
+        );
+        let total_bytes: usize = budgeted.iter().map(estimate_search_candidate_bytes).sum();
+        assert!(total_bytes <= 40 * 1024 || budgeted.len() == 1);
         Ok(())
     }
 }

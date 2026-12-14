@@ -334,6 +334,7 @@ impl HistoryPanel {
                     p.image_zoom_factor = 1.0;
                     p.image_pan = (0.0, 0.0);
                     p.image_pan_drag = None;
+                    p.sync_active_image_resolution();
                     cx.notify();
                 });
             }),
@@ -348,6 +349,7 @@ impl HistoryPanel {
                         p.image_zoom_factor = 1.0;
                         p.image_pan = (0.0, 0.0);
                         p.image_pan_drag = None;
+                        p.sync_active_image_resolution();
                         cx.notify();
                     });
                 }
@@ -370,6 +372,7 @@ impl HistoryPanel {
                         );
                         p.image_actual_size = next_actual;
                         p.image_zoom_factor = next_zoom;
+                        p.sync_active_image_resolution();
                         if !next_actual {
                             p.image_pan = (0.0, 0.0);
                             p.image_pan_drag = None;

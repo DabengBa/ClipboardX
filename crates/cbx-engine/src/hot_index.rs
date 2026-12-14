@@ -16,6 +16,15 @@ use crate::search::{
 
 /// Default soft capacity of [`HotIndex`] before evicting oldest unprotected ordinary entries.
 pub const DEFAULT_HOT_INDEX_SOFT_CAP: usize = 5_000;
+/// Default heap byte budget (`8 MiB`) for resident [`HotIndex`] candidates before evicting
+/// oldest unprotected ordinary entries so huge-text histories stay strictly memory-bounded.
+pub const DEFAULT_HOT_INDEX_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Estimates the heap footprint in bytes of a resident [`SearchCandidate`].
+#[inline]
+pub fn estimate_candidate_bytes(cand: &SearchCandidate) -> usize {
+    cbx_storage::estimate_search_candidate_bytes(cand)
+}
 
 #[derive(Clone, Copy)]
 struct HotQuerySpec<'a> {
@@ -170,6 +179,8 @@ pub struct HotIndex {
     cold_ceiling: Option<(i64, i64)>,
     total_db_count: u64,
     soft_cap: usize,
+    resident_bytes: usize,
+    max_bytes: usize,
 }
 
 fn recency(row: &ClipSummary) -> (i64, i64) {
@@ -181,17 +192,32 @@ fn evictable(row: &ClipSummary) -> bool {
 }
 
 impl HotIndex {
-    /// Creates an empty [`HotIndex`] configured with `soft_cap`.
+    /// Creates an empty [`HotIndex`] configured with `soft_cap` and unbounded byte budget.
     pub fn new(soft_cap: usize) -> Self {
-        Self::from_candidates(Vec::new(), 0, soft_cap)
+        Self::from_candidates_with_byte_budget(Vec::new(), 0, soft_cap, usize::MAX)
+    }
+
+    /// Creates an empty [`HotIndex`] configured with both `soft_cap` and `max_bytes`.
+    pub fn with_byte_budget(soft_cap: usize, max_bytes: usize) -> Self {
+        Self::from_candidates_with_byte_budget(Vec::new(), 0, soft_cap, max_bytes)
     }
 
     /// Hydrates a [`HotIndex`] from preloaded [`SearchCandidate`] rows, enforcing deduplication
-    /// and soft-cap eviction invariants immediately.
+    /// and count soft-cap eviction invariants immediately.
     pub fn from_candidates(
+        candidates: Vec<SearchCandidate>,
+        total_db_count: u64,
+        soft_cap: usize,
+    ) -> Self {
+        Self::from_candidates_with_byte_budget(candidates, total_db_count, soft_cap, usize::MAX)
+    }
+
+    /// Hydrates a [`HotIndex`] with explicit count (`soft_cap`) and byte (`max_bytes`) budgets.
+    pub fn from_candidates_with_byte_budget(
         mut candidates: Vec<SearchCandidate>,
         total_db_count: u64,
         soft_cap: usize,
+        max_bytes: usize,
     ) -> Self {
         // Resolve duplicate IDs before selection: the last version determines protection and rank.
         let mut cold_ceiling = None;
@@ -226,20 +252,35 @@ impl HotIndex {
             cold_ceiling,
             total_db_count,
             soft_cap,
+            resident_bytes: 0,
+            max_bytes: max_bytes.max(1),
         };
         for cand in candidates {
             index.push_or_replace_without_evict(cand);
         }
         index.rebuild_sorted_slots();
+        index.evict_to_soft_cap();
         index
     }
 
     /// Hydrates an ordered SQLite prefix plus all protected records.
+    #[cfg(test)]
     pub(crate) fn from_prefix(
+        prefix: Vec<SearchCandidate>,
+        protected: Vec<SearchCandidate>,
+        count: u64,
+        cap: usize,
+    ) -> Self {
+        Self::from_prefix_with_byte_budget(prefix, protected, count, cap, usize::MAX)
+    }
+
+    /// Hydrates an ordered SQLite prefix plus all protected records under an explicit byte budget.
+    pub(crate) fn from_prefix_with_byte_budget(
         mut prefix: Vec<SearchCandidate>,
         protected: Vec<SearchCandidate>,
         count: u64,
         cap: usize,
+        max_bytes: usize,
     ) -> Self {
         let boundary = prefix
             .last()
@@ -247,7 +288,7 @@ impl HotIndex {
             .map(|c| recency(&c.summary))
             .unwrap_or((i64::MAX, i64::MAX));
         prefix.extend(protected);
-        let mut index = Self::from_candidates(prefix, count, cap);
+        let mut index = Self::from_candidates_with_byte_budget(prefix, count, cap, max_bytes);
         index.cold_ceiling = index.cold_ceiling.max(Some(boundary));
         index
     }
@@ -333,6 +374,14 @@ impl HotIndex {
         self.soft_cap
     }
 
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     pub fn total_db_count(&self) -> u64 {
         self.total_db_count
     }
@@ -416,8 +465,17 @@ impl HotIndex {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        let old_bytes = estimate_candidate_bytes(&self.candidates[slot]);
         self.candidates[slot].summary.alias = alias.trim().to_owned();
+        let new_bytes = estimate_candidate_bytes(&self.candidates[slot]);
+        self.resident_bytes = self
+            .resident_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         self.refresh_masks(slot);
+        if new_bytes > old_bytes {
+            self.evict_to_soft_cap();
+        }
         true
     }
 
@@ -426,8 +484,17 @@ impl HotIndex {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        let old_bytes = estimate_candidate_bytes(&self.candidates[slot]);
         self.candidates[slot].summary.ocr_text = ocr_text.trim().to_owned();
+        let new_bytes = estimate_candidate_bytes(&self.candidates[slot]);
+        self.resident_bytes = self
+            .resident_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         self.refresh_masks(slot);
+        if new_bytes > old_bytes {
+            self.evict_to_soft_cap();
+        }
         true
     }
 
@@ -437,11 +504,17 @@ impl HotIndex {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        let old_bytes = estimate_candidate_bytes(&self.candidates[slot]);
         tags.sort();
         tags.dedup();
         self.candidates[slot].summary.tags = tags;
+        let new_bytes = estimate_candidate_bytes(&self.candidates[slot]);
+        self.resident_bytes = self
+            .resident_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         self.refresh_masks(slot);
-        if self.candidates[slot].summary.tags.is_empty() {
+        if self.candidates[slot].summary.tags.is_empty() || new_bytes > old_bytes {
             self.evict_to_soft_cap();
         }
         true
@@ -703,6 +776,14 @@ impl HotIndex {
             }
         }
 
+        let actual_bytes: usize = self.candidates.iter().map(estimate_candidate_bytes).sum();
+        if actual_bytes != self.resident_bytes {
+            return Err(format!(
+                "resident_bytes ({}) diverged from actual sum ({actual_bytes})",
+                self.resident_bytes
+            ));
+        }
+
         if n > self.soft_cap {
             for slot in 0..n {
                 if self.is_slot_evictable(slot) {
@@ -711,6 +792,16 @@ impl HotIndex {
                         self.soft_cap, self.ids[slot]
                     ));
                 }
+            }
+        }
+
+        if self.resident_bytes > self.max_bytes {
+            let evictable_count = (0..n).filter(|&slot| self.is_slot_evictable(slot)).count();
+            if evictable_count > 1 {
+                return Err(format!(
+                    "resident_bytes ({}) exceeds max_bytes ({}) while {evictable_count} evictable slots remain",
+                    self.resident_bytes, self.max_bytes
+                ));
             }
         }
 
@@ -744,7 +835,9 @@ impl HotIndex {
     fn push_or_replace_without_evict(&mut self, mut candidate: SearchCandidate) -> usize {
         candidate.summary.match_snippet = None;
         let id = candidate.summary.id;
+        let incoming_bytes = estimate_candidate_bytes(&candidate);
         if let Some(&slot) = self.id_to_slot.get(&id) {
+            let old_bytes = estimate_candidate_bytes(&self.candidates[slot]);
             if !searchable_fields(&self.candidates[slot]).eq(searchable_fields(&candidate)) {
                 (self.char_masks[slot], self.subseq_pair_masks[slot]) =
                     compute_haystack_masks(&candidate);
@@ -756,6 +849,10 @@ impl HotIndex {
             self.group_ids[slot] = candidate.summary.group_id;
             self.updated_at_ms[slot] = candidate.summary.updated_at_ms;
             self.candidates[slot] = candidate;
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(incoming_bytes);
             return slot;
         }
 
@@ -772,6 +869,7 @@ impl HotIndex {
         self.subseq_pair_masks.push(pair_mask);
         self.candidates.push(candidate);
         self.id_to_slot.insert(id, slot);
+        self.resident_bytes = self.resident_bytes.saturating_add(incoming_bytes);
         slot
     }
 
@@ -780,36 +878,45 @@ impl HotIndex {
     }
 
     fn evict_to_soft_cap(&mut self) {
-        let excess = self.len().saturating_sub(self.soft_cap);
-        if excess == 0 {
+        let mut remaining_len = self.len();
+        let mut remaining_bytes = self.resident_bytes;
+        if remaining_len <= self.soft_cap && remaining_bytes <= self.max_bytes {
             return;
         }
-        let mut oldest = self
-            .sorted_slots
-            .iter()
-            .rev()
-            .copied()
+        let mut remaining_evictable = (0..remaining_len)
             .filter(|&slot| self.is_slot_evictable(slot))
-            .take(excess);
-        let Some(first) = oldest.next() else { return };
+            .count();
+        if remaining_evictable == 0 {
+            return;
+        }
+        let mut victims: Vec<ClipItemId> = Vec::new();
+        let mut newest_victim_slot: Option<usize> = None;
+        for &slot in self.sorted_slots.iter().rev() {
+            let over_count = remaining_len > self.soft_cap;
+            let over_bytes = remaining_bytes > self.max_bytes && remaining_evictable > 1;
+            if !over_count && !over_bytes {
+                break;
+            }
+            if !self.is_slot_evictable(slot) {
+                continue;
+            }
+            remaining_len = remaining_len.saturating_sub(1);
+            remaining_bytes =
+                remaining_bytes.saturating_sub(estimate_candidate_bytes(&self.candidates[slot]));
+            remaining_evictable = remaining_evictable.saturating_sub(1);
+            newest_victim_slot = Some(slot);
+            victims.push(self.ids[slot]);
+        }
+        let Some(newest) = newest_victim_slot else {
+            return;
+        };
         // The newest victim bounds every omitted row in this batch.
-        if excess == 1 {
-            self.cold_ceiling = self
-                .cold_ceiling
-                .max(Some(recency(&self.candidates[first].summary)));
-            self.remove(self.ids[first]);
+        self.cold_ceiling = self
+            .cold_ceiling
+            .max(Some(recency(&self.candidates[newest].summary)));
+        if victims.len() == 1 {
+            self.remove(victims[0]);
         } else {
-            let mut newest = first;
-            let victims: Vec<_> = std::iter::once(first)
-                .chain(oldest)
-                .map(|slot| {
-                    newest = slot;
-                    self.ids[slot]
-                })
-                .collect();
-            self.cold_ceiling = self
-                .cold_ceiling
-                .max(Some(recency(&self.candidates[newest].summary)));
             self.remove_many(&victims);
         }
     }
@@ -824,7 +931,10 @@ impl HotIndex {
         let _ = self.updated_at_ms.swap_remove(slot);
         let _ = self.char_masks.swap_remove(slot);
         let _ = self.subseq_pair_masks.swap_remove(slot);
-        let _ = self.candidates.swap_remove(slot);
+        let removed_cand = self.candidates.swap_remove(slot);
+        self.resident_bytes = self
+            .resident_bytes
+            .saturating_sub(estimate_candidate_bytes(&removed_cand));
         self.id_to_slot.remove(&removed_id);
 
         if slot < self.ids.len() {
@@ -1125,6 +1235,63 @@ mod tests {
                 hot.clear_unpinned();
                 assert_eq!(hot.cold_ceiling, None);
                 assert!(hot.validate_invariants().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_hot_index_byte_budget_bounds_huge_text_history_and_protects_pinned() {
+        let mut rows = Vec::new();
+        let big_chunk = "B".repeat(32 * 1024);
+        for id in 1..=20_i64 {
+            let mut cand = make_candidate(id, &format!("{id:03}-{big_chunk}"), id * 100);
+            if id == 1 {
+                cand.summary.is_pinned = true;
+            }
+            if id == 2 {
+                cand.summary.pin_order = Some(1);
+            }
+            rows.push(cand);
+        }
+
+        let hot = HotIndex::from_candidates_with_byte_budget(rows, 20, 5_000, 200 * 1024);
+        assert!(hot.validate_invariants().is_ok());
+        assert!(
+            hot.contains(ClipItemId(1)) && hot.contains(ClipItemId(2)),
+            "protected favorite and top-pinned rows must never be evicted by byte budget"
+        );
+        assert!(
+            hot.len() < 20,
+            "byte budget must evict oldest unprotected huge-text rows before hitting count cap"
+        );
+        assert!(hot.resident_bytes() <= 200 * 1024);
+        assert!(hot.cold_ceiling.is_some());
+    }
+
+    proptest! {
+        #[test]
+        fn property_hot_index_byte_budget_maintains_resident_bytes_and_invariants(
+            ops in prop::collection::vec((0u8..4u8, 1i64..24i64, 0usize..4096usize, any::<bool>()), 1..64)
+        ) {
+            let mut hot = HotIndex::with_byte_budget(12, 12 * 1024);
+            for (step, (op, id, payload_len, pinned)) in ops.into_iter().enumerate() {
+                match op {
+                    0 | 1 => {
+                        let mut cand = make_candidate(id, &"z".repeat(payload_len), (step as i64 + 1) * 10);
+                        cand.summary.is_pinned = pinned;
+                        hot.upsert(cand);
+                    }
+                    2 => {
+                        let _ = hot.update_alias(ClipItemId(id), &"a".repeat(payload_len / 4));
+                    }
+                    _ => {
+                        let _ = hot.update_tags(
+                            ClipItemId(id),
+                            if pinned { vec!["keep".to_owned()] } else { Vec::new() },
+                        );
+                    }
+                }
+                prop_assert!(hot.validate_invariants().is_ok());
             }
         }
     }

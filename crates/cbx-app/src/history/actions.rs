@@ -729,6 +729,7 @@ impl HistoryPanel {
                     .is_some_and(|it| it.summary.kind == ClipKind::Image)
                 {
                     self.image_actual_size = !self.image_actual_size;
+                    self.sync_active_image_resolution();
                     cx.notify();
                 }
                 true
