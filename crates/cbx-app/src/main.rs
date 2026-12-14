@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use cbx_engine::AppPaths;
 use cbx_model::{AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec};
-use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered};
+use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
 use cbx_updater::{begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
     AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
@@ -196,7 +196,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     let completed_in_app = Arc::clone(&completed);
 
     build_gpui_application().run(move |cx| {
-        gpui_kit::init(cx);
+        init_gpui_kit_with_fonts(cx);
 
         if runtime.capabilities().uses_native_tray_menu {
             if !runtime.ensure_tray_created() {
@@ -468,7 +468,7 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
 
     let initial_settings = worker_args.initial_settings_tab;
     build_gpui_application().run(move |cx| {
-        gpui_kit::init(cx);
+        init_gpui_kit_with_fonts(cx);
         if should_remember_window_on_launch() {
             runtime.platform.window_frame.remember_main_window();
         }
@@ -618,7 +618,7 @@ fn main() -> ExitCode {
     );
 
     build_gpui_application().run(move |cx| {
-        gpui_kit::init(cx);
+        init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         if should_remember_window_on_launch() {
             runtime.platform.window_frame.remember_main_window();

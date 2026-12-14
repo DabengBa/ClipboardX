@@ -33,8 +33,8 @@ pub use spring::{SpringConfig, SpringState};
 pub use theme::{
     GlassTokensCache, MotionSpec, ThemePalette, ThemeSignature, UI_FONT_FAMILY_CANDIDATES,
     contrasting_fg_for_hex, ease_out_expo_cubic, ensure_embedded_fonts_registered,
-    extract_color_swatch_hsla, hex_to_hsla, inter_font_family, lerp_f32, lerp_hsla,
-    mono_font_family, parse_hex_str_hsla, register_embedded_fonts, resolve_theme_id,
+    extract_color_swatch_hsla, hex_to_hsla, init_gpui_kit_with_fonts, inter_font_family, lerp_f32,
+    lerp_hsla, mono_font_family, parse_hex_str_hsla, register_embedded_fonts, resolve_theme_id,
     select_ui_font_family, spring_overshoot, sync_component_theme, ui_font_family,
     ui_weight_bold_for,
 };

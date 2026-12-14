@@ -680,11 +680,23 @@ pub fn init_logging() -> Option<LogFlushGuard> {
     init_logging_at(&paths.logs_dir)
 }
 
+/// Default `tracing_subscriber` filter directive silencing benign third-party `zbus` teardown
+/// warnings (`Failed to remove match rule: Broken pipe` and `Failed to parse NameLost signal`)
+/// emitted when closing D-Bus connections on shutdown while preserving all application logs.
+pub const fn default_log_filter_directive() -> &'static str {
+    "info,zbus::message_stream=error,zbus::connection=error"
+}
+
+/// Builds the default [`EnvFilter`] used when `RUST_LOG` is unset.
+pub fn build_default_log_filter() -> EnvFilter {
+    EnvFilter::new(default_log_filter_directive())
+}
+
 /// Initializes process-wide `tracing` file logging and the sanitized panic hook under `logs_dir`.
 pub fn init_logging_at(logs_dir: &Path) -> Option<LogFlushGuard> {
     let guard = build_rolling_log_sink(logs_dir)?;
     let writer = SharedMakeWriter(Arc::clone(&guard.0));
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| build_default_log_filter());
 
     let _ = tracing_subscriber::registry()
         .with(filter)
@@ -1114,5 +1126,47 @@ mod tests {
         );
         assert!(crash.contains(r"location=<HOME>\.cargo\registry\src\lib.rs:12:5"));
         assert!(!crash.contains("Alice"));
+    }
+
+    #[test]
+    fn counterexample_default_log_filter_silences_zbus_teardown_warns_while_keeping_app_info_and_warn()
+     {
+        let directive = default_log_filter_directive();
+        assert!(directive.starts_with("info,"));
+        assert!(directive.contains("zbus::message_stream=error"));
+        assert!(directive.contains("zbus::connection=error"));
+
+        let filter = build_default_log_filter();
+        let rendered = filter.to_string();
+        assert!(
+            rendered.contains("zbus::message_stream=error"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("zbus::connection=error"), "{rendered}");
+    }
+
+    #[test]
+    fn property_default_log_filter_parses_cleanly_and_preserves_app_diagnostics() {
+        let parsed = EnvFilter::try_new(default_log_filter_directive());
+        assert!(
+            parsed.is_ok(),
+            "default log filter directive must parse cleanly"
+        );
+        let rendered = build_default_log_filter().to_string();
+        // Application crate targets must never be silenced below `info`.
+        for app_target in [
+            "cbx_app",
+            "cbx_engine",
+            "cbx_storage",
+            "cbx_platform_linux",
+            "cbx_platform_win",
+            "cbx_platform_macos",
+        ] {
+            assert!(
+                !rendered.contains(&format!("{app_target}=error"))
+                    && !rendered.contains(&format!("{app_target}=off")),
+                "default filter must not suppress {app_target}: {rendered}"
+            );
+        }
     }
 }

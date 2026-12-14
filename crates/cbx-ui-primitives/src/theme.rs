@@ -2,11 +2,14 @@
 //! and easing curves derived strictly from `cbx_model::ThemeTokens`.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{AppConfig, BadgeTone, RgbHex, ThemeId, ThemeMode, ThemeTokens};
-use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
+use gpui_kit::component::{
+    Theme as ComponentTheme, ThemeConfig as ComponentThemeConfig, ThemeMode as ComponentThemeMode,
+};
 use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance, point, px};
 
 /// Embedded Fira Code static font weights for monospace rendering.
@@ -552,6 +555,39 @@ pub fn resolve_theme_id(config: &AppConfig, appearance: WindowAppearance) -> The
     }
 }
 
+/// Builds a minimal [`ComponentThemeConfig`] carrying explicit UI and monospace font families so
+/// `gpui-component` never triggers its synthetic `gpui-kit-font-that-is-not-installed` probe.
+fn build_seeded_component_theme_config(
+    mode: ComponentThemeMode,
+    ui_font: &str,
+    mono_font: &str,
+) -> Rc<ComponentThemeConfig> {
+    let mut cfg = ComponentThemeConfig::default();
+    cfg.mode = mode;
+    cfg.font_family = Some(ui_font.to_owned().into());
+    cfg.mono_font_family = Some(mono_font.to_owned().into());
+    Rc::new(cfg)
+}
+
+/// Initializes `gpui-kit` with ClipboardX's explicit UI and embedded monospace fonts pre-seeded
+/// on the global component theme so `gpui-component`'s default monospace probe never looks up
+/// the synthetic missing font family (`gpui-kit-font-that-is-not-installed`) during window startup.
+pub fn init_gpui_kit_with_fonts(cx: &mut App) {
+    if !cx.has_global::<ComponentTheme>() {
+        let ui_font = ui_font_family();
+        let mono_font = mono_font_family();
+        let mut theme = ComponentTheme::default();
+        theme.font_family = ui_font.into();
+        theme.mono_font_family = mono_font.into();
+        theme.light_theme =
+            build_seeded_component_theme_config(ComponentThemeMode::Light, ui_font, mono_font);
+        theme.dark_theme =
+            build_seeded_component_theme_config(ComponentThemeMode::Dark, ui_font, mono_font);
+        cx.set_global(theme);
+    }
+    gpui_kit::init(cx);
+}
+
 /// Synchronizes `gpui-component` global theme tokens so embedded controls
 /// (`Input`, `Textarea`) render seamlessly inside borderless tonal surfaces.
 pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>, cx: &mut App) {
@@ -560,10 +596,27 @@ pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>,
     } else {
         ComponentThemeMode::Light
     };
+    let ui_font = ui_font_family();
+    let mono_font = mono_font_family();
+    if cx.has_global::<ComponentTheme>() {
+        let theme = ComponentTheme::global_mut(cx);
+        if theme.light_theme.font_family.as_deref() != Some(ui_font)
+            || theme.light_theme.mono_font_family.as_deref() != Some(mono_font)
+        {
+            theme.light_theme =
+                build_seeded_component_theme_config(ComponentThemeMode::Light, ui_font, mono_font);
+        }
+        if theme.dark_theme.font_family.as_deref() != Some(ui_font)
+            || theme.dark_theme.mono_font_family.as_deref() != Some(mono_font)
+        {
+            theme.dark_theme =
+                build_seeded_component_theme_config(ComponentThemeMode::Dark, ui_font, mono_font);
+        }
+    }
     ComponentTheme::change(mode, window, cx);
     let theme = ComponentTheme::global_mut(cx);
-    theme.font_family = ui_font_family().into();
-    theme.mono_font_family = mono_font_family().into();
+    theme.font_family = ui_font.into();
+    theme.mono_font_family = mono_font.into();
     theme.background = gpui_kit::transparent_black();
     theme.tokens.background = gpui_kit::transparent_black().into();
     theme.foreground = palette.text_primary;
@@ -795,6 +848,46 @@ mod tests {
                 select_ui_font_family(&installed),
                 expected.unwrap_or(DEFAULT_UI_FONT_FAMILY)
             );
+        }
+    }
+
+    #[test]
+    fn counterexample_seeded_component_theme_config_sets_explicit_mono_and_ui_fonts() {
+        // Explicit `mono_font_family` and `font_family` prevent `gpui-component` from falling back
+        // to its synthetic `gpui-kit-font-that-is-not-installed` resolution probe on startup.
+        let light = build_seeded_component_theme_config(
+            ComponentThemeMode::Light,
+            ui_font_family(),
+            mono_font_family(),
+        );
+        let dark = build_seeded_component_theme_config(
+            ComponentThemeMode::Dark,
+            ui_font_family(),
+            mono_font_family(),
+        );
+        assert_eq!(light.mode, ComponentThemeMode::Light);
+        assert_eq!(dark.mode, ComponentThemeMode::Dark);
+        assert_eq!(light.font_family.as_deref(), Some(ui_font_family()));
+        assert_eq!(dark.font_family.as_deref(), Some(ui_font_family()));
+        assert_eq!(light.mono_font_family.as_deref(), Some("Fira Code"));
+        assert_eq!(dark.mono_font_family.as_deref(), Some("Fira Code"));
+    }
+
+    #[test]
+    fn property_seeded_component_theme_config_never_uses_system_placeholder_or_default_mono() {
+        for mode in [ComponentThemeMode::Light, ComponentThemeMode::Dark] {
+            for &ui in UI_FONT_FAMILY_CANDIDATES {
+                let cfg = build_seeded_component_theme_config(mode, ui, mono_font_family());
+                let resolved_ui = cfg.font_family.as_deref().unwrap_or("");
+                let resolved_mono = cfg.mono_font_family.as_deref().unwrap_or("");
+                assert!(!resolved_ui.is_empty());
+                assert_ne!(resolved_ui, ".SystemUIFont");
+                assert_eq!(resolved_mono, "Fira Code");
+                assert_ne!(resolved_mono, "DejaVu Sans Mono");
+                assert_ne!(resolved_mono, "Consolas");
+                assert_ne!(resolved_mono, "Menlo");
+                assert_ne!(resolved_mono, "gpui-kit-font-that-is-not-installed");
+            }
         }
     }
 }

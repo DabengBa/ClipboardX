@@ -1067,3 +1067,46 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+async fn counterexample_headless_init_gpui_kit_with_fonts_avoids_missing_mono_font_probe(
+    cx: &mut TestAppContext,
+) {
+    let _guard = acquire_headless_ui_test_lock();
+    cx.update(|cx| {
+        cbx_ui_primitives::init_gpui_kit_with_fonts(cx);
+        let theme = gpui_kit::component::Theme::global(cx);
+        assert_eq!(theme.mono_font_family.as_ref(), "Fira Code");
+        assert_eq!(
+            theme.font_family.as_ref(),
+            cbx_ui_primitives::ui_font_family()
+        );
+        assert_ne!(theme.font_family.as_ref(), ".SystemUIFont");
+    });
+
+    // Run deferred GPUI tasks (including `gpui-component`'s deferred system-font check) and
+    // verify explicit UI and monospace families survive dark/light component theme syncs.
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let dark = cbx_ui_primitives::ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
+        cbx_ui_primitives::sync_component_theme(&dark, None, cx);
+        let theme = gpui_kit::component::Theme::global(cx);
+        assert!(theme.is_dark());
+        assert_eq!(theme.mono_font_family.as_ref(), "Fira Code");
+        assert_eq!(
+            theme.font_family.as_ref(),
+            cbx_ui_primitives::ui_font_family()
+        );
+
+        let light =
+            cbx_ui_primitives::ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+        cbx_ui_primitives::sync_component_theme(&light, None, cx);
+        let theme = gpui_kit::component::Theme::global(cx);
+        assert!(!theme.is_dark());
+        assert_eq!(theme.mono_font_family.as_ref(), "Fira Code");
+        assert_eq!(
+            theme.font_family.as_ref(),
+            cbx_ui_primitives::ui_font_family()
+        );
+    });
+}
