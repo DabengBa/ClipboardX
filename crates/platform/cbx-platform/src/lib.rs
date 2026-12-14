@@ -17,6 +17,13 @@ use cbx_model::{
 };
 pub use cbx_platform_shared::*;
 
+#[cfg(target_os = "linux")]
+pub use cbx_platform_linux::{PlatformAllocator, platform_allocator};
+#[cfg(target_os = "macos")]
+pub use cbx_platform_macos::{PlatformAllocator, platform_allocator};
+#[cfg(target_os = "windows")]
+pub use cbx_platform_win::{PlatformAllocator, platform_allocator};
+
 const QUIRKS_OVERRIDE_FILE_NAME: &str = "quirks.override.toml";
 
 const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);

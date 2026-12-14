@@ -229,8 +229,11 @@ mod win_impl {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
-        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
+    }
+
+    #[cfg(feature = "gui-allocator")]
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
     }
 
     pub(super) fn local_utc_offset_seconds() -> i32 {
@@ -249,29 +252,13 @@ mod win_impl {
     }
 
     pub(super) fn trim_allocator_caches() {
-        type MiCollectFn = unsafe extern "C" fn(bool);
-        static MI_COLLECT: std::sync::OnceLock<Option<MiCollectFn>> = std::sync::OnceLock::new();
-
-        if let Some(collect_fn) = *MI_COLLECT.get_or_init(|| {
-            // SAFETY: Probes the current executable's optional exported `mi_collect` symbol once
-            // per process via `GetModuleHandleW(NULL)` and `GetProcAddress`.
+        #[cfg(feature = "gui-allocator")]
+        {
+            // SAFETY: `mi_collect(true)` is statically linked via `mimalloc` when `gui-allocator`
+            // is enabled and is thread-safe, purging freed segments on the calling thread directly
+            // without relying on dynamic EXE symbol exports that release stripping omits.
             unsafe {
-                let module = GetModuleHandleW(std::ptr::null());
-                if module.is_null() {
-                    return None;
-                }
-                let sym = GetProcAddress(module, c"mi_collect".as_ptr());
-                if sym.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*const c_void, MiCollectFn>(sym))
-                }
-            }
-        }) {
-            // SAFETY: `mi_collect(true)` is thread-safe and purges unused mimalloc segments on
-            // the calling thread without paging out active UI working-set pages.
-            unsafe {
-                collect_fn(true);
+                mi_collect(true);
             }
         }
     }

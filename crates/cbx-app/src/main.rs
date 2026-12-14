@@ -6,7 +6,7 @@
 //! dual-layer GPU image registry, single-writer engine runtime, and desktop views.
 
 #[global_allocator]
-static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL_ALLOCATOR: cbx_platform::PlatformAllocator = cbx_platform::platform_allocator();
 
 pub mod daemon;
 pub mod diagnose;

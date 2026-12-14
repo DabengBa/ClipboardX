@@ -66,3 +66,23 @@ pub use x11::input::{
     execute_x11_paste_sequence_with, plan_x11_paste_sequence, resolve_v_keycode,
 };
 pub use x11::window::{LinuxX11WindowFrameBackend, outer_to_visual_rect, visual_to_outer_frame};
+
+/// Platform global allocator for Linux GUI binaries (`mimalloc::MiMalloc` when `gui-allocator`
+/// is enabled, falling back to `std::alloc::System` for thin headless daemons).
+#[cfg(all(target_os = "linux", feature = "gui-allocator"))]
+pub type PlatformAllocator = mimalloc::MiMalloc;
+
+#[cfg(not(all(target_os = "linux", feature = "gui-allocator")))]
+pub type PlatformAllocator = std::alloc::System;
+
+/// Constructs the Linux [`PlatformAllocator`] instance.
+#[cfg(all(target_os = "linux", feature = "gui-allocator"))]
+pub const fn platform_allocator() -> PlatformAllocator {
+    mimalloc::MiMalloc
+}
+
+/// Constructs the Linux [`PlatformAllocator`] instance.
+#[cfg(not(all(target_os = "linux", feature = "gui-allocator")))]
+pub const fn platform_allocator() -> PlatformAllocator {
+    std::alloc::System
+}

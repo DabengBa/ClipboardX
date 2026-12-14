@@ -520,28 +520,21 @@ fn evict_cold_working_set_mappings() {
 ))]
 fn evict_cold_working_set_mappings() {}
 
-/// Releases unused heap arenas from `mimalloc` and GNU `libc` (`malloc_trim(0)`) without paging
-/// out active UI working-set mappings.
+/// Releases unused heap arenas from `mimalloc` (when statically linked for GUI builds) and GNU
+/// `libc` (`malloc_trim(0)`) without paging out active UI working-set mappings.
 #[cfg(target_os = "linux")]
 pub(crate) fn trim_allocator_only() {
-    type MiCollectFn = unsafe extern "C" fn(bool);
-    static MI_COLLECT: OnceLock<Option<MiCollectFn>> = OnceLock::new();
-
-    if let Some(collect_fn) = *MI_COLLECT.get_or_init(|| {
-        // SAFETY: Probes optional `mi_collect` symbol from `RTLD_DEFAULT` (`NULL`) once per process.
-        unsafe {
-            let sym = dlsym(null_mut(), c"mi_collect".as_ptr());
-            if sym.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut c_void, MiCollectFn>(sym))
-            }
+    #[cfg(feature = "gui-allocator")]
+    {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
         }
-    }) {
-        // SAFETY: `mi_collect(true)` is thread-safe and instructs mimalloc to purge abandoned and
-        // unused segment pages back to the OS kernel via `madvise(..., MADV_DONTNEED)`.
+        // SAFETY: `mi_collect(true)` is statically linked via `mimalloc` when `gui-allocator` is
+        // enabled and is thread-safe, instructing mimalloc to purge abandoned and unused segment
+        // pages back to the OS kernel via `madvise(..., MADV_DONTNEED)` even when release builds
+        // strip dynamic symbol tables.
         unsafe {
-            collect_fn(true);
+            mi_collect(true);
         }
     }
 

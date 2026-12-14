@@ -8,6 +8,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+gui-allocator = [
+    "cbx-platform-win/gui-allocator",
+    "cbx-platform-linux/gui-allocator",
+    "cbx-platform-macos/gui-allocator",
+]
+
 [dependencies]
 cbx-model.workspace = true
 cbx-platform-shared.workspace = true

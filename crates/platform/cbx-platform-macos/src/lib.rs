@@ -57,6 +57,18 @@ pub use system::{
     NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT, classify_macos_pasteboard_access_behavior,
     classify_macos_secret_store_policy, plan_macos_memory_trim, should_fallback_from_renamex_np,
 };
+
+/// Platform global allocator on macOS (`std::alloc::System` / Apple `libsystem_malloc`).
+///
+/// Using Apple's native malloc zones shares a single unified allocator with AppKit, Metal,
+/// CoreGraphics, and SQLite, avoids `mimalloc` `os_tag = 100` (`IOAccelerator`) arena retention,
+/// and returns large freed image buffers directly to XNU via `vm_deallocate`.
+pub type PlatformAllocator = std::alloc::System;
+
+/// Constructs the macOS [`PlatformAllocator`] instance.
+pub const fn platform_allocator() -> PlatformAllocator {
+    std::alloc::System
+}
 pub use window::{
     MAIN_WINDOW_HIDDEN_COLLECTION_BEHAVIOR, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
     MacosWindowDragStrategy, MacosWindowFrameBackend, NS_EVENT_TYPE_LEFT_MOUSE_DOWN,
