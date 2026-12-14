@@ -4,6 +4,8 @@
 
 pub(crate) mod appkit;
 pub(crate) mod ax_cg;
+pub(crate) mod capsule;
+pub(crate) mod daemon_host;
 pub(crate) mod memory;
 pub(crate) mod objc;
 pub(crate) mod vision_sec;

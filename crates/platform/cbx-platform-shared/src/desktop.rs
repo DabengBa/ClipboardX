@@ -7,9 +7,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
-use cbx_model::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
+use cbx_model::{
+    CUSTOM_SHADOW_MARGIN_LOGICAL, NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup,
+    TrayAction,
+};
 
 /// Embedded 64x64 RGBA brand tray icon shared across desktop tray implementations.
 pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/brand/tray_icon_64.png");
@@ -17,6 +21,218 @@ pub const TRAY_ICON_ID: &str = "clipboardx";
 pub const TRAY_APP_TITLE: &str = "ClipboardX";
 
 const WAKEUP_SIGNAL_FILE_NAME: &str = "wakeup.signal";
+
+/// Visual and interaction configuration for a resident zero-GPU native standby mini-capsule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCapsuleStyle {
+    pub visible: bool,
+    pub is_dark: bool,
+    pub visual_x: i32,
+    pub visual_y: i32,
+    pub visual_w: i32,
+    pub visual_h: i32,
+    pub expand_on_hover: bool,
+    pub hover_open_delay_ms: u64,
+    pub queue_remaining: usize,
+    pub paused: bool,
+    pub ui_scale_percent: u16,
+}
+
+impl Default for NativeCapsuleStyle {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            is_dark: false,
+            visual_x: 0,
+            visual_y: 0,
+            visual_w: 38,
+            visual_h: 58,
+            expand_on_hover: true,
+            hover_open_delay_ms: 140,
+            queue_remaining: 0,
+            paused: false,
+            ui_scale_percent: 100,
+        }
+    }
+}
+
+/// Interaction events emitted by a resident native standby mini-capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCapsuleEvent {
+    /// User clicked or hovered long enough to summon the full floating panel.
+    ExpandRequested,
+    /// User began dragging the floating capsule across the desktop.
+    DragStarted,
+    /// User moved or released the floating capsule at physical visual origin `(visual_x, visual_y)`.
+    Dragged {
+        visual_x: i32,
+        visual_y: i32,
+        finished: bool,
+    },
+}
+
+/// Logical pointer travel threshold (points) separating a click-to-expand tap from a capsule drag.
+pub const NATIVE_CAPSULE_DRAG_THRESHOLD_PT: f64 = 3.5;
+
+/// Duration (milliseconds) of the capture-confirmation glow pulse when a new clip arrives.
+pub const NATIVE_CAPSULE_PULSE_DURATION_MS: u64 = 650;
+
+/// Resolved liquid optical glass colors and shadow metrics for native zero-GPU standby capsules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeCapsulePalette {
+    pub gradient_top_left: [f64; 4],
+    pub gradient_bottom_right: [f64; 4],
+    pub border_rgba: [f64; 4],
+    pub shadow_rgba: [f64; 4],
+    pub shadow_radius: f64,
+    pub shadow_offset_y: f64,
+}
+
+const fn capsule_rgba(hex: u32, a: f64) -> [f64; 4] {
+    [
+        ((hex >> 16) & 0xFF) as f64 / 255.0,
+        ((hex >> 8) & 0xFF) as f64 / 255.0,
+        (hex & 0xFF) as f64 / 255.0,
+        a,
+    ]
+}
+
+/// Resolves liquid optical glass material tokens matching the GPUI mini-capsule across light/dark
+/// themes and idle, hovered, dragging, and capture-pulse states.
+pub const fn resolve_native_capsule_palette(
+    is_dark: bool,
+    hovered: bool,
+    dragging: bool,
+    pulsing: bool,
+) -> NativeCapsulePalette {
+    if is_dark {
+        if dragging {
+            NativeCapsulePalette {
+                gradient_top_left: capsule_rgba(0x313B52, 0.72),
+                gradient_bottom_right: capsule_rgba(0x171D2A, 0.60),
+                border_rgba: capsule_rgba(0xFFFFFF, 0.26),
+                shadow_rgba: capsule_rgba(0x000000, 0.44),
+                shadow_radius: 10.0,
+                shadow_offset_y: -4.0,
+            }
+        } else if hovered {
+            NativeCapsulePalette {
+                gradient_top_left: capsule_rgba(0x3B4863, 0.68),
+                gradient_bottom_right: capsule_rgba(0x1B2333, 0.54),
+                border_rgba: capsule_rgba(0xBFE0FF, 0.36),
+                shadow_rgba: capsule_rgba(0x3B82F6, 0.32),
+                shadow_radius: 11.0,
+                shadow_offset_y: -3.0,
+            }
+        } else if pulsing {
+            NativeCapsulePalette {
+                gradient_top_left: capsule_rgba(0x253D5C, 0.64),
+                gradient_bottom_right: capsule_rgba(0x142235, 0.52),
+                border_rgba: capsule_rgba(0x38BDF8, 0.44),
+                shadow_rgba: capsule_rgba(0x38BDF8, 0.36),
+                shadow_radius: 11.0,
+                shadow_offset_y: -2.0,
+            }
+        } else {
+            NativeCapsulePalette {
+                gradient_top_left: capsule_rgba(0x2C3548, 0.58),
+                gradient_bottom_right: capsule_rgba(0x141822, 0.46),
+                border_rgba: capsule_rgba(0xFFFFFF, 0.20),
+                shadow_rgba: capsule_rgba(0x000000, 0.36),
+                shadow_radius: 9.0,
+                shadow_offset_y: -3.0,
+            }
+        }
+    } else if dragging {
+        NativeCapsulePalette {
+            gradient_top_left: capsule_rgba(0xFFFFFF, 0.84),
+            gradient_bottom_right: capsule_rgba(0xE6EEF9, 0.68),
+            border_rgba: capsule_rgba(0xFFFFFF, 0.90),
+            shadow_rgba: capsule_rgba(0x0F172A, 0.24),
+            shadow_radius: 10.0,
+            shadow_offset_y: -4.0,
+        }
+    } else if hovered {
+        NativeCapsulePalette {
+            gradient_top_left: capsule_rgba(0xFFFFFF, 0.84),
+            gradient_bottom_right: capsule_rgba(0xDCEAFF, 0.62),
+            border_rgba: capsule_rgba(0x93C5FD, 0.72),
+            shadow_rgba: capsule_rgba(0x3B82F6, 0.26),
+            shadow_radius: 11.0,
+            shadow_offset_y: -3.0,
+        }
+    } else if pulsing {
+        NativeCapsulePalette {
+            gradient_top_left: capsule_rgba(0xF0F9FF, 0.82),
+            gradient_bottom_right: capsule_rgba(0xDBEAFE, 0.60),
+            border_rgba: capsule_rgba(0x38BDF8, 0.68),
+            shadow_rgba: capsule_rgba(0x38BDF8, 0.30),
+            shadow_radius: 11.0,
+            shadow_offset_y: -2.0,
+        }
+    } else {
+        NativeCapsulePalette {
+            gradient_top_left: capsule_rgba(0xFFFFFF, 0.74),
+            gradient_bottom_right: capsule_rgba(0xDCE8FA, 0.50),
+            border_rgba: capsule_rgba(0xFFFFFF, 0.78),
+            shadow_rgba: capsule_rgba(0x0F172A, 0.18),
+            shadow_radius: 9.0,
+            shadow_offset_y: -3.0,
+        }
+    }
+}
+
+/// Computes the transparent panel dimensions `(panel_w, panel_h)` and centered inner pill rect
+/// `(inner_x, inner_y, inner_w, inner_h)` in logical points reserving `CUSTOM_SHADOW_MARGIN_LOGICAL`.
+pub fn compute_native_capsule_layout_pts(
+    visual_w_pts: f64,
+    visual_h_pts: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let margin = f64::from(CUSTOM_SHADOW_MARGIN_LOGICAL);
+    let inner_w = visual_w_pts.max(24.0);
+    let inner_h = visual_h_pts.max(24.0);
+    (
+        inner_w + margin * 2.0,
+        inner_h + margin * 2.0,
+        margin,
+        margin,
+        inner_w,
+        inner_h,
+    )
+}
+
+/// Returns `true` when pointer displacement `(dx, dy)` in logical points exceeds the drag threshold.
+pub fn is_native_capsule_drag_past_threshold(dx: f64, dy: f64) -> bool {
+    dx.hypot(dy) > NATIVE_CAPSULE_DRAG_THRESHOLD_PT
+}
+
+/// Evaluates whether hover-to-expand should fire on a native standby mini-capsule.
+pub const fn should_trigger_native_hover_expand(
+    expand_on_hover: bool,
+    hovered: bool,
+    dragging: bool,
+    hover_triggered_this_entry: bool,
+    hover_elapsed_ms: u64,
+    hover_delay_ms: u64,
+) -> bool {
+    expand_on_hover
+        && hovered
+        && !dragging
+        && !hover_triggered_this_entry
+        && hover_elapsed_ms >= hover_delay_ms
+}
+
+/// Handle controlling a resident zero-GPU native standby mini-capsule window (main-thread safe).
+pub trait NativeCapsuleController {
+    /// Synchronizes visibility, geometry, liquid-glass theme colors, queue badge, and hover policy.
+    fn sync(&mut self, style: &NativeCapsuleStyle);
+
+    /// Triggers a brief capture-confirmation pulse animation when a new clipboard item arrives.
+    fn trigger_capture_pulse(&mut self);
+
+    /// Polls the next pending user interaction event without blocking.
+    fn poll_event(&mut self) -> Option<NativeCapsuleEvent>;
+}
 
 /// Active system tray controller handle (main-thread safe; removes tray icon when dropped).
 pub trait TrayController {
@@ -223,6 +439,23 @@ pub trait DesktopBackend: Send + Sync {
         &self,
         initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError>;
+
+    /// Initializes any lightweight main-thread accessory application host required by resident
+    /// thin-daemon tray icons, global hotkeys, or native standby capsules (zero GPU/Metal).
+    fn prepare_resident_daemon_host(&self) {}
+
+    /// Pumps native main-thread OS events inside a resident thin daemon for at most `timeout`.
+    fn pump_resident_daemon_events(&self, _timeout: Duration) {}
+
+    /// Wakes a blocked main-thread `pump_resident_daemon_events` call immediately from a worker thread.
+    fn wake_resident_daemon_event_pump(&self) {}
+
+    /// Creates a resident zero-GPU native standby mini-capsule when supported by the OS.
+    fn create_native_capsule(
+        &self,
+    ) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError> {
+        Ok(None)
+    }
 
     /// Returns `true` when the OS supports releasing its built-in `Win+V` clipboard shortcut via
     /// user-hive configuration (Windows `Explorer\Advanced\DisabledHotkeys`).
@@ -802,5 +1035,55 @@ mod tests {
                 prop_assert_eq!(actual_non_v, expected_non_v);
             }
         }
+    }
+
+    #[test]
+    fn native_capsule_palette_distinguishes_themes_and_interaction_states() {
+        let light_idle = resolve_native_capsule_palette(false, false, false, false);
+        let light_hover = resolve_native_capsule_palette(false, true, false, false);
+        let dark_idle = resolve_native_capsule_palette(true, false, false, false);
+        let dark_pulse = resolve_native_capsule_palette(true, false, false, true);
+
+        assert_ne!(light_idle.gradient_top_left, dark_idle.gradient_top_left);
+        assert_ne!(light_idle.border_rgba, light_hover.border_rgba);
+        assert_ne!(dark_idle.border_rgba, dark_pulse.border_rgba);
+        assert!(light_idle.gradient_top_left[3] > 0.5 && light_idle.gradient_top_left[3] < 1.0);
+        assert!(dark_idle.gradient_top_left[3] > 0.4 && dark_idle.gradient_top_left[3] < 0.8);
+    }
+
+    #[test]
+    fn native_capsule_layout_reserves_exact_custom_shadow_margin() {
+        let (pw, ph, ix, iy, iw, ih) = compute_native_capsule_layout_pts(38.0, 58.0);
+        let margin = f64::from(CUSTOM_SHADOW_MARGIN_LOGICAL);
+        assert!((ix - margin).abs() < f64::EPSILON);
+        assert!((iy - margin).abs() < f64::EPSILON);
+        assert!((iw - 38.0).abs() < f64::EPSILON);
+        assert!((ih - 58.0).abs() < f64::EPSILON);
+        assert!((pw - (38.0 + margin * 2.0)).abs() < f64::EPSILON);
+        assert!((ph - (58.0 + margin * 2.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn property_native_capsule_drag_threshold_and_hover_expand_gate_are_deterministic() {
+        assert!(!is_native_capsule_drag_past_threshold(0.0, 0.0));
+        assert!(!is_native_capsule_drag_past_threshold(2.0, 2.0));
+        assert!(is_native_capsule_drag_past_threshold(4.0, 0.0));
+        assert!(is_native_capsule_drag_past_threshold(3.0, 3.0));
+
+        assert!(!should_trigger_native_hover_expand(
+            false, true, false, false, 500, 140
+        ));
+        assert!(!should_trigger_native_hover_expand(
+            true, true, true, false, 500, 140
+        ));
+        assert!(!should_trigger_native_hover_expand(
+            true, true, false, true, 500, 140
+        ));
+        assert!(!should_trigger_native_hover_expand(
+            true, true, false, false, 139, 140
+        ));
+        assert!(should_trigger_native_hover_expand(
+            true, true, false, false, 140, 140
+        ));
     }
 }

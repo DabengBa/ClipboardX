@@ -55,6 +55,7 @@
 | macOS `NSPasteboard` 剪贴板读写（`NSArray`/`NSData`/`NSString` 全量 `isKindOfClass:` 类型防护、`max_text_bytes` 有界文本、UTF-16 原始 `NSData` BOM/字节序有界回退解码、按已声明 UTI 过滤与 `Oversized` 别名短路/禁超限 PNG 回退 TIFF、单次事务隐私标记发射） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc}.rs` |
 | macOS 原生拖出（优先非辅助可见主面板/贴纸，拒选 `NSStatusBarWindow` 与辅助弹窗，校验 `windowNumber > 0`） | `crates/platform/cbx-platform-macos/src/drag.rs` |
 | macOS `NonactivatingPanel` 被动 keyWindow 追踪、`yieldActivationToApplication:` 焦点排空栅栏与悬停预览/托盘/右键/取色浮窗透明自绘阴影（禁用 `Titled` 原生黑线） | `crates/platform/cbx-platform-macos/src/focus.rs` |
+| macOS 托盘（左键切换面板 + 零 GPU 原生 `NSMenu` 右键菜单）、零 GPU 常驻主线程 `NSApplication` Accessory 事件泵、纯原生零 Metal `NSPanel + NSVisualEffectView + CAGradientLayer` 侧边小胶囊与双进程热分离（60s 热驻留后无闪烁原地交接退出 `ClipboardX-ui`） | `crates/platform/cbx-platform-macos/src/desktop.rs` + `src/ffi/{daemon_host,capsule}.rs` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 / 双分配器内存回收（`mi_collect(true)` 触发 `MADV_FREE_REUSABLE` + `malloc_zone_pressure_relief(NULL, 0)`，使用 Darwin `RTLD_DEFAULT = -2` 并在 `cbx-app/build.rs` 保留动态导出） | `crates/platform/cbx-platform-macos/src/system.rs` + `src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |

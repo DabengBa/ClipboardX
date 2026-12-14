@@ -102,13 +102,15 @@ jobs:
           fi
         shell: bash
 
-      - name: Build macOS release binaries (aarch64 + x86_64 on single runner)
+      - name: Build macOS release binaries (aarch64 + x86_64 dual-process on single runner)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           rustup target add x86_64-apple-darwin
           cargo build --release -p cbx-app --bin clipboardx
+          cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features
           cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
+          cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx-daemon --no-default-features
 
       - name: Package Windows Portable ZIP & NSIS Setup Installer
         if: runner.os == 'Windows'
@@ -230,11 +232,13 @@ jobs:
 
           package_macos_arch() {
             local arch_tag="$1"
-            local bin_path="$2"
+            local daemon_bin="$2"
+            local ui_bin="$3"
             rm -rf ClipboardX.app dmg_root
             mkdir -p ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources dmg_root
-            cp "$bin_path" ClipboardX.app/Contents/MacOS/ClipboardX
-            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
+            cp "$daemon_bin" ClipboardX.app/Contents/MacOS/ClipboardX
+            cp "$ui_bin" ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX ClipboardX.app/Contents/MacOS/ClipboardX-ui
             cp AppIcon.icns ClipboardX.app/Contents/Resources/AppIcon.icns
 
             cat <<'EOF' > ClipboardX.app/Contents/Info.plist
@@ -267,7 +271,9 @@ jobs:
           </dict>
           </plist>
           EOF
-            codesign --force --deep --sign - ClipboardX.app
+            codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX
+            codesign --force --sign - ClipboardX.app
             codesign --verify --deep --strict ClipboardX.app
             ditto -c -k --sequesterRsrc --keepParent ClipboardX.app "dist/clipboardx-${arch_tag}.zip"
             cp -R ClipboardX.app dmg_root/
@@ -275,8 +281,8 @@ jobs:
             hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO "dist/clipboardx-${arch_tag}.dmg"
           }
 
-          package_macos_arch "macos-aarch64" "target/release/${{ matrix.bin }}"
-          package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
+          package_macos_arch "macos-aarch64" "target/release/clipboardx-daemon" "target/release/${{ matrix.bin }}"
+          package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/clipboardx-daemon" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
 
       - name: Verify Linux Release thin daemon standby RSS <= 10 MiB & zero GPU mapping
         if: runner.os == 'Linux'

@@ -87,6 +87,19 @@ pub enum WorkerToDaemonMsg {
     SyncBarrier {
         req_id: u64,
     },
+    /// Synchronous zero-flicker handoff before an ephemeral UI worker exits after deep standby:
+    /// the daemon shows the native standby capsule (when `show_native_capsule` is true) at the
+    /// exact previous visual bounds before acknowledging so the worker can exit seamlessly.
+    PrepareStandbyHandoff {
+        req_id: u64,
+        show_native_capsule: bool,
+        capsule_bounds: Option<(i32, i32, i32, i32)>,
+        is_dark: bool,
+    },
+    /// Updates the remaining sequential paste-queue badge displayed on the native standby capsule.
+    PasteQueueChanged {
+        remaining: usize,
+    },
     QuitDaemon,
     RelaunchDaemon,
 }
@@ -190,6 +203,25 @@ mod tests {
         assert!(encoded.starts_with(IPC_FRAME_PREFIX));
         assert!(encoded.ends_with('\n'));
         assert_eq!(decode_ipc_frame::<WorkerToDaemonMsg>(&encoded), Some(msg));
+
+        let handoff = WorkerToDaemonMsg::PrepareStandbyHandoff {
+            req_id: 99,
+            show_native_capsule: true,
+            capsule_bounds: Some((1872, 520, 38, 58)),
+            is_dark: true,
+        };
+        let encoded_handoff = encode_ipc_frame(&handoff).unwrap_or_default();
+        assert_eq!(
+            decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_handoff),
+            Some(handoff)
+        );
+
+        let queue_msg = WorkerToDaemonMsg::PasteQueueChanged { remaining: 5 };
+        let encoded_queue = encode_ipc_frame(&queue_msg).unwrap_or_default();
+        assert_eq!(
+            decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_queue),
+            Some(queue_msg)
+        );
 
         // Stray Vulkan/Mesa driver lines without the magic prefix are safely dropped.
         assert_eq!(

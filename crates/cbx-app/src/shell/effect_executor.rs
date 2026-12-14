@@ -309,25 +309,84 @@ pub(super) fn schedule_main_window_placement(
     .detach();
 }
 
-/// Returns `true` when an ephemeral `--ui-worker` has no visible panel, desktop pin stickers,
-/// modal dialogs, color loupe, or active background downloads and can safely exit to reclaim 100%
-/// of GPU/font/allocator RAM back to the OS kernel.
-pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController) -> bool {
-    shell.runtime.is_ephemeral_ui_worker()
-        && (shell.active_window.is_none() || shell.main_window_hidden)
-        && !shell.main_window_opening
-        && shell.pin_stickers.is_empty()
-        && shell.color_loupe_window.is_none()
-        && !shell.color_loupe_opening
-        && !shell.runtime.has_active_modal_dialog()
-        && !matches!(
-            shell.runtime.update_status(),
-            crate::runtime::UpdateStatus::Downloading(_)
-        )
-        && !matches!(
-            shell.runtime.ocr_download_status(),
-            crate::runtime::OcrDownloadStatus::Downloading { .. }
-        )
+/// Resolves the effective warm-standby grace period (seconds) before an ephemeral `--ui-worker`
+/// hands standby duties back to the resident thin daemon and exits.
+pub(super) fn effective_ephemeral_worker_warm_standby_secs() -> u64 {
+    if let Ok(raw) = std::env::var("CLIPBOARDX_WORKER_WARM_STANDBY_SECS")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+    {
+        return parsed.min(600);
+    }
+    static_capabilities().ephemeral_ui_worker_warm_standby_secs()
+}
+
+/// Returns `true` when an ephemeral `--ui-worker` may safely hand standby back to the resident
+/// thin daemon and exit to reclaim 100% of GPU/font/allocator RAM back to the OS kernel.
+pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) -> bool {
+    let warm_secs = effective_ephemeral_worker_warm_standby_secs();
+    let in_quiet_capsule_standby = !shell.main_window_hidden
+        && shell
+            .active_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_capsule_standby_for_reclaim());
+    let has_active_download = matches!(
+        shell.runtime.update_status(),
+        crate::runtime::UpdateStatus::Downloading(_)
+    ) || matches!(
+        shell.runtime.ocr_download_status(),
+        crate::runtime::OcrDownloadStatus::Downloading { .. }
+    );
+    cbx_shell_fsm::should_exit_ephemeral_ui_worker_on_standby(
+        cbx_shell_fsm::EphemeralWorkerStandbyExitInput {
+            is_ephemeral_ui_worker: shell.runtime.is_ephemeral_ui_worker(),
+            warm_standby_secs: warm_secs,
+            supports_native_standby_capsule: static_capabilities()
+                .supports_native_standby_capsule(),
+            idle_reclaim_tier: shell.idle_reclaim_tier,
+            is_quiet_standby: shell.is_quiet_standby_for_reclaim(cx),
+            main_window_exists: shell.active_window.is_some(),
+            main_window_hidden: shell.main_window_hidden,
+            in_quiet_capsule_standby,
+            main_window_opening: shell.main_window_opening,
+            has_pin_stickers: !shell.pin_stickers.is_empty(),
+            has_color_loupe: shell.color_loupe_window.is_some() || shell.color_loupe_opening,
+            has_active_modal_dialog: shell.runtime.has_active_modal_dialog(),
+            has_active_download,
+        },
+    )
+}
+
+/// Coordinates a zero-flicker standby handoff with the parent thin daemon (displaying the native
+/// zero-GPU mini-capsule at the exact previous visual bounds when docked) before quitting the
+/// ephemeral UI worker process.
+pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, cx: &mut App) {
+    shell.runtime.flush_pending_config();
+    if let Some(ipc) = shell.runtime.worker_ipc.as_ref() {
+        let cfg = shell.runtime.snapshot_config();
+        let caps = static_capabilities();
+        let show_native_capsule = caps.supports_native_standby_capsule()
+            && cfg.effective_blur_behavior(caps) == cbx_model::WindowBlurBehavior::DockRightCapsule;
+        let capsule_bounds = if show_native_capsule {
+            shell
+                .runtime
+                .platform
+                .window_frame
+                .main_window_visual_rect()
+                .map(|(l, t, r, b)| (l, t, r.saturating_sub(l), b.saturating_sub(t)))
+        } else {
+            None
+        };
+        let is_dark = shell
+            .active_window
+            .as_ref()
+            .map(|(_, view)| view.read(cx).active_theme_sig.theme_id.is_dark())
+            .unwrap_or_else(|| matches!(cfg.theme_mode, cbx_model::ThemeMode::AlwaysDark));
+        let queue_snap = shell.runtime.paste_queue_snapshot();
+        let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);
+        ipc.notify_paste_queue_changed(queue_remaining);
+        let _ = ipc.prepare_standby_handoff(show_native_capsule, capsule_bounds, is_dark);
+    }
+    shell.shutdown_and_quit(cx);
 }
 
 /// Applies daemon-pushed IPC events inside an ephemeral `--ui-worker`, returning `true` if
@@ -409,15 +468,17 @@ pub(super) fn schedule_main_window_hide(
             });
         }
 
-        // In Linux dual-process mode, exit the ephemeral UI worker shortly after panel dismissal
-        // so the kernel physically reclaims 100% of Vulkan/Mesa/Fontconfig pages while the thin
-        // daemon continues serving clipboard, hotkeys, and tray in 3-8 MiB RSS.
-        let is_ephemeral = cx.update(|_| {
-            weak_ctrl
-                .upgrade()
-                .is_some_and(|ctrl| ctrl.borrow().runtime.is_ephemeral_ui_worker())
-        });
-        if is_ephemeral {
+        // On platforms with zero warm-standby grace (Linux), exit the ephemeral UI worker shortly
+        // after panel dismissal so the kernel physically reclaims 100% of Vulkan/Mesa/Fontconfig
+        // pages immediately. Platforms with warm-standby grace (macOS 60s) stay warm for instant
+        // re-summoning and exit via `tick()` upon reaching 60s `DeepReclaimed`.
+        let should_exit_immediately = effective_ephemeral_worker_warm_standby_secs() == 0
+            && cx.update(|_| {
+                weak_ctrl
+                    .upgrade()
+                    .is_some_and(|ctrl| ctrl.borrow().runtime.is_ephemeral_ui_worker())
+            });
+        if should_exit_immediately {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -427,8 +488,8 @@ pub(super) fn schedule_main_window_hide(
             let exited = cx.update(|cx| {
                 if let Some(ctrl) = weak_ctrl.upgrade() {
                     let mut shell = ctrl.borrow_mut();
-                    if can_exit_ephemeral_ui_worker(&shell) {
-                        shell.shutdown_and_quit(cx);
+                    if can_exit_ephemeral_ui_worker(&shell, cx) {
+                        handoff_and_exit_ephemeral_ui_worker(&mut shell, cx);
                         return true;
                     }
                 }

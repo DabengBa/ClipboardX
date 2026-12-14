@@ -420,12 +420,19 @@ impl AppWorkspaceView {
 
     /// Returns `true` when resting quietly in mini-capsule standby with no active animations.
     pub fn is_quiet_capsule_idle(&self) -> bool {
+        self.is_capsule_standby_for_reclaim() && self.capsule_pulse_start.is_none()
+    }
+
+    /// Returns `true` when resting in mini-capsule standby for idle reclamation accounting.
+    ///
+    /// Ignores passive capture-confirmation pulse feedback (`capsule_pulse_start`) so continuous
+    /// background copying never resets the 10s/60s standby reclamation clock.
+    pub fn is_capsule_standby_for_reclaim(&self) -> bool {
         self.stage == FloatingStage::MiniCapsuleIdle
             && !self.is_pointer_over
             && self.shell_morph.is_none()
             && self.capsule_hover_pop_start.is_none()
             && self.capsule_scale_spring.is_none()
-            && self.capsule_pulse_start.is_none()
             && self.page_transition.is_none()
     }
 

@@ -54,7 +54,8 @@ use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
     MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
-    compute_initial_popup_window_bounds, handle_worker_ui_events, passive_panel_show_action,
+    compute_initial_popup_window_bounds, handle_worker_ui_events,
+    handoff_and_exit_ephemeral_ui_worker, passive_panel_show_action,
     resolve_panel_placement_with_platform, schedule_main_window_hide,
     schedule_main_window_placement, sync_native_shadow_region,
 };
@@ -275,10 +276,11 @@ impl ShellController {
         controller.borrow_mut().wake_drain = wake_drain;
 
         let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let bg_wake_tx = controller.borrow().action_tx.clone();
         let bg_signal = ext_wake_tx.clone();
+        // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, worker IPC)
+        // must drain queued events promptly without resetting `quiet_idle_since`; only explicit
+        // user interactions emit `ShellAction::WakeStandby`.
         runtime_for_wake.set_ui_wakeup(Arc::new(move || {
-            let _ = bg_wake_tx.send(ShellAction::WakeStandby);
             let _ = bg_signal.try_send(());
         }));
         let passive_wake_tx = controller.borrow().action_tx.clone();
@@ -302,7 +304,7 @@ impl ShellController {
                     break;
                 }
                 cx.update(|cx| {
-                    ext_wake_ctrl.borrow_mut().drain_pending_actions(cx);
+                    ext_wake_ctrl.borrow_mut().tick(cx);
                 });
             }
         })
@@ -849,14 +851,6 @@ impl ShellController {
                         }
                         if shell.runtime.is_ephemeral_ui_worker() {
                             shell.runtime.signal_worker_ready_once();
-                            let rt_expand = Rc::clone(&shell.runtime);
-                            cx.spawn(async move |cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(120))
-                                    .await;
-                                rt_expand.expand_hot_index_if_needed();
-                            })
-                            .detach();
                         }
                     }
                     (Err(err), _) => {
@@ -1194,7 +1188,9 @@ impl ShellController {
                     self.show_panel(cx);
                 }
                 ShellAction::WakeStandby => {
-                    self.quiet_idle_since = None;
+                    if cbx_shell_fsm::should_reset_idle_reclaim_on_wakeup(true) {
+                        self.quiet_idle_since = None;
+                    }
                 }
             }
         }
@@ -1455,8 +1451,8 @@ impl ShellController {
 
         self.advance_idle_reclaim_state(now, cx);
 
-        if self.runtime.is_ephemeral_ui_worker() && can_exit_ephemeral_ui_worker(self) {
-            self.shutdown_and_quit(cx);
+        if can_exit_ephemeral_ui_worker(self, cx) {
+            handoff_and_exit_ephemeral_ui_worker(self, cx);
         }
     }
 }

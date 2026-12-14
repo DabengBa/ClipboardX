@@ -1,13 +1,34 @@
 //! macOS desktop shell integration (`DesktopBackend`): kernel-backed `flock` single-instance
-//! locking, App-Translocation-guarded launch-at-startup synchronization, and status-bar tray
-//! controller routing left-click to panel toggle and right-click to the custom GPUI tray popup.
+//! locking, App-Translocation-guarded launch-at-startup synchronization, native status-bar tray
+//! controller (left-click panel toggle + zero-GPU native `NSMenu` right-click menu), lightweight
+//! accessory daemon event loop pumping, and native zero-Metal standby mini-capsule hosting.
+
+use std::time::Duration;
 
 use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
-    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
-    sync_launch_at_startup_for_os,
+    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, NativeCapsuleController,
+    ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot,
+    TrayController, sync_launch_at_startup_for_os,
 };
+
+const MENU_ID_SHOW_OR_HIDE: &str = "cbx.tray.show_or_hide";
+const MENU_ID_TOGGLE_PAUSE: &str = "cbx.tray.toggle_pause";
+const MENU_ID_IGNORE_NEXT: &str = "cbx.tray.ignore_next";
+const MENU_ID_SETTINGS: &str = "cbx.tray.settings";
+const MENU_ID_QUIT: &str = "cbx.tray.quit";
+
+/// Maps a native macOS `NSMenu` tray item identifier into a semantic [`TrayAction`].
+pub fn map_macos_tray_menu_id(id: &str) -> Option<TrayAction> {
+    match id {
+        MENU_ID_SHOW_OR_HIDE => Some(TrayAction::ShowOrHide),
+        MENU_ID_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
+        MENU_ID_IGNORE_NEXT => Some(TrayAction::IgnoreNextCopy),
+        MENU_ID_SETTINGS => Some(TrayAction::OpenSettings),
+        MENU_ID_QUIT => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
 
 static TRAY_DISPATCH_SLOT: TrayCallbackDispatchSlot = TrayCallbackDispatchSlot::new();
 static MACOS_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
@@ -113,47 +134,47 @@ impl Drop for TraySlotGuard<'_> {
 #[cfg(target_os = "macos")]
 struct MacosTrayController {
     _tray: tray_icon::TrayIcon,
+    _menu: tray_icon::menu::Menu,
+    item_show: tray_icon::menu::MenuItem,
+    item_pause: tray_icon::menu::MenuItem,
+    item_ignore_next: tray_icon::menu::MenuItem,
+    item_settings: tray_icon::menu::MenuItem,
+    item_quit: tray_icon::menu::MenuItem,
 }
 
 #[cfg(target_os = "macos")]
 impl TrayController for MacosTrayController {
     fn poll_action(&self) -> Option<TrayAction> {
+        use tray_icon::menu::MenuEvent;
         use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if let Some(action) = map_macos_tray_menu_id(ev.id.0.as_str()) {
+                return Some(action);
+            }
+        }
 
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button,
                 button_state,
-                position,
                 ..
             } = ev
+                && matches!(button_state, MouseButtonState::Up)
+                && matches!(button, MouseButton::Left)
             {
-                let is_up = matches!(button_state, MouseButtonState::Up);
-                let is_left = matches!(button, MouseButton::Left);
-                let is_right = matches!(button, MouseButton::Right);
-                let live_cursor_phys = if is_up && is_right {
-                    crate::ffi::appkit::cursor_screen_pos_phys()
-                } else {
-                    None
-                };
-                if let Some(action) = map_macos_tray_click(
-                    is_up,
-                    is_left,
-                    is_right,
-                    position.x,
-                    position.y,
-                    live_cursor_phys,
-                ) {
-                    return Some(action);
-                }
+                return Some(TrayAction::ShowOrHide);
             }
         }
         None
     }
 
-    fn sync_labels(&self, _labels: &NativeTrayLabels) {
-        // macOS disables OS-native tray menus (`uses_native_tray_menu == false`) and renders
-        // localized labels directly inside the custom GPUI tray popup window.
+    fn sync_labels(&self, labels: &NativeTrayLabels) {
+        self.item_show.set_text(&labels.show_hide);
+        self.item_pause.set_text(&labels.pause_toggle);
+        self.item_ignore_next.set_text(&labels.ignore_next_copy);
+        self.item_settings.set_text(&labels.settings);
+        self.item_quit.set_text(&labels.quit);
     }
 }
 
@@ -196,27 +217,74 @@ impl DesktopBackend for MacosDesktopBackend {
     #[cfg(target_os = "macos")]
     fn create_tray(
         &self,
-        _initial_labels: &NativeTrayLabels,
+        initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         use cbx_platform_shared::{TRAY_APP_TITLE, TRAY_ICON_ID};
+        use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
         let mut slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
         while TrayIconEvent::receiver().try_recv().is_ok() {}
+        while MenuEvent::receiver().try_recv().is_ok() {}
 
         let (rgba, width, height) = decode_brand_tray_icon_rgba()?;
         let icon = Icon::from_rgba(rgba, width, height)
             .map_err(|err| PlatformError::Tray(format!("build tray icon pixels failed: {err}")))?;
 
+        let item_show =
+            MenuItem::with_id(MENU_ID_SHOW_OR_HIDE, &initial_labels.show_hide, true, None);
+        let item_pause = MenuItem::with_id(
+            MENU_ID_TOGGLE_PAUSE,
+            &initial_labels.pause_toggle,
+            true,
+            None,
+        );
+        let item_ignore_next = MenuItem::with_id(
+            MENU_ID_IGNORE_NEXT,
+            &initial_labels.ignore_next_copy,
+            true,
+            None,
+        );
+        let item_settings =
+            MenuItem::with_id(MENU_ID_SETTINGS, &initial_labels.settings, true, None);
+        let item_quit = MenuItem::with_id(MENU_ID_QUIT, &initial_labels.quit, true, None);
+        let sep1 = PredefinedMenuItem::separator();
+        let sep2 = PredefinedMenuItem::separator();
+
+        let menu = Menu::new();
+        menu.append_items(&[
+            &item_show,
+            &sep1,
+            &item_pause,
+            &item_ignore_next,
+            &item_settings,
+            &sep2,
+            &item_quit,
+        ])
+        .map_err(|err| {
+            PlatformError::Tray(format!("build native macOS tray menu failed: {err}"))
+        })?;
+
         let tray = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
             .with_tooltip(TRAY_APP_TITLE)
             .with_icon(icon)
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(true)
             .build()
             .map_err(|err| PlatformError::Tray(format!("create tray icon failed: {err}")))?;
 
         slot_guard.disarm();
-        Ok(Box::new(MacosTrayController { _tray: tray }))
+        Ok(Box::new(MacosTrayController {
+            _tray: tray,
+            _menu: menu,
+            item_show,
+            item_pause,
+            item_ignore_next,
+            item_settings,
+            item_quit,
+        }))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -229,6 +297,44 @@ impl DesktopBackend for MacosDesktopBackend {
         Err(PlatformError::Unsupported(
             "macOS desktop tray requires macOS".to_owned(),
         ))
+    }
+
+    fn prepare_resident_daemon_host(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ffi::daemon_host::prepare_accessory_daemon_app();
+        }
+    }
+
+    fn pump_resident_daemon_events(&self, timeout: Duration) {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ffi::daemon_host::pump_appkit_events(timeout);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = timeout;
+        }
+    }
+
+    fn wake_resident_daemon_event_pump(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ffi::daemon_host::wake_appkit_event_pump();
+        }
+    }
+
+    fn create_native_capsule(
+        &self,
+    ) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ffi::capsule::create_macos_native_capsule()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(None)
+        }
     }
 }
 
@@ -393,5 +499,27 @@ mod tests {
         drop(guard);
         TEST_SLOT.invoke_lock_free();
         assert_eq!(count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn macos_native_tray_menu_ids_map_bijectively_to_tray_actions() {
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_SHOW_OR_HIDE),
+            Some(TrayAction::ShowOrHide)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_TOGGLE_PAUSE),
+            Some(TrayAction::TogglePause)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_IGNORE_NEXT),
+            Some(TrayAction::IgnoreNextCopy)
+        );
+        assert_eq!(
+            map_macos_tray_menu_id(MENU_ID_SETTINGS),
+            Some(TrayAction::OpenSettings)
+        );
+        assert_eq!(map_macos_tray_menu_id(MENU_ID_QUIT), Some(TrayAction::Quit));
+        assert_eq!(map_macos_tray_menu_id("unknown"), None);
     }
 }

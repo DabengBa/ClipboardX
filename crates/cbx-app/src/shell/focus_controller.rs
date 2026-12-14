@@ -90,6 +90,31 @@ impl ShellController {
         }
     }
 
+    /// Standby check used by idle memory reclamation timers, ignoring passive capture-pulse
+    /// feedback so background copies cannot starve 10s light / 60s deep standby reclamation.
+    pub(super) fn is_quiet_standby_for_reclaim(&self, cx: &App) -> bool {
+        if self.tray_menu_window.is_some()
+            || self.context_popup_window.is_some()
+            || self.color_loupe_window.is_some()
+            || self.hover_preview_visible
+            || self.hover_preview_pending.is_some()
+            || is_blind_dragging()
+            || is_hotkey_held()
+        {
+            return false;
+        }
+        if self.main_window_hidden {
+            return true;
+        }
+        if self.main_window_opening {
+            return false;
+        }
+        match &self.active_window {
+            None => true,
+            Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
+        }
+    }
+
     pub(super) fn recommended_poll_interval(&self, cx: &App) -> Duration {
         let active_gesture = self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
@@ -216,7 +241,7 @@ impl ShellController {
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
                 None => true,
-                Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
+                Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
             };
         if !can_reclaim {
             return;
@@ -257,7 +282,7 @@ impl ShellController {
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
                 None => true,
-                Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
+                Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
             };
         if !can_reclaim {
             return;
@@ -351,7 +376,7 @@ impl ShellController {
     /// Updates idle reclamation state after a clipboard history event without starving standby
     /// reclamation timers while the panel rests quietly in hidden or docked-capsule standby.
     pub(super) fn on_history_changed_for_idle_reclaim(&mut self, cx: &App) {
-        if should_reset_idle_reclaim_on_history_change(self.is_quiet_standby(cx)) {
+        if should_reset_idle_reclaim_on_history_change(self.is_quiet_standby_for_reclaim(cx)) {
             self.quiet_idle_since = None;
             self.standby_background_dirty_since = None;
         } else if self.idle_reclaim_tier == IdleReclaimTier::DeepReclaimed {
@@ -364,7 +389,7 @@ impl ShellController {
     /// and runs periodic incremental trims if background clipboard captures accumulate during
     /// extended deep standby.
     pub(super) fn advance_idle_reclaim_state(&mut self, now: Instant, cx: &mut App) {
-        if self.is_quiet_standby(cx) {
+        if self.is_quiet_standby_for_reclaim(cx) {
             let since = *self.quiet_idle_since.get_or_insert(now);
             let elapsed = now.duration_since(since);
             if let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {

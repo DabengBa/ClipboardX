@@ -331,6 +331,28 @@ impl WorkerIpcClient {
         self.request_ack(|req_id| WorkerToDaemonMsg::SyncBarrier { req_id })
     }
 
+    /// Requests the resident thin daemon to take over standby duties (displaying the native
+    /// zero-GPU mini-capsule at `capsule_bounds` when docked) and waits for confirmation so
+    /// the ephemeral UI worker can exit with zero visual flicker.
+    pub fn prepare_standby_handoff(
+        &self,
+        show_native_capsule: bool,
+        capsule_bounds: Option<(i32, i32, i32, i32)>,
+        is_dark: bool,
+    ) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::PrepareStandbyHandoff {
+            req_id,
+            show_native_capsule,
+            capsule_bounds,
+            is_dark,
+        })
+    }
+
+    /// Pushes the active sequential paste-queue badge count to the resident daemon's native capsule.
+    pub fn notify_paste_queue_changed(&self, remaining: usize) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::PasteQueueChanged { remaining });
+    }
+
     pub fn quit_daemon(&self) {
         let _ = self.send_msg(&WorkerToDaemonMsg::QuitDaemon);
     }

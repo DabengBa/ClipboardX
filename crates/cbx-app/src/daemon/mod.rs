@@ -1,6 +1,7 @@
 //! Dual-process architecture separating a zero-GPU thin background daemon (3-8 MiB RSS)
 //! from an ephemeral GPUI UI worker process spawned on demand and exited upon panel dismissal.
 
+pub(crate) mod capsule_host;
 pub mod host;
 pub mod ipc;
 pub(crate) mod launch;
@@ -80,8 +81,11 @@ pub fn should_use_ephemeral_ui_worker(
     !forced_single
 }
 
-/// Resolves the sibling `clipboardx` GUI executable when invoked from `clipboardx-daemon`,
-/// falling back to `current_exe` for single-binary installations.
+/// Resolves the sibling GPUI worker executable when invoked from the zero-GPU thin daemon:
+/// - `<stem>-daemon` / `<stem>-daemon.exe` -> `<stem>` / `<stem>.exe` (Linux / target output)
+/// - `<stem>` (e.g. `ClipboardX` inside `ClipboardX.app/Contents/MacOS`) -> `<stem>-ui`
+///
+/// Falls back to `current_exe` for single-binary installations.
 pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
     let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
         return current_exe.to_path_buf();
@@ -90,8 +94,12 @@ pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
         prefix.to_owned()
     } else if let Some(prefix) = file_name.strip_suffix("-daemon.exe") {
         format!("{prefix}.exe")
-    } else {
+    } else if file_name.ends_with("-ui") || file_name.ends_with("-ui.exe") {
         return current_exe.to_path_buf();
+    } else if let Some(stem) = file_name.strip_suffix(".exe") {
+        format!("{stem}-ui.exe")
+    } else {
+        format!("{file_name}-ui")
     };
     let candidate = current_exe.with_file_name(candidate_name);
     if candidate.is_file() {
@@ -101,14 +109,21 @@ pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
     }
 }
 
-/// Resolves the sibling zero-GPU `clipboardx-daemon` executable when invoked from `clipboardx`,
-/// returning `None` when running in single-binary distributions.
+/// Resolves the sibling zero-GPU thin daemon executable when invoked from the GPUI binary:
+/// - `<stem>-ui` / `<stem>-ui.exe` -> `<stem>` / `<stem>.exe` (macOS `.app` bundle layout)
+/// - `<stem>` / `<stem>.exe` -> `<stem>-daemon` / `<stem>-daemon.exe` (Linux / target layout)
+///
+/// Returns `None` when running in single-binary distributions or already inside the daemon.
 pub fn resolve_sibling_daemon_binary(current_exe: &Path) -> Option<PathBuf> {
     let file_name = current_exe.file_name()?.to_str()?;
     if file_name.contains("-daemon") {
         return None;
     }
-    let candidate_name = if let Some(stem) = file_name.strip_suffix(".exe") {
+    let candidate_name = if let Some(prefix) = file_name.strip_suffix("-ui") {
+        prefix.to_owned()
+    } else if let Some(prefix) = file_name.strip_suffix("-ui.exe") {
+        format!("{prefix}.exe")
+    } else if let Some(stem) = file_name.strip_suffix(".exe") {
         format!("{stem}-daemon.exe")
     } else {
         format!("{file_name}-daemon")
@@ -221,14 +236,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ephemeral_ui_worker_policy_enables_on_linux_and_honors_single_process_override() {
+    fn ephemeral_ui_worker_policy_enables_on_linux_and_macos_and_honors_single_process_override() {
         assert!(!should_use_ephemeral_ui_worker(
             &PlatformCapabilities::windows_desktop(),
             None
         ));
-        assert!(!should_use_ephemeral_ui_worker(
+        assert!(should_use_ephemeral_ui_worker(
             &PlatformCapabilities::macos_cocoa(true),
             None
+        ));
+        assert!(!should_use_ephemeral_ui_worker(
+            &PlatformCapabilities::macos_cocoa(true),
+            Some("1")
         ));
         let linux_wl = PlatformCapabilities::linux_wayland(
             true,
@@ -290,8 +309,9 @@ mod tests {
     }
 
     #[test]
-    fn sibling_daemon_and_ui_binary_resolution_handles_unix_and_windows_names() {
+    fn sibling_daemon_and_ui_binary_resolution_handles_unix_macos_bundle_and_windows_names() {
         let dir = std::env::temp_dir().join(format!("cbx_sibling_bin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let ui = dir.join("clipboardx");
         let daemon = dir.join("clipboardx-daemon");
@@ -301,6 +321,22 @@ mod tests {
         assert_eq!(resolve_sibling_ui_binary(&daemon), ui);
         assert_eq!(resolve_sibling_daemon_binary(&ui), Some(daemon.clone()));
         assert_eq!(resolve_sibling_daemon_binary(&daemon), None);
+
+        // macOS `.app/Contents/MacOS/` dual-binary bundle layout: `ClipboardX` (daemon) + `ClipboardX-ui`.
+        let mac_dir = dir.join("MacOS");
+        let _ = std::fs::create_dir_all(&mac_dir);
+        let mac_daemon = mac_dir.join("ClipboardX");
+        let mac_ui = mac_dir.join("ClipboardX-ui");
+        let _ = std::fs::write(&mac_daemon, b"");
+        let _ = std::fs::write(&mac_ui, b"");
+
+        assert_eq!(resolve_sibling_ui_binary(&mac_daemon), mac_ui);
+        assert_eq!(resolve_sibling_ui_binary(&mac_ui), mac_ui);
+        assert_eq!(
+            resolve_sibling_daemon_binary(&mac_ui),
+            Some(mac_daemon.clone())
+        );
+        assert_eq!(resolve_sibling_daemon_binary(&mac_daemon), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

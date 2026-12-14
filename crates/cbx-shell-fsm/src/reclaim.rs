@@ -29,6 +29,67 @@ pub const fn should_reset_idle_reclaim_on_history_change(is_quiet_standby: bool)
     !is_quiet_standby
 }
 
+/// Returns `true` when a main-thread wakeup should reset the standby idle reclamation timer.
+///
+/// Background runtime wakeups (clipboard capture, storage publish, OCR completion) only need the
+/// UI loop to drain queued events and must never clear `quiet_idle_since`; only explicit user
+/// interaction with the UI or capsule resets the idle clock.
+pub const fn should_reset_idle_reclaim_on_wakeup(is_user_interaction: bool) -> bool {
+    is_user_interaction
+}
+
+/// Inputs deciding whether an ephemeral `--ui-worker` may safely exit and hand standby duties
+/// back to the resident zero-GPU thin daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralWorkerStandbyExitInput {
+    pub is_ephemeral_ui_worker: bool,
+    pub warm_standby_secs: u64,
+    pub supports_native_standby_capsule: bool,
+    pub idle_reclaim_tier: IdleReclaimTier,
+    pub is_quiet_standby: bool,
+    pub main_window_exists: bool,
+    pub main_window_hidden: bool,
+    pub in_quiet_capsule_standby: bool,
+    pub main_window_opening: bool,
+    pub has_pin_stickers: bool,
+    pub has_color_loupe: bool,
+    pub has_active_modal_dialog: bool,
+    pub has_active_download: bool,
+}
+
+/// Evaluates whether an ephemeral `--ui-worker` process can exit back to the resident thin daemon.
+///
+/// - Platforms with `warm_standby_secs == 0` (Linux) exit immediately once the main panel is
+///   hidden or closed and no auxiliary windows/downloads are active.
+/// - Platforms with `warm_standby_secs > 0` (macOS) stay warm during `< 60s` standby for
+///   instant re-summoning, then hand off to the resident daemon (including the native zero-GPU
+///   edge capsule when docked) and exit upon entering [`IdleReclaimTier::DeepReclaimed`].
+pub const fn should_exit_ephemeral_ui_worker_on_standby(
+    input: EphemeralWorkerStandbyExitInput,
+) -> bool {
+    if !input.is_ephemeral_ui_worker
+        || input.main_window_opening
+        || input.has_pin_stickers
+        || input.has_color_loupe
+        || input.has_active_modal_dialog
+        || input.has_active_download
+    {
+        return false;
+    }
+
+    let hidden_or_absent = !input.main_window_exists || input.main_window_hidden;
+    if input.warm_standby_secs == 0 {
+        return hidden_or_absent;
+    }
+
+    if !input.is_quiet_standby || !matches!(input.idle_reclaim_tier, IdleReclaimTier::DeepReclaimed)
+    {
+        return false;
+    }
+
+    hidden_or_absent || (input.supports_native_standby_capsule && input.in_quiet_capsule_standby)
+}
+
 /// Returns `true` when a process already in [`IdleReclaimTier::DeepReclaimed`] has accumulated
 /// background clipboard activity for at least [`STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS`] and should
 /// run an incremental storage + allocator cache trim.
@@ -80,6 +141,133 @@ mod tests {
     fn counterexample_background_copy_in_quiet_standby_never_starves_deep_idle_reclaim() {
         assert!(!should_reset_idle_reclaim_on_history_change(true));
         assert!(should_reset_idle_reclaim_on_history_change(false));
+        assert!(!should_reset_idle_reclaim_on_wakeup(false));
+        assert!(should_reset_idle_reclaim_on_wakeup(true));
+    }
+
+    #[test]
+    fn counterexample_macos_ephemeral_worker_stays_warm_before_deep_idle_and_exits_with_native_capsule()
+     {
+        let base_mac = EphemeralWorkerStandbyExitInput {
+            is_ephemeral_ui_worker: true,
+            warm_standby_secs: 60,
+            supports_native_standby_capsule: true,
+            idle_reclaim_tier: IdleReclaimTier::LightReclaimed,
+            is_quiet_standby: true,
+            main_window_exists: true,
+            main_window_hidden: false,
+            in_quiet_capsule_standby: true,
+            main_window_opening: false,
+            has_pin_stickers: false,
+            has_color_loupe: false,
+            has_active_modal_dialog: false,
+            has_active_download: false,
+        };
+
+        // Warm 0..60s window keeps the GPUI worker alive for instant morphing.
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(base_mac));
+
+        // Upon reaching 60s DeepReclaimed, quiet docked capsule hands off to native capsule and exits.
+        let deep_capsule = EphemeralWorkerStandbyExitInput {
+            idle_reclaim_tier: IdleReclaimTier::DeepReclaimed,
+            ..base_mac
+        };
+        assert!(should_exit_ephemeral_ui_worker_on_standby(deep_capsule));
+
+        // Hidden AutoHide panel at 60s DeepReclaimed also exits cleanly.
+        let deep_autohide = EphemeralWorkerStandbyExitInput {
+            idle_reclaim_tier: IdleReclaimTier::DeepReclaimed,
+            main_window_hidden: true,
+            in_quiet_capsule_standby: false,
+            ..base_mac
+        };
+        assert!(should_exit_ephemeral_ui_worker_on_standby(deep_autohide));
+
+        // Without native standby capsule support, a visible GPUI capsule must not exit.
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                supports_native_standby_capsule: false,
+                ..deep_capsule
+            }
+        ));
+
+        // Active pin stickers or downloads always block worker exit.
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_pin_stickers: true,
+                ..deep_capsule
+            }
+        ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_active_download: true,
+                ..deep_autohide
+            }
+        ));
+
+        // Linux (warm_standby_secs == 0) keeps immediate exit upon panel hide.
+        let linux_hidden = EphemeralWorkerStandbyExitInput {
+            warm_standby_secs: 0,
+            supports_native_standby_capsule: false,
+            idle_reclaim_tier: IdleReclaimTier::Active,
+            is_quiet_standby: false,
+            main_window_hidden: true,
+            in_quiet_capsule_standby: false,
+            ..base_mac
+        };
+        assert!(should_exit_ephemeral_ui_worker_on_standby(linux_hidden));
+    }
+
+    #[test]
+    fn property_ephemeral_worker_exit_never_kills_active_windows_or_downloads() {
+        for is_worker in [false, true] {
+            for warm_secs in [0_u64, 60] {
+                for native_capsule in [false, true] {
+                    for tier in [
+                        IdleReclaimTier::Active,
+                        IdleReclaimTier::LightReclaimed,
+                        IdleReclaimTier::DeepReclaimed,
+                    ] {
+                        for quiet in [false, true] {
+                            for hidden in [false, true] {
+                                for in_capsule in [false, true] {
+                                    for blocked in [false, true] {
+                                        let input = EphemeralWorkerStandbyExitInput {
+                                            is_ephemeral_ui_worker: is_worker,
+                                            warm_standby_secs: warm_secs,
+                                            supports_native_standby_capsule: native_capsule,
+                                            idle_reclaim_tier: tier,
+                                            is_quiet_standby: quiet,
+                                            main_window_exists: true,
+                                            main_window_hidden: hidden,
+                                            in_quiet_capsule_standby: in_capsule,
+                                            main_window_opening: blocked,
+                                            has_pin_stickers: false,
+                                            has_color_loupe: false,
+                                            has_active_modal_dialog: false,
+                                            has_active_download: false,
+                                        };
+                                        let expected = is_worker
+                                            && !blocked
+                                            && if warm_secs == 0 {
+                                                hidden
+                                            } else {
+                                                quiet
+                                                    && tier == IdleReclaimTier::DeepReclaimed
+                                                    && (hidden || (native_capsule && in_capsule))
+                                            };
+                                        assert_eq!(
+                                            should_exit_ephemeral_ui_worker_on_standby(input),
+                                            expected
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
