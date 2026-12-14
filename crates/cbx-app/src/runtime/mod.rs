@@ -28,7 +28,8 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
-    NativeTrayLabels, PlatformCapabilities, SettingsTab, TrayAction, UpdateReleaseInfo,
+    NativeTrayLabels, PlatformCapabilities, SettingsTab, SingleInstanceWakeup, TrayAction,
+    UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::{
@@ -230,6 +231,7 @@ pub struct AppRuntime {
     pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
     pub(crate) evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
+    _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
     pub(super) paste_executor: PasteExecutor,
     pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
@@ -436,6 +438,7 @@ impl AppRuntime {
             }),
         );
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writes_since_prune = Arc::new(AtomicUsize::new(0));
         let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
         if start_background_workers {
             spawn_background_ocr_worker(
@@ -443,7 +446,7 @@ impl AppRuntime {
                     platform: Arc::clone(&platform),
                     engine: engine.clone(),
                     config: Arc::clone(&shared_config),
-                    plugins_dir,
+                    plugins_dir: plugins_dir.clone(),
                     ocr_in_flight: Arc::clone(&ocr_in_flight),
                     ui_tx: ui_tx.clone(),
                     ui_wakeup: Arc::clone(&ui_wakeup),
@@ -460,8 +463,10 @@ impl AppRuntime {
                 engine: engine.clone(),
                 config: Arc::clone(&shared_config),
                 paused: Arc::clone(&paused),
+                plugins_dir,
                 ocr_tx: ocr_tx.clone(),
                 ocr_in_flight: Arc::clone(&ocr_in_flight),
+                writes_since_prune: Arc::clone(&writes_since_prune),
                 paste_queue: Arc::clone(&paste_queue),
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
@@ -475,7 +480,22 @@ impl AppRuntime {
         let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
-        if start_background_workers {
+        let wakeup_guard = if start_background_workers {
+            let wakeup_ui_tx = ui_tx.clone();
+            let wakeup_slot = Arc::clone(&ui_wakeup);
+            let guard = platform.desktop.start_wakeup_listener(
+                &paths.data_dir,
+                Arc::new(move |signal| {
+                    let ev = match signal {
+                        SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
+                        SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                    };
+                    let _ = wakeup_ui_tx.send(ev);
+                    trigger_ui_wakeup(&wakeup_slot);
+                }),
+            );
+            let has_native_wakeup_listener = guard.is_some();
+
             spawn_periodic_update_check(
                 Arc::clone(&platform),
                 Arc::clone(&shared_config),
@@ -484,16 +504,21 @@ impl AppRuntime {
                 Arc::clone(&ui_wakeup),
             );
 
-            spawn_background_maintenance(
-                Arc::clone(&platform),
-                engine.clone(),
-                Arc::clone(&shared_config),
-                confidential_scrubber.clone(),
-                paths.data_dir.clone(),
-                ui_tx.clone(),
-                Arc::clone(&ui_wakeup),
-            );
-        }
+            spawn_background_maintenance(updater_worker::BackgroundMaintenanceDeps {
+                platform: Arc::clone(&platform),
+                engine: engine.clone(),
+                config: Arc::clone(&shared_config),
+                confidential_scrubber: confidential_scrubber.clone(),
+                data_dir: paths.data_dir.clone(),
+                has_native_wakeup_listener,
+                writes_since_prune,
+                ui_tx: ui_tx.clone(),
+                ui_wakeup: Arc::clone(&ui_wakeup),
+            });
+            guard
+        } else {
+            None
+        };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
         Ok(Rc::new(Self {
@@ -539,6 +564,7 @@ impl AppRuntime {
             )),
             evicted_gpu_images: RefCell::new(Vec::new()),
             _watcher: Mutex::new(watcher),
+            _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,
             paste_executor: PasteExecutor::new(),
             confidential_scrubber,

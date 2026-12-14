@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,13 +53,18 @@ use crate::runtime::storage_worker::spawn_isolated_engine_actor_with_cap;
 const DAEMON_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 const DAEMON_PUMP_IDLE_INTERVAL: Duration = Duration::from_millis(30);
 const DAEMON_PUMP_ACTIVE_INTERVAL: Duration = Duration::from_millis(12);
+const DAEMON_MIN_IDLE_WAIT: Duration = Duration::from_millis(50);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
+const STARTUP_RETENTION_DELAY: Duration = Duration::from_secs(3);
+const RETENTION_WRITE_BATCH_THRESHOLD: usize = 32;
+const RETENTION_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
 enum DaemonEvent {
     WakeupSignal(SingleInstanceWakeup),
+    PollSubsystems,
     HistoryMutated,
     WorkerMessage {
         worker_id: u64,
@@ -69,6 +74,137 @@ enum DaemonEvent {
         worker_id: u64,
     },
     ShutdownSignal,
+}
+
+/// Returns `true` only when no native event-driven single-instance wakeup socket is active and
+/// the daemon must fall back to polling `data_dir/wakeup.signal`.
+pub(crate) const fn should_poll_wakeup_signal_file(has_native_wakeup_listener: bool) -> bool {
+    !has_native_wakeup_listener
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetentionPruneReason {
+    StartupSweep,
+    WriteBurst,
+    PeriodicMaintenance,
+}
+
+/// Pure retention maintenance scheduler ensuring `max_items` / `max_days` pruning runs shortly
+/// after startup, during burst writes without waiting a full 60s window, and on periodic cadence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetentionPruneTracker {
+    started_at: Instant,
+    last_prune: Instant,
+    last_periodic_maintenance: Instant,
+    startup_prune_done: bool,
+    writes_since_prune: usize,
+}
+
+impl RetentionPruneTracker {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            started_at: now,
+            last_prune: now,
+            last_periodic_maintenance: now,
+            startup_prune_done: false,
+            writes_since_prune: 0,
+        }
+    }
+
+    pub(crate) fn record_writes(&mut self, delta: usize) {
+        self.writes_since_prune = self.writes_since_prune.saturating_add(delta);
+    }
+
+    pub(crate) fn force_startup_or_config_sweep(&mut self) {
+        self.startup_prune_done = false;
+        self.started_at = Instant::now()
+            .checked_sub(STARTUP_RETENTION_DELAY)
+            .unwrap_or_else(Instant::now);
+    }
+
+    pub(crate) fn due_reason(
+        &self,
+        now: Instant,
+        max_items_enabled: bool,
+    ) -> Option<RetentionPruneReason> {
+        if now.saturating_duration_since(self.last_periodic_maintenance) >= MAINTENANCE_INTERVAL {
+            return Some(RetentionPruneReason::PeriodicMaintenance);
+        }
+        if !self.startup_prune_done
+            && now.saturating_duration_since(self.started_at) >= STARTUP_RETENTION_DELAY
+        {
+            return Some(RetentionPruneReason::StartupSweep);
+        }
+        if max_items_enabled
+            && self.writes_since_prune >= RETENTION_WRITE_BATCH_THRESHOLD
+            && now.saturating_duration_since(self.last_prune) >= RETENTION_WRITE_MIN_INTERVAL
+        {
+            return Some(RetentionPruneReason::WriteBurst);
+        }
+        None
+    }
+
+    pub(crate) fn next_due_in(&self, now: Instant, max_items_enabled: bool) -> Duration {
+        let mut next = MAINTENANCE_INTERVAL
+            .saturating_sub(now.saturating_duration_since(self.last_periodic_maintenance));
+        if !self.startup_prune_done {
+            let startup_rem = STARTUP_RETENTION_DELAY
+                .saturating_sub(now.saturating_duration_since(self.started_at));
+            next = next.min(startup_rem);
+        }
+        if max_items_enabled && self.writes_since_prune >= RETENTION_WRITE_BATCH_THRESHOLD {
+            let burst_rem = RETENTION_WRITE_MIN_INTERVAL
+                .saturating_sub(now.saturating_duration_since(self.last_prune));
+            next = next.min(burst_rem);
+        }
+        next
+    }
+
+    pub(crate) fn mark_completed(&mut self, now: Instant, reason: RetentionPruneReason) {
+        self.startup_prune_done = true;
+        self.writes_since_prune = 0;
+        self.last_prune = now;
+        if reason == RetentionPruneReason::PeriodicMaintenance {
+            self.last_periodic_maintenance = now;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DaemonIdleWaitInputs {
+    pub(crate) has_native_wakeup_listener: bool,
+    pub(crate) tray_push_driven: bool,
+    pub(crate) hotkey_push_driven: bool,
+    pub(crate) capsule_needs_fast_poll: bool,
+    pub(crate) next_maintenance_in: Duration,
+    pub(crate) next_otp_sweep_in: Option<Duration>,
+    pub(crate) next_vault_sweep_in: Option<Duration>,
+    pub(crate) next_scrubber_in: Option<Duration>,
+}
+
+/// Computes how long the non-main-thread-pumped daemon event loop may sleep in `recv_timeout`:
+/// - Falls back to [`DAEMON_LOOP_POLL_INTERVAL`] whenever any active subsystem still requires polling.
+/// - Sleeps cleanly until the earliest scheduled maintenance/OTP/vault/scrubber deadline when
+///   wakeup, tray, and hotkey delivery are all event-driven, eliminating idle 16Hz wakeups.
+pub(crate) fn compute_daemon_idle_wait(inputs: DaemonIdleWaitInputs) -> Duration {
+    if !inputs.has_native_wakeup_listener
+        || !inputs.tray_push_driven
+        || !inputs.hotkey_push_driven
+        || inputs.capsule_needs_fast_poll
+    {
+        return DAEMON_LOOP_POLL_INTERVAL;
+    }
+    let mut wait = inputs.next_maintenance_in.min(MAINTENANCE_INTERVAL);
+    if let Some(d) = inputs.next_otp_sweep_in {
+        wait = wait.min(d);
+    }
+    if let Some(d) = inputs.next_vault_sweep_in {
+        wait = wait.min(d);
+    }
+    if let Some(d) = inputs.next_scrubber_in {
+        wait = wait.min(d);
+    }
+    wait.clamp(DAEMON_MIN_IDLE_WAIT, MAINTENANCE_INTERVAL)
 }
 
 struct ActiveUiWorker {
@@ -237,6 +373,10 @@ impl DaemonVaultDekCache {
     fn clear(&mut self) {
         self.slot = None;
     }
+
+    fn is_populated(&self) -> bool {
+        self.slot.is_some()
+    }
 }
 
 fn build_daemon_tray_labels(paused: bool, ignore_next_armed: bool) -> NativeTrayLabels {
@@ -366,6 +506,36 @@ fn shutdown_worker_gracefully(worker: &mut ActiveUiWorker) {
     let _ = worker.child.wait();
 }
 
+fn wire_tray_wakeup(
+    tray: &Option<Box<dyn TrayController>>,
+    platform: &Arc<PlatformBundle>,
+    event_tx: &Sender<DaemonEvent>,
+) -> bool {
+    let Some(t) = tray.as_ref() else {
+        return true;
+    };
+    let plat = Arc::clone(platform);
+    let tx = event_tx.clone();
+    t.set_wakeup_callback(Arc::new(move || {
+        send_daemon_event(&plat, &tx, DaemonEvent::PollSubsystems);
+    }))
+}
+
+fn wire_hotkey_wakeup(
+    hotkey_sub: &Option<Box<dyn HotkeySubscription>>,
+    platform: &Arc<PlatformBundle>,
+    event_tx: &Sender<DaemonEvent>,
+) -> bool {
+    let Some(sub) = hotkey_sub.as_ref() else {
+        return true;
+    };
+    let plat = Arc::clone(platform);
+    let tx = event_tx.clone();
+    sub.set_wakeup_callback(Arc::new(move || {
+        send_daemon_event(&plat, &tx, DaemonEvent::PollSubsystems);
+    }))
+}
+
 fn register_daemon_hotkeys(
     platform: &Arc<PlatformBundle>,
     cfg: &AppConfig,
@@ -489,10 +659,12 @@ pub fn run_thin_daemon(
             send_daemon_event(&wakeup_plat, &wakeup_tx, DaemonEvent::WakeupSignal(signal));
         }),
     );
+    let has_native_wakeup_listener = _wakeup_guard.is_some();
 
     let (dummy_ui_tx, _dummy_ui_rx) = mpsc::channel::<UiEvent>();
     let dummy_ui_wakeup = Arc::new(Mutex::new(None));
     let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
+    let writes_since_prune = Arc::new(AtomicUsize::new(0));
     let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
     if !smoke_mode {
         spawn_background_ocr_worker(
@@ -516,8 +688,10 @@ pub fn run_thin_daemon(
             engine: engine.clone(),
             config: Arc::clone(&shared_config),
             paused: Arc::clone(&paused),
+            plugins_dir: paths.plugins_dir.clone(),
             ocr_tx,
             ocr_in_flight,
+            writes_since_prune: Arc::clone(&writes_since_prune),
             paste_queue,
             ui_tx: dummy_ui_tx.clone(),
             ui_wakeup: Arc::clone(&dummy_ui_wakeup),
@@ -531,6 +705,7 @@ pub fn run_thin_daemon(
     } else {
         None
     };
+    let mut hotkey_push_driven = wire_hotkey_wakeup(&hotkey_sub, &platform, &event_tx);
 
     let mut tray: Option<Box<dyn TrayController>> = if initial_config.show_tray_icon {
         let labels = build_daemon_tray_labels(false, false);
@@ -538,6 +713,7 @@ pub fn run_thin_daemon(
     } else {
         None
     };
+    let mut tray_push_driven = wire_tray_wakeup(&tray, &platform, &event_tx);
 
     on_startup_ready();
     let _ = engine.shrink_memory();
@@ -629,9 +805,10 @@ pub fn run_thin_daemon(
     let mut capsule_host =
         NativeCapsuleHost::new(&platform, &initial_config, &caps, active_worker.is_some());
 
-    let mut last_otp_sweep = Instant::now();
-    let mut last_maintenance = Instant::now();
-    let mut last_vault_sweep = Instant::now();
+    let start_instant = Instant::now();
+    let mut last_otp_sweep = start_instant;
+    let mut last_vault_sweep = start_instant;
+    let mut retention_tracker = RetentionPruneTracker::new(start_instant);
     let mut running = true;
 
     while running {
@@ -648,7 +825,26 @@ pub fn run_thin_daemon(
                 pending_events.push(ev);
             }
         } else {
-            match event_rx.recv_timeout(DAEMON_LOOP_POLL_INTERVAL) {
+            let loop_now = Instant::now();
+            let cfg_now = shared_config.load();
+            let idle_wait = compute_daemon_idle_wait(DaemonIdleWaitInputs {
+                has_native_wakeup_listener,
+                tray_push_driven,
+                hotkey_push_driven,
+                capsule_needs_fast_poll: capsule_host.needs_fast_poll(&cfg_now),
+                next_maintenance_in: retention_tracker
+                    .next_due_in(loop_now, cfg_now.retention.max_items > 0),
+                next_otp_sweep_in: (cfg_now.auto_expire_otp_seconds > 0).then(|| {
+                    OTP_PURGE_INTERVAL
+                        .saturating_sub(loop_now.saturating_duration_since(last_otp_sweep))
+                }),
+                next_vault_sweep_in: vault_dek_cache.is_populated().then(|| {
+                    VAULT_DEK_SWEEP_INTERVAL
+                        .saturating_sub(loop_now.saturating_duration_since(last_vault_sweep))
+                }),
+                next_scrubber_in: confidential_scrubber.time_until_due(loop_now),
+            });
+            match event_rx.recv_timeout(idle_wait) {
                 Ok(ev) => {
                     pending_events.push(ev);
                     while let Ok(more) = event_rx.try_recv() {
@@ -662,6 +858,7 @@ pub fn run_thin_daemon(
 
         for ev in pending_events {
             match ev {
+                DaemonEvent::PollSubsystems => {}
                 DaemonEvent::WakeupSignal(sig) => {
                     let msg = match sig {
                         SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
@@ -849,6 +1046,13 @@ pub fn run_thin_daemon(
                                 let _ = engine.update_config(reloaded.clone());
                                 vault_dek_cache.expire_if_due(&reloaded);
 
+                                let retention_tightened = reloaded.retention.max_items
+                                    != prev.retention.max_items
+                                    || reloaded.retention.max_days != prev.retention.max_days;
+                                if retention_tightened {
+                                    retention_tracker.force_startup_or_config_sweep();
+                                }
+
                                 let hotkeys_changed = prev.toggle_hotkey != reloaded.toggle_hotkey
                                     || prev.compact_hotkey != reloaded.compact_hotkey
                                     || prev.pause_hotkey != reloaded.pause_hotkey
@@ -859,6 +1063,8 @@ pub fn run_thin_daemon(
                                         &reloaded,
                                         caps.portal_global_shortcuts,
                                     );
+                                    hotkey_push_driven =
+                                        wire_hotkey_wakeup(&hotkey_sub, &platform, &event_tx);
                                 }
                                 if reloaded.show_tray_icon {
                                     let labels = build_daemon_tray_labels(
@@ -869,9 +1075,12 @@ pub fn run_thin_daemon(
                                         t.sync_labels(&labels);
                                     } else {
                                         tray = platform.desktop.create_tray(&labels).ok();
+                                        tray_push_driven =
+                                            wire_tray_wakeup(&tray, &platform, &event_tx);
                                     }
                                 } else {
                                     tray = None;
+                                    tray_push_driven = true;
                                 }
                                 capsule_host.on_config_reloaded(&platform, &reloaded, &caps);
                                 shared_config.store(Arc::new(reloaded));
@@ -933,8 +1142,9 @@ pub fn run_thin_daemon(
             }
         }
 
-        // Poll OS tray actions, global hotkeys, and fallback file wakeup signals.
-        if let Some(action) = tray.as_ref().and_then(|t| t.poll_action()) {
+        // Drain OS tray actions, global hotkeys, and (only when no native wakeup socket is active)
+        // fallback file wakeup signals.
+        while let Some(action) = tray.as_ref().and_then(|t| t.poll_action()) {
             match action {
                 TrayAction::ShowOrHide => {
                     let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
@@ -985,7 +1195,7 @@ pub fn run_thin_daemon(
             }
         }
 
-        if let Some(hk) = hotkey_sub.as_ref().and_then(|s| s.poll_event()) {
+        while let Some(hk) = hotkey_sub.as_ref().and_then(|s| s.poll_event()) {
             match hk {
                 HotkeyEventKind::TogglePanelPressed => {
                     let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
@@ -1030,14 +1240,23 @@ pub fn run_thin_daemon(
             }
         }
 
-        if let Some(sig) = poll_single_instance_wakeup(&paths.data_dir) {
+        if should_poll_wakeup_signal_file(has_native_wakeup_listener)
+            && let Some(sig) = poll_single_instance_wakeup(&paths.data_dir)
+        {
             let _ = event_tx.send(DaemonEvent::WakeupSignal(sig));
         }
 
         let _ = confidential_scrubber.poll_and_scrub_due(&platform);
 
+        let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
+        if newly_written > 0 {
+            retention_tracker.record_writes(newly_written);
+        }
+
         let now = Instant::now();
-        if now.saturating_duration_since(last_vault_sweep) >= VAULT_DEK_SWEEP_INTERVAL {
+        if vault_dek_cache.is_populated()
+            && now.saturating_duration_since(last_vault_sweep) >= VAULT_DEK_SWEEP_INTERVAL
+        {
             last_vault_sweep = now;
             let cfg = shared_config.load();
             vault_dek_cache.expire_if_due(&cfg);
@@ -1049,12 +1268,25 @@ pub fn run_thin_daemon(
                 let _ = engine.purge_expired_otp();
             }
         }
-        if now.saturating_duration_since(last_maintenance) >= MAINTENANCE_INTERVAL {
-            last_maintenance = now;
-            let _ = engine.prune_retention();
-            let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
-            let _ = engine.shrink_memory();
-            platform.system.trim_allocator_caches();
+        let max_items_enabled = shared_config.load().retention.max_items > 0;
+        if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
+            let pruned = engine.prune_retention().unwrap_or(0);
+            retention_tracker.mark_completed(now, reason);
+            if pruned > 0
+                && let Some(worker) = active_worker.as_mut()
+            {
+                let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
+            }
+            if reason == RetentionPruneReason::PeriodicMaintenance || pruned > 0 {
+                if reason == RetentionPruneReason::PeriodicMaintenance {
+                    let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
+                }
+                if active_worker.is_none() {
+                    engine.checkpoint_wal_passive();
+                }
+                let _ = engine.shrink_memory();
+                platform.system.trim_allocator_caches();
+            }
         }
     }
 
@@ -1097,5 +1329,152 @@ mod tests {
         assert!(!should_retry_without_gpu_affinity(true, true, false));
         assert!(!should_retry_without_gpu_affinity(false, false, false));
         assert!(!should_retry_without_gpu_affinity(false, true, true));
+    }
+
+    #[test]
+    fn counterexample_native_wakeup_listener_disables_file_polling_and_60ms_blind_wakeups() {
+        assert!(!should_poll_wakeup_signal_file(true));
+        assert!(should_poll_wakeup_signal_file(false));
+
+        let idle = compute_daemon_idle_wait(DaemonIdleWaitInputs {
+            has_native_wakeup_listener: true,
+            tray_push_driven: true,
+            hotkey_push_driven: true,
+            capsule_needs_fast_poll: false,
+            next_maintenance_in: MAINTENANCE_INTERVAL,
+            next_otp_sweep_in: None,
+            next_vault_sweep_in: None,
+            next_scrubber_in: None,
+        });
+        assert_eq!(idle, MAINTENANCE_INTERVAL);
+
+        // Whenever any subsystem lacks event push (e.g. non-push hotkey or fallback file wakeup),
+        // the loop stays responsive at `DAEMON_LOOP_POLL_INTERVAL`.
+        let fallback = compute_daemon_idle_wait(DaemonIdleWaitInputs {
+            has_native_wakeup_listener: true,
+            tray_push_driven: true,
+            hotkey_push_driven: false,
+            capsule_needs_fast_poll: false,
+            next_maintenance_in: MAINTENANCE_INTERVAL,
+            next_otp_sweep_in: None,
+            next_vault_sweep_in: None,
+            next_scrubber_in: None,
+        });
+        assert_eq!(fallback, DAEMON_LOOP_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn property_daemon_idle_wait_honors_push_fallback_and_earliest_deadline_bounds() {
+        let mut seed: u64 = 0x2026_1215_D001_0039;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let has_native_wakeup_listener = (seed & 1) != 0;
+            let tray_push_driven = (seed & 2) != 0;
+            let hotkey_push_driven = (seed & 4) != 0;
+            let capsule_needs_fast_poll = (seed & 8) != 0;
+            let maint = Duration::from_millis(((seed >> 8) % 90_000) + 1);
+            let otp = ((seed & 16) != 0).then(|| Duration::from_millis((seed >> 16) % 10_000));
+            let vault = ((seed & 32) != 0).then(|| Duration::from_millis((seed >> 24) % 5_000));
+            let scrub = ((seed & 64) != 0).then(|| Duration::from_millis((seed >> 32) % 30_000));
+
+            let got = compute_daemon_idle_wait(DaemonIdleWaitInputs {
+                has_native_wakeup_listener,
+                tray_push_driven,
+                hotkey_push_driven,
+                capsule_needs_fast_poll,
+                next_maintenance_in: maint,
+                next_otp_sweep_in: otp,
+                next_vault_sweep_in: vault,
+                next_scrubber_in: scrub,
+            });
+            if !has_native_wakeup_listener
+                || !tray_push_driven
+                || !hotkey_push_driven
+                || capsule_needs_fast_poll
+            {
+                assert_eq!(got, DAEMON_LOOP_POLL_INTERVAL);
+            } else {
+                let mut expected = maint.min(MAINTENANCE_INTERVAL);
+                for d in [otp, vault, scrub].into_iter().flatten() {
+                    expected = expected.min(d);
+                }
+                let expected = expected.clamp(DAEMON_MIN_IDLE_WAIT, MAINTENANCE_INTERVAL);
+                assert_eq!(got, expected);
+                assert!(got >= DAEMON_MIN_IDLE_WAIT && got <= MAINTENANCE_INTERVAL);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_retention_tracker_prunes_at_startup_and_burst_writes_without_waiting_60s() {
+        let t0 = Instant::now();
+        let mut tracker = RetentionPruneTracker::new(t0);
+
+        // Before startup grace window finishes, no prune runs yet.
+        assert_eq!(tracker.due_reason(t0 + Duration::from_secs(2), true), None);
+        // After 3s startup grace, initial prune catches pre-existing overflow without waiting 60s.
+        assert_eq!(
+            tracker.due_reason(t0 + STARTUP_RETENTION_DELAY, true),
+            Some(RetentionPruneReason::StartupSweep)
+        );
+        tracker.mark_completed(
+            t0 + STARTUP_RETENTION_DELAY,
+            RetentionPruneReason::StartupSweep,
+        );
+
+        // Rapid burst of 32 writes triggers a WriteBurst prune after the 2s rate-limit interval
+        // rather than letting active history grow unchecked for 60s (e.g. to 2293+ items).
+        tracker.record_writes(RETENTION_WRITE_BATCH_THRESHOLD);
+        assert_eq!(
+            tracker.due_reason(t0 + Duration::from_secs(4), true),
+            None,
+            "rate limit must prevent back-to-back pruning inside 2s"
+        );
+        assert_eq!(
+            tracker.due_reason(t0 + Duration::from_secs(5), true),
+            Some(RetentionPruneReason::WriteBurst)
+        );
+        assert_eq!(
+            tracker.due_reason(t0 + Duration::from_secs(5), false),
+            None,
+            "WriteBurst should not fire when max_items is disabled (0)"
+        );
+        tracker.mark_completed(
+            t0 + Duration::from_secs(5),
+            RetentionPruneReason::WriteBurst,
+        );
+        assert_eq!(tracker.due_reason(t0 + Duration::from_secs(10), true), None);
+        assert_eq!(
+            tracker.due_reason(t0 + MAINTENANCE_INTERVAL, true),
+            Some(RetentionPruneReason::PeriodicMaintenance)
+        );
+    }
+
+    #[test]
+    fn property_retention_tracker_enforces_burst_threshold_and_rate_limit() {
+        let t0 = Instant::now();
+        for writes in [0usize, 1, 16, 31, 32, 64, 300] {
+            for elapsed_secs in [0u64, 1, 2, 3, 10, 59, 60] {
+                for max_items_enabled in [false, true] {
+                    let mut tracker = RetentionPruneTracker::new(t0);
+                    tracker.mark_completed(t0, RetentionPruneReason::StartupSweep);
+                    tracker.record_writes(writes);
+                    let now = t0 + Duration::from_secs(elapsed_secs);
+                    let reason = tracker.due_reason(now, max_items_enabled);
+                    if elapsed_secs >= MAINTENANCE_INTERVAL.as_secs() {
+                        assert_eq!(reason, Some(RetentionPruneReason::PeriodicMaintenance));
+                    } else if max_items_enabled
+                        && writes >= RETENTION_WRITE_BATCH_THRESHOLD
+                        && elapsed_secs >= RETENTION_WRITE_MIN_INTERVAL.as_secs()
+                    {
+                        assert_eq!(reason, Some(RetentionPruneReason::WriteBurst));
+                    } else {
+                        assert_eq!(reason, None);
+                    }
+                }
+            }
+        }
     }
 }

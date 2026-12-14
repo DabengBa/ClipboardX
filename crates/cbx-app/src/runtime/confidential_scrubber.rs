@@ -65,6 +65,14 @@ impl ConfidentialClipboardScrubber {
         }
     }
 
+    /// Returns the remaining duration until the armed confidential clipboard secret should be
+    /// scrubbed, or `None` when no scrub is currently armed.
+    pub(crate) fn time_until_due(&self, now: Instant) -> Option<Duration> {
+        let guard = self.state.lock().ok()?;
+        let pending = guard.pending.as_ref()?;
+        Some(pending.deadline.saturating_duration_since(now))
+    }
+
     /// Pops the pending scrub descriptor once `now >= deadline`, leaving future deadlines intact.
     pub(crate) fn take_due(&self, now: Instant) -> Option<PendingConfidentialScrub> {
         let mut guard = self.state.lock().ok()?;

@@ -384,7 +384,7 @@ impl AppRuntime {
 
     pub fn trigger_ocr_now(&self, id: ClipItemId) {
         if !self.has_available_ocr_engine() {
-            tracing::info!(
+            tracing::debug!(
                 item_id = id.0,
                 "skipping OCR request: no native or plugin OCR engine is available on this platform"
             );

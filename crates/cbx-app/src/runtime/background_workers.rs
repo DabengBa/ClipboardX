@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -19,7 +19,9 @@ use cbx_model::{
     AppConfig, CapturedNativeFormat, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind,
     SoundCue,
 };
-use cbx_ocr::{ChildCommandConfigurator, resolve_active_provider_with_configurator};
+use cbx_ocr::{
+    ChildCommandConfigurator, resolve_active_provider, resolve_active_provider_with_configurator,
+};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
     load_image_file_as_png_bytes, single_image_file_path_from_payload,
@@ -59,6 +61,8 @@ pub(crate) fn should_trim_allocator_after_capture(
     payload_bytes.saturating_add(native_bytes) >= HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES
 }
 
+type HotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
 enum WorkerHotkeyCommand {
     Poll(mpsc::SyncSender<Option<HotkeyEventKind>>),
     Shutdown,
@@ -70,6 +74,9 @@ enum WorkerHotkeyCommand {
 pub(crate) struct WorkerOwnedHotkeySubscription {
     ready: Arc<AtomicBool>,
     hook_active: Arc<AtomicBool>,
+    push_supported: Arc<AtomicBool>,
+    pending_event: Arc<AtomicBool>,
+    wakeup: HotkeyWakeupSlot,
     cmd_tx: Mutex<Sender<WorkerHotkeyCommand>>,
 }
 
@@ -82,8 +89,14 @@ impl WorkerOwnedHotkeySubscription {
     {
         let ready = Arc::new(AtomicBool::new(false));
         let hook_active = Arc::new(AtomicBool::new(false));
+        let push_supported = Arc::new(AtomicBool::new(false));
+        let pending_event = Arc::new(AtomicBool::new(false));
+        let wakeup: HotkeyWakeupSlot = Arc::new(Mutex::new(None));
         let ready_worker = Arc::clone(&ready);
         let hook_worker = Arc::clone(&hook_active);
+        let push_worker = Arc::clone(&push_supported);
+        let pending_worker = Arc::clone(&pending_event);
+        let wakeup_worker = Arc::clone(&wakeup);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerHotkeyCommand>();
 
         let _ = thread::Builder::new()
@@ -103,16 +116,52 @@ impl WorkerOwnedHotkeySubscription {
                     drop(sub);
                     return;
                 }
+                let pending_cb = Arc::clone(&pending_worker);
+                let wakeup_cb = Arc::clone(&wakeup_worker);
+                let supports_push = sub.set_wakeup_callback(Arc::new(move || {
+                    pending_cb.store(true, Ordering::Release);
+                    let cb = wakeup_cb.lock().ok().and_then(|g| g.clone());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }));
+                push_worker.store(supports_push, Ordering::Release);
+                if supports_push {
+                    pending_worker.store(true, Ordering::Release);
+                }
                 hook_worker.store(sub.is_system_hook_active(), Ordering::Release);
                 ready_worker.store(true, Ordering::Release);
                 on_ready();
+                let ready_cb = wakeup_worker.lock().ok().and_then(|g| g.clone());
+                if let Some(cb) = ready_cb {
+                    cb();
+                }
 
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        WorkerHotkeyCommand::Poll(reply_tx) => {
-                            let _ = reply_tx.send(sub.poll_event());
+                if supports_push {
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            WorkerHotkeyCommand::Poll(reply_tx) => {
+                                let _ = reply_tx.send(sub.poll_event());
+                            }
+                            WorkerHotkeyCommand::Shutdown => break,
                         }
-                        WorkerHotkeyCommand::Shutdown => break,
+                    }
+                } else {
+                    // Fallback bridge for non-push OS subscriptions so caller wake callbacks still fire.
+                    loop {
+                        match cmd_rx.recv_timeout(Duration::from_millis(60)) {
+                            Ok(WorkerHotkeyCommand::Poll(reply_tx)) => {
+                                let _ = reply_tx.send(sub.poll_event());
+                            }
+                            Ok(WorkerHotkeyCommand::Shutdown)
+                            | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let cb = wakeup_worker.lock().ok().and_then(|g| g.clone());
+                                if let Some(cb) = cb {
+                                    cb();
+                                }
+                            }
+                        }
                     }
                 }
                 drop(sub);
@@ -121,6 +170,9 @@ impl WorkerOwnedHotkeySubscription {
         Self {
             ready,
             hook_active,
+            push_supported,
+            pending_event,
+            wakeup,
             cmd_tx: Mutex::new(cmd_tx),
         }
     }
@@ -129,6 +181,11 @@ impl WorkerOwnedHotkeySubscription {
 impl HotkeySubscription for WorkerOwnedHotkeySubscription {
     fn poll_event(&self) -> Option<HotkeyEventKind> {
         if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.push_supported.load(Ordering::Acquire)
+            && !self.pending_event.swap(false, Ordering::AcqRel)
+        {
             return None;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -140,14 +197,28 @@ impl HotkeySubscription for WorkerOwnedHotkeySubscription {
         if !sent {
             return None;
         }
-        reply_rx
+        let event = reply_rx
             .recv_timeout(Duration::from_millis(20))
             .ok()
-            .flatten()
+            .flatten();
+        if event.is_some() && self.push_supported.load(Ordering::Acquire) {
+            // Re-arm so back-to-back queued events are drained on the next poll pass.
+            self.pending_event.store(true, Ordering::Release);
+        }
+        event
     }
 
     fn is_system_hook_active(&self) -> bool {
         self.hook_active.load(Ordering::Acquire)
+    }
+
+    fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = Some(callback);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -159,14 +230,69 @@ impl Drop for WorkerOwnedHotkeySubscription {
     }
 }
 
+/// Dispatch strategy for a background OCR request evaluated before loading or decoding image bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OcrDispatchMode {
+    IsolatedWindowsNative,
+    DirectProvider,
+    Unavailable,
+}
+
+/// Pure routing decision selecting whether an OCR task should use isolated Windows native OCR,
+/// a direct native/plugin provider, or skip with zero disk/image decode overhead.
+pub(crate) fn select_ocr_dispatch_mode(
+    active_plugin: Option<&str>,
+    plugin_available: bool,
+    native_available: bool,
+    is_windows: bool,
+) -> OcrDispatchMode {
+    if active_plugin.is_some_and(|s| !s.trim().is_empty()) && plugin_available {
+        return OcrDispatchMode::DirectProvider;
+    }
+    if native_available {
+        if is_windows {
+            OcrDispatchMode::IsolatedWindowsNative
+        } else {
+            OcrDispatchMode::DirectProvider
+        }
+    } else {
+        OcrDispatchMode::Unavailable
+    }
+}
+
+/// Fast zero-image-I/O check returning whether any configured OCR plugin or native OS OCR engine
+/// is currently available before queueing or loading image payloads.
+pub(crate) fn has_available_ocr_engine_for(
+    platform: &PlatformBundle,
+    active_plugin: Option<&str>,
+    plugins_dir: &Path,
+) -> bool {
+    let native = platform.system.native_ocr_provider();
+    let trimmed_plugin = active_plugin.map(str::trim).filter(|s| !s.is_empty());
+    let plugin_available = if let Some(plugin_id) = trimmed_plugin {
+        let resolved = resolve_active_provider(Some(plugin_id), plugins_dir, Arc::clone(&native));
+        resolved.is_available() && resolved.id() != native.id()
+    } else {
+        false
+    };
+    select_ocr_dispatch_mode(
+        trimmed_plugin,
+        plugin_available,
+        native.is_available(),
+        platform.capabilities().os_kind().is_windows(),
+    ) != OcrDispatchMode::Unavailable
+}
+
 pub(crate) struct ClipboardWatcherDeps {
     pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) gate: CaptureGate,
     pub(crate) engine: CoreEngineActor,
     pub(crate) config: Arc<ArcSwap<AppConfig>>,
     pub(crate) paused: Arc<AtomicBool>,
+    pub(crate) plugins_dir: PathBuf,
     pub(crate) ocr_tx: Sender<ClipItemId>,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    pub(crate) writes_since_prune: Arc<AtomicUsize>,
     pub(crate) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
@@ -184,8 +310,10 @@ pub(crate) fn start_background_clipboard_watcher(
         engine,
         config,
         paused,
+        plugins_dir,
         ocr_tx,
         ocr_in_flight,
+        writes_since_prune,
         paste_queue,
         ui_tx,
         ui_wakeup,
@@ -221,6 +349,7 @@ pub(crate) fn start_background_clipboard_watcher(
                 should_trim_allocator_after_capture(&event.payload, &event.native_formats);
             match engine.ingest_event(event) {
                 Ok(Some(id)) => {
+                    writes_since_prune.fetch_add(1, Ordering::Relaxed);
                     let auto_enqueued = paste_queue
                         .lock()
                         .map(|mut q| q.on_captured_clip(id))
@@ -229,7 +358,14 @@ pub(crate) fn start_background_clipboard_watcher(
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
-                    if is_image_event && cfg_snap.auto_ocr_native {
+                    if is_image_event
+                        && cfg_snap.auto_ocr_native
+                        && has_available_ocr_engine_for(
+                            &platform_for_watch,
+                            cfg_snap.active_ocr_plugin.as_deref(),
+                            &plugins_dir,
+                        )
+                    {
                         if let Ok(mut set) = ocr_in_flight.lock() {
                             set.insert(id);
                         }
@@ -369,8 +505,50 @@ pub(crate) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<
                 system_for_hook.configure_background_child_command(cmd);
             });
 
+            let mut last_logged_unavailable: Option<Option<String>> = None;
+
             while let Ok(item_id) = ocr_rx.recv() {
+                let mut touched_payload = false;
                 {
+                    // Gate on engine availability BEFORE loading or decoding any image bytes.
+                    let active_plugin = config.load().active_ocr_plugin.clone();
+                    let native = platform.system.native_ocr_provider();
+                    let is_windows = platform.capabilities().os_kind().is_windows();
+                    let resolved_provider = resolve_active_provider_with_configurator(
+                        active_plugin.as_deref(),
+                        &plugins_dir,
+                        Arc::clone(&native),
+                        Some(Arc::clone(&cmd_hook)),
+                    );
+                    let plugin_available =
+                        resolved_provider.is_available() && resolved_provider.id() != native.id();
+                    let mode = select_ocr_dispatch_mode(
+                        active_plugin.as_deref(),
+                        plugin_available,
+                        native.is_available(),
+                        is_windows,
+                    );
+
+                    if mode == OcrDispatchMode::Unavailable {
+                        let was_in_flight = ocr_in_flight
+                            .lock()
+                            .map(|mut set| set.remove(&item_id))
+                            .unwrap_or(false);
+                        if last_logged_unavailable.as_ref() != Some(&active_plugin) {
+                            last_logged_unavailable = Some(active_plugin);
+                            tracing::debug!(
+                                provider = resolved_provider.display_name(),
+                                "OCR disabled: no native or plugin OCR engine is currently available"
+                            );
+                        }
+                        if was_in_flight {
+                            let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                            trigger_ui_wakeup(&ui_wakeup);
+                        }
+                        continue;
+                    }
+                    last_logged_unavailable = None;
+
                     let ocr_png_bytes = match engine.load_paste_payload(item_id, false) {
                         Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
                         Ok(payload) => single_image_file_path_from_payload(&payload)
@@ -378,30 +556,16 @@ pub(crate) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<
                         Err(_) => None,
                     };
                     let recognized = if let Some(png_bytes) = ocr_png_bytes {
-                        let active_plugin = config.load().active_ocr_plugin.clone();
-                        if active_plugin.is_none() && platform.capabilities().os_kind().is_windows()
-                        {
-                            run_isolated_native_ocr(&platform, &png_bytes)
-                        } else {
-                            let provider = resolve_active_provider_with_configurator(
-                                active_plugin.as_deref(),
-                                &plugins_dir,
-                                platform.system.native_ocr_provider(),
-                                Some(Arc::clone(&cmd_hook)),
-                            );
-                            if provider.is_available() {
-                                provider
-                                    .recognize_png(&png_bytes, None)
-                                    .ok()
-                                    .map(|out| out.full_text)
-                            } else {
-                                tracing::info!(
-                                    item_id = item_id.0,
-                                    provider = provider.display_name(),
-                                    "OCR skipped because no available engine is configured"
-                                );
-                                None
+                        touched_payload = true;
+                        match mode {
+                            OcrDispatchMode::IsolatedWindowsNative => {
+                                run_isolated_native_ocr(&platform, &png_bytes)
                             }
+                            OcrDispatchMode::DirectProvider => resolved_provider
+                                .recognize_png(&png_bytes, None)
+                                .ok()
+                                .map(|out| out.full_text),
+                            OcrDispatchMode::Unavailable => None,
                         }
                     } else {
                         None
@@ -419,7 +583,9 @@ pub(crate) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<
                     let _ = ui_tx.send(UiEvent::HistoryUpdated);
                     trigger_ui_wakeup(&ui_wakeup);
                 }
-                platform.system.trim_allocator_caches();
+                if touched_payload {
+                    platform.system.trim_allocator_caches();
+                }
             }
         })
         .ok();
@@ -703,5 +869,144 @@ mod tests {
             height: 1,
         };
         assert!(should_trim_allocator_after_capture(&tiny_img, &[]));
+    }
+
+    #[test]
+    fn counterexample_linux_without_ocr_plugin_skips_image_load_and_stays_unavailable() {
+        // Real Linux default configuration: `active_ocr_plugin = None`, no native OS OCR.
+        assert_eq!(
+            select_ocr_dispatch_mode(None, false, false, false),
+            OcrDispatchMode::Unavailable
+        );
+        // Configured plugin ID whose binary is missing/uninstalled also resolves to Unavailable.
+        assert_eq!(
+            select_ocr_dispatch_mode(Some("rapidocr.missing"), false, false, false),
+            OcrDispatchMode::Unavailable
+        );
+        // Installing a valid plugin enables DirectProvider on Linux immediately.
+        assert_eq!(
+            select_ocr_dispatch_mode(Some("rapidocr.official"), true, false, false),
+            OcrDispatchMode::DirectProvider
+        );
+    }
+
+    #[test]
+    fn property_select_ocr_dispatch_mode_covers_plugin_native_and_unavailable_matrix() {
+        for active_plugin in [None, Some(""), Some("   "), Some("rapidocr.official")] {
+            let has_named_plugin = active_plugin.is_some_and(|s| !s.trim().is_empty());
+            for plugin_available in [false, true] {
+                for native_available in [false, true] {
+                    for is_windows in [false, true] {
+                        let got = select_ocr_dispatch_mode(
+                            active_plugin,
+                            plugin_available,
+                            native_available,
+                            is_windows,
+                        );
+                        let expected = if has_named_plugin && plugin_available {
+                            OcrDispatchMode::DirectProvider
+                        } else if native_available {
+                            if is_windows {
+                                OcrDispatchMode::IsolatedWindowsNative
+                            } else {
+                                OcrDispatchMode::DirectProvider
+                            }
+                        } else {
+                            OcrDispatchMode::Unavailable
+                        };
+                        assert_eq!(
+                            got, expected,
+                            "active_plugin={active_plugin:?} plugin_avail={plugin_available} native_avail={native_available} win={is_windows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_worker_hotkey_subscription_push_callback_wakes_and_drains_queue() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicUsize;
+
+        struct PushStubSub {
+            queue: Arc<Mutex<VecDeque<HotkeyEventKind>>>,
+            wakeup: HotkeyWakeupSlot,
+            poll_calls: Arc<AtomicUsize>,
+        }
+
+        impl HotkeySubscription for PushStubSub {
+            fn poll_event(&self) -> Option<HotkeyEventKind> {
+                self.poll_calls.fetch_add(1, Ordering::AcqRel);
+                self.queue.lock().ok()?.pop_front()
+            }
+
+            fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+                if let Ok(mut slot) = self.wakeup.lock() {
+                    *slot = Some(callback);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let sub_wakeup: HotkeyWakeupSlot = Arc::new(Mutex::new(None));
+        let poll_calls = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let q_worker = Arc::clone(&queue);
+        let w_worker = Arc::clone(&sub_wakeup);
+        let p_worker = Arc::clone(&poll_calls);
+
+        let proxy = WorkerOwnedHotkeySubscription::spawn(
+            move || {
+                Ok(Box::new(PushStubSub {
+                    queue: q_worker,
+                    wakeup: w_worker,
+                    poll_calls: p_worker,
+                }))
+            },
+            move || {
+                let _ = ready_tx.send(());
+            },
+        );
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wake_hits_cb = Arc::clone(&wake_hits);
+        assert!(proxy.set_wakeup_callback(Arc::new(move || {
+            wake_hits_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        // Drain initial ready probe, then verify repeated idle `poll_event()` does NOT wake worker.
+        assert_eq!(proxy.poll_event(), None);
+        let polls_after_idle_start = poll_calls.load(Ordering::Acquire);
+        for _ in 0..10 {
+            assert_eq!(proxy.poll_event(), None);
+        }
+        assert_eq!(
+            poll_calls.load(Ordering::Acquire),
+            polls_after_idle_start,
+            "idle polls must short-circuit with zero worker round-trips when push is active"
+        );
+
+        // Push two back-to-back events and verify wakeup fires and both drain cleanly.
+        if let Ok(mut q) = queue.lock() {
+            q.push_back(HotkeyEventKind::TogglePanelPressed);
+            q.push_back(HotkeyEventKind::TogglePausePressed);
+        }
+        if let Some(cb) = sub_wakeup.lock().ok().and_then(|g| g.clone()) {
+            cb();
+        }
+        assert!(wake_hits.load(Ordering::Acquire) >= 1);
+        assert_eq!(
+            proxy.poll_event(),
+            Some(HotkeyEventKind::TogglePanelPressed)
+        );
+        assert_eq!(
+            proxy.poll_event(),
+            Some(HotkeyEventKind::TogglePausePressed)
+        );
+        assert_eq!(proxy.poll_event(), None);
     }
 }

@@ -2,10 +2,11 @@
 //! release archive verification, and RapidOCR plugin downloads.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_engine::CoreEngineActor;
@@ -105,25 +106,44 @@ pub(super) fn spawn_periodic_update_check(
         .ok();
 }
 
-pub(super) fn spawn_background_maintenance(
-    platform: Arc<PlatformBundle>,
-    engine: CoreEngineActor,
-    config: Arc<ArcSwap<AppConfig>>,
-    confidential_scrubber: ConfidentialClipboardScrubber,
-    data_dir: PathBuf,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
+pub(super) struct BackgroundMaintenanceDeps {
+    pub(super) platform: Arc<PlatformBundle>,
+    pub(super) engine: CoreEngineActor,
+    pub(super) config: Arc<ArcSwap<AppConfig>>,
+    pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
+    pub(super) data_dir: PathBuf,
+    pub(super) has_native_wakeup_listener: bool,
+    pub(super) writes_since_prune: Arc<AtomicUsize>,
+    pub(super) ui_tx: Sender<UiEvent>,
+    pub(super) ui_wakeup: UiWakeupSlot,
+}
+
+pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
+    let BackgroundMaintenanceDeps {
+        platform,
+        engine,
+        config,
+        confidential_scrubber,
+        data_dir,
+        has_native_wakeup_listener,
+        writes_since_prune,
+        ui_tx,
+        ui_wakeup,
+    } = deps;
     clear_stale_single_instance_wakeup(&data_dir);
     thread::Builder::new()
         .name("clipboardx-maintenance".to_owned())
         .spawn(move || {
             let mut ticks: u64 = 0;
+            let mut retention_tracker =
+                crate::daemon::host::RetentionPruneTracker::new(Instant::now());
             loop {
                 thread::sleep(Duration::from_millis(280));
                 ticks = ticks.wrapping_add(1);
                 let _ = confidential_scrubber.poll_and_scrub_due(&platform);
-                if let Some(signal) = poll_single_instance_wakeup(&data_dir) {
+                if crate::daemon::host::should_poll_wakeup_signal_file(has_native_wakeup_listener)
+                    && let Some(signal) = poll_single_instance_wakeup(&data_dir)
+                {
                     let ev = match signal {
                         SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
                         SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
@@ -148,15 +168,24 @@ pub(super) fn spawn_background_maintenance(
                         trigger_ui_wakeup(&ui_wakeup);
                     }
                 }
-                if ticks == 30 || ticks.is_multiple_of(6400) {
-                    if let Ok(pruned) = engine.prune_retention()
-                        && pruned > 0
-                    {
+                let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
+                if newly_written > 0 {
+                    retention_tracker.record_writes(newly_written);
+                }
+                let now = Instant::now();
+                let max_items_enabled = config.load().retention.max_items > 0;
+                if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
+                    let pruned = engine.prune_retention().unwrap_or(0);
+                    retention_tracker.mark_completed(now, reason);
+                    if pruned > 0 {
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
-                    let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
-                    platform.system.trim_allocator_caches();
+                    if reason == crate::daemon::host::RetentionPruneReason::PeriodicMaintenance {
+                        let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
+                        engine.checkpoint_wal_passive();
+                        platform.system.trim_allocator_caches();
+                    }
                 }
             }
         })
