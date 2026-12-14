@@ -18,7 +18,8 @@ use serde_json::json;
 
 use crate::history_formats::{
     NewFormatRecord, append_sync_oplog_tx, collect_item_format_blob_hashes_tx,
-    merge_missing_item_formats_tx, replace_item_formats_tx, resolve_effective_formats,
+    insert_new_item_formats_tx, merge_missing_item_formats_tx, replace_item_formats_tx,
+    resolve_effective_formats,
 };
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, SearchCandidate, map_summary_row};
 use crate::history_repo::{HistoryStore, NewClipRecord, tombstone_item_tx};
@@ -321,7 +322,7 @@ impl HistoryStore {
                         })?;
 
                         let id = tx.last_insert_rowid();
-                        replace_item_formats_tx(&tx, id, &effective_formats)?;
+                        insert_new_item_formats_tx(&tx, id, &effective_formats)?;
                         append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
                         IngestWriteOutcome {
                             id: ClipItemId(id),

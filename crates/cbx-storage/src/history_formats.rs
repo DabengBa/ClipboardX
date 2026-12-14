@@ -207,6 +207,15 @@ pub(crate) fn resolve_effective_formats(rec: &NewClipRecord) -> Vec<NewFormatRec
     )
 }
 
+/// Inserts formats for a newly created `clip_items` row without issuing a redundant `DELETE` probe.
+pub(crate) fn insert_new_item_formats_tx(
+    tx: &Transaction<'_>,
+    item_id: i64,
+    formats: &[NewFormatRecord],
+) -> Result<(), StorageError> {
+    insert_item_formats_tx(tx, item_id, formats, false)
+}
+
 pub(crate) fn replace_item_formats_tx(
     tx: &Transaction<'_>,
     item_id: i64,

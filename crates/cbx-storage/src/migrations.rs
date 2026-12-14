@@ -46,10 +46,9 @@ CREATE TABLE IF NOT EXISTS clip_items (
     updated_at       INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_items_pinned_updated ON clip_items(is_pinned DESC, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_items_group_updated  ON clip_items(group_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_group_updated  ON clip_items(group_id, updated_at DESC) WHERE group_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_kind           ON clip_items(kind, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_items_source         ON clip_items(source_app_id);
+CREATE INDEX IF NOT EXISTS idx_items_source         ON clip_items(source_app_id) WHERE source_app_id IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS clip_items_fts USING fts5(
     search_text,
@@ -161,7 +160,7 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         r#"
         CREATE INDEX IF NOT EXISTS idx_items_last_pasted
-            ON clip_items(last_pasted_at DESC);
+            ON clip_items(last_pasted_at DESC) WHERE last_pasted_at IS NOT NULL;
         DROP TRIGGER IF EXISTS clip_items_au;
         CREATE TRIGGER clip_items_au
         AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
@@ -467,6 +466,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         r#"
         RELEASE SAVEPOINT cbx_migrate_v3_backfill;
+        DROP INDEX IF EXISTS idx_items_pinned_updated;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sync_uuid ON clip_items(sync_uuid);
         CREATE INDEX IF NOT EXISTS idx_items_lifecycle_updated
             ON clip_items(lifecycle_state, is_pinned DESC, updated_at DESC);
@@ -483,6 +483,30 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
         ))
     })?;
 
+    ensure_index_definition(
+        conn,
+        "idx_items_group_updated",
+        "WHERE group_id IS NOT NULL",
+        "CREATE INDEX idx_items_group_updated
+            ON clip_items(group_id, updated_at DESC)
+            WHERE group_id IS NOT NULL",
+    )?;
+    ensure_index_definition(
+        conn,
+        "idx_items_source",
+        "WHERE source_app_id IS NOT NULL",
+        "CREATE INDEX idx_items_source
+            ON clip_items(source_app_id)
+            WHERE source_app_id IS NOT NULL",
+    )?;
+    ensure_index_definition(
+        conn,
+        "idx_items_last_pasted",
+        "WHERE last_pasted_at IS NOT NULL",
+        "CREATE INDEX idx_items_last_pasted
+            ON clip_items(last_pasted_at DESC)
+            WHERE last_pasted_at IS NOT NULL",
+    )?;
     ensure_index_definition(
         conn,
         "idx_items_pin_order",

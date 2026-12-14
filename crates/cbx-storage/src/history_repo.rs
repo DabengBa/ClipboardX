@@ -98,7 +98,8 @@ impl HistoryStore {
             })?;
 
         let pragma_sql = format!(
-            "PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = {}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;",
+            "PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = {}; PRAGMA journal_size_limit = {}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;",
+            crate::SQLITE_WAL_AUTOCHECKPOINT_PAGES,
             crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         );
         conn.execute_batch(&pragma_sql).map_err(|err| {
@@ -1155,6 +1156,100 @@ mod tests {
         let reopened = HistoryStore::open(&dir.path().join("history.db"), blobs2)?;
         assert_eq!(reopened.total_count()?, 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_history_db_upgrades_sparse_indexes_drops_redundant_v1_index_and_caps_wal_autocheckpoint()
+    -> TestResult {
+        let dir = TempDirGuard::new("sparse_indexes_and_wal")?;
+        let db_path = dir.path().join("history.db");
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&db_path, Arc::clone(&blobs))?;
+
+        // Simulate a legacy v1/v2 database that still carried the redundant full indexes.
+        {
+            let conn = store.lock_conn()?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_items_pinned_updated ON clip_items(is_pinned DESC, updated_at DESC);
+                 DROP INDEX IF EXISTS idx_items_group_updated;
+                 CREATE INDEX idx_items_group_updated ON clip_items(group_id, updated_at DESC);
+                 DROP INDEX IF EXISTS idx_items_source;
+                 CREATE INDEX idx_items_source ON clip_items(source_app_id);
+                 DROP INDEX IF EXISTS idx_items_last_pasted;
+                 CREATE INDEX idx_items_last_pasted ON clip_items(last_pasted_at DESC);",
+            )?;
+        }
+        drop(store);
+
+        let reopened = HistoryStore::open(&db_path, blobs)?;
+        let conn = reopened.lock_conn()?;
+        let wal_auto: i64 = conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
+        assert_eq!(wal_auto, crate::SQLITE_WAL_AUTOCHECKPOINT_PAGES);
+
+        let redundant: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_pinned_updated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        assert!(
+            redundant.is_none(),
+            "redundant v1 idx_items_pinned_updated must be dropped on migration"
+        );
+
+        for (idx_name, required_where) in [
+            ("idx_items_group_updated", "WHERE group_id IS NOT NULL"),
+            ("idx_items_source", "WHERE source_app_id IS NOT NULL"),
+            ("idx_items_last_pasted", "WHERE last_pasted_at IS NOT NULL"),
+        ] {
+            let sql: String = conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![idx_name],
+                |r| r.get(0),
+            )?;
+            assert!(
+                sql.contains(required_where),
+                "{idx_name} must be upgraded to a partial sparse index ({required_where}), got: {sql}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn property_plain_text_ingest_preserves_formats_group_and_paste_queries_with_sparse_indexes()
+    -> TestResult {
+        let dir = TempDirGuard::new("prop_sparse_index_queries")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+        let group_id = store.create_group("Work", 1_000)?;
+
+        let mut ids = Vec::new();
+        for i in 0..48usize {
+            let text = format!("plain clip payload #{i}");
+            let hash = format!("hash_{i:04}");
+            let rec = sample_text_rec(&hash, &text, 10_000 + i as i64, None);
+            let id = store.upsert_item(&rec)?;
+            if i % 4 == 0 {
+                store.assign_group(id, Some(group_id))?;
+            }
+            if i % 6 == 0 {
+                let _ = store.record_paste_usage(id, Some("Terminal"), 20_000 + i as i64, false)?;
+            }
+            ids.push(id);
+        }
+
+        assert_eq!(store.total_count()?, 48);
+        let grouped = store.query_summary_rows_only(FilterTab::All, Some(group_id), false, 100)?;
+        assert_eq!(grouped.len(), 12);
+        for &id in &ids {
+            let item = store.get_item(id)?;
+            assert!(
+                !item.formats.is_empty(),
+                "fresh insert must persist canonical item_formats for {id}"
+            );
+        }
         Ok(())
     }
 }

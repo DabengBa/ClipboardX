@@ -29,6 +29,10 @@ mod vault_envelope;
 /// and `vault.db`, preventing multi-hundred-megabyte WAL high-water retention on disk.
 pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
 
+/// Automatic SQLite WAL checkpoint page threshold (`256` 4 KiB pages ≈ 1 MiB) keeping resident
+/// `history.db-wal` size compact instead of idling at SQLite's default 1,000-page (~4.2 MiB) cap.
+pub const SQLITE_WAL_AUTOCHECKPOINT_PAGES: i64 = 256;
+
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{
     BlobStore, BoundedPreviewImage, CryptoKeys, compute_downscaled_dimensions,
