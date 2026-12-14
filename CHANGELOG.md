@@ -4,6 +4,41 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.11-beta.2] - 2026-12-15
+
+> 包含 `v0.8.11-beta.1` 的 macOS 默认零 Metal 纯 2D `IOSurface` 渲染后端（#36），并落地 Linux / 守护进程 / 存储层与日志子系统的 5 项实测体检优化（#39）。
+
+### ⚡ Linux Wayland 首登热键秒级可用与零空闲轮询（#39）
+- **修复首次登录 KDE Wayland 热键 30 秒超时不可用**：
+  - 首次创建或更新 `~/.local/share/applications/dev.clipboardx.ClipboardX.desktop` 后，静默执行带超时保护的 `update-desktop-database -q` 与 `kbuildsycoca6`/`kbuildsycoca5` 刷新桌面缓存；
+  - 对 `org.freedesktop.host.portal.Registry.Register` 返回的瞬态 `App info not found` 增加有界短退避重试（`150 / 300 / 600 / 1000 ms`），`AlreadyRegistered` 视为幂等成功；新建 `.desktop` 后若 `CreateSession`/`BindShortcuts` 首次失败或超时，自动重建 D-Bus 连接短延迟重试一次。
+- **彻底消除空闲期 16 Hz `wakeup.signal` 磁盘轮询与无效唤醒**：
+  - 当 Linux 原生 Unix Domain Socket 单实例唤醒监听器在线时，守护进程与单进程模式完全跳过 `data_dir/wakeup.signal` 轮询，空闲 `openat ENOENT` 归零；
+  - Linux KSNI 托盘与 Wayland Portal 全局热键接入事件推送回调，守护进程主循环由固定 `60 ms` 盲醒升级为按最近定时任务动态休眠（空闲最长直睡 `60 s`，热键与托盘 `< 1 ms` 实时唤醒），同时消除 `WorkerOwnedHotkeySubscription` 空闲期重复通道分配。
+
+### 🚀 保留上限及时触发、写放大精简与零开销 OCR 门控（#39）
+- **`max_items` 保留上限启动与突发写入及时收口**：
+  - 新增 `RetentionPruneTracker`，启动 3 秒后立即执行首次存量裁剪，连续写入每满 32 条（间隔 `>= 2 s`）或修改保留配置时主动触发裁剪，不再干等 60 秒周期，空闲无 UI 进程时同步执行被动 `PRAGMA wal_checkpoint(PASSIVE)`。
+- **SQLite 稀疏索引瘦身与 WAL 自动检查点收紧**：
+  - 清理被 `idx_items_lifecycle_updated` 完全覆盖的旧 v1 冗余索引 `idx_items_pinned_updated`，并将 `idx_items_group_updated`、`idx_items_source`、`idx_items_last_pasted` 原地升级为部分稀疏索引（`WHERE ... IS NOT NULL`），全新入库路径跳过多余的 `DELETE FROM item_formats` 探测，显著降低普通纯文本入库脏页数与 WAL 写放大；
+  - 将 `PRAGMA wal_autocheckpoint` 从默认 `1,000` 页（`~4.2 MiB`）收紧至 `256` 页（`~1 MiB`）。
+- **无可用 OCR 引擎时零读图、零解码、零日志刷屏**：
+  - 在截图入队前及 OCR 消费线程读图/PNG 解码前双层短路；Linux 未安装 OCR 插件等无可用引擎场景不再读取数据库图片、不再解码 PNG、不再发送无意义的 UI 刷新信号，提示日志降级为仅配置变更时记录一次 `debug`。
+
+### 🧹 建窗字体探测与退出期日志消噪（#39）
+- **消除每次建窗 `gpui-kit-font-that-is-not-installed` 占位字体查找与 WARN**：在 `gpui_kit::init` 之前向全局 `ComponentTheme` 预置显式 UI 与内嵌 `Fira Code` 等宽字体，彻底跳过缺失字体探测。
+- **静默退出期第三方 `zbus` 拆流噪音**：默认日志过滤设为 `info,zbus::message_stream=error,zbus::connection=error`（完全尊重 `RUST_LOG` 覆盖与全部应用自身日志），消除退出关闭 D-Bus 连接时的 `Broken pipe` / `NameLost` 良性警告。
+
+---
+
+### ⚡ Linux Wayland First-Login Hotkeys, Zero-Polling Idle Loop & Storage/OCR Hardening (English)
+> Includes the macOS default zero-Metal 2D `IOSurface` renderer from `v0.8.11-beta.1` (#36), plus 5 performance and desktop-integration fixes reported in #39.
+
+- **KDE Wayland First-Login GlobalShortcuts Recovery (#39)**: Refreshes `update-desktop-database -q` and `kbuildsycoca6`/`kbuildsycoca5` with bounded timeouts after creating/updating the managed `.desktop` file, retries transient `App info not found` responses on `org.freedesktop.host.portal.Registry.Register` with short backoff (`150/300/600/1000 ms`), and performs one bounded D-Bus session retry if initial portal binding fails right after desktop entry creation.
+- **Zero-Polling Event-Driven Idle Daemon (#39)**: Skips `data_dir/wakeup.signal` polling whenever the native Unix domain socket wakeup listener is active (0 idle `openat ENOENT` syscalls), adds event-push wake callbacks to Linux KSNI tray and Wayland Portal hotkeys so the daemon sleeps dynamically until the next timer deadline instead of waking at 16 Hz, and short-circuits idle `WorkerOwnedHotkeySubscription` polls.
+- **Prompt Retention Pruning, Lower SQLite Write Amplification & Zero-Overhead OCR Gating (#39)**: Runs `prune_retention()` 3 s after startup, after burst writes (`>= 32` items, `>= 2 s` spacing), on config tightening, and on 60 s maintenance with idle passive WAL checkpoints; drops redundant v1 `idx_items_pinned_updated`, upgrades `idx_items_group_updated`/`idx_items_source`/`idx_items_last_pasted` to partial sparse indexes (`WHERE ... IS NOT NULL`), removes redundant `DELETE` on fresh `item_formats` inserts, tightens `PRAGMA wal_autocheckpoint` to `256` pages (`~1 MiB`), and short-circuits unavailable OCR engines before queueing or decoding images (no `INFO` spam).
+- **Clean Startup & Shutdown Diagnostics (#39)**: Pre-seeds explicit UI and embedded `Fira Code` fonts before `gpui_kit::init` to eliminate per-window `gpui-kit-font-that-is-not-installed` lookups/warnings, and scopes default tracing filters to silence benign `zbus` teardown warnings (`zbus::message_stream=error,zbus::connection=error`) while preserving `RUST_LOG` overrides and all application logs.
+
 ## [v0.8.11-beta.1] - 2026-12-14
 
 ### ⚡ macOS 默认零 Metal 纯 2D `IOSurface` 渲染引擎（展开期内存大幅骤降，#36）
