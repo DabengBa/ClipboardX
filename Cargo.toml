@@ -233,8 +233,11 @@ opt-level = 3
 [profile.release.package.simd-adler32]
 opt-level = 3
 
-# Temporary upstream GPUI fixes tracked in zed-industries/gpui#375 and #388;
-# remove this section once `gpui-kit` / `gpui-pre` publishes both fixes.
+# Temporary upstream GPUI patches: shared CPU 2D software rasterizer default on Linux
+# (`wl_shm`/X11-SHM) and macOS (`IOSurface` + `CALayer`, zero Metal), plus fixes tracked in
+# zed-industries/gpui#375 and #388.
 [patch.crates-io]
-gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "d5aba7e4cde9211263ccd30c3e89a02b6c4af825" }
-gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "d5aba7e4cde9211263ccd30c3e89a02b6c4af825" }
+gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
+gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
+gpui-pre-apple = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
+gpui-pre-macos = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
