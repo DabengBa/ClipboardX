@@ -28,6 +28,7 @@ pub mod search;
 mod search_match;
 pub mod semantic;
 pub mod service;
+#[cfg(feature = "sync")]
 pub mod service_sync;
 pub mod service_tags;
 pub mod snapshot;
@@ -43,6 +44,7 @@ pub use archive::{
     sanitize_config_for_archive,
 };
 pub use cbx_storage::detect_default_ditto_db_path;
+#[cfg(feature = "sync")]
 pub use cbx_sync::{
     E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropServer, LanReceivedItem,
     LanSharedClip, QrEcLevel, QrMatrix, SyncError, SyncRunReport, SyncTransport, WebDavTransport,
@@ -90,6 +92,7 @@ pub use semantic::{
     mask_sensitive_text, parse_cron_expression, shannon_entropy,
 };
 pub use service::{ClipboardService, DeletedClipSnapshot, UndoCaptureBudget};
+#[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
 pub use storage_migration::{

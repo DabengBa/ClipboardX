@@ -1278,6 +1278,13 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
             && app_cargo.contains("path = \"src/daemon_main.rs\""),
         "cbx-app/Cargo.toml must declare the zero-GPU `clipboardx-daemon` binary target"
     );
+    assert!(
+        app_cargo.contains("cbx-ocr = { workspace = true, default-features = false }")
+            && app_cargo.contains("cbx-updater = { workspace = true, default-features = false }")
+            && app_cargo.contains("cbx-engine = { workspace = true, default-features = false }")
+            && app_cargo.contains("cbx-sync = { workspace = true, optional = true }"),
+        "clipboardx-daemon must exclude HTTP/TLS/sync features by default to keep static segments minimal"
+    );
 
     let daemon_dir = root.join("crates/cbx-app/src/daemon");
     let mut files = Vec::new();

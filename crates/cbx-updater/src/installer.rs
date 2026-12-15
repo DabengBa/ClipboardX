@@ -11,6 +11,7 @@ use cbx_model::{UpdateReleaseInfo, UpdaterError};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+#[cfg(feature = "network")]
 use crate::http::send_get_with_fallback;
 use crate::macos_bundle::StagedBundle;
 use crate::manifest::{canonical_asset_signing_bytes, verify_ed25519_hex};
@@ -102,6 +103,7 @@ impl StagedUpdate {
 
 /// Downloads a release artifact over HTTPS, verifies Ed25519 signature first, computes SHA-256
 /// while streaming, and stages the verified executable or application bundle.
+#[cfg(feature = "network")]
 pub fn download_and_verify_release(
     info: &UpdateReleaseInfo,
     staging_dir: &Path,
@@ -123,6 +125,7 @@ pub fn download_and_verify_release(
 /// progress updates: verifies the Ed25519 manifest signature before network I/O, hashes the
 /// payload in a single streaming pass, commits to disk only after SHA-256 verification succeeds,
 /// and stages the final installation payload.
+#[cfg(feature = "network")]
 pub fn download_and_verify_release_with_progress(
     info: &UpdateReleaseInfo,
     staging_dir: &Path,
@@ -381,6 +384,7 @@ fn next_temp_id() -> (u32, u64) {
     )
 }
 
+#[cfg(any(feature = "network", test))]
 fn unique_part_path(staging_dir: &Path, version: &str) -> PathBuf {
     let (pid, seq) = next_temp_id();
     staging_dir.join(format!(
@@ -389,6 +393,7 @@ fn unique_part_path(staging_dir: &Path, version: &str) -> PathBuf {
     ))
 }
 
+#[cfg(any(feature = "network", test))]
 fn unique_verified_archive_path(staging_dir: &Path, version: &str) -> PathBuf {
     let (pid, seq) = next_temp_id();
     staging_dir.join(format!(
@@ -414,6 +419,7 @@ fn unique_temp_target_path(target_binary: &Path) -> PathBuf {
     target_binary.with_file_name(format!(".{name}.new-{pid}-{seq}"))
 }
 
+#[cfg(any(feature = "network", test))]
 fn stream_download_and_verify_sha256_with_limit<R: Read>(
     reader: &mut R,
     unverified_part_path: &Path,

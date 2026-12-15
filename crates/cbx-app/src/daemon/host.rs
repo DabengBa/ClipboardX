@@ -44,8 +44,8 @@ use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
 use crate::runtime::UiEvent;
 use crate::runtime::background_workers::{
-    ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
-    prune_transient_disk_caches, spawn_background_ocr_worker, start_background_clipboard_watcher,
+    ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
+    prune_transient_disk_caches, start_background_clipboard_watcher,
 };
 use crate::runtime::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::runtime::storage_worker::spawn_isolated_engine_actor_with_cap;
@@ -665,21 +665,19 @@ pub fn run_thin_daemon(
     let dummy_ui_wakeup = Arc::new(Mutex::new(None));
     let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
     let writes_since_prune = Arc::new(AtomicUsize::new(0));
-    let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
-    if !smoke_mode {
-        spawn_background_ocr_worker(
-            OcrWorkerDeps {
-                platform: Arc::clone(&platform),
-                engine: engine.clone(),
-                config: Arc::clone(&shared_config),
-                plugins_dir: paths.plugins_dir.clone(),
-                ocr_in_flight: Arc::clone(&ocr_in_flight),
-                ui_tx: dummy_ui_tx.clone(),
-                ui_wakeup: Arc::clone(&dummy_ui_wakeup),
-            },
-            ocr_rx,
-        );
-    }
+    let ocr_worker = if !smoke_mode {
+        LazyOcrWorker::new(OcrWorkerDeps {
+            platform: Arc::clone(&platform),
+            engine: engine.clone(),
+            config: Arc::clone(&shared_config),
+            plugins_dir: paths.plugins_dir.clone(),
+            ocr_in_flight: Arc::clone(&ocr_in_flight),
+            ui_tx: dummy_ui_tx.clone(),
+            ui_wakeup: Arc::clone(&dummy_ui_wakeup),
+        })
+    } else {
+        LazyOcrWorker::disabled()
+    };
 
     let _watcher = if !smoke_mode {
         start_background_clipboard_watcher(ClipboardWatcherDeps {
@@ -689,7 +687,7 @@ pub fn run_thin_daemon(
             config: Arc::clone(&shared_config),
             paused: Arc::clone(&paused),
             plugins_dir: paths.plugins_dir.clone(),
-            ocr_tx,
+            ocr_worker,
             ocr_in_flight,
             writes_since_prune: Arc::clone(&writes_since_prune),
             paste_queue,

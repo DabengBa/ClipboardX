@@ -5,13 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["sync"]
+sync = ["dep:cbx-sync"]
+
 [lints]
 workspace = true
 
 [dependencies]
 cbx-model.workspace = true
 cbx-storage.workspace = true
-cbx-sync.workspace = true
+cbx-sync = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
 nucleo-matcher.workspace = true

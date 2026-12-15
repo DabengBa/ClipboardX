@@ -1,15 +1,20 @@
 //! Signed OCR plugin catalog verification, bounded streaming downloads, and archive helpers.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(any(feature = "network", test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(feature = "network")]
 use std::time::Duration;
 
 use cbx_model::OcrError;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "network")]
 use ureq::tls::{RootCerts, TlsConfig};
+#[cfg(feature = "network")]
 use ureq::{Agent, Error as UreqError, Proxy};
 
 use crate::plugin::{ChildCommandConfigurator, apply_default_background_flags};
@@ -20,19 +25,24 @@ pub const DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX: &str =
 
 pub(crate) const RAPIDOCR_PLUGIN_ID: &str = "rapidocr.onnx";
 pub(crate) const RAPIDOCR_RELEASE_VERSION: &str = "0.2.0";
+#[cfg(any(feature = "network", test))]
 pub(crate) const RAPIDOCR_WIN_V020_SHA256: &str =
     "7ad9b283d03436c6cd0296723188699299cb4e5cf9140b410c59543aa5793c40";
+#[cfg(any(feature = "network", test))]
 const RAPIDOCR_UPSTREAM_WIN_URL: &str =
     "https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z";
+#[cfg(any(feature = "network", test))]
 pub(crate) const RAPIDOCR_MIRROR_URLS: &[&str] = &[
     RAPIDOCR_UPSTREAM_WIN_URL,
     "https://gh-proxy.org/https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z",
     "https://ghfast.top/https://github.com/hiroi-sora/RapidOCR-json/releases/download/v0.2.0/RapidOCR-json_v0.2.0.7z",
 ];
 
+#[cfg(feature = "network")]
 pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_PLUGIN_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+#[cfg(any(feature = "network", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RapidOcrDownloadSource {
     pub url: String,
@@ -84,6 +94,7 @@ pub fn verify_ocr_manifest_ed25519_hex(
     })
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn parse_and_verify_manifest_asset(
     raw: &[u8],
     target_key: &str,
@@ -139,6 +150,7 @@ pub(crate) fn parse_and_verify_manifest_asset(
     Ok((url.trim().to_owned(), sha256.trim().to_owned()))
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn validate_https_url<'a>(url: &'a str, context: &str) -> Result<&'a str, OcrError> {
     let trimmed = url.trim();
     if !trimmed.to_ascii_lowercase().starts_with("https://") {
@@ -149,6 +161,7 @@ pub(crate) fn validate_https_url<'a>(url: &'a str, context: &str) -> Result<&'a 
     Ok(trimmed)
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn validate_sha256_hex(expected_sha256: &str) -> Result<&str, OcrError> {
     let expected = expected_sha256.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -159,6 +172,7 @@ pub(crate) fn validate_sha256_hex(expected_sha256: &str) -> Result<&str, OcrErro
     Ok(expected)
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn resolve_rapidocr_download_sources(
     custom_url: Option<&str>,
     custom_sha256: Option<&str>,
@@ -187,6 +201,7 @@ pub(crate) fn resolve_rapidocr_download_sources(
     Ok(sources)
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn verify_downloaded_rapidocr_archive(
     archive_path: &Path,
     expected_sha256: &str,
@@ -260,6 +275,7 @@ pub(crate) fn validate_plugin_id(id: &str) -> Result<(), OcrError> {
     Ok(())
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn build_http_agent(
     connect_timeout: Duration,
     total_timeout: Duration,
@@ -286,6 +302,7 @@ pub(crate) fn build_http_agent(
     builder.build().into()
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn copy_limited_download_stream<R: Read>(
     reader: &mut R,
     content_length: Option<u64>,
@@ -357,6 +374,7 @@ pub(crate) fn copy_limited_download_stream<R: Read>(
     Ok(downloaded)
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn stream_download_to_file(
     agent: &Agent,
     url: &str,
@@ -397,6 +415,7 @@ pub(crate) fn is_7z_archive(path: &Path) -> Result<bool, OcrError> {
     Ok(read_magic_header(path)? == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
 }
 
+#[cfg(any(feature = "network", test))]
 pub(crate) fn is_zip_archive(path: &Path) -> Result<bool, OcrError> {
     let h = read_magic_header(path)?;
     Ok(h[0] == b'P' && h[1] == b'K')

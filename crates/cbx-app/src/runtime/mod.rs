@@ -54,8 +54,8 @@ use crate::image_registry::{
 
 pub(crate) use self::background_workers::prune_transient_disk_caches;
 use self::background_workers::{
-    ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription, prune_paste_staging_dir,
-    spawn_background_ocr_worker, start_background_clipboard_watcher,
+    ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
+    prune_paste_staging_dir, start_background_clipboard_watcher,
 };
 use self::confidential_scrubber::ConfidentialClipboardScrubber;
 use self::config_persister::{
@@ -208,7 +208,7 @@ pub struct AppRuntime {
     pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
     pub ocr_plugins: OcrPluginManager,
-    ocr_tx: Sender<ClipItemId>,
+    ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     update_status: Arc<Mutex<UpdateStatus>>,
@@ -446,21 +446,15 @@ impl AppRuntime {
         );
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let writes_since_prune = Arc::new(AtomicUsize::new(0));
-        let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
-        if start_background_workers {
-            spawn_background_ocr_worker(
-                OcrWorkerDeps {
-                    platform: Arc::clone(&platform),
-                    engine: engine.clone(),
-                    config: Arc::clone(&shared_config),
-                    plugins_dir: plugins_dir.clone(),
-                    ocr_in_flight: Arc::clone(&ocr_in_flight),
-                    ui_tx: ui_tx.clone(),
-                    ui_wakeup: Arc::clone(&ui_wakeup),
-                },
-                ocr_rx,
-            );
-        }
+        let ocr_worker = LazyOcrWorker::new(OcrWorkerDeps {
+            platform: Arc::clone(&platform),
+            engine: engine.clone(),
+            config: Arc::clone(&shared_config),
+            plugins_dir: plugins_dir.clone(),
+            ocr_in_flight: Arc::clone(&ocr_in_flight),
+            ui_tx: ui_tx.clone(),
+            ui_wakeup: Arc::clone(&ui_wakeup),
+        });
 
         let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
         let watcher = if start_background_workers {
@@ -471,7 +465,7 @@ impl AppRuntime {
                 config: Arc::clone(&shared_config),
                 paused: Arc::clone(&paused),
                 plugins_dir,
-                ocr_tx: ocr_tx.clone(),
+                ocr_worker: ocr_worker.clone(),
                 ocr_in_flight: Arc::clone(&ocr_in_flight),
                 writes_since_prune: Arc::clone(&writes_since_prune),
                 paste_queue: Arc::clone(&paste_queue),
@@ -544,7 +538,7 @@ impl AppRuntime {
             sync_credentials,
             snapshot,
             ocr_plugins,
-            ocr_tx,
+            ocr_worker,
             ocr_in_flight,
             ocr_download_status,
             update_status,

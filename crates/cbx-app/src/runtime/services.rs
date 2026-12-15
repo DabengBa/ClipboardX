@@ -394,7 +394,7 @@ impl AppRuntime {
             set.insert(id);
         }
         self.notify_ui(UiEvent::HistoryUpdated);
-        let _ = self.ocr_tx.send(id);
+        self.ocr_worker.enqueue(id);
     }
 
     pub fn is_ocr_running(&self, id: ClipItemId) -> bool {

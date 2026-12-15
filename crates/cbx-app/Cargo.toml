@@ -9,7 +9,16 @@ repository.workspace = true
 
 [features]
 default = ["gui"]
-gui = ["dep:gpui-kit", "dep:cbx-ui-primitives", "dep:image", "cbx-platform/gui-allocator"]
+gui = [
+    "dep:gpui-kit",
+    "dep:cbx-ui-primitives",
+    "dep:image",
+    "dep:cbx-sync",
+    "cbx-ocr/network",
+    "cbx-updater/network",
+    "cbx-engine/sync",
+    "cbx-platform/gui-allocator",
+]
 
 [[bin]]
 name = "clipboardx"
@@ -28,10 +37,10 @@ cbx-model.workspace = true
 cbx-platform.workspace = true
 cbx-platform-shared.workspace = true
 cbx-storage.workspace = true
-cbx-ocr.workspace = true
-cbx-updater.workspace = true
-cbx-sync.workspace = true
-cbx-engine.workspace = true
+cbx-ocr = { workspace = true, default-features = false }
+cbx-updater = { workspace = true, default-features = false }
+cbx-sync = { workspace = true, optional = true }
+cbx-engine = { workspace = true, default-features = false }
 cbx-shell-fsm.workspace = true
 cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true

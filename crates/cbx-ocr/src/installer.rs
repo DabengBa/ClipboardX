@@ -5,9 +5,11 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "network")]
 use std::time::Duration;
 
 use cbx_model::{OcrError, OsKind};
+#[cfg(feature = "network")]
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
 
@@ -16,12 +18,17 @@ pub use crate::catalog::{
     verify_ocr_manifest_ed25519_hex,
 };
 use crate::catalog::{
-    MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION, build_http_agent,
-    extract_7z_via_system_tool, find_file_recursive, is_7z_archive,
-    parse_and_verify_manifest_asset, read_file_with_limit, resolve_rapidocr_download_sources,
-    stream_download_to_file, validate_https_url, validate_plugin_id, validate_sha256_hex,
-    verify_downloaded_rapidocr_archive, verify_file_sha256,
+    MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION,
+    extract_7z_via_system_tool, find_file_recursive, is_7z_archive, read_file_with_limit,
+    validate_plugin_id, verify_file_sha256,
 };
+#[cfg(feature = "network")]
+use crate::catalog::{
+    build_http_agent, parse_and_verify_manifest_asset, stream_download_to_file, validate_https_url,
+    validate_sha256_hex,
+};
+#[cfg(any(feature = "network", test))]
+use crate::catalog::{resolve_rapidocr_download_sources, verify_downloaded_rapidocr_archive};
 use crate::plugin::{
     ChildCommandConfigurator, JsonRpcOcrProvider, OcrPluginManifest, OcrPluginProtocol,
     validate_plugin_executable,
@@ -37,10 +44,12 @@ fn next_temp_suffix() -> String {
     format!("{}_{seq}", std::process::id())
 }
 
+#[cfg(feature = "network")]
 struct TempFileGuard {
     path: PathBuf,
 }
 
+#[cfg(feature = "network")]
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path }
@@ -51,6 +60,7 @@ impl TempFileGuard {
     }
 }
 
+#[cfg(feature = "network")]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -84,6 +94,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(feature = "network")]
 struct ManifestVerifyPolicy<'a> {
     verifying_key_hex: Option<&'a str>,
     require_signature: bool,
@@ -225,6 +236,7 @@ impl OcrPluginManager {
 
     /// Downloads an OCR plugin package over HTTPS, enforces strict SHA-256 checksum
     /// verification before extraction, and installs it under `<plugins_dir>`.
+    #[cfg(feature = "network")]
     pub fn install_from_url(
         &self,
         url: &str,
@@ -235,6 +247,7 @@ impl OcrPluginManager {
 
     /// Downloads an OCR plugin package over HTTPS while reporting streaming progress
     /// `(downloaded_bytes, total_bytes, stage)` before verifying SHA-256 and extracting.
+    #[cfg(feature = "network")]
     pub fn install_from_url_with_progress(
         &self,
         url: &str,
@@ -251,6 +264,7 @@ impl OcrPluginManager {
         self.install_from_agent_url(&agent, trimmed_url, expected_sha256, on_progress)
     }
 
+    #[cfg(feature = "network")]
     fn install_from_agent_url(
         &self,
         agent: &Agent,
@@ -282,6 +296,7 @@ impl OcrPluginManager {
     }
 
     /// Downloads and installs a remote OCR plugin catalog after verifying its Ed25519 signature.
+    #[cfg(feature = "network")]
     pub fn install_from_signed_manifest_url_with_progress(
         &self,
         manifest_url: &str,
@@ -312,6 +327,7 @@ impl OcrPluginManager {
     /// Downloads and installs the official upstream `RapidOCR-json` offline engine,
     /// falling back across mirror URLs, verifying SHA-256 and archive format before
     /// extracting and generating `plugin.json`.
+    #[cfg(feature = "network")]
     pub fn install_official_rapidocr_with_progress(
         &self,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
@@ -424,6 +440,7 @@ impl OcrPluginManager {
         }
     }
 
+    #[cfg(feature = "network")]
     fn install_from_manifest_with_agents(
         &self,
         manifest_agent: &Agent,
@@ -702,9 +719,12 @@ impl OcrPluginManager {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
+    #[cfg(feature = "network")]
     use std::net::TcpListener;
+    #[cfg(feature = "network")]
     use std::thread;
 
+    #[cfg(feature = "network")]
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     use zip::ZipWriter;
@@ -817,6 +837,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "network")]
     #[test]
     fn loopback_http_signed_manifest_verifies_ed25519_and_installs_plugin() {
         let dir = make_test_dir("cbx_loopback_manifest");
@@ -908,6 +929,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "network")]
     #[test]
     fn remote_install_rejects_non_https_and_invalid_sha256_before_network() {
         let dir = make_test_dir("cbx_plugin_validation_test");
