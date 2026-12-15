@@ -80,12 +80,24 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/GXSZone
 | :--- | :--- |
 | **Windows (x86_64)** | `clipboardx-windows-x86_64-setup.exe` (Installer) · `clipboardx-windows-x86_64-portable.zip` (Portable) |
 | **macOS (Apple Silicon)** | `clipboardx-macos-aarch64.dmg` · `clipboardx-macos-aarch64.zip` |
+| **macOS (Intel)** | `clipboardx-macos-x86_64.dmg` · `clipboardx-macos-x86_64.zip` |
 | **Linux (x86_64)** | `clipboardx-linux-x86_64.AppImage` · `clipboardx-linux-x86_64.tar.gz` |
 
-> **macOS First Launch Note**: Release builds use ad-hoc signing (not Apple notarized). If macOS Gatekeeper blocks the downloaded app, run once after dragging `ClipboardX.app` into `/Applications`:
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/ClipboardX.app
-> ```
+> **First launch on macOS**: Releases are ad-hoc signed and not notarized by Apple. Gatekeeper may block both manual and Homebrew installations. Verify the source before following [Apple's security guidance](https://support.apple.com/en-us/102445).
+
+### Homebrew (macOS 13 or later, Apple Silicon and Intel)
+
+This repository doubles as a tap. The [Homebrew Cask](Casks/clipboardx.rb) selects the right architecture automatically. To install:
+
+```bash
+brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
+brew install --cask gxszone/clipboardx/clipboardx
+```
+
+- **Upgrade**: Use the in-app updater or run `brew upgrade --cask --greedy clipboardx`.
+- **Uninstall**: `brew uninstall --cask clipboardx` keeps local data and settings. If you enabled launch at login, turn it off in the app first.
+- **Uninstall and clean up**: Use `brew uninstall --cask --zap clipboardx` instead. **Back up first**: this removes the login agent and moves `~/Library/Application Support/ClipboardX` (including the default clipboard history, vault and settings), caches and preferences to the Trash. Custom and portable data directories are left intact, but the pointer to custom storage is removed.
+- **Remove the tap**: After uninstalling, run `brew untap gxszone/clipboardx` if you no longer need it.
 
 ---
 
