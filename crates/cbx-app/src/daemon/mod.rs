@@ -23,6 +23,8 @@ pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
 pub const DAEMON_SMOKE_CLI_FLAG: &str = "--daemon-smoke-test";
 /// CLI flag instructing the ephemeral UI worker to use isolated local key storage (smoke tests).
 pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
+/// CLI flag invoking a headless one-shot update check that writes `pending_update.json` and exits.
+pub const CHECK_UPDATE_ONCE_CLI_FLAG: &str = "--check-update-once";
 /// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
 pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
 

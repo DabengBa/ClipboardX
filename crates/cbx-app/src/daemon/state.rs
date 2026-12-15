@@ -12,6 +12,9 @@ pub(crate) const STARTUP_RETENTION_DELAY: Duration = Duration::from_secs(3);
 pub(crate) const RETENTION_WRITE_BATCH_THRESHOLD: usize = 32;
 pub(crate) const RETENTION_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const DAEMON_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const DAEMON_UPDATE_PERIODIC_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const DAEMON_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 
 /// Returns `true` only when no native event-driven single-instance wakeup socket is active and
 /// the daemon must fall back to polling `data_dir/wakeup.signal`.
@@ -256,6 +259,44 @@ impl DaemonVaultDekCache {
 fn timeout_duration(cfg: &AppConfig) -> Duration {
     let mins = u64::from(cfg.vault_timeout_minutes.clamp(1, 1_440));
     Duration::from_secs(mins.saturating_mul(60))
+}
+
+/// Low-frequency scheduler driving headless one-shot update checks from the zero-GPU thin daemon
+/// without linking TLS/HTTP stacks into the resident process.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DaemonUpdateCheckScheduler {
+    next_due_at: Instant,
+    in_flight: bool,
+    has_completed_attempt: bool,
+}
+
+impl DaemonUpdateCheckScheduler {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            next_due_at: now + DAEMON_UPDATE_INITIAL_DELAY,
+            in_flight: false,
+            has_completed_attempt: false,
+        }
+    }
+
+    pub(crate) fn should_trigger(&self, now: Instant, enabled: bool) -> bool {
+        enabled && !self.in_flight && now >= self.next_due_at
+    }
+
+    pub(crate) fn mark_started(&mut self) {
+        self.in_flight = true;
+    }
+
+    pub(crate) fn mark_finished(&mut self, now: Instant, succeeded: bool) {
+        self.in_flight = false;
+        let delay = if !self.has_completed_attempt && !succeeded {
+            DAEMON_UPDATE_RETRY_DELAY
+        } else {
+            DAEMON_UPDATE_PERIODIC_INTERVAL
+        };
+        self.has_completed_attempt = true;
+        self.next_due_at = now + delay;
+    }
 }
 
 #[cfg(test)]
@@ -538,5 +579,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_daemon_update_scheduler_waits_initial_delay_and_backs_off_on_failure() {
+        let t0 = Instant::now();
+        let mut sched = DaemonUpdateCheckScheduler::new(t0);
+
+        assert!(!sched.should_trigger(t0 + Duration::from_secs(29), true));
+        assert!(!sched.should_trigger(t0 + DAEMON_UPDATE_INITIAL_DELAY, false));
+        assert!(sched.should_trigger(t0 + DAEMON_UPDATE_INITIAL_DELAY, true));
+
+        sched.mark_started();
+        assert!(!sched.should_trigger(t0 + Duration::from_secs(40), true));
+
+        // First failure retries once after 10 minutes instead of spinning.
+        let t1 = t0 + Duration::from_secs(35);
+        sched.mark_finished(t1, false);
+        assert!(!sched.should_trigger(t1 + Duration::from_secs(599), true));
+        assert!(sched.should_trigger(t1 + DAEMON_UPDATE_RETRY_DELAY, true));
+
+        // Subsequent completion waits full 12 hours.
+        let t2 = t1 + DAEMON_UPDATE_RETRY_DELAY;
+        sched.mark_started();
+        sched.mark_finished(t2, true);
+        assert!(!sched.should_trigger(t2 + Duration::from_secs(60 * 60), true));
+        assert!(sched.should_trigger(t2 + DAEMON_UPDATE_PERIODIC_INTERVAL, true));
     }
 }

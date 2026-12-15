@@ -56,12 +56,18 @@ pub struct EphemeralWorkerStandbyExitInput {
     pub has_color_loupe: bool,
     pub has_active_modal_dialog: bool,
     pub has_active_download: bool,
+    pub has_in_flight_ocr: bool,
+    pub has_in_flight_sync: bool,
+    pub has_native_drag: bool,
+    pub has_ready_update: bool,
+    pub has_active_paste_queue: bool,
 }
 
 /// Evaluates whether an ephemeral `--ui-worker` process can exit back to the resident thin daemon.
 ///
 /// - Platforms with `warm_standby_secs == 0` (Linux) exit immediately once the main panel is
-///   hidden or closed and no auxiliary windows/downloads are active.
+///   hidden or closed and no auxiliary windows, downloads, OCR, sync, drag, staged update, or
+///   active sequential paste queue work is pending.
 /// - Platforms with `warm_standby_secs > 0` (macOS) stay warm during `< warm_standby_secs`
 ///   standby for instant re-summoning, then hand off to the resident daemon (including the native
 ///   zero-GPU edge capsule when docked) once `quiet_idle_secs >= warm_standby_secs` or upon
@@ -75,6 +81,11 @@ pub const fn should_exit_ephemeral_ui_worker_on_standby(
         || input.has_color_loupe
         || input.has_active_modal_dialog
         || input.has_active_download
+        || input.has_in_flight_ocr
+        || input.has_in_flight_sync
+        || input.has_native_drag
+        || input.has_ready_update
+        || input.has_active_paste_queue
     {
         return false;
     }
@@ -166,6 +177,11 @@ mod tests {
             has_color_loupe: false,
             has_active_modal_dialog: false,
             has_active_download: false,
+            has_in_flight_ocr: false,
+            has_in_flight_sync: false,
+            has_native_drag: false,
+            has_ready_update: false,
+            has_active_paste_queue: false,
         };
 
         // Warm 0..20s window keeps the GPUI worker alive for instant morphing.
@@ -218,6 +234,36 @@ mod tests {
                 ..deep_autohide
             }
         ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_in_flight_ocr: true,
+                ..deep_autohide
+            }
+        ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_in_flight_sync: true,
+                ..deep_autohide
+            }
+        ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_native_drag: true,
+                ..deep_autohide
+            }
+        ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_ready_update: true,
+                ..deep_autohide
+            }
+        ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_active_paste_queue: true,
+                ..deep_autohide
+            }
+        ));
 
         // Linux (warm_standby_secs == 0) keeps immediate exit upon panel hide.
         let linux_hidden = EphemeralWorkerStandbyExitInput {
@@ -246,7 +292,7 @@ mod tests {
                             for quiet in [false, true] {
                                 for hidden in [false, true] {
                                     for in_capsule in [false, true] {
-                                        for blocked in [false, true] {
+                                        for blocker_bit in 0u8..=10 {
                                             let input = EphemeralWorkerStandbyExitInput {
                                                 is_ephemeral_ui_worker: is_worker,
                                                 warm_standby_secs: warm_secs,
@@ -257,12 +303,18 @@ mod tests {
                                                 main_window_exists: true,
                                                 main_window_hidden: hidden,
                                                 in_quiet_capsule_standby: in_capsule,
-                                                main_window_opening: blocked,
-                                                has_pin_stickers: false,
-                                                has_color_loupe: false,
-                                                has_active_modal_dialog: false,
-                                                has_active_download: false,
+                                                main_window_opening: blocker_bit == 1,
+                                                has_pin_stickers: blocker_bit == 2,
+                                                has_color_loupe: blocker_bit == 3,
+                                                has_active_modal_dialog: blocker_bit == 4,
+                                                has_active_download: blocker_bit == 5,
+                                                has_in_flight_ocr: blocker_bit == 6,
+                                                has_in_flight_sync: blocker_bit == 7,
+                                                has_native_drag: blocker_bit == 8,
+                                                has_ready_update: blocker_bit == 9,
+                                                has_active_paste_queue: blocker_bit == 10,
                                             };
+                                            let blocked = blocker_bit != 0;
                                             let warm_elapsed = quiet_secs >= warm_secs
                                                 || tier == IdleReclaimTier::DeepReclaimed;
                                             let expected = is_worker

@@ -15,6 +15,82 @@ use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
 
 use crate::{daemon, diagnose, logging, runtime};
 
+pub(crate) fn detect_saved_locale(config_path: &Path) -> &'static str {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return "zh-CN";
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "locale" {
+            let val = val.split('#').next().unwrap_or(val).trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            if unquoted == "en-US" {
+                return "en-US";
+            }
+            if unquoted == "zh-CN" {
+                return "zh-CN";
+            }
+        }
+    }
+    "zh-CN"
+}
+
+pub(crate) fn format_bootstrap_failure_dialog(
+    locale: &str,
+    error_message: &str,
+    logs_dir: &Path,
+) -> (String, String, String) {
+    let logs_display = logs_dir.display().to_string();
+    let title = crate::t!("app.startup_failed_title", locale = locale).into_owned();
+    let message = crate::t!(
+        "app.startup_failed_message",
+        locale = locale,
+        error = error_message,
+        logs_dir = logs_display
+    )
+    .into_owned();
+    let open_logs = crate::t!("app.startup_failed_open_logs", locale = locale).into_owned();
+    (title, message, open_logs)
+}
+
+/// Presents a native OS error dialog offering to reveal the logs directory when startup fails.
+pub(crate) fn present_bootstrap_failure_dialog(
+    system: &dyn SystemBackend,
+    paths: &AppPaths,
+    error_message: &str,
+) {
+    let locale = detect_saved_locale(&paths.config_path);
+    crate::i18n::set_locale(locale);
+    let (title, message, open_logs_label) =
+        format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
+    match system.show_native_confirm_dialog(&title, &message, &open_logs_label) {
+        Ok(true) => {
+            let _ = std::fs::create_dir_all(&paths.logs_dir);
+            if let Err(err) = system.reveal_file_in_os(&paths.logs_dir.to_string_lossy()) {
+                tracing::warn!(error = %err, "could not open ClipboardX logs directory");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not display ClipboardX startup failure dialog");
+        }
+    }
+}
+
+pub(crate) fn is_update_handoff_launch(args: &[String]) -> bool {
+    daemon::has_flag(args, "--start-macos-update")
+}
+
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
 pub(crate) fn startup_args() -> Option<Vec<String>> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {

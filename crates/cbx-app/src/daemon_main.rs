@@ -79,6 +79,7 @@ fn main() -> ExitCode {
 
     if daemon::has_flag(&cli_args, "--smoke-test")
         || daemon::has_flag(&cli_args, daemon::UI_WORKER_CLI_FLAG)
+        || daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG)
     {
         return delegate_to_ui_binary(&cli_args);
     }
@@ -118,10 +119,23 @@ fn main() -> ExitCode {
     let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
         Ok((paths, _notice)) => paths,
         Err(err) => {
+            let err_text = err.to_string();
             let _ = writeln!(
                 std::io::stderr(),
-                "ClipboardX daemon failed to resolve data directory: {err}"
+                "ClipboardX daemon failed to resolve data directory: {err_text}"
             );
+            if !launch::is_update_handoff_launch(&cli_args)
+                && let Ok(fallback) =
+                    AppPaths::resolve_for_os(platform.capabilities().os_kind(), |k| {
+                        std::env::var_os(k)
+                    })
+            {
+                launch::present_bootstrap_failure_dialog(
+                    platform.system.as_ref(),
+                    &fallback,
+                    &err_text,
+                );
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -135,7 +149,7 @@ fn main() -> ExitCode {
     }
 
     let exit_code = match launch::run_daemon(
-        paths,
+        paths.clone(),
         cli_data_dir.as_deref(),
         start_minimized,
         &mut startup_guard,
@@ -143,8 +157,16 @@ fn main() -> ExitCode {
     ) {
         Ok(code) => code,
         Err(err) => {
+            let err_text = err.to_string();
             tracing::error!(error = %err, "ClipboardX zero-GPU thin daemon failed");
             let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
+            if !launch::is_update_handoff_launch(&cli_args) {
+                launch::present_bootstrap_failure_dialog(
+                    platform.system.as_ref(),
+                    &paths,
+                    &err_text,
+                );
+            }
             ExitCode::FAILURE
         }
     };

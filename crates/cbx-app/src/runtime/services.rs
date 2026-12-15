@@ -616,6 +616,7 @@ impl AppRuntime {
             self.platform.system.as_ref(),
         ) {
             Ok(outcome) => {
+                super::save_or_clear_pending_update(&self.data_dir, None);
                 if !matches!(outcome, UpdateApplyOutcome::OpenedExternalDownload { .. })
                     && let Ok(mut s) = self.update_status.lock()
                 {
@@ -632,5 +633,21 @@ impl AppRuntime {
                 Err(ClipboardXError::Updater(err))
             }
         }
+    }
+
+    /// Applies the staged update and coordinates clean dual-process daemon shutdown whenever
+    /// the OS installer requires the running application tree to exit first.
+    ///
+    /// Returns `Ok(true)` when the caller should immediately terminate the UI loop (`cx.quit()`).
+    pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
+        let outcome = self.apply_staged_update()?;
+        if !outcome.should_exit_current_process() {
+            return Ok(false);
+        }
+        self.config_persister.flush_now();
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            let _ = ipc.quit_for_update();
+        }
+        Ok(true)
     }
 }

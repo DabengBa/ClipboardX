@@ -244,9 +244,7 @@ impl SettingsView {
                     s,
                     cx.listener(move |_, _, _, cx| {
                         if is_ready {
-                            if let Ok(outcome) = rt_apply.apply_staged_update()
-                                && outcome.should_exit_current_process()
-                            {
+                            if matches!(rt_apply.apply_staged_update_and_handoff(), Ok(true)) {
                                 cx.quit();
                             }
                         } else {

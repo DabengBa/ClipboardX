@@ -946,9 +946,10 @@ impl HistoryPanel {
                             cx.stop_propagation();
                             if !was_blind_drag_consumed() {
                                 if update_is_ready {
-                                    if let Ok(outcome) = rt_apply.apply_staged_update()
-                                        && outcome.should_exit_current_process()
-                                    {
+                                    if matches!(
+                                        rt_apply.apply_staged_update_and_handoff(),
+                                        Ok(true)
+                                    ) {
                                         cx.quit();
                                     }
                                 } else {

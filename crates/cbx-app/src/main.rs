@@ -31,17 +31,19 @@ pub mod vault;
 pub mod view_types;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cbx_engine::AppPaths;
-use cbx_model::{AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec};
+use cbx_engine::{AppPaths, ConfigStore};
+use cbx_model::{
+    AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient,
+};
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
-use cbx_updater::{begin_startup_session, handle_updater_cli_args};
+use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
     AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
@@ -54,76 +56,39 @@ use crate::platform_bridge::{
 use crate::runtime::AppRuntime;
 use crate::shell::{AppWorkspaceView, ShellController};
 
-fn detect_saved_locale(config_path: &Path) -> &'static str {
-    let Ok(raw) = std::fs::read_to_string(config_path) else {
-        return "zh-CN";
+fn run_check_update_once() -> ExitCode {
+    let Ok(paths) = AppPaths::resolve_default() else {
+        return ExitCode::FAILURE;
     };
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            break;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "locale" {
-            let val = val.split('#').next().unwrap_or(val).trim();
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(val);
-            if unquoted == "en-US" {
-                return "en-US";
-            }
-            if unquoted == "zh-CN" {
-                return "zh-CN";
-            }
-        }
+    let cfg = ConfigStore::new(paths.config_path)
+        .load_or_default()
+        .unwrap_or_default();
+    if !cfg.background_auto_update {
+        crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+        return ExitCode::SUCCESS;
     }
-    "zh-CN"
-}
-
-fn format_bootstrap_failure_dialog(
-    locale: &str,
-    error_message: &str,
-    logs_dir: &Path,
-) -> (String, String, String) {
-    let logs_display = logs_dir.display().to_string();
-    let title = crate::t!("app.startup_failed_title", locale = locale).into_owned();
-    let message = crate::t!(
-        "app.startup_failed_message",
-        locale = locale,
-        error = error_message,
-        logs_dir = logs_display
-    )
-    .into_owned();
-    let open_logs = crate::t!("app.startup_failed_open_logs", locale = locale).into_owned();
-    (title, message, open_logs)
-}
-
-fn present_bootstrap_failure_dialog(paths: &AppPaths, error_message: &str) {
-    let locale = detect_saved_locale(&paths.config_path);
-    crate::i18n::set_locale(locale);
-    let (title, message, open_logs_label) =
-        format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
-    let system = global_platform_bundle().system.as_ref();
-    match system.show_native_confirm_dialog(&title, &message, &open_logs_label) {
-        Ok(true) => {
-            let _ = std::fs::create_dir_all(&paths.logs_dir);
-            if let Err(err) = system.reveal_file_in_os(&paths.logs_dir.to_string_lossy()) {
-                tracing::warn!(error = %err, "could not open ClipboardX logs directory");
+    let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+    match client.check_latest(cfg.update_channel) {
+        Ok(Some(info)) => {
+            let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
+            let is_ignored = cfg.ignored_update_version.as_deref().is_some_and(|ign| {
+                ign.trim()
+                    .trim_start_matches(['v', 'V'])
+                    .eq_ignore_ascii_case(clean_found)
+            });
+            if is_ignored {
+                crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+            } else {
+                crate::runtime::save_or_clear_pending_update(&paths.data_dir, Some(&info));
             }
+            ExitCode::SUCCESS
         }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(error = %err, "could not display ClipboardX startup failure dialog");
+        Ok(None) => {
+            crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+            ExitCode::SUCCESS
         }
+        Err(_) => ExitCode::FAILURE,
     }
-}
-
-fn is_update_handoff_launch(args: &[String]) -> bool {
-    daemon::has_flag(args, "--start-macos-update")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,6 +457,9 @@ fn main() -> ExitCode {
     if worker_args.is_ui_worker {
         return run_ephemeral_ui_worker(worker_args);
     }
+    if daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
+        return run_check_update_once();
+    }
 
     let smoke_cfg = parse_smoke_launch_config(
         &cli_args,
@@ -530,13 +498,17 @@ fn main() -> ExitCode {
                 std::io::stderr(),
                 "ClipboardX failed to resolve data directory: {err_text}"
             );
-            if !is_update_handoff_launch(&cli_args)
+            if !launch::is_update_handoff_launch(&cli_args)
                 && let Ok(fallback) =
-                    AppPaths::resolve_for_os(cbx_model::OsKind::from_std_env(), |k| {
+                    AppPaths::resolve_for_os(platform.capabilities().os_kind(), |k| {
                         std::env::var_os(k)
                     })
             {
-                present_bootstrap_failure_dialog(&fallback, &err_text);
+                launch::present_bootstrap_failure_dialog(
+                    platform.system.as_ref(),
+                    &fallback,
+                    &err_text,
+                );
             }
             return ExitCode::FAILURE;
         }
@@ -583,8 +555,12 @@ fn main() -> ExitCode {
                 let err_text = err.to_string();
                 tracing::error!(error = %err, "ClipboardX thin daemon bootstrap failed");
                 let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
-                if !is_update_handoff_launch(&cli_args) {
-                    present_bootstrap_failure_dialog(&paths, &err_text);
+                if !launch::is_update_handoff_launch(&cli_args) {
+                    launch::present_bootstrap_failure_dialog(
+                        platform.system.as_ref(),
+                        &paths,
+                        &err_text,
+                    );
                 }
                 return ExitCode::FAILURE;
             }
@@ -606,8 +582,12 @@ fn main() -> ExitCode {
             startup_guard.mark_startup_failed(&err_text);
             tracing::error!(error = %err, "ClipboardX runtime bootstrap failed");
             let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
-            if !is_update_handoff_launch(&cli_args) {
-                present_bootstrap_failure_dialog(&paths, &err_text);
+            if !launch::is_update_handoff_launch(&cli_args) {
+                launch::present_bootstrap_failure_dialog(
+                    platform.system.as_ref(),
+                    &paths,
+                    &err_text,
+                );
             }
             return ExitCode::FAILURE;
         }
@@ -663,7 +643,7 @@ mod tests {
                     !super::parse_smoke_launch_config(&args, None, None).enabled,
                     "{args:?}"
                 );
-                assert!(!super::is_update_handoff_launch(&args), "{args:?}");
+                assert!(!super::launch::is_update_handoff_launch(&args), "{args:?}");
                 let expected = if prefix == "--data-dir" {
                     &args[1..]
                 } else {
@@ -721,7 +701,7 @@ mod tests {
         let err = "keyring access denied by user";
 
         let (zh_title, zh_msg, zh_btn) =
-            super::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
+            super::launch::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
         assert_ne!(zh_title, "app.startup_failed_title");
         assert!(zh_msg.contains(err), "zh message missing error: {zh_msg}");
         assert!(
@@ -731,7 +711,7 @@ mod tests {
         assert_eq!(zh_btn, "打开日志目录");
 
         let (en_title, en_msg, en_btn) =
-            super::format_bootstrap_failure_dialog("en-US", err, logs_dir);
+            super::launch::format_bootstrap_failure_dialog("en-US", err, logs_dir);
         assert_ne!(en_title, "app.startup_failed_title");
         assert!(en_msg.contains(err), "en message missing error: {en_msg}");
         assert!(
@@ -743,12 +723,14 @@ mod tests {
 
     #[test]
     fn update_handoff_and_saved_locale_detection_work() {
-        assert!(!super::is_update_handoff_launch(&["clipboardx".to_owned()]));
-        assert!(!super::is_update_handoff_launch(&[
+        assert!(!super::launch::is_update_handoff_launch(&[
+            "clipboardx".to_owned()
+        ]));
+        assert!(!super::launch::is_update_handoff_launch(&[
             "clipboardx".to_owned(),
             "--minimized".to_owned(),
         ]));
-        assert!(super::is_update_handoff_launch(&[
+        assert!(super::launch::is_update_handoff_launch(&[
             "clipboardx".to_owned(),
             "--start-macos-update".to_owned(),
             "/Applications/Previous.app".to_owned(),
@@ -759,11 +741,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&temp_path);
-        assert_eq!(super::detect_saved_locale(&temp_path), "zh-CN");
+        assert_eq!(super::launch::detect_saved_locale(&temp_path), "zh-CN");
 
         let write_ok = std::fs::write(&temp_path, "locale = \"en-US\" # preferred\n[retention]\n");
         assert!(write_ok.is_ok());
-        assert_eq!(super::detect_saved_locale(&temp_path), "en-US");
+        assert_eq!(super::launch::detect_saved_locale(&temp_path), "en-US");
         let _ = std::fs::remove_file(&temp_path);
     }
 

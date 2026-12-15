@@ -110,7 +110,7 @@ pub trait OcrProvider: Send + Sync {
 }
 
 /// Metadata for an available signed release update.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpdateReleaseInfo {
     pub version: String,
     pub published_at: String,

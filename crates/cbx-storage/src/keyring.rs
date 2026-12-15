@@ -459,7 +459,11 @@ mod file_migration {
     }
 
     fn has_existing_encrypted_history_db(data_dir: &Path) -> bool {
-        fs::metadata(data_dir.join(LEGACY_HISTORY_DB_NAME)).is_ok_and(|meta| meta.len() > 0)
+        let history_path = data_dir.join(LEGACY_HISTORY_DB_NAME);
+        matches!(
+            crate::legacy_decrypt::is_plaintext_or_new_sqlite_file(&history_path),
+            Ok(false)
+        )
     }
 
     pub(super) struct FileMasterKeyMigration<'a> {
@@ -930,9 +934,20 @@ mod tests {
         assert_eq!(created.len(), MASTER_KEY_LEN);
         assert!(fresh.path().join(MASTER_KEY_FILE_NAME).exists());
 
-        // Existing history.db present: refuse to overwrite key when OS keyring backend is unavailable.
-        let existing = TempDirGuard::new("existing_db_no_store")?;
-        fs::write(existing.path().join("history.db"), b"SQLite format 3\0")?;
+        // Plaintext history.db (current format): no legacy encryption key is needed, so missing
+        // OS keyring must not block generating a fresh local protected key file.
+        let plaintext = TempDirGuard::new("plaintext_db_no_store")?;
+        fs::write(plaintext.path().join("history.db"), b"SQLite format 3\0")?;
+        let plain_key = FileMasterKeyMigration::new(plaintext.path()).resolve(|| {
+            LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
+        })?;
+        assert_eq!(plain_key.len(), MASTER_KEY_LEN);
+        assert!(plaintext.path().join(MASTER_KEY_FILE_NAME).exists());
+
+        // Legacy encrypted history.db (non-plaintext header): refuse to overwrite key when OS
+        // keyring backend is unavailable so user data cannot become unreadable.
+        let existing = TempDirGuard::new("existing_encrypted_db_no_store")?;
+        fs::write(existing.path().join("history.db"), vec![0x8F; 64])?;
         let err = FileMasterKeyMigration::new(existing.path()).resolve(|| {
             LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
         });

@@ -189,6 +189,7 @@ impl SettingsView {
             cfg.webdav_remote_dir = vals.remote_dir.clone();
         });
         self.sync_in_progress = true;
+        self.sync_activity_guard = Some(self.runtime.enter_sync_operation());
         self.sync_status = None;
         cx.notify();
     }
@@ -201,6 +202,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         self.sync_in_progress = false;
+        self.sync_activity_guard = None;
         self.sync_status = Some((msg.clone(), is_err));
         if show_toast {
             self.show_feedback_toast(msg, is_err, cx);

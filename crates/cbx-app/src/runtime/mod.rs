@@ -65,6 +65,7 @@ use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
 pub use self::storage_worker::SyncCredentialsStore;
 use self::storage_worker::spawn_isolated_engine_actor_with_cap;
+pub(crate) use self::updater_worker::{load_fresh_pending_update, save_or_clear_pending_update};
 use self::updater_worker::{spawn_background_maintenance, spawn_periodic_update_check};
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
@@ -215,6 +216,7 @@ pub struct AppRuntime {
     update_status: Arc<Mutex<UpdateStatus>>,
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
+    sync_in_flight_depth: Arc<AtomicUsize>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
     async_portal_hotkey_init: bool,
@@ -486,7 +488,18 @@ impl AppRuntime {
         };
 
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
-        let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
+        let initial_update_status = if ephemeral_ui_worker {
+            let cfg_now = shared_config.load();
+            load_fresh_pending_update(
+                &paths.data_dir,
+                env!("CARGO_PKG_VERSION"),
+                cfg_now.ignored_update_version.as_deref(),
+            )
+            .map_or(UpdateStatus::Idle, UpdateStatus::Available)
+        } else {
+            UpdateStatus::Idle
+        };
+        let update_status = Arc::new(Mutex::new(initial_update_status));
         let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
@@ -553,6 +566,7 @@ impl AppRuntime {
             update_status,
             update_banner_dismissed: AtomicBool::new(false),
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
+            sync_in_flight_depth: Arc::new(AtomicUsize::new(0)),
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,
@@ -1057,6 +1071,26 @@ impl AppRuntime {
     /// Returns `true` while any OS modal file dialog initiated by the panel is currently open.
     pub fn has_active_modal_dialog(&self) -> bool {
         self.modal_dialog_depth.load(Ordering::Acquire) > 0
+    }
+
+    /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
+    pub fn enter_sync_operation(&self) -> ModalDialogGuard {
+        ModalDialogGuard::acquire(Arc::clone(&self.sync_in_flight_depth))
+    }
+
+    /// Returns `true` while any manual sync operation is running in this process.
+    pub fn has_in_flight_sync(&self) -> bool {
+        self.sync_in_flight_depth.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` while any background OCR task is active in this process.
+    pub fn has_in_flight_ocr(&self) -> bool {
+        self.ocr_in_flight.lock().is_ok_and(|set| !set.is_empty())
+    }
+
+    /// Returns `true` while a verified staged update is awaiting user restart confirmation.
+    pub fn has_ready_update(&self) -> bool {
+        matches!(self.update_status(), UpdateStatus::ReadyToRestart { .. })
     }
 
     pub fn remember_foreground_window(&self) {

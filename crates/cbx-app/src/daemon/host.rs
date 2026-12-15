@@ -37,12 +37,13 @@ use super::ipc::{
     decode_autofill_action, decode_dek_hex, decode_ipc_frame, encode_dek_hex, encode_ipc_frame,
 };
 use super::state::{
-    DaemonIdleWaitInputs, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
-    compute_daemon_idle_wait, should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
+    DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason,
+    RetentionPruneTracker, compute_daemon_idle_wait, should_poll_wakeup_signal_file,
+    should_retry_without_gpu_affinity,
 };
 use super::{
-    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG,
-    resolve_sibling_ui_binary, settings_tab_cli_token,
+    CHECK_UPDATE_ONCE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
+    UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary, settings_tab_cli_token,
 };
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
@@ -70,6 +71,9 @@ enum DaemonEvent {
     },
     WorkerExited {
         worker_id: u64,
+    },
+    UpdateCheckFinished {
+        succeeded: bool,
     },
     ShutdownSignal,
 }
@@ -533,6 +537,13 @@ pub fn run_thin_daemon(
     let mut tray_push_driven = wire_tray_wakeup(&tray, &platform, &event_tx);
 
     on_startup_ready();
+    if !smoke_mode
+        && let Err(err) = platform
+            .desktop
+            .sync_launch_at_startup(initial_config.launch_at_startup)
+    {
+        tracing::warn!(error = %err, "daemon launch-at-startup synchronization failed");
+    }
     let _ = engine.shrink_memory();
     platform.system.trim_process_working_set();
 
@@ -626,6 +637,7 @@ pub fn run_thin_daemon(
     let mut last_otp_sweep = start_instant;
     let mut last_vault_sweep = start_instant;
     let mut retention_tracker = RetentionPruneTracker::new(start_instant);
+    let mut update_scheduler = DaemonUpdateCheckScheduler::new(start_instant);
     let mut running = true;
 
     while running {
@@ -741,6 +753,9 @@ pub fn run_thin_daemon(
                             platform.system.trim_process_working_set();
                         }
                     }
+                }
+                DaemonEvent::UpdateCheckFinished { succeeded } => {
+                    update_scheduler.mark_finished(Instant::now(), succeeded);
                 }
                 DaemonEvent::ShutdownSignal => {
                     running = false;
@@ -881,6 +896,16 @@ pub fn run_thin_daemon(
                                     &reloaded.app_paste_rules,
                                 );
                                 let _ = engine.update_config(reloaded.clone());
+                                if reloaded.launch_at_startup != prev.launch_at_startup
+                                    && let Err(err) = platform
+                                        .desktop
+                                        .sync_launch_at_startup(reloaded.launch_at_startup)
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "daemon launch-at-startup update failed"
+                                    );
+                                }
                                 if vault_dek_cache.expire_if_due(&reloaded)
                                     && let Some(worker) = active_worker.as_mut()
                                 {
@@ -970,6 +995,12 @@ pub fn run_thin_daemon(
                         WorkerToDaemonMsg::PasteQueueChanged { remaining } => {
                             let cfg_now = shared_config.load();
                             capsule_host.set_queue_remaining(remaining, &platform, &cfg_now, &caps);
+                        }
+                        WorkerToDaemonMsg::QuitForUpdate { req_id } => {
+                            if is_current && let Some(worker) = active_worker.as_mut() {
+                                worker.send_ack(req_id, Ok::<(), &str>(()));
+                            }
+                            running = false;
                         }
                         WorkerToDaemonMsg::QuitDaemon => {
                             running = false;
@@ -1112,6 +1143,31 @@ pub fn run_thin_daemon(
             if otp_ttl > 0 {
                 let _ = engine.purge_expired_otp();
             }
+        }
+        let bg_update_enabled = shared_config.load().background_auto_update;
+        if active_worker.is_none() && update_scheduler.should_trigger(now, bg_update_enabled) {
+            update_scheduler.mark_started();
+            let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
+            let tx = event_tx.clone();
+            let plat = Arc::clone(&platform);
+            let _ = thread::Builder::new()
+                .name("clipboardx-daemon-update-probe".to_owned())
+                .spawn(move || {
+                    let succeeded = std::env::current_exe().ok().is_some_and(|cur| {
+                        let ui_bin = resolve_sibling_ui_binary(&cur);
+                        let mut cmd = Command::new(ui_bin);
+                        cmd.arg(CHECK_UPDATE_ONCE_CLI_FLAG);
+                        if let Some(dir) = data_dir_arg.as_deref() {
+                            cmd.arg("--data-dir").arg(dir);
+                        }
+                        cmd.stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        plat.system.configure_background_child_command(&mut cmd);
+                        cmd.status().is_ok_and(|s| s.success())
+                    });
+                    send_daemon_event(&plat, &tx, DaemonEvent::UpdateCheckFinished { succeeded });
+                });
         }
         let max_items_enabled = shared_config.load().retention.max_items > 0;
         if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {

@@ -1,12 +1,12 @@
 //! On-demand background workers for manual zero-telemetry software update checks,
 //! release archive verification, and RapidOCR plugin downloads.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cbx_engine::CoreEngineActor;
@@ -16,11 +16,77 @@ use cbx_platform::{
     PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
 };
 use cbx_updater::{GitHubUpdateClient, current_platform_key, download_and_verify_release};
+use serde::{Deserialize, Serialize};
 
 use super::background_workers::prune_transient_disk_caches;
 use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::ConfigPersister;
 use super::{OcrDownloadStatus, UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
+
+const PENDING_UPDATE_CACHE_FILE: &str = "pending_update.json";
+const PENDING_UPDATE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedPendingUpdate {
+    checked_at_epoch_secs: u64,
+    info: UpdateReleaseInfo,
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Persists or clears the one-shot headless update check cache under `data_dir`.
+pub(crate) fn save_or_clear_pending_update(data_dir: &Path, info: Option<&UpdateReleaseInfo>) {
+    let path = data_dir.join(PENDING_UPDATE_CACHE_FILE);
+    let Some(release) = info else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let payload = CachedPendingUpdate {
+        checked_at_epoch_secs: current_epoch_secs(),
+        info: release.clone(),
+    };
+    if let Ok(raw) = serde_json::to_vec(&payload) {
+        let tmp = data_dir.join(format!("{PENDING_UPDATE_CACHE_FILE}.tmp"));
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Loads a fresh (<24h) unignored update discovered by a headless background check, if any.
+pub(crate) fn load_fresh_pending_update(
+    data_dir: &Path,
+    current_version: &str,
+    ignored_version: Option<&str>,
+) -> Option<UpdateReleaseInfo> {
+    let path = data_dir.join(PENDING_UPDATE_CACHE_FILE);
+    let bytes = std::fs::read(&path).ok()?;
+    let cached: CachedPendingUpdate = serde_json::from_slice(&bytes).ok()?;
+    let now = current_epoch_secs();
+    if now.saturating_sub(cached.checked_at_epoch_secs) > PENDING_UPDATE_MAX_AGE_SECS {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let clean_found = cached.info.version.trim().trim_start_matches(['v', 'V']);
+    let clean_current = current_version.trim().trim_start_matches(['v', 'V']);
+    if clean_found.eq_ignore_ascii_case(clean_current) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if ignored_version.is_some_and(|ign| {
+        ign.trim()
+            .trim_start_matches(['v', 'V'])
+            .eq_ignore_ascii_case(clean_found)
+    }) {
+        return None;
+    }
+    Some(cached.info)
+}
 
 const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
 const UPDATE_CHECK_RETRY_DELAY: Duration = Duration::from_secs(180);

@@ -591,18 +591,31 @@ pub fn poll_single_instance_wakeup(data_dir: &Path) -> Option<SingleInstanceWake
 }
 
 /// Resolves the persistent executable path registered for OS launch-at-startup.
+///
+/// On Linux and macOS dual-binary installations, normalizes UI worker binaries (`clipboardx`,
+/// `ClipboardX-ui`) back to their resident thin daemon entrypoints (`clipboardx-daemon`,
+/// `ClipboardX`) whenever the daemon sibling exists on disk, while honoring `$APPIMAGE` mounts
+/// and rejecting macOS App Translocation paths.
 pub fn resolve_autostart_executable_path(
     os: OsKind,
     current_exe: &Path,
     appimage_env: Option<&str>,
-    appimage_exists: impl Fn(&Path) -> bool,
+    file_exists: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, PlatformError> {
     match os {
         OsKind::Linux => {
             if let Some(raw_appimage) = appimage_env.map(str::trim).filter(|s| !s.is_empty()) {
                 let candidate = PathBuf::from(raw_appimage);
-                if appimage_exists(&candidate) {
+                if file_exists(&candidate) {
                     return Ok(candidate);
+                }
+            }
+            if let Some(name) = current_exe.file_name().and_then(|n| n.to_str())
+                && !name.ends_with("-daemon")
+            {
+                let daemon_sibling = current_exe.with_file_name(format!("{name}-daemon"));
+                if file_exists(&daemon_sibling) {
+                    return Ok(daemon_sibling);
                 }
             }
             Ok(current_exe.to_path_buf())
@@ -613,6 +626,15 @@ pub fn resolve_autostart_executable_path(
                 return Err(PlatformError::Unsupported(
                     "ClipboardX is running under macOS App Translocation; please move ClipboardX.app into /Applications before enabling launch at startup".to_owned(),
                 ));
+            }
+            if let Some(name) = current_exe.file_name().and_then(|n| n.to_str())
+                && let Some(daemon_name) = name.strip_suffix("-ui")
+                && !daemon_name.is_empty()
+            {
+                let daemon_sibling = current_exe.with_file_name(daemon_name);
+                if file_exists(&daemon_sibling) {
+                    return Ok(daemon_sibling);
+                }
             }
             Ok(current_exe.to_path_buf())
         }
@@ -1094,5 +1116,47 @@ mod tests {
         assert!(should_trigger_native_hover_expand(
             true, true, false, false, 140, 140
         ));
+    }
+
+    #[test]
+    fn counterexample_autostart_normalizes_dual_binary_targets_on_linux_and_macos() {
+        // Linux non-AppImage: UI binary normalizes to sibling `clipboardx-daemon`.
+        let linux_ui = Path::new("/usr/bin/clipboardx");
+        let linux_daemon = Path::new("/usr/bin/clipboardx-daemon");
+        assert_eq!(
+            resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |p| {
+                p == linux_daemon
+            })
+            .ok(),
+            Some(linux_daemon.to_path_buf())
+        );
+
+        // Linux AppImage takes priority over inner FUSE binaries.
+        let appimage_outer = Path::new("/home/user/Apps/ClipboardX.AppImage");
+        assert_eq!(
+            resolve_autostart_executable_path(
+                OsKind::Linux,
+                Path::new("/tmp/.mount_xyz/usr/bin/clipboardx"),
+                Some("/home/user/Apps/ClipboardX.AppImage"),
+                |p| p == appimage_outer
+            )
+            .ok(),
+            Some(appimage_outer.to_path_buf())
+        );
+
+        // macOS dual-binary bundle: `ClipboardX-ui` normalizes to bundle daemon `ClipboardX`.
+        let mac_ui = Path::new("/Applications/ClipboardX.app/Contents/MacOS/ClipboardX-ui");
+        let mac_daemon = Path::new("/Applications/ClipboardX.app/Contents/MacOS/ClipboardX");
+        assert_eq!(
+            resolve_autostart_executable_path(OsKind::MacOs, mac_ui, None, |p| p == mac_daemon)
+                .ok(),
+            Some(mac_daemon.to_path_buf())
+        );
+
+        // Single-binary fallback keeps current_exe unchanged when daemon sibling is absent.
+        assert_eq!(
+            resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |_| false).ok(),
+            Some(linux_ui.to_path_buf())
+        );
     }
 }

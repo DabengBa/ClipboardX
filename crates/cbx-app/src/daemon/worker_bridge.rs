@@ -373,6 +373,12 @@ impl WorkerIpcClient {
         let _ = self.send_msg(&WorkerToDaemonMsg::PasteQueueChanged { remaining });
     }
 
+    /// Requests the resident thin daemon to exit immediately after flushing state so a staged
+    /// update installer can replace binaries without lock contention.
+    pub fn quit_for_update(&self) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::QuitForUpdate { req_id })
+    }
+
     pub fn quit_daemon(&self) {
         let _ = self.send_msg(&WorkerToDaemonMsg::QuitDaemon);
     }

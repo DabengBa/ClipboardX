@@ -339,6 +339,8 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
     let quiet_idle_secs = shell
         .quiet_idle_since
         .map_or(0, |since| since.elapsed().as_secs());
+    let queue_snap = shell.runtime.paste_queue_snapshot();
+    let has_active_paste_queue = queue_snap.total > queue_snap.cursor;
     cbx_shell_fsm::should_exit_ephemeral_ui_worker_on_standby(
         cbx_shell_fsm::EphemeralWorkerStandbyExitInput {
             is_ephemeral_ui_worker: shell.runtime.is_ephemeral_ui_worker(),
@@ -356,6 +358,11 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             has_color_loupe: shell.color_loupe_window.is_some() || shell.color_loupe_opening,
             has_active_modal_dialog: shell.runtime.has_active_modal_dialog(),
             has_active_download,
+            has_in_flight_ocr: shell.runtime.has_in_flight_ocr(),
+            has_in_flight_sync: shell.runtime.has_in_flight_sync(),
+            has_native_drag: cbx_platform::is_native_drag_active(),
+            has_ready_update: shell.runtime.has_ready_update(),
+            has_active_paste_queue,
         },
     )
 }

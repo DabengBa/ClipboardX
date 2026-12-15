@@ -164,6 +164,11 @@ pub enum WorkerToDaemonMsg {
     PasteQueueChanged {
         remaining: usize,
     },
+    /// Synchronously asks the resident thin daemon to exit cleanly so an external self-updater
+    /// can replace binaries and relaunch without single-instance lock or file-handle contention.
+    QuitForUpdate {
+        req_id: u64,
+    },
     QuitDaemon,
     RelaunchDaemon,
 }
