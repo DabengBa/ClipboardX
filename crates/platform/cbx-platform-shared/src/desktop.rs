@@ -15,8 +15,11 @@ use cbx_model::{
     TrayAction,
 };
 
-/// Embedded 64x64 RGBA brand tray icon shared across desktop tray implementations.
+/// Embedded 64x64 color icon for desktop trays and the standby capsule.
 pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/brand/tray_icon_64.png");
+/// Embedded 44x44 alpha mask for system-tinted tray icons.
+pub const BRAND_TRAY_TEMPLATE_PNG: &[u8] =
+    include_bytes!("../../../../assets/brand/tray_icon_macos_template_44.png");
 pub const TRAY_ICON_ID: &str = "clipboardx";
 pub const TRAY_APP_TITLE: &str = "ClipboardX";
 

@@ -19,7 +19,7 @@
      - `clipboard`（零黑盒原生剪贴板事件处理器 `NativeChangeProcessor`、多格式编解码、可配置有界文件管理器复制入库、纯 HTML 可见文本回填、UNC 网络路径零阻塞防护、读写同源三端隐私标记契约与 `ClipboardSensitivity::Confidential` 原子发射表、序列号防自回环与 RAII 还原守卫、`AutofillTargetDriver::write_confidential_text`）
      - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、两态无抢焦覆盖层被动按键路由、全局热键槽位规划与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
-     - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）
+     - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）。托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（透明度蒙版）统一提供。macOS 菜单栏使用系统着色的模板，Windows、Linux 托盘和 macOS 小胶囊沿用彩色图标。
      - `system` & `audio_cue`（能力探测契约、工作集修剪、系统原生 OCR 契约、回滚安全原子目录交换、外部 URL 与文件定位安全校验、零依赖内存 RIFF/WAVE 微音效合成与 75ms 突发节流 `play_sound_cue`）
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - **全仓唯一允许 `unsafe_code` 的隔离区**，每块 `unsafe` 必附 `// SAFETY:`。
