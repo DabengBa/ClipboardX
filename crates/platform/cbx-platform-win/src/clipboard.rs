@@ -71,6 +71,7 @@ pub(crate) fn decode_win32_nul_terminated_utf8(raw: &[u8]) -> String {
 
 /// Extracts a Windows drive root (`"C:\\"`) from an absolute drive-letter path (stripping any
 /// `\\?\` verbatim prefix) for `GetDriveTypeW` classification.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn extract_windows_drive_root(path: &str) -> Option<[u16; 4]> {
     let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
     let bytes = stripped.as_bytes();

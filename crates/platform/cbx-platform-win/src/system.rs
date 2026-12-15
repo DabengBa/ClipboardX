@@ -405,10 +405,9 @@ mod win_impl {
     }
 }
 
-/// Application-session WinMM `waveOutOpen` PCM cue player with lazy 60-second idle device lease.
-///
 /// Maps a canonical OCR language hint into a BCP-47 tag suitable for WinRT
 /// `Language::CreateLanguage`, returning `None` for automatic user-profile detection.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_winrt_language_tag(lang_hint: Option<&str>) -> Option<&'static str> {
     let hint = lang_hint?.trim();
     if hint.is_empty() || hint.eq_ignore_ascii_case("auto") {
