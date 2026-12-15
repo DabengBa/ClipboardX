@@ -1272,3 +1272,98 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewport_without_blocking_clicks(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("topbar_hover_tooltips");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let viewport_w = px(780.0);
+    let viewport_h = px(480.0);
+    let handle = cx.open_window(size(viewport_w, viewport_h), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    let mut expected_buttons = vec![
+        "topbar-brand-pin-btn",
+        "topbar-queue-record-btn",
+        "topbar-lan-drop-btn",
+        "filter-group-dropdown-btn",
+        "topbar-batch-manage-btn",
+        "btn-compact",
+        "btn-settings",
+        "btn-close",
+    ];
+    if runtime.platform.supports_screen_color_picker() {
+        expected_buttons.push("topbar-color-picker-btn");
+    }
+
+    for selector in expected_buttons {
+        let btn_bounds = vcx.debug_bounds(selector);
+        assert!(
+            btn_bounds.is_some(),
+            "expected topbar icon button `{selector}` to be rendered in dual-pane mode"
+        );
+        let Some(bounds) = btn_bounds else {
+            continue;
+        };
+
+        // Hover over the button and advance past the tooltip dwell delay.
+        vcx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        vcx.background_executor.advance_clock(
+            cbx_ui_primitives::COMPACT_TOOLTIP_SHOW_DELAY + Duration::from_millis(40),
+        );
+        vcx.run_until_parked();
+        redraw_headless(&mut vcx);
+
+        let tip_bounds = vcx.debug_bounds("compact-tooltip-popup");
+        assert!(
+            tip_bounds.is_some(),
+            "hovering `{selector}` must show a compact-tooltip-popup after dwell delay"
+        );
+        if let Some(tb) = tip_bounds {
+            assert!(
+                tb.origin.x >= px(0.0)
+                    && tb.origin.y >= px(0.0)
+                    && tb.right() <= viewport_w
+                    && tb.bottom() <= viewport_h,
+                "tooltip for `{selector}` overflowed window viewport: {tb:?}"
+            );
+        }
+
+        // Move away into open canvas so the next button starts from a clean unhovered state.
+        vcx.simulate_mouse_move(point(px(260.0), px(260.0)), None, Modifiers::none());
+        vcx.run_until_parked();
+        redraw_headless(&mut vcx);
+    }
+
+    // Verify clicking a tooltip-equipped topbar button still works seamlessly and is never blocked.
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| history.read(cx).is_window_pinned()),
+        "clicking topbar-brand-pin-btn must toggle window pin cleanly with tooltip attached"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

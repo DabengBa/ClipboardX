@@ -16,6 +16,9 @@ use gpui_kit::{
 use crate::platform_bridge::ui_weight_bold;
 
 use super::HistoryPanel;
+use super::topbar_tooltips::{
+    TopbarIconButton, TopbarTooltipContext, attach_topbar_tooltip, resolve_topbar_tooltip_spec,
+};
 
 /// Transient state for the active screen magnifier color picker modal.
 pub(crate) struct ColorPickerOverlayState {
@@ -206,54 +209,62 @@ impl HistoryPanel {
         let ic_sz = spx(ui_scale, 13.0);
 
         Some(
-            div()
-                .id("topbar-color-picker-btn")
-                .debug_selector(|| "topbar-color-picker-btn".to_owned())
-                .cursor_pointer()
-                .size(px(box_sz))
-                .flex_shrink_0()
-                .rounded(px(spx(ui_scale, 7.0)))
-                .bg(bg)
-                .hover(|s| {
-                    if active {
-                        s.opacity(0.90)
-                    } else {
-                        s.bg(palette.bg_control_secondary)
-                    }
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                    reset_blind_drag_click_guard();
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
-                        this.group_popover_open = false;
-                        this.confirm_clear_open = false;
-                        this.context_menu = None;
-                        (this.on_request)(super::PanelRequest::StartScreenColorPick);
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(app_icon(AppIcon::Palette, ic_sz, fg))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(spx(ui_scale, -1.5)))
-                                .right(px(spx(ui_scale, -2.0)))
-                                .size(px(spx(ui_scale, 4.5)))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_blue),
-                        ),
-                )
-                .into_any_element(),
+            attach_topbar_tooltip(
+                div()
+                    .id("topbar-color-picker-btn")
+                    .debug_selector(|| "topbar-color-picker-btn".to_owned())
+                    .cursor_pointer()
+                    .size(px(box_sz))
+                    .flex_shrink_0()
+                    .rounded(px(spx(ui_scale, 7.0)))
+                    .bg(bg)
+                    .hover(|s| {
+                        if active {
+                            s.opacity(0.90)
+                        } else {
+                            s.bg(palette.bg_control_secondary)
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.group_popover_open = false;
+                            this.confirm_clear_open = false;
+                            this.context_menu = None;
+                            (this.on_request)(super::PanelRequest::StartScreenColorPick);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(app_icon(AppIcon::Palette, ic_sz, fg))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(spx(ui_scale, -1.5)))
+                                    .right(px(spx(ui_scale, -2.0)))
+                                    .size(px(spx(ui_scale, 4.5)))
+                                    .rounded(px(999.0))
+                                    .bg(palette.accent_blue),
+                            ),
+                    ),
+                resolve_topbar_tooltip_spec(
+                    TopbarIconButton::ScreenColorPicker,
+                    TopbarTooltipContext::default(),
+                ),
+                ui_scale,
+                palette,
+            )
+            .into_any_element(),
         )
     }
 

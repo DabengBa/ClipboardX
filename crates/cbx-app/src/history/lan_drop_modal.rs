@@ -28,6 +28,9 @@ use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::UiEvent;
 
 use super::shared_ui::{centered_modal_overlay, floating_modal_card};
+use super::topbar_tooltips::{
+    TopbarIconButton, TopbarTooltipContext, attach_topbar_tooltip, resolve_topbar_tooltip_spec,
+};
 use super::{HistoryPanel, RowEntry};
 
 const LAN_DROP_TICK_INTERVAL_MS: u64 = 250;
@@ -376,52 +379,60 @@ impl HistoryPanel {
         };
         let ic_sz = spx(ui_scale, 13.0);
 
-        div()
-            .id("topbar-lan-drop-btn")
-            .debug_selector(|| "topbar-lan-drop-btn".to_owned())
-            .cursor_pointer()
-            .size(px(box_sz))
-            .flex_shrink_0()
-            .rounded(px(spx(ui_scale, 7.0)))
-            .bg(bg)
-            .hover(|s| {
-                if active {
-                    s.opacity(0.90)
-                } else {
-                    s.bg(palette.bg_control_secondary)
-                }
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                reset_blind_drag_click_guard();
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                if !was_blind_drag_consumed() {
-                    this.toggle_lan_drop_modal(window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(kit_icon(KitIcon::ScanText, ic_sz, fg))
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(spx(ui_scale, -1.5)))
-                                .right(px(spx(ui_scale, -2.0)))
-                                .size(px(spx(ui_scale, 4.5)))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_green),
-                        )
-                    }),
-            )
-            .into_any_element()
+        attach_topbar_tooltip(
+            div()
+                .id("topbar-lan-drop-btn")
+                .debug_selector(|| "topbar-lan-drop-btn".to_owned())
+                .cursor_pointer()
+                .size(px(box_sz))
+                .flex_shrink_0()
+                .rounded(px(spx(ui_scale, 7.0)))
+                .bg(bg)
+                .hover(|s| {
+                    if active {
+                        s.opacity(0.90)
+                    } else {
+                        s.bg(palette.bg_control_secondary)
+                    }
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if !was_blind_drag_consumed() {
+                        this.toggle_lan_drop_modal(window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(KitIcon::ScanText, ic_sz, fg))
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(spx(ui_scale, -1.5)))
+                                    .right(px(spx(ui_scale, -2.0)))
+                                    .size(px(spx(ui_scale, 4.5)))
+                                    .rounded(px(999.0))
+                                    .bg(palette.accent_green),
+                            )
+                        }),
+                ),
+            resolve_topbar_tooltip_spec(
+                TopbarIconButton::LanQuickDrop,
+                TopbarTooltipContext::default(),
+            ),
+            ui_scale,
+            palette,
+        )
+        .into_any_element()
     }
 
     /// Renders the borderless Bento LAN QR pairing modal when a session is active.

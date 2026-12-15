@@ -16,6 +16,7 @@ mod preview_loader;
 mod right_pane;
 mod shared_ui;
 mod tag_editor;
+mod topbar_tooltips;
 mod undo;
 
 use std::rc::Rc;

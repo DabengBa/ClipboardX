@@ -21,6 +21,10 @@ use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::runtime::UpdateStatus;
 
+use super::topbar_tooltips::{
+    TopbarIconButton, TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip,
+    resolve_topbar_tooltip_spec,
+};
 use super::{HistoryPanel, PanelRequest};
 
 pub(super) struct PanelChromeCtx<'a> {
@@ -103,10 +107,22 @@ impl HistoryPanel {
         } else {
             palette.text_placeholder
         };
-        let search_keycap = if primary_modifier_is_command() {
-            "⌘F"
-        } else {
-            "^F"
+        let primary_is_cmd = primary_modifier_is_command();
+        let search_keycap = if primary_is_cmd { "⌘F" } else { "^F" };
+        let q_snap = self.runtime.paste_queue_snapshot();
+        let tooltip_ctx = TopbarTooltipContext {
+            window_pinned: self.window_pinned,
+            queue_recording: q_snap.capture_recording,
+            queue_pending_count: q_snap.total.saturating_sub(q_snap.cursor),
+            batch_mode_active: self.is_dual_batch_mode(),
+            slim_visual,
+            has_update_badge,
+            primary_is_command: primary_is_cmd,
+        };
+        let btn_metrics = TopbarBtnMetrics {
+            box_sz: bar_h,
+            radius_px: ctrl_r,
+            ui_scale,
         };
 
         let group_active = self.active_group.is_some() || self.group_popover_open;
@@ -134,7 +150,6 @@ impl HistoryPanel {
                         crate::t!("topbar.listening_active").to_string(),
                     )
                 };
-                let q_snap = self.runtime.paste_queue_snapshot();
                 let recording = q_snap.capture_recording;
                 let (q_bg, q_fg) = if recording {
                     (palette.accent_amber_soft, palette.accent_amber_ink)
@@ -220,11 +235,11 @@ impl HistoryPanel {
                     )
                     .child(recessed_topbar_btn(
                         "topbar-queue-record-btn",
-                        ctrl_box_sz,
-                        ctrl_r,
+                        btn_metrics,
                         q_bg,
                         palette,
                         icon_node,
+                        resolve_topbar_tooltip_spec(TopbarIconButton::SequentialQueue, tooltip_ctx),
                         cx.listener(|this, _, _, cx| {
                             let _ = this.runtime.toggle_sequential_queue_recording();
                             cx.notify();
@@ -240,11 +255,11 @@ impl HistoryPanel {
                     ))
                     .child(recessed_topbar_btn(
                         "filter-group-dropdown-btn",
-                        ctrl_box_sz,
-                        ctrl_r,
+                        btn_metrics,
                         g_bg,
                         palette,
                         kit_icon(KitIcon::Folder, spx(ui_scale, 13.0), g_fg),
+                        resolve_topbar_tooltip_spec(TopbarIconButton::GroupFilter, tooltip_ctx),
                         cx.listener(|this, _, _, cx| {
                             this.context_menu = None;
                             this.group_popover_open = !this.group_popover_open;
@@ -253,11 +268,11 @@ impl HistoryPanel {
                     ))
                     .child(recessed_topbar_btn(
                         "topbar-batch-manage-btn",
-                        ctrl_box_sz,
-                        ctrl_r,
+                        btn_metrics,
                         b_bg,
                         palette,
                         kit_icon(KitIcon::CircleCheck, spx(ui_scale, 13.5), b_fg),
+                        resolve_topbar_tooltip_spec(TopbarIconButton::BatchManage, tooltip_ctx),
                         cx.listener(|this, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 this.toggle_batch_manage_mode(cx);
@@ -383,11 +398,11 @@ impl HistoryPanel {
         let dual_close_slot: Option<AnyElement> = show_dual_extras.then(|| {
             let close_btn = recessed_topbar_btn(
                 "btn-close",
-                ctrl_box_sz,
-                ctrl_r,
+                btn_metrics,
                 palette.bg_recessed,
                 palette,
                 app_icon(AppIcon::Close, spx(ui_scale, 11.5), palette.text_muted),
+                resolve_topbar_tooltip_spec(TopbarIconButton::ClosePanel, tooltip_ctx),
                 cx.listener(|this, _, _, cx| {
                     this.request_hide_window(cx);
                 }),
@@ -404,70 +419,75 @@ impl HistoryPanel {
 
         let pinned = self.window_pinned;
         let brand_hovered = self.brand_pin_hovered;
-        let brand_pin_slot = div()
-            .id("topbar-brand-pin-btn")
-            .debug_selector(|| "topbar-brand-pin-btn".to_owned())
-            .cursor_pointer()
-            .size(px(brand_sz))
-            .flex_shrink_0()
-            .rounded(px(ctrl_r))
-            .when(pinned, |el| {
-                el.bg(palette.accent_blue).hover(|s| s.opacity(0.88))
-            })
-            .when(!pinned && brand_hovered, |el| {
-                el.bg(palette.bg_recessed)
-                    .hover(|s| s.bg(palette.bg_control_secondary))
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.brand_pin_hovered != *hovered {
-                    this.brand_pin_hovered = *hovered;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                reset_blind_drag_click_guard();
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if !was_blind_drag_consumed() {
-                    this.toggle_brand_window_pin(cx);
-                }
-            }))
-            .child(if pinned {
-                div()
-                    .debug_selector(|| "topbar-brand-pin-active-icon".to_owned())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(kit_icon(
-                        KitIcon::Pin,
-                        spx(ui_scale, 13.5),
-                        palette.accent_on_primary,
-                    ))
-                    .into_any_element()
-            } else if brand_hovered {
-                div()
-                    .debug_selector(|| "topbar-brand-pin-hover-icon".to_owned())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(kit_icon(
-                        KitIcon::Pin,
-                        spx(ui_scale, 13.5),
-                        palette.text_secondary,
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .debug_selector(|| "topbar-brand-logo-icon".to_owned())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(brand_app_icon(brand_sz))
-                    .into_any_element()
-            });
+        let brand_pin_slot = attach_topbar_tooltip(
+            div()
+                .id("topbar-brand-pin-btn")
+                .debug_selector(|| "topbar-brand-pin-btn".to_owned())
+                .cursor_pointer()
+                .size(px(brand_sz))
+                .flex_shrink_0()
+                .rounded(px(ctrl_r))
+                .when(pinned, |el| {
+                    el.bg(palette.accent_blue).hover(|s| s.opacity(0.88))
+                })
+                .when(!pinned && brand_hovered, |el| {
+                    el.bg(palette.bg_recessed)
+                        .hover(|s| s.bg(palette.bg_control_secondary))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.brand_pin_hovered != *hovered {
+                        this.brand_pin_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !was_blind_drag_consumed() {
+                        this.toggle_brand_window_pin(cx);
+                    }
+                }))
+                .child(if pinned {
+                    div()
+                        .debug_selector(|| "topbar-brand-pin-active-icon".to_owned())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(
+                            KitIcon::Pin,
+                            spx(ui_scale, 13.5),
+                            palette.accent_on_primary,
+                        ))
+                        .into_any_element()
+                } else if brand_hovered {
+                    div()
+                        .debug_selector(|| "topbar-brand-pin-hover-icon".to_owned())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(
+                            KitIcon::Pin,
+                            spx(ui_scale, 13.5),
+                            palette.text_secondary,
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .debug_selector(|| "topbar-brand-logo-icon".to_owned())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(brand_app_icon(brand_sz))
+                        .into_any_element()
+                }),
+            resolve_topbar_tooltip_spec(TopbarIconButton::BrandWindowPin, tooltip_ctx),
+            ui_scale,
+            palette,
+        );
 
         div()
             .w_full()
@@ -563,8 +583,7 @@ impl HistoryPanel {
                     .when_some(dual_left_tools, |el, tools| el.child(tools))
                     .child(recessed_topbar_btn(
                         "btn-compact",
-                        ctrl_box_sz,
-                        ctrl_r,
+                        btn_metrics,
                         palette.bg_recessed,
                         palette,
                         app_icon(
@@ -576,17 +595,18 @@ impl HistoryPanel {
                             spx(ui_scale, 13.0),
                             palette.text_secondary,
                         ),
+                        resolve_topbar_tooltip_spec(TopbarIconButton::CompactToggle, tooltip_ctx),
                         cx.listener(|this, _, window, cx| {
                             this.toggle_compact(window, cx);
                         }),
                     ))
                     .child(settings_topbar_icon_btn(
                         "btn-settings",
-                        ctrl_box_sz,
-                        ctrl_r,
+                        btn_metrics,
                         spx(ui_scale, 13.0),
                         has_update_badge,
                         palette,
+                        resolve_topbar_tooltip_spec(TopbarIconButton::Settings, tooltip_ctx),
                         cx.listener(|this, _, _, _| {
                             if this.runtime.update_status().has_actionable_update() {
                                 (this.on_request)(PanelRequest::OpenSettingsAbout);
@@ -1270,82 +1290,99 @@ fn footer_keycap_hint(key: &str, label: &str, ui_scale: f32, palette: &ThemePale
         .into_any_element()
 }
 
-fn recessed_topbar_btn(
-    id: &'static str,
+#[derive(Clone, Copy)]
+struct TopbarBtnMetrics {
     box_sz: f32,
     radius_px: f32,
+    ui_scale: f32,
+}
+
+fn recessed_topbar_btn(
+    id: &'static str,
+    metrics: TopbarBtnMetrics,
     bg: Hsla,
     palette: &ThemePalette,
     icon_el: AnyElement,
+    tooltip: TopbarTooltipSpec,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(radius_px))
-        .bg(bg)
-        .hover(|s| s.bg(palette.bg_control_secondary))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(icon_el)
-        .into_any_element()
+    attach_topbar_tooltip(
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .cursor_pointer()
+            .size(px(metrics.box_sz))
+            .flex_shrink_0()
+            .rounded(px(metrics.radius_px))
+            .bg(bg)
+            .hover(|s| s.bg(palette.bg_control_secondary))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(move |ev, win, cx| {
+                if !was_blind_drag_consumed() {
+                    on_click(ev, win, cx);
+                }
+            })
+            .child(icon_el),
+        tooltip,
+        metrics.ui_scale,
+        palette,
+    )
+    .into_any_element()
 }
 
 fn settings_topbar_icon_btn(
     id: &'static str,
-    box_sz: f32,
-    radius_px: f32,
+    metrics: TopbarBtnMetrics,
     ic_sz: f32,
     show_update_dot: bool,
     palette: &ThemePalette,
+    tooltip: TopbarTooltipSpec,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .relative()
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(radius_px))
-        .bg(palette.bg_recessed)
-        .hover(|s| s.bg(palette.bg_control_secondary))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(app_icon(AppIcon::Settings, ic_sz, palette.text_secondary))
-        .when(show_update_dot, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(4.0))
-                    .right(px(4.0))
-                    .size(px(6.0))
-                    .rounded(px(999.0))
-                    .bg(palette.accent_green),
-            )
-        })
-        .into_any_element()
+    attach_topbar_tooltip(
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .relative()
+            .cursor_pointer()
+            .size(px(metrics.box_sz))
+            .flex_shrink_0()
+            .rounded(px(metrics.radius_px))
+            .bg(palette.bg_recessed)
+            .hover(|s| s.bg(palette.bg_control_secondary))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(move |ev, win, cx| {
+                if !was_blind_drag_consumed() {
+                    on_click(ev, win, cx);
+                }
+            })
+            .child(app_icon(AppIcon::Settings, ic_sz, palette.text_secondary))
+            .when(show_update_dot, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .size(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(palette.accent_green),
+                )
+            }),
+        tooltip,
+        metrics.ui_scale,
+        palette,
+    )
+    .into_any_element()
 }
 
 #[expect(

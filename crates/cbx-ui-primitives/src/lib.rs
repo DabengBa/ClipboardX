@@ -8,6 +8,7 @@ pub mod bento;
 pub mod controls;
 pub mod spring;
 pub mod theme;
+pub mod tooltip;
 
 pub use assets::{
     AppAssets, AppIcon, KitIcon, app_icon, brand_app_icon, brand_capsule_mark, kit_icon,
@@ -38,3 +39,4 @@ pub use theme::{
     select_ui_font_family, spring_overshoot, sync_component_theme, ui_font_family,
     ui_weight_bold_for,
 };
+pub use tooltip::{COMPACT_TOOLTIP_SHOW_DELAY, CompactTooltipView, build_compact_tooltip};
