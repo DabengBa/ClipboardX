@@ -73,10 +73,11 @@ done
 DOCKER_ARGS+=(-e "PATH=$CONTAINER_PATH")
 
 echo "Running $MODE build inside $IMAGE_TAG (CARGO_TARGET_DIR=$TARGET_DIR_HOST)..."
-docker "${DOCKER_ARGS[@]}" "$IMAGE_TAG" bash -lc "
+docker "${DOCKER_ARGS[@]}" "$IMAGE_TAG" bash -c "
   set -euo pipefail
   mkdir -p /tmp/cbx-home
-  ldd --version | head -n 1
+  export PATH=\"$CONTAINER_PATH\"
+  getconf GNU_LIBC_VERSION
   rustc --version
   cargo --version
   $BUILD_CMDS
