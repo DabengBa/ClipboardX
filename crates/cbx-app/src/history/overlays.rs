@@ -354,7 +354,6 @@ impl HistoryPanel {
         slim_visual: bool,
         ui_scale: f32,
         palette: &ThemePalette,
-        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
@@ -365,18 +364,14 @@ impl HistoryPanel {
         }
 
         let cfg = self.runtime.snapshot_config();
-        let shadow_margin = window_shadow_margin();
-        let vp_w = f32::from(window.viewport_size().width) - shadow_margin * 2.0;
-        let vp_h = f32::from(window.viewport_size().height) - shadow_margin * 2.0;
-        let fallback_w = if slim_visual {
+        let win_w = if slim_visual {
             cfg.effective_slim_width()
         } else {
             cfg.effective_dual_width()
         };
-        let fallback_h = cfg.effective_window_height();
-        let win_w = if vp_w >= 160.0 { vp_w } else { fallback_w };
-        let win_h = if vp_h >= 160.0 { vp_h } else { fallback_h };
+        let win_h = cfg.effective_window_height();
 
+        let shadow_margin = window_shadow_margin();
         let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
         let layout = compute_context_menu_layout(&built, ui_scale, raw_x, raw_y, win_w, win_h);
@@ -681,10 +676,8 @@ fn render_ctx_menu_row(
         })
     };
 
-    let item_id = item.id;
     div()
-        .id(item_id)
-        .debug_selector(move || item_id.to_owned())
+        .id(item.id)
         .cursor_pointer()
         .w_full()
         .h(px(spx(ui_scale, CONTEXT_MENU_ITEM_H)))

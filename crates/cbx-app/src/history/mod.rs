@@ -1188,8 +1188,7 @@ impl Render for HistoryPanel {
         let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
         let color_picker_modal = self.render_color_picker_modal(ui_scale, &palette, cx);
         let lan_drop_modal = self.render_lan_drop_modal(ui_scale, &palette, cx);
-        let context_overlay =
-            self.render_context_menu_overlay(slim_visual, ui_scale, &palette, window, cx);
+        let context_overlay = self.render_context_menu_overlay(slim_visual, ui_scale, &palette, cx);
         let group_popover_overlay =
             self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
 

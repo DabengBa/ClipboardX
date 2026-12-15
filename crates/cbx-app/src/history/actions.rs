@@ -784,11 +784,6 @@ impl HistoryPanel {
                 false
             }
             ShortcutAction::HideOrClearSearch => {
-                if self.context_menu.is_some() {
-                    self.context_menu = None;
-                    cx.notify();
-                    return true;
-                }
                 if self.external_context_anchor_row.is_some() {
                     self.external_context_anchor_row = None;
                     (self.on_request)(PanelRequest::CloseExternalContextMenu);

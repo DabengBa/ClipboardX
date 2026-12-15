@@ -1,19 +1,20 @@
-//! Headless GPUI end-to-end regression tests for real `MouseButton::Right` context-menu
-//! interactions across both dual-pane inline overlays (clips & vault credentials) and
-//! slim-mode external side-docked popup routing.
+//! Headless GPUI end-to-end regression tests for real `MouseButton::Right` routing:
+//! dual-pane rows intentionally keep right-click menus disabled (actions live in the right
+//! preview/detail pane), while slim single-column rows route to the external side-docked popup
+//! without overlapping inline overlays and prioritize `Esc` dismissal.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{FilterTab, ShortcutAction, VaultCategory, VaultEntryDraft};
+use cbx_model::{FilterTab, VaultCategory, VaultEntryDraft};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{
-    AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
+    AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
 
 use crate::headless_ui_tests::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-    ingest_text, redraw_headless,
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
+    redraw_headless,
 };
 use crate::shell::AppWorkspaceView;
 
@@ -32,11 +33,11 @@ fn right_click_debug_selector(vcx: &mut VisualTestContext, selector: &'static st
 }
 
 #[gpui_kit::test]
-fn counterexample_headless_dual_pane_right_click_opens_executes_and_dismisses_context_menu(
+fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     cx: &mut TestAppContext,
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
-    let dir = IsolatedTestDir::new("dual_pane_right_click_context_menu");
+    let dir = IsolatedTestDir::new("dual_pane_right_click_disabled");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
@@ -46,8 +47,6 @@ fn counterexample_headless_dual_pane_right_click_opens_executes_and_dismisses_co
     });
 
     ingest_text(&runtime, "first-dual-clip", "Editor", 1_700_000_010_000);
-    ingest_text(&runtime, "second-dual-clip", "Browser", 1_700_000_020_000);
-
     let pass = "DualCtxVault!2026";
     assert!(
         runtime
@@ -77,9 +76,7 @@ fn counterexample_headless_dual_pane_right_click_opens_executes_and_dismisses_co
         Rc::new(RefCell::new(None));
     let ws_capture = Rc::clone(&ws_slot);
     let rt = Rc::clone(&runtime);
-    let viewport_w = px(820.0);
-    let viewport_h = px(540.0);
-    let handle = cx.open_window(size(viewport_w, viewport_h), move |window, cx| {
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
         let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -91,108 +88,15 @@ fn counterexample_headless_dual_pane_right_click_opens_executes_and_dismisses_co
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
 
-    // 1. Real MouseButton::Right click on the second clip row opens the inline context menu
-    //    within the viewport and selects that row.
+    // Dual-pane clip row right-click must NOT pop an inline or external context menu.
+    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
     assert!(vcx.debug_bounds("context-menu-card").is_none());
-    right_click_debug_selector(&mut vcx, "clip-row-ix-1");
-    assert_eq!(vcx.read(|cx| history.read(cx).test_active_index()), Some(1));
-    let card_bounds = vcx.debug_bounds("context-menu-card");
-    assert!(
-        card_bounds.is_some(),
-        "right-clicking a dual-pane clip row must render context-menu-card"
-    );
-    if let Some(cb) = card_bounds {
-        assert!(
-            cb.origin.x >= px(0.0)
-                && cb.origin.y >= px(0.0)
-                && cb.right() <= viewport_w
-                && cb.bottom() <= viewport_h,
-            "dual-pane context menu overflowed viewport: {cb:?}"
-        );
-    }
-    for item_sel in [
-        "ctx-paste",
-        "ctx-copy-only",
-        "ctx-top-pin",
-        "ctx-favorite",
-        "ctx-clean-trim",
-        "ctx-del",
-    ] {
-        assert!(
-            vcx.debug_bounds(item_sel).is_some(),
-            "expected dual-pane context menu item `{item_sel}` to be rendered"
-        );
-    }
-
-    // 2. Clicking outside the context menu dismisses it immediately.
-    vcx.simulate_mouse_down(
-        point(px(760.0), px(480.0)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    vcx.simulate_mouse_up(
-        point(px(760.0), px(480.0)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    vcx.run_until_parked();
-    redraw_headless(&mut vcx);
-    assert!(
-        vcx.debug_bounds("context-menu-card").is_none(),
-        "left-clicking outside must dismiss the dual-pane context menu"
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_external_context_anchor_row()),
+        None
     );
 
-    // 3. Pressing Escape (and passive-overlay HideOrClearSearch) closes the open context menu.
-    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
-    assert!(vcx.debug_bounds("context-menu-card").is_some());
-    vcx.simulate_keystrokes("escape");
-    vcx.run_until_parked();
-    redraw_headless(&mut vcx);
-    assert!(
-        vcx.debug_bounds("context-menu-card").is_none(),
-        "Escape key must dismiss the open dual-pane context menu"
-    );
-
-    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
-    assert!(vcx.debug_bounds("context-menu-card").is_some());
-    vcx.update(|window, cx| {
-        history.update(cx, |panel, cx| {
-            let consumed = panel.dispatch_shortcut_action(
-                ShortcutAction::HideOrClearSearch,
-                false,
-                true,
-                window,
-                cx,
-            );
-            assert!(consumed);
-        });
-    });
-    redraw_headless(&mut vcx);
-    assert!(
-        vcx.debug_bounds("context-menu-card").is_none(),
-        "passive HideOrClearSearch must dismiss the open inline context menu before hiding the panel"
-    );
-
-    // 4. Right-clicking row 0 and left-clicking `ctx-top-pin` executes the action and closes the menu.
-    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
-    assert!(vcx.debug_bounds("ctx-top-pin").is_some());
-    click_debug_selector(&mut vcx, "ctx-top-pin", Modifiers::none());
-    redraw_headless(&mut vcx);
-    assert!(
-        vcx.debug_bounds("context-menu-card").is_none(),
-        "executing a context menu item must dismiss the menu"
-    );
-    assert!(
-        vcx.read(|cx| {
-            history
-                .read(cx)
-                .test_first_clip_summary()
-                .is_some_and(|s| s.is_top_pinned())
-        }),
-        "clicking `ctx-top-pin` inside the dual-pane context menu must top-pin row 0"
-    );
-
-    // 5. Switch to Accounts tab (vault unlocked) and right-click a credential row.
+    // Dual-pane unlocked vault row right-click also keeps context menus disabled.
     vcx.update(|window, cx| {
         history.update(cx, |panel, cx| {
             panel.test_switch_filter_tab(FilterTab::Accounts, cx);
@@ -203,20 +107,11 @@ fn counterexample_headless_dual_pane_right_click_opens_executes_and_dismisses_co
     redraw_headless(&mut vcx);
 
     right_click_debug_selector(&mut vcx, "vault-row-ix-0");
-    assert!(
-        vcx.debug_bounds("context-menu-card").is_some(),
-        "right-clicking an unlocked dual-pane vault row must render context-menu-card"
-    );
-    for item_sel in ["ctx-v-autofill", "ctx-v-user", "ctx-v-pass"] {
-        assert!(
-            vcx.debug_bounds(item_sel).is_some(),
-            "expected vault context menu item `{item_sel}` to be rendered"
-        );
-    }
-    vcx.simulate_keystrokes("escape");
-    vcx.run_until_parked();
-    redraw_headless(&mut vcx);
     assert!(vcx.debug_bounds("context-menu-card").is_none());
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_external_context_anchor_row()),
+        None
+    );
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
