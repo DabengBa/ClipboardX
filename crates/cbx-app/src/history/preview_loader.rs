@@ -17,7 +17,7 @@ use gpui_kit::{Context, Image, ImageFormat, ListOffset, Window, px};
 
 use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
-use crate::image_registry::{CachedGpuImage, PREVIEW_GPU_MAX_EDGE, THUMB_GPU_MAX_EDGE};
+use crate::image_registry::{CachedGpuImage, THUMB_GPU_MAX_EDGE};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
 use super::{
@@ -952,7 +952,7 @@ impl HistoryPanel {
                                 (
                                     load_data_uri_image(
                                         item.full_text.trim(),
-                                        PREVIEW_GPU_MAX_EDGE,
+                                        self.runtime.preview_gpu_max_edge(),
                                     )
                                     .map(|decoded| (id, decoded)),
                                     false,

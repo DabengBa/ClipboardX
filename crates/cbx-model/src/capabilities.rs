@@ -454,7 +454,7 @@ impl PlatformCapabilities {
             prefer_ephemeral_ui_worker: true,
             daemon_requires_main_thread_event_pump: true,
             native_standby_capsule: true,
-            ephemeral_ui_worker_warm_standby_secs: 60,
+            ephemeral_ui_worker_warm_standby_secs: 20,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
@@ -1130,7 +1130,7 @@ mod tests {
         assert!(mac.uses_native_tray_menu);
         assert!(mac.daemon_requires_main_thread_event_pump());
         assert!(mac.supports_native_standby_capsule());
-        assert_eq!(mac.ephemeral_ui_worker_warm_standby_secs(), 60);
+        assert_eq!(mac.ephemeral_ui_worker_warm_standby_secs(), 20);
 
         let win = PlatformCapabilities::windows_desktop();
         assert!(!win.prefers_ephemeral_ui_worker());

@@ -794,7 +794,7 @@ impl VaultStore {
             })?;
         let dek_hex = Zeroizing::new(hex::encode(*dek));
         let pragma_sql = Zeroizing::new(format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = {}; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY;",
+            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = {}; PRAGMA synchronous = FULL; PRAGMA cache_size = -256; PRAGMA temp_store = MEMORY;",
             *dek_hex,
             crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         ));

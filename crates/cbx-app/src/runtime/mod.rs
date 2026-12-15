@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -230,6 +230,7 @@ pub struct AppRuntime {
     pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
     pub(crate) evicted_gpu_images: RefCell<Vec<CachedGpuImage>>,
     pub(crate) deferred_allocator_trim_needed: AtomicBool,
+    pub(crate) display_scale_milli: AtomicU32,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
@@ -565,6 +566,7 @@ impl AppRuntime {
             )),
             evicted_gpu_images: RefCell::new(Vec::new()),
             deferred_allocator_trim_needed: AtomicBool::new(false),
+            display_scale_milli: AtomicU32::new(2000),
             _watcher: Mutex::new(watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,

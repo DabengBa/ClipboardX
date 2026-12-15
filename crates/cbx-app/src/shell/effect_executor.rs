@@ -336,10 +336,14 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
         shell.runtime.ocr_download_status(),
         crate::runtime::OcrDownloadStatus::Downloading { .. }
     );
+    let quiet_idle_secs = shell
+        .quiet_idle_since
+        .map_or(0, |since| since.elapsed().as_secs());
     cbx_shell_fsm::should_exit_ephemeral_ui_worker_on_standby(
         cbx_shell_fsm::EphemeralWorkerStandbyExitInput {
             is_ephemeral_ui_worker: shell.runtime.is_ephemeral_ui_worker(),
             warm_standby_secs: warm_secs,
+            quiet_idle_secs,
             supports_native_standby_capsule: static_capabilities()
                 .supports_native_standby_capsule(),
             idle_reclaim_tier: shell.idle_reclaim_tier,
@@ -402,6 +406,7 @@ pub(super) fn handle_worker_ui_events(
         match *ev {
             UiEvent::WorkerHistoryReload => {
                 let _ = shell.runtime.engine.reload_from_storage_if_changed();
+                shell.runtime.reclaim_storage_memory();
             }
             UiEvent::WorkerPausedChanged(paused) => {
                 shell.runtime.sync_remote_paused_state(paused);
@@ -500,19 +505,20 @@ pub(super) fn schedule_main_window_hide(
             }
         }
 
-        // Give the GPU driver a short grace window to finalize swapchain destruction before
-        // returning idle storage and allocator pages to the OS in resident mode.
+        // Give the compositor a short grace window after hiding before immediately dropping large
+        // preview textures, SQLite pages, and reusable heap pages so hidden standby RAM plunges
+        // without waiting 10 seconds for the light idle reclamation tier.
         cx.background_executor()
             .timer(Duration::from_millis(200))
             .await;
         if guard_cell.get() != token {
             return;
         }
-        cx.update(|_| {
+        cx.update(|cx| {
             if let Some(ctrl) = weak_ctrl.upgrade() {
-                let shell = ctrl.borrow();
+                let mut shell = ctrl.borrow_mut();
                 if shell.main_window_hidden || shell.active_window.is_none() {
-                    shell.runtime.reclaim_storage_memory();
+                    shell.perform_light_idle_reclaim(cx);
                     shell.runtime.platform.system.trim_process_working_set();
                 }
             }

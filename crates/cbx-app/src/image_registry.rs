@@ -16,8 +16,28 @@ use crate::runtime::AppRuntime;
 /// Maximum longest-edge pixel bound for list and hover thumbnail textures (`<= 64 KiB` RGBA;
 /// list icons render at `36pt` = `72px@2x`, so `128px` retains `1.78x` supersampling sharpness).
 pub const THUMB_GPU_MAX_EDGE: u32 = 128;
-/// Maximum longest-edge pixel bound for standard fit-to-pane right preview textures.
-pub const PREVIEW_GPU_MAX_EDGE: u32 = 800;
+/// Maximum longest-edge pixel bound for standard fit-to-pane right preview textures on 2x HiDPI
+/// displays (`768px` matches the ~384pt preview column 1:1 on Retina displays).
+pub const PREVIEW_GPU_MAX_EDGE: u32 = 768;
+/// Longest-edge bound for standard fit-to-pane right preview textures on 1x displays (`<= 1.25x`).
+pub const PREVIEW_GPU_MAX_EDGE_1X: u32 = 480;
+/// Longest-edge bound for standard fit-to-pane right preview textures on 1.5x displays (`<= 1.75x`).
+pub const PREVIEW_GPU_MAX_EDGE_1_5X: u32 = 640;
+
+/// Selects a DPR-matched fit-to-pane preview longest edge so 1x displays avoid 3.5x pixel
+/// oversampling while HiDPI/Retina displays remain crisp 1:1 physical pixels.
+pub fn preview_gpu_max_edge_for_scale(scale_factor: f32) -> u32 {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return PREVIEW_GPU_MAX_EDGE;
+    }
+    if scale_factor <= 1.25 {
+        PREVIEW_GPU_MAX_EDGE_1X
+    } else if scale_factor <= 1.75 {
+        PREVIEW_GPU_MAX_EDGE_1_5X
+    } else {
+        PREVIEW_GPU_MAX_EDGE
+    }
+}
 /// Maximum longest-edge pixel bound for zoomed `1:1` inspection and floating desktop stickers.
 pub const FULL_GPU_MAX_EDGE: u32 = 2048;
 /// Decoded source RGBA byte threshold above which downscaling trims allocator caches immediately.
@@ -295,6 +315,21 @@ impl AppRuntime {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Records the active main window display scale factor (in milli-units) for DPR-matched image
+    /// preview decoding.
+    pub(crate) fn update_display_scale_factor(&self, scale_factor: f32) {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            let milli = (scale_factor.clamp(0.5, 4.0) * 1000.0).round() as u32;
+            self.display_scale_milli.store(milli, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the DPR-matched longest-edge pixel bound for right-pane fit-to-pane image previews.
+    pub fn preview_gpu_max_edge(&self) -> u32 {
+        let scale = self.display_scale_milli.load(Ordering::Relaxed) as f32 / 1000.0;
+        preview_gpu_max_edge_for_scale(scale)
+    }
+
     fn prepare_gpu_bounded_png(
         &self,
         raw_bytes: Vec<u8>,
@@ -489,13 +524,14 @@ impl AppRuntime {
         Some(entry)
     }
 
-    /// Resolves a fit-to-pane main preview texture bounded by [`PREVIEW_GPU_MAX_EDGE`] (`1024px`)
-    /// so default preview rendering stays crisp on Retina displays while capping unified GPU VRAM.
+    /// Resolves a fit-to-pane main preview texture bounded to the active monitor's physical pixel
+    /// density ([`Self::preview_gpu_max_edge`]) so default previews stay 1:1 crisp without
+    /// oversampling memory on 1x displays or wasting unified VRAM on Retina displays.
     pub fn get_or_load_image_preview(&self, id: ClipItemId) -> Option<CachedImageThumb> {
         if let Some(hit) = self.cached_image_full(id) {
             return Some(hit);
         }
-        self.load_main_image_with_edge_cap(id, PREVIEW_GPU_MAX_EDGE, false)
+        self.load_main_image_with_edge_cap(id, self.preview_gpu_max_edge(), false)
     }
 
     /// Resolves a high-resolution `CachedImageThumb` bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
@@ -744,6 +780,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_preview_edge_matches_display_scale_and_stays_monotone() {
+        assert_eq!(preview_gpu_max_edge_for_scale(1.0), PREVIEW_GPU_MAX_EDGE_1X);
+        assert_eq!(
+            preview_gpu_max_edge_for_scale(1.25),
+            PREVIEW_GPU_MAX_EDGE_1X
+        );
+        assert_eq!(
+            preview_gpu_max_edge_for_scale(1.5),
+            PREVIEW_GPU_MAX_EDGE_1_5X
+        );
+        assert_eq!(preview_gpu_max_edge_for_scale(2.0), PREVIEW_GPU_MAX_EDGE);
+        assert_eq!(preview_gpu_max_edge_for_scale(0.0), PREVIEW_GPU_MAX_EDGE);
+        assert_eq!(
+            preview_gpu_max_edge_for_scale(f32::NAN),
+            PREVIEW_GPU_MAX_EDGE
+        );
+
+        let scales = [0.5_f32, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+        for pair in scales.windows(2) {
+            assert!(
+                preview_gpu_max_edge_for_scale(pair[0]) <= preview_gpu_max_edge_for_scale(pair[1])
+            );
         }
     }
 }

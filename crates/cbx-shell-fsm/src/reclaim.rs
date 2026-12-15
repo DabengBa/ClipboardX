@@ -44,6 +44,7 @@ pub const fn should_reset_idle_reclaim_on_wakeup(is_user_interaction: bool) -> b
 pub struct EphemeralWorkerStandbyExitInput {
     pub is_ephemeral_ui_worker: bool,
     pub warm_standby_secs: u64,
+    pub quiet_idle_secs: u64,
     pub supports_native_standby_capsule: bool,
     pub idle_reclaim_tier: IdleReclaimTier,
     pub is_quiet_standby: bool,
@@ -61,9 +62,10 @@ pub struct EphemeralWorkerStandbyExitInput {
 ///
 /// - Platforms with `warm_standby_secs == 0` (Linux) exit immediately once the main panel is
 ///   hidden or closed and no auxiliary windows/downloads are active.
-/// - Platforms with `warm_standby_secs > 0` (macOS) stay warm during `< 60s` standby for
-///   instant re-summoning, then hand off to the resident daemon (including the native zero-GPU
-///   edge capsule when docked) and exit upon entering [`IdleReclaimTier::DeepReclaimed`].
+/// - Platforms with `warm_standby_secs > 0` (macOS) stay warm during `< warm_standby_secs`
+///   standby for instant re-summoning, then hand off to the resident daemon (including the native
+///   zero-GPU edge capsule when docked) once `quiet_idle_secs >= warm_standby_secs` or upon
+///   entering [`IdleReclaimTier::DeepReclaimed`].
 pub const fn should_exit_ephemeral_ui_worker_on_standby(
     input: EphemeralWorkerStandbyExitInput,
 ) -> bool {
@@ -82,8 +84,9 @@ pub const fn should_exit_ephemeral_ui_worker_on_standby(
         return hidden_or_absent;
     }
 
-    if !input.is_quiet_standby || !matches!(input.idle_reclaim_tier, IdleReclaimTier::DeepReclaimed)
-    {
+    let warm_grace_elapsed = input.quiet_idle_secs >= input.warm_standby_secs
+        || matches!(input.idle_reclaim_tier, IdleReclaimTier::DeepReclaimed);
+    if !input.is_quiet_standby || !warm_grace_elapsed {
         return false;
     }
 
@@ -150,7 +153,8 @@ mod tests {
      {
         let base_mac = EphemeralWorkerStandbyExitInput {
             is_ephemeral_ui_worker: true,
-            warm_standby_secs: 60,
+            warm_standby_secs: 20,
+            quiet_idle_secs: 10,
             supports_native_standby_capsule: true,
             idle_reclaim_tier: IdleReclaimTier::LightReclaimed,
             is_quiet_standby: true,
@@ -164,10 +168,20 @@ mod tests {
             has_active_download: false,
         };
 
-        // Warm 0..60s window keeps the GPUI worker alive for instant morphing.
+        // Warm 0..20s window keeps the GPUI worker alive for instant morphing.
         assert!(!should_exit_ephemeral_ui_worker_on_standby(base_mac));
 
-        // Upon reaching 60s DeepReclaimed, quiet docked capsule hands off to native capsule and exits.
+        // Upon reaching warm_standby_secs (20s), quiet docked capsule hands off and exits even
+        // before 60s DeepReclaimed.
+        let warm_elapsed_capsule = EphemeralWorkerStandbyExitInput {
+            quiet_idle_secs: 20,
+            ..base_mac
+        };
+        assert!(should_exit_ephemeral_ui_worker_on_standby(
+            warm_elapsed_capsule
+        ));
+
+        // Upon reaching 60s DeepReclaimed, quiet docked capsule also exits cleanly.
         let deep_capsule = EphemeralWorkerStandbyExitInput {
             idle_reclaim_tier: IdleReclaimTier::DeepReclaimed,
             ..base_mac
@@ -221,45 +235,51 @@ mod tests {
     #[test]
     fn property_ephemeral_worker_exit_never_kills_active_windows_or_downloads() {
         for is_worker in [false, true] {
-            for warm_secs in [0_u64, 60] {
-                for native_capsule in [false, true] {
-                    for tier in [
-                        IdleReclaimTier::Active,
-                        IdleReclaimTier::LightReclaimed,
-                        IdleReclaimTier::DeepReclaimed,
-                    ] {
-                        for quiet in [false, true] {
-                            for hidden in [false, true] {
-                                for in_capsule in [false, true] {
-                                    for blocked in [false, true] {
-                                        let input = EphemeralWorkerStandbyExitInput {
-                                            is_ephemeral_ui_worker: is_worker,
-                                            warm_standby_secs: warm_secs,
-                                            supports_native_standby_capsule: native_capsule,
-                                            idle_reclaim_tier: tier,
-                                            is_quiet_standby: quiet,
-                                            main_window_exists: true,
-                                            main_window_hidden: hidden,
-                                            in_quiet_capsule_standby: in_capsule,
-                                            main_window_opening: blocked,
-                                            has_pin_stickers: false,
-                                            has_color_loupe: false,
-                                            has_active_modal_dialog: false,
-                                            has_active_download: false,
-                                        };
-                                        let expected = is_worker
-                                            && !blocked
-                                            && if warm_secs == 0 {
-                                                hidden
-                                            } else {
-                                                quiet
-                                                    && tier == IdleReclaimTier::DeepReclaimed
-                                                    && (hidden || (native_capsule && in_capsule))
+            for warm_secs in [0_u64, 20] {
+                for quiet_secs in [0_u64, 19, 20] {
+                    for native_capsule in [false, true] {
+                        for tier in [
+                            IdleReclaimTier::Active,
+                            IdleReclaimTier::LightReclaimed,
+                            IdleReclaimTier::DeepReclaimed,
+                        ] {
+                            for quiet in [false, true] {
+                                for hidden in [false, true] {
+                                    for in_capsule in [false, true] {
+                                        for blocked in [false, true] {
+                                            let input = EphemeralWorkerStandbyExitInput {
+                                                is_ephemeral_ui_worker: is_worker,
+                                                warm_standby_secs: warm_secs,
+                                                quiet_idle_secs: quiet_secs,
+                                                supports_native_standby_capsule: native_capsule,
+                                                idle_reclaim_tier: tier,
+                                                is_quiet_standby: quiet,
+                                                main_window_exists: true,
+                                                main_window_hidden: hidden,
+                                                in_quiet_capsule_standby: in_capsule,
+                                                main_window_opening: blocked,
+                                                has_pin_stickers: false,
+                                                has_color_loupe: false,
+                                                has_active_modal_dialog: false,
+                                                has_active_download: false,
                                             };
-                                        assert_eq!(
-                                            should_exit_ephemeral_ui_worker_on_standby(input),
-                                            expected
-                                        );
+                                            let warm_elapsed = quiet_secs >= warm_secs
+                                                || tier == IdleReclaimTier::DeepReclaimed;
+                                            let expected = is_worker
+                                                && !blocked
+                                                && if warm_secs == 0 {
+                                                    hidden
+                                                } else {
+                                                    quiet
+                                                        && warm_elapsed
+                                                        && (hidden
+                                                            || (native_capsule && in_capsule))
+                                                };
+                                            assert_eq!(
+                                                should_exit_ephemeral_ui_worker_on_standby(input),
+                                                expected
+                                            );
+                                        }
                                     }
                                 }
                             }
