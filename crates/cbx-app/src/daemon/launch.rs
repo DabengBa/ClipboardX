@@ -232,7 +232,8 @@ pub(crate) fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitC
         "CLIPBOARDX_DAEMON_SMOKE_TIMEOUT: thin daemon smoke test did not finish within 30s",
     );
     let paths = AppPaths::from_root(data_dir.clone());
-    let _log_guard = logging::init_logging_at(&paths.logs_dir);
+    let _log_guard =
+        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::Daemon);
     let outcome =
         daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, || Ok(()), || {});
     completed.store(true, Ordering::Release);

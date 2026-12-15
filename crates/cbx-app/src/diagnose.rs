@@ -299,10 +299,19 @@ pub fn collect_recent_warn_error_logs(logs_dir: &Path, max_lines: usize) -> Vec<
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            (path.is_file() && name.starts_with("clipboardx.log.")).then_some(path)
+            let is_daily =
+                name.starts_with("clipboardx.log.") || name.starts_with("clipboardx-ui.log.");
+            (path.is_file() && is_daily).then_some(path)
         })
         .collect();
-    daily_files.sort();
+    daily_files.sort_by(|a, b| {
+        let key = |p: &Path| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let date = name.rsplit('.').next().unwrap_or("");
+            (date.to_owned(), name.to_owned())
+        };
+        key(a).cmp(&key(b))
+    });
 
     let crash_path = logs_dir.join("clipboardx-crash.log");
     if crash_path.is_file() {
@@ -485,14 +494,22 @@ mod tests {
             ));
         }
         assert!(fs::write(dir.join("clipboardx.log.2026-12-08"), day2).is_ok());
+        assert!(
+            fs::write(
+                dir.join("clipboardx-ui.log.2026-12-08"),
+                "2026-12-08T08:05:00Z ERROR ui worker notice in /Users/Carol/Library\n",
+            )
+            .is_ok()
+        );
 
         let lines = collect_recent_warn_error_logs(&dir, 30);
         assert_eq!(lines.len(), 30);
-        assert!(lines[0].contains("retry #5"));
-        assert!(lines[29].contains("failure #34"));
+        assert!(lines.iter().any(|l| l.contains("ui worker notice")));
+        assert!(lines.iter().any(|l| l.contains("failure #34")));
         for line in &lines {
             assert!(!line.contains("alice"));
             assert!(!line.contains("Bob"));
+            assert!(!line.contains("Carol"));
             assert!(line.contains("<HOME>"));
             assert!(!line.contains("INFO"));
             assert!(!line.contains("DEBUG"));

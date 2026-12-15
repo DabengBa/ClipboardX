@@ -126,7 +126,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let log_guard = logging::init_logging_at(&paths.logs_dir);
+    let log_guard =
+        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::Daemon);
     let mut startup_guard = begin_startup_session(&paths.data_dir);
     if startup_guard.should_abort_startup() {
         tracing::error!("invalid ClipboardX update startup request");

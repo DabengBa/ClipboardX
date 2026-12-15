@@ -26,7 +26,49 @@ pub const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
 pub const MAX_RETAINED_DAILY_LOGS: usize = 7;
 
 const LOG_FILENAME_PREFIX: &str = "clipboardx.log";
+const UI_WORKER_LOG_FILENAME_PREFIX: &str = "clipboardx-ui.log";
 const CRASH_LOG_FILENAME: &str = "clipboardx-crash.log";
+
+/// Process role determining daily log file separation, per-process daily cap, and directory cleanup authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogProcessRole {
+    /// Standalone single-process desktop instance (`clipboardx.log.YYYY-MM-DD`, full 8 MiB/day cap).
+    Primary,
+    /// Resident zero-GPU daemon (`clipboardx.log.YYYY-MM-DD`, 4 MiB/day cap, owns directory pruning).
+    Daemon,
+    /// Ephemeral UI worker (`clipboardx-ui.log.YYYY-MM-DD`, 4 MiB/day cap, never prunes or truncates daemon logs).
+    UiWorker,
+}
+
+impl LogProcessRole {
+    const fn filename_prefix(self) -> &'static str {
+        match self {
+            Self::Primary | Self::Daemon => LOG_FILENAME_PREFIX,
+            Self::UiWorker => UI_WORKER_LOG_FILENAME_PREFIX,
+        }
+    }
+
+    const fn owns_directory_budget(self) -> bool {
+        matches!(self, Self::Primary | Self::Daemon)
+    }
+
+    const fn budget(self) -> LogDiskBudget {
+        match self {
+            Self::Primary => LogDiskBudget {
+                max_bytes_per_day: MAX_LOG_BYTES_PER_DAY,
+                max_total_bytes: MAX_TOTAL_LOG_BYTES,
+                max_retained_days: MAX_RETAINED_DAILY_LOGS,
+                max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
+            },
+            Self::Daemon | Self::UiWorker => LogDiskBudget {
+                max_bytes_per_day: MAX_LOG_BYTES_PER_DAY / 2,
+                max_total_bytes: MAX_TOTAL_LOG_BYTES,
+                max_retained_days: MAX_RETAINED_DAILY_LOGS * 2,
+                max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
+            },
+        }
+    }
+}
 const LOG_TRUNCATED_NOTICE: &[u8] =
     b"\n[ClipboardX] daily log size limit reached; further entries suppressed until next UTC day\n";
 const LOG_OVERSIZED_RESET_NOTICE: &[u8] =
@@ -312,6 +354,8 @@ type DayProvider = fn() -> (i64, String);
 /// directory-wide byte ceilings, and UTC midnight rotation with automatic budget reset.
 pub struct DiskBoundedRollingLog {
     logs_dir: PathBuf,
+    filename_prefix: &'static str,
+    owns_directory_budget: bool,
     budget: LogDiskBudget,
     day_provider: DayProvider,
     current_day: i64,
@@ -321,13 +365,31 @@ pub struct DiskBoundedRollingLog {
 }
 
 impl DiskBoundedRollingLog {
+    #[cfg(test)]
     fn open(logs_dir: &Path, budget: LogDiskBudget, day_provider: DayProvider) -> Option<Self> {
+        Self::open_with_options(logs_dir, LOG_FILENAME_PREFIX, true, budget, day_provider)
+    }
+
+    fn open_with_options(
+        logs_dir: &Path,
+        filename_prefix: &'static str,
+        owns_directory_budget: bool,
+        budget: LogDiskBudget,
+        day_provider: DayProvider,
+    ) -> Option<Self> {
         fs::create_dir_all(logs_dir).ok()?;
         let (day, date_tag) = day_provider();
-        let (file, written_bytes, day_truncated) =
-            open_bounded_day_file(logs_dir, &date_tag, budget)?;
+        let (file, written_bytes, day_truncated) = open_bounded_day_file_with_options(
+            logs_dir,
+            filename_prefix,
+            &date_tag,
+            owns_directory_budget,
+            budget,
+        )?;
         Some(Self {
             logs_dir: logs_dir.to_path_buf(),
+            filename_prefix,
+            owns_directory_budget,
             budget,
             day_provider,
             current_day: day,
@@ -343,9 +405,13 @@ impl DiskBoundedRollingLog {
             return;
         }
         let _ = self.file.flush();
-        if let Some((next_file, next_written, next_truncated)) =
-            open_bounded_day_file(&self.logs_dir, &date_tag, self.budget)
-        {
+        if let Some((next_file, next_written, next_truncated)) = open_bounded_day_file_with_options(
+            &self.logs_dir,
+            self.filename_prefix,
+            &date_tag,
+            self.owns_directory_budget,
+            self.budget,
+        ) {
             self.file = next_file;
             self.current_day = day;
             self.written_bytes = next_written;
@@ -381,18 +447,20 @@ impl Write for DiskBoundedRollingLog {
     }
 }
 
-fn open_bounded_day_file(
+fn open_bounded_day_file_with_options(
     logs_dir: &Path,
+    filename_prefix: &'static str,
     date_tag: &str,
+    owns_directory_budget: bool,
     budget: LogDiskBudget,
 ) -> Option<(File, u64, bool)> {
-    let active_name = format!("{LOG_FILENAME_PREFIX}.{date_tag}");
+    let active_name = format!("{filename_prefix}.{date_tag}");
     let active_path = logs_dir.join(&active_name);
     let day_cap = budget.effective_day_cap();
     let max_tolerated_existing = day_cap.saturating_add(LOG_TRUNCATED_NOTICE.len() as u64);
 
-    // If an existing log for today already blew past the per-day cap (e.g. from an older
-    // unbounded release), reset it cleanly before opening so multi-gigabyte files never linger.
+    // Only reset this role's own active daily log if it blew past its cap (e.g. from a legacy
+    // unbounded release). Ephemeral workers use their own prefix and never touch daemon logs.
     if let Ok(meta) = fs::symlink_metadata(&active_path)
         && meta.is_file()
         && meta.len() > max_tolerated_existing
@@ -406,7 +474,11 @@ fn open_bounded_day_file(
         let _ = reset_file.flush();
     }
 
-    let _ = enforce_logs_dir_budget(logs_dir, Some(&active_name), budget);
+    if owns_directory_budget {
+        let ui_today = format!("{UI_WORKER_LOG_FILENAME_PREFIX}.{date_tag}");
+        let protected = [active_name.as_str(), ui_today.as_str()];
+        let _ = enforce_logs_dir_budget_multi(logs_dir, &protected, budget);
+    }
 
     let file = OpenOptions::new()
         .create(true)
@@ -420,13 +492,15 @@ fn open_bounded_day_file(
 
 fn is_managed_log_filename(name: &str) -> bool {
     name == LOG_FILENAME_PREFIX
+        || name == UI_WORKER_LOG_FILENAME_PREFIX
         || name.starts_with("clipboardx.log.")
+        || name.starts_with("clipboardx-ui.log.")
         || name == CRASH_LOG_FILENAME
         || name.ends_with(".log")
 }
 
 fn is_daily_log_filename(name: &str) -> bool {
-    name.starts_with("clipboardx.log.")
+    name.starts_with("clipboardx.log.") || name.starts_with("clipboardx-ui.log.")
 }
 
 struct LogFileEntry {
@@ -448,6 +522,17 @@ struct LogFileEntry {
 pub fn enforce_logs_dir_budget(
     logs_dir: &Path,
     active_name: Option<&str>,
+    budget: LogDiskBudget,
+) -> u64 {
+    match active_name {
+        Some(name) => enforce_logs_dir_budget_multi(logs_dir, &[name], budget),
+        None => enforce_logs_dir_budget_multi(logs_dir, &[], budget),
+    }
+}
+
+fn enforce_logs_dir_budget_multi(
+    logs_dir: &Path,
+    protected_active_names: &[&str],
     budget: LogDiskBudget,
 ) -> u64 {
     let Ok(entries) = fs::read_dir(logs_dir) else {
@@ -476,8 +561,8 @@ pub fn enforce_logs_dir_budget(
         }
         let size = meta.len();
 
-        if active_name.is_some_and(|active| active == name) {
-            active_existing_bytes = size;
+        if protected_active_names.contains(&name.as_str()) {
+            active_existing_bytes = active_existing_bytes.saturating_add(size);
             continue;
         }
 
@@ -537,15 +622,18 @@ pub fn enforce_logs_dir_budget(
                 0
             }
         };
-        rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+        fn date_suffix(name: &str) -> &str {
+            name.rsplit('.').next().unwrap_or("")
+        }
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| date_suffix(&a.name).cmp(date_suffix(&b.name)))
+            .then_with(|| a.name.cmp(&b.name))
     });
 
-    // Enforce maximum daily log file count (reserving one slot when an active file will exist).
-    let max_inactive_daily = if active_name.is_some() {
-        budget.max_retained_days.saturating_sub(1)
-    } else {
-        budget.max_retained_days
-    };
+    // Enforce maximum daily log file count (reserving active slots for today).
+    let active_slot_count = protected_active_names.len().min(1);
+    let max_inactive_daily = budget.max_retained_days.saturating_sub(active_slot_count);
     let current_inactive_daily = inactive.iter().filter(|e| e.is_daily).count();
     let mut daily_to_drop = current_inactive_daily.saturating_sub(max_inactive_daily);
     if daily_to_drop > 0 {
@@ -563,8 +651,11 @@ pub fn enforce_logs_dir_budget(
 
     // Enforce aggregate directory byte ceiling. When opening/rotating an active daily file,
     // reserve the full per-day allowance so subsequent writes today can never breach `max_total_bytes`.
-    let reserved_active = if active_name.is_some() {
-        day_cap
+    let reserved_active = if !protected_active_names.is_empty() {
+        let planned_today = day_cap
+            .saturating_mul(protected_active_names.len() as u64)
+            .min(budget.max_total_bytes);
+        planned_today
             .max(active_existing_bytes)
             .min(budget.max_total_bytes)
     } else {
@@ -594,8 +685,13 @@ pub fn enforce_logs_dir_budget(
 /// [`LogDiskBudget`] without disturbing today's actively opened daily log handle.
 pub fn prune_inactive_logs_to_budget(logs_dir: &Path) -> u64 {
     let (_, date_tag) = current_utc_day_and_tag();
-    let active_name = format!("{LOG_FILENAME_PREFIX}.{date_tag}");
-    enforce_logs_dir_budget(logs_dir, Some(&active_name), LogDiskBudget::default())
+    let primary_today = format!("{LOG_FILENAME_PREFIX}.{date_tag}");
+    let ui_today = format!("{UI_WORKER_LOG_FILENAME_PREFIX}.{date_tag}");
+    enforce_logs_dir_budget_multi(
+        logs_dir,
+        &[primary_today.as_str(), ui_today.as_str()],
+        LogDiskBudget::default(),
+    )
 }
 
 fn current_utc_day_and_tag() -> (i64, String) {
@@ -627,29 +723,60 @@ type SharedSink = Arc<Mutex<RedactingLogWriter<DeduplicatingLogWriter<DiskBounde
 #[derive(Clone)]
 struct SharedMakeWriter(SharedSink);
 
-struct LockedSinkGuard(SharedSink);
+/// Per-event buffered writer that assembles all `tracing_subscriber::fmt` write fragments
+/// for a single log record locally and commits them under one mutex acquisition on flush/drop,
+/// preventing multi-threaded line interleaving that could split home paths past redaction.
+struct BufferedAtomicSinkGuard {
+    sink: SharedSink,
+    buf: Vec<u8>,
+}
 
-impl Write for LockedSinkGuard {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.lock() {
-            Ok(mut guard) => guard.write(buf),
-            Err(_) => Ok(buf.len()),
+impl BufferedAtomicSinkGuard {
+    fn commit_buffered(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
         }
+        let res = match self.sink.lock() {
+            Ok(mut guard) => guard.write_all(&self.buf),
+            Err(_) => Ok(()),
+        };
+        self.buf.clear();
+        res
+    }
+}
+
+impl Write for BufferedAtomicSinkGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        if self.buf.len() >= MAX_REDACT_LINE_BUFFER_BYTES {
+            self.commit_buffered()?;
+        }
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        match self.0.lock() {
+        self.commit_buffered()?;
+        match self.sink.lock() {
             Ok(mut guard) => guard.flush(),
             Err(_) => Ok(()),
         }
     }
 }
 
+impl Drop for BufferedAtomicSinkGuard {
+    fn drop(&mut self) {
+        let _ = self.commit_buffered();
+    }
+}
+
 impl<'a> MakeWriter<'a> for SharedMakeWriter {
-    type Writer = LockedSinkGuard;
+    type Writer = BufferedAtomicSinkGuard;
 
     fn make_writer(&'a self) -> Self::Writer {
-        LockedSinkGuard(Arc::clone(&self.0))
+        BufferedAtomicSinkGuard {
+            sink: Arc::clone(&self.0),
+            buf: Vec::with_capacity(256),
+        }
     }
 }
 
@@ -666,8 +793,22 @@ impl Drop for LogFlushGuard {
 
 /// Builds a daily-rolling, home-path-redacted, deduplicating, disk-budget-bounded log sink under `logs_dir`.
 pub fn build_rolling_log_sink(logs_dir: &Path) -> Option<LogFlushGuard> {
-    let rolling =
-        DiskBoundedRollingLog::open(logs_dir, LogDiskBudget::default(), current_utc_day_and_tag)?;
+    build_rolling_log_sink_for_role(logs_dir, LogProcessRole::Primary)
+}
+
+/// Builds a role-scoped daily-rolling log sink so daemon and ephemeral UI workers never contend
+/// on or truncate each other's active log file.
+pub fn build_rolling_log_sink_for_role(
+    logs_dir: &Path,
+    role: LogProcessRole,
+) -> Option<LogFlushGuard> {
+    let rolling = DiskBoundedRollingLog::open_with_options(
+        logs_dir,
+        role.filename_prefix(),
+        role.owns_directory_budget(),
+        role.budget(),
+        current_utc_day_and_tag,
+    )?;
     let dedup = DeduplicatingLogWriter::new(rolling);
     let redacting = RedactingLogWriter::new(dedup);
     Some(LogFlushGuard(Arc::new(Mutex::new(redacting))))
@@ -694,7 +835,12 @@ pub fn build_default_log_filter() -> EnvFilter {
 
 /// Initializes process-wide `tracing` file logging and the sanitized panic hook under `logs_dir`.
 pub fn init_logging_at(logs_dir: &Path) -> Option<LogFlushGuard> {
-    let guard = build_rolling_log_sink(logs_dir)?;
+    init_logging_at_with_role(logs_dir, LogProcessRole::Primary)
+}
+
+/// Initializes process-wide `tracing` file logging for a specific [`LogProcessRole`].
+pub fn init_logging_at_with_role(logs_dir: &Path, role: LogProcessRole) -> Option<LogFlushGuard> {
+    let guard = build_rolling_log_sink_for_role(logs_dir, role)?;
     let writer = SharedMakeWriter(Arc::clone(&guard.0));
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| build_default_log_filter());
 
@@ -1168,5 +1314,128 @@ mod tests {
                 "default filter must not suppress {app_target}: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn counterexample_ui_worker_startup_never_truncates_active_daemon_log_and_respects_combined_day_cap()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_log_dual_proc_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+
+        let (_, today_tag) = current_utc_day_and_tag();
+        let daemon_path = dir.join(format!("clipboardx.log.{today_tag}"));
+        let ui_path = dir.join(format!("clipboardx-ui.log.{today_tag}"));
+
+        // Daemon writes up to its cap plus a small sentinel line.
+        let daemon_guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::Daemon);
+        assert!(daemon_guard.is_some());
+        if let Some(ref g) = daemon_guard {
+            let mut w = SharedMakeWriter(Arc::clone(&g.0)).make_writer();
+            assert!(w.write_all(b"INFO daemon-sentinel-line\n").is_ok());
+            assert!(w.flush().is_ok());
+        }
+        let daemon_before = fs::read_to_string(&daemon_path).unwrap_or_default();
+        assert!(daemon_before.contains("daemon-sentinel-line"));
+
+        // Ephemeral UI worker launches in the same logs_dir and writes its own file without
+        // touching or truncating the active daemon log.
+        let ui_guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::UiWorker);
+        assert!(ui_guard.is_some());
+        if let Some(ref g) = ui_guard {
+            let mut w = SharedMakeWriter(Arc::clone(&g.0)).make_writer();
+            assert!(w.write_all(b"WARN ui-worker-event\n").is_ok());
+            assert!(w.flush().is_ok());
+        }
+
+        let daemon_after = fs::read_to_string(&daemon_path).unwrap_or_default();
+        let ui_after = fs::read_to_string(&ui_path).unwrap_or_default();
+        assert_eq!(daemon_before, daemon_after);
+        assert!(ui_after.contains("ui-worker-event"));
+
+        // Combined dual-process daily cap must not exceed the single-process 8 MiB ceiling.
+        assert_eq!(
+            LogProcessRole::Daemon.budget().max_bytes_per_day
+                + LogProcessRole::UiWorker.budget().max_bytes_per_day,
+            MAX_LOG_BYTES_PER_DAY
+        );
+
+        drop(ui_guard);
+        drop(daemon_guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn property_concurrent_multi_thread_log_writes_never_interleave_or_leak_home_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_log_mt_atomic_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::Primary);
+        assert!(guard.is_some());
+        let Some(guard) = guard else {
+            return;
+        };
+
+        let make = SharedMakeWriter(Arc::clone(&guard.0));
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let mw = make.clone();
+                std::thread::spawn(move || {
+                    for seq in 0..40 {
+                        let mut writer = mw.make_writer();
+                        let _ = writer.write_all(b"2026-12-16T00:00:00Z INFO ");
+                        let _ = writer.write_all(format!("tid={tid} seq={seq} path=").as_bytes());
+                        let _ = writer.write_all(b"C:\\Users\\");
+                        std::thread::yield_now();
+                        let _ = writer.write_all(format!("SecretUser{tid}").as_bytes());
+                        let _ = writer.write_all(b"\\AppData\\Local\\ClipboardX ");
+                        let _ = writer.write_all(b"/Users/");
+                        std::thread::yield_now();
+                        let _ = writer.write_all(format!("MacUser{tid}/Library\n").as_bytes());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().is_ok());
+        }
+        drop(guard);
+
+        let (_, today_tag) = current_utc_day_and_tag();
+        let content =
+            fs::read_to_string(dir.join(format!("clipboardx.log.{today_tag}"))).unwrap_or_default();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            320,
+            "all 8x40 concurrent lines must arrive intact"
+        );
+        for line in &lines {
+            assert!(
+                !line.contains("SecretUser") && !line.contains("MacUser"),
+                "redaction bypassed by multi-thread interleaving: {line}"
+            );
+            assert!(line.starts_with("2026-12-16T00:00:00Z INFO tid="), "{line}");
+            assert!(
+                line.contains("<HOME>\\AppData\\Local\\ClipboardX"),
+                "{line}"
+            );
+            assert!(line.contains("<HOME>/Library"), "{line}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

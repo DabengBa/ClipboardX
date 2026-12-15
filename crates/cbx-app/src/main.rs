@@ -456,7 +456,8 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
             return ExitCode::FAILURE;
         }
     };
-    let log_guard = logging::init_logging_at(&paths.logs_dir);
+    let log_guard =
+        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::UiWorker);
     let runtime = match AppRuntime::bootstrap_ui_worker(paths, worker_args.isolated_local_secret) {
         Ok(rt) => rt,
         Err(err) => {
