@@ -87,12 +87,20 @@
 
 ### Homebrew（macOS 13 及以上，Apple Silicon / Intel）
 
-本仓库同时提供 [Homebrew Cask](Casks/clipboardx.rb)，无需手动选择架构。首次安装：
+本仓库同时作为 Homebrew tap，自动选择对应架构的安装包。首次安装时添加 tap，再选择一个通道：
 
 ```bash
 brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
-brew install --cask gxszone/clipboardx/clipboardx
 ```
+
+| 通道 | 安装命令 |
+| :--- | :--- |
+| [稳定版](Casks/clipboardx.rb) | `brew install --cask gxszone/clipboardx/clipboardx` |
+| [Beta 版](Casks/clipboardx@beta.rb) | `brew install --cask gxszone/clipboardx/clipboardx@beta` |
+
+两个通道共用 `ClipboardX.app` 和本地数据，不能同时安装。切换前请备份数据，先普通卸载当前版本（**不要加 `--zap`**），再安装另一版本。旧版本可能无法读取新版数据。Homebrew 不会修改应用内更新通道；如使用应用内更新，请在「设置 → 关于」中选择相应通道。
+
+以下命令以稳定版为例，Beta 版请将 `clipboardx` 替换为 `clipboardx@beta`（tap 名称不变）。
 
 - **升级**：可使用应用内更新，或运行 `brew upgrade --cask --greedy clipboardx`。
 - **普通卸载**：`brew uninstall --cask clipboardx` 保留本地数据和设置。若已开启登录自启，请先在应用内关闭。
