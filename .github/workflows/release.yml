@@ -401,3 +401,46 @@ jobs:
           body_path: release_notes.md
           generate_release_notes: false
           files: artifacts/*
+
+      - name: Update Homebrew Cask
+        if: github.repository == 'GXSZone/ClipboardX'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || exit 0
+          version=${RELEASE_TAG#v}
+          cask=clipboardx
+          if [[ $version == *-beta.* ]]; then cask+='@beta'; fi
+
+          # 发布时检出的是标签；基于默认分支的最新文件更新，避免重跑旧标签导致回退。
+          endpoint="repos/$GITHUB_REPOSITORY/contents/Casks/$cask.rb"
+          file=$(gh api "$endpoint")
+          source=$(jq -er '.content | gsub("\n"; "") | @base64d' <<< "$file")
+          current=$(awk -F '"' '/^  version / {print $2}' <<< "$source")
+          [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || exit 1
+          if ! printf '%s\n' "$current" "$version" | sort -V -C; then exit 0; fi
+
+          arm=$(awk '$2 == "clipboardx-macos-aarch64.zip" {print $1}' artifacts/SHA256SUMS.txt)
+          intel=$(awk '$2 == "clipboardx-macos-x86_64.zip" {print $1}' artifacts/SHA256SUMS.txt)
+          if [[ ! $arm =~ ^[a-f0-9]{64}$ || ! $intel =~ ^[a-f0-9]{64}$ ]]; then
+            echo '::error::macOS ZIP 校验值缺失、重复或格式错误'
+            exit 1
+          fi
+          updated=$(sed -E \
+            -e "/^  version /s/\"[^\"]+\"/\"$version\"/" \
+            -e "/^  sha256 arm:/s/[a-f0-9]{64}/$arm/" \
+            -e "/^ +intel:/s/[a-f0-9]{64}/$intel/" <<< "$source")
+          grep -Fq "version \"$version\"" <<< "$updated"
+          grep -Eq "^  sha256 arm: +\"$arm\"," <<< "$updated"
+          grep -Eq "^ +intel: +\"$intel\"" <<< "$updated"
+          if [[ $updated == "$source" ]]; then exit 0; fi
+          if [[ $current == "$version" ]]; then echo '::error::同一版本的校验值发生变化'; exit 1; fi
+
+          # 只写一个文件；若并发修改导致 blob SHA 过期，GitHub 会拒绝写入。
+          gh api --method PUT "$endpoint" -f branch="$DEFAULT_BRANCH" \
+            -f sha="$(jq -er .sha <<< "$file")" \
+            -f content="$(printf '%s\n' "$updated" | base64 | tr -d '\n')" \
+            -f message="chore(homebrew): $cask $version" --jq '.commit.html_url'
