@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, NativeCapsuleController,
+    BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock, NativeCapsuleController,
     ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot,
     TrayController, sync_launch_at_startup_for_os,
 };
@@ -38,13 +38,12 @@ fn run_registered_macos_shutdown_flush() {
     MACOS_SHUTDOWN_SLOT.invoke_lock_free();
 }
 
-/// Decodes the embedded 64x64 brand tray icon PNG into `(rgba_pixels, width, height)`.
-pub fn decode_brand_tray_icon_rgba() -> Result<(Vec<u8>, u32, u32), PlatformError> {
-    let decoded = image::load_from_memory(BRAND_TRAY_ICON_PNG)
-        .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?
-        .to_rgba8();
-    let (width, height) = decoded.dimensions();
-    Ok((decoded.into_raw(), width, height))
+fn decode_tray_template() -> Result<image::RgbaImage, PlatformError> {
+    image::load_from_memory(BRAND_TRAY_TEMPLATE_PNG)
+        .map(image::DynamicImage::into_rgba8)
+        .map_err(|err| {
+            PlatformError::Tray(format!("decode macOS tray template icon failed: {err}"))
+        })
 }
 
 /// Resolves the stitched multi-display physical anchor `(x, y)` for a macOS tray right-click.
@@ -227,8 +226,9 @@ impl DesktopBackend for MacosDesktopBackend {
         while TrayIconEvent::receiver().try_recv().is_ok() {}
         while MenuEvent::receiver().try_recv().is_ok() {}
 
-        let (rgba, width, height) = decode_brand_tray_icon_rgba()?;
-        let icon = Icon::from_rgba(rgba, width, height)
+        let template = decode_tray_template()?;
+        let (width, height) = template.dimensions();
+        let icon = Icon::from_rgba(template.into_raw(), width, height)
             .map_err(|err| PlatformError::Tray(format!("build tray icon pixels failed: {err}")))?;
 
         let item_show =
@@ -268,7 +268,7 @@ impl DesktopBackend for MacosDesktopBackend {
         let tray = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
             .with_tooltip(TRAY_APP_TITLE)
-            .with_icon(icon)
+            .with_icon_templated(icon)
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
@@ -293,7 +293,7 @@ impl DesktopBackend for MacosDesktopBackend {
         _initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         let _slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
-        let _ = decode_brand_tray_icon_rgba()?;
+        decode_tray_template()?;
         Err(PlatformError::Unsupported(
             "macOS desktop tray requires macOS".to_owned(),
         ))
@@ -343,10 +343,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_brand_tray_icon_decodes_to_64x64_rgba_buffer() -> Result<(), PlatformError> {
-        let (rgba, width, height) = decode_brand_tray_icon_rgba()?;
-        assert_eq!((width, height), (64, 64));
-        assert_eq!(rgba.len(), 64 * 64 * 4);
+    fn embedded_macos_tray_template_is_a_monochrome_mask() -> Result<(), PlatformError> {
+        let template = decode_tray_template()?;
+        let (width, height) = template.dimensions();
+        assert_eq!((width, height), (44, 44));
+        assert_eq!(template.as_raw().len(), (width * height * 4) as usize);
+
+        let mut visible_pixels = 0;
+        for (x, y, &image::Rgba([r, g, b, a])) in template.enumerate_pixels() {
+            if a == 0 {
+                continue;
+            }
+            assert!(
+                x > 0 && x < width - 1 && y > 0 && y < height - 1,
+                "border pixel ({x}, {y}) must be transparent"
+            );
+            assert_eq!((r, g, b), (0, 0, 0), "pixel ({x}, {y}) must be black");
+            visible_pixels += 1;
+        }
+        assert!(
+            visible_pixels > 200 && visible_pixels < width * height / 2,
+            "unexpected template coverage: {visible_pixels} visible pixels"
+        );
         Ok(())
     }
 

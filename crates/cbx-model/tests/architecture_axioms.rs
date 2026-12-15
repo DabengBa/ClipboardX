@@ -822,6 +822,8 @@ fn governance_files_brand_assets_and_forbidden_dirs_check() {
         "assets/brand/app_icon_1024.png",
         "assets/brand/clipboardx.ico",
         "assets/brand/tray_icon_64.png",
+        "assets/brand/tray_icon_macos_template.svg",
+        "assets/brand/tray_icon_macos_template_44.png",
     ] {
         assert!(
             root.join(required).is_file(),
