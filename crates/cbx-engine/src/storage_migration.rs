@@ -647,6 +647,19 @@ pub fn reconcile_pending_storage_migration_in(
             }
         }
         StorageSwitchMode::MigrateCurrent => {
+            if directory_contains_existing_dataset(&pending.to_dir) {
+                let notice = MigrationNotice {
+                    kind: MigrationNoticeKind::RolledBackError,
+                    target_dir: pending.to_dir,
+                    detail: Some(
+                        "target directory already contains an existing ClipboardX dataset; refusing to overwrite"
+                            .to_owned(),
+                    ),
+                };
+                cfg.last_notice = Some(notice.clone());
+                save_storage_location_config_atomic(bootstrap_dir, &cfg)?;
+                return Ok(Some(notice));
+            }
             let mut journal = RollbackJournal::default();
             let mut migrated_sources = Vec::new();
             let copy_res = fs::create_dir_all(&pending.to_dir)
@@ -1128,5 +1141,44 @@ mod tests {
                 proptest::prop_assert!(storage_location_pointer_path(&bootstrap).is_file());
             }
         }
+    }
+
+    #[test]
+    fn counterexample_migrate_current_refuses_to_clobber_existing_dataset_in_target_dir()
+    -> TestResult {
+        let bootstrap = unique_temp_dir("conflict_boot");
+        let target = unique_temp_dir("conflict_target");
+        fs::write(bootstrap.join("history.db"), b"source-history-v1")?;
+        fs::write(
+            target.join("history.db"),
+            b"existing-target-history-precious",
+        )?;
+
+        let cfg = StorageLocationConfig {
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: bootstrap.clone(),
+                to_dir: target.clone(),
+                target_is_default: false,
+                mode: StorageSwitchMode::MigrateCurrent,
+            }),
+            ..StorageLocationConfig::default()
+        };
+        save_storage_location_config_atomic(&bootstrap, &cfg)?;
+
+        let notice = reconcile_pending_storage_migration_in(&bootstrap)?
+            .ok_or("expected RolledBackError notice")?;
+        assert_eq!(notice.kind, MigrationNoticeKind::RolledBackError);
+        assert_eq!(
+            fs::read(target.join("history.db"))?,
+            b"existing-target-history-precious"
+        );
+        assert_eq!(
+            fs::read(bootstrap.join("history.db"))?,
+            b"source-history-v1"
+        );
+
+        let _ = fs::remove_dir_all(&bootstrap);
+        let _ = fs::remove_dir_all(&target);
+        Ok(())
     }
 }

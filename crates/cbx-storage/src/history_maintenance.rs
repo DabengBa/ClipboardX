@@ -2,7 +2,10 @@
 //! retention policy eviction, expired OTP cleanup, multi-table reference-counted blob GC,
 //! and SQLite space reclamation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use cbx_model::{
     ClipItemId, ClipLifecycleState, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind,
@@ -537,6 +540,95 @@ impl HistoryStore {
 
     pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
         self.gc_blobs_if_unreferenced([hash])
+    }
+
+    /// Scans `blobs_dir` for crash-orphaned `.blob` files whose modification timestamp is older
+    /// than `min_age` (default 10 minutes in background maintenance) and that are not referenced by
+    /// any active or pending-eviction row in `clip_items` or `item_formats`.
+    pub fn sweep_orphan_blobs(
+        &self,
+        blobs_dir: &Path,
+        min_age: Duration,
+    ) -> Result<usize, StorageError> {
+        if !blobs_dir.is_dir() {
+            return Ok(0);
+        }
+        let now = SystemTime::now();
+        let mut stale_disk_blobs = Vec::new();
+        let Ok(shards) = fs::read_dir(blobs_dir) else {
+            return Ok(0);
+        };
+        for shard in shards.flatten() {
+            let shard_path = shard.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("blob") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .unwrap_or(Duration::ZERO);
+                if age < min_age {
+                    continue;
+                }
+                stale_disk_blobs.push((stem.to_ascii_lowercase(), path));
+            }
+        }
+        if stale_disk_blobs.is_empty() {
+            return Ok(0);
+        }
+
+        let live_refs: HashSet<String> = {
+            let conn = self.lock_conn()?;
+            let mut refs = HashSet::new();
+            for sql in [
+                "SELECT blob_ref FROM clip_items WHERE blob_ref IS NOT NULL",
+                "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
+                "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
+            ] {
+                let mut stmt = conn.prepare(sql).map_err(|err| {
+                    StorageError::Database(format!("sweep_orphan_blobs prepare: {err}"))
+                })?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|err| {
+                        StorageError::Database(format!("sweep_orphan_blobs query: {err}"))
+                    })?;
+                for row in rows {
+                    let hash = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                    refs.insert(hash.to_ascii_lowercase());
+                }
+            }
+            refs
+        };
+
+        let mut removed = 0usize;
+        for (hash, path) in stale_disk_blobs {
+            if !live_refs.contains(&hash) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Checks candidate CAS blob hashes against partial covering indexes inside a single connection

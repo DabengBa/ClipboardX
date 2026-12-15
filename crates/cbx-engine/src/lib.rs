@@ -28,6 +28,7 @@ pub mod search;
 mod search_match;
 pub mod semantic;
 pub mod service;
+mod service_ingest;
 #[cfg(feature = "sync")]
 pub mod service_sync;
 pub mod service_tags;

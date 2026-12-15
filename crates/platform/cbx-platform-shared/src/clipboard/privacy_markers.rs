@@ -204,12 +204,29 @@ const KNOWN_BROWSER_APP_TOKENS: &[&str] = &[
     "firefox",
     "waterfox",
     "librewolf",
+    "floorp",
+    "mullvad",
+    "tor browser",
     "zen",
     "brave",
     "arc",
     "safari",
+    "orion",
     "vivaldi",
     "opera",
+    "opera gx",
+    "yandex",
+    "thorium",
+    "helium",
+    "qqbrowser",
+    "360se",
+    "360chrome",
+    "quark",
+    "ucbrowser",
+    "sogouexplorer",
+    "epiphany",
+    "falkon",
+    "qutebrowser",
 ];
 
 const PASSWORD_EXTENSION_KEYWORDS: &[&str] = &[
@@ -311,8 +328,24 @@ pub fn is_private_browser_window_title(app_name: &str, window_title: Option<&str
         || lower.contains("private window")
         || lower.contains("incognito")
         || lower.contains("无痕")
+        || lower.contains("無痕")
         || lower.contains("隐私窗口")
+        || lower.contains("隱私視窗")
         || lower.contains("隐私浏览")
+        || lower.contains("隱私瀏覽")
+        || lower.contains("シークレット")
+        || lower.contains("プライベート")
+        || lower.contains("시크릿")
+        || lower.contains("사생활 보호")
+        || lower.contains("inkognito")
+        || lower.contains("privates fenster")
+        || lower.contains("navigation privée")
+        || lower.contains("navegación privada")
+        || lower.contains("incógnito")
+        || lower.contains("navigazione in incognito")
+        || lower.contains("navegação anônima")
+        || lower.contains("инкогнито")
+        || lower.contains("приватный просмотр")
         || lower.ends_with(" - private")
         || lower.ends_with(" — private")
         || lower.contains("(private)")
@@ -1406,5 +1439,29 @@ mod tests {
         ] {
             assert!(!has_deferred_word_link_formats(&incomplete));
         }
+    }
+
+    #[test]
+    fn counterexample_multilingual_private_windows_and_extended_browsers_are_suppressed() {
+        for (app, title) in [
+            ("chrome.exe", "新分頁 (無痕) - Google Chrome"),
+            ("firefox", "新規プライベートウィンドウ — Mozilla Firefox"),
+            ("chrome", "시크릿 탭 - Chrome"),
+            ("chromium", "Neuer Inkognito-Tab - Chromium"),
+            ("firefox", "Navigation privée - Firefox"),
+            ("msedge.exe", "Nueva ventana de incógnito - Edge"),
+            ("yandex.exe", "Режим инкогнито - Yandex"),
+            ("qqbrowser.exe", "无痕窗口 - QQ浏览器"),
+            ("floorp", "Private Browsing — Floorp"),
+        ] {
+            assert!(
+                is_private_browser_window_title(app, Some(title)),
+                "expected private session detection for ({app}, {title})"
+            );
+        }
+        assert!(!is_private_browser_window_title(
+            "notepad.exe",
+            Some("notes about incognito mode")
+        ));
     }
 }

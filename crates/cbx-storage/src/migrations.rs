@@ -72,7 +72,13 @@ CREATE TRIGGER IF NOT EXISTS clip_items_ad AFTER DELETE ON clip_items BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS clip_items_au
-AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
+AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items
+WHEN OLD.search_text IS NOT NEW.search_text
+  OR OLD.alias IS NOT NEW.alias
+  OR OLD.pinyin_index IS NOT NEW.pinyin_index
+  OR OLD.ocr_text IS NOT NEW.ocr_text
+  OR OLD.source_app_name IS NOT NEW.source_app_name
+BEGIN
     INSERT INTO clip_items_fts(clip_items_fts, rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
     VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
     INSERT INTO clip_items_fts(rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
@@ -163,7 +169,13 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
             ON clip_items(last_pasted_at DESC) WHERE last_pasted_at IS NOT NULL;
         DROP TRIGGER IF EXISTS clip_items_au;
         CREATE TRIGGER clip_items_au
-        AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
+        AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items
+        WHEN OLD.search_text IS NOT NEW.search_text
+          OR OLD.alias IS NOT NEW.alias
+          OR OLD.pinyin_index IS NOT NEW.pinyin_index
+          OR OLD.ocr_text IS NOT NEW.ocr_text
+          OR OLD.source_app_name IS NOT NEW.source_app_name
+        BEGIN
             INSERT INTO clip_items_fts(clip_items_fts, rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
             VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
             INSERT INTO clip_items_fts(rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)

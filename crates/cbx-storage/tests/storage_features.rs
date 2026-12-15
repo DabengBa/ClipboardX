@@ -353,3 +353,53 @@ fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResu
 
     Ok(())
 }
+
+#[test]
+fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_live_refs()
+-> TestResult {
+    let dir = TempDirGuard::new("touch_and_orphan_gc")?;
+    let blobs_dir = dir.path().join("blobs");
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), Arc::clone(&blobs))?;
+
+    let older_rec = make_text_record("older item", 1_000);
+    let newer_rec = make_text_record("newer item", 10_000);
+    let older_id = store.upsert_item(&older_rec)?;
+    let _newer_id = store.upsert_item(&newer_rec)?;
+
+    // Even if system clock regresses (now_ms = 5_000 < 10_000), move_to_top must strictly promote
+    // `older_id` above `newer_id`.
+    let touched = store
+        .touch_if_content_hash_exists(&older_rec.content_hash, 5_000, true)?
+        .ok_or("expected touched item")?;
+    assert_eq!(touched.id, older_id);
+    assert!(touched.updated_at_ms > 10_000);
+
+    // Seed one live CAS blob referenced by an item and one unreferenced orphan `.blob` on disk.
+    let live_hash = blobs.put_bytes(b"live-payload-bytes")?;
+    let mut live_rec = make_text_record("live blob holder", 20_000);
+    live_rec.blob_ref = Some(live_hash.clone());
+    store.upsert_item(&live_rec)?;
+
+    let orphan_hash = "ab".repeat(32);
+    let orphan_dir = blobs_dir.join("ab");
+    std::fs::create_dir_all(&orphan_dir)?;
+    let orphan_path = orphan_dir.join(format!("{orphan_hash}.blob"));
+    std::fs::write(&orphan_path, b"crash-orphaned-bytes")?;
+
+    // With a 1-hour min_age, the freshly written orphan is protected from premature GC.
+    assert_eq!(
+        store.sweep_orphan_blobs(&blobs_dir, std::time::Duration::from_secs(3_600))?,
+        0
+    );
+    assert!(orphan_path.exists());
+
+    // With min_age == 0, the unreferenced orphan is swept while the live blob remains intact.
+    assert_eq!(
+        store.sweep_orphan_blobs(&blobs_dir, std::time::Duration::ZERO)?,
+        1
+    );
+    assert!(!orphan_path.exists());
+    assert_eq!(blobs.get_bytes(&live_hash)?, b"live-payload-bytes");
+    Ok(())
+}

@@ -22,6 +22,22 @@ pub const PENDING_EVICTION_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
 /// cannot grow disk consumption unboundedly within the 72-hour window.
 pub const MAX_PENDING_EVICTION_POOL_ITEMS: usize = 500;
 
+/// Hard byte budget (`256 MiB`) for the pending-eviction buffer so large images do not occupy
+/// gigabytes of disk space while awaiting the 72-hour undo window.
+pub const MAX_PENDING_EVICTION_POOL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum rows moved from `active` to `pending_eviction` per single retention transaction so
+/// large historical backlogs never hold the SQLite write lock for multiple seconds.
+pub const PRUNE_RETENTION_STAGE1_BATCH_LIMIT: usize = 500;
+
+/// Outcome of a single [`HistoryStore::prune_retention_returning_ids`] pass enabling `O(k)`
+/// incremental removal from in-memory indexes without reloading the entire database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneRetentionOutcome {
+    pub removed_active_ids: Vec<ClipItemId>,
+    pub affected_count: usize,
+}
+
 /// Normalizes a raw user tag input by trimming surrounding whitespace and stripping leading `#`
 /// prefixes. Returns `None` when the resulting tag name is empty or contains control characters.
 pub fn normalize_tag_input(raw: &str) -> Option<String> {
@@ -91,18 +107,32 @@ impl HistoryStore {
         policy: &RetentionPolicy,
         now_ms: i64,
     ) -> Result<usize, StorageError> {
+        Ok(self
+            .prune_retention_returning_ids(policy, now_ms)?
+            .affected_count)
+    }
+
+    /// Bounded two-stage retention pass returning both the exact IDs evicted from `active` state
+    /// (for `O(k)` incremental `HotIndex` updates) and the total deduplicated affected count.
+    pub fn prune_retention_returning_ids(
+        &self,
+        policy: &RetentionPolicy,
+        now_ms: i64,
+    ) -> Result<PruneRetentionOutcome, StorageError> {
         let prune_by_days = policy.max_days > 0;
         let prune_by_items = policy.max_items > 0;
 
-        let (affected_count, orphaned_blobs, tombstoned_any) = {
+        let (removed_active_ids, affected_count, orphaned_blobs, tombstoned_any) = {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("prune_retention tx: {err}")))?;
 
             let mut affected_ids = BTreeSet::new();
+            let mut removed_active = Vec::new();
 
-            // Stage 1: Move overflowing unprotected `active` items into `pending_eviction`.
+            // Stage 1: Move overflowing unprotected `active` items into `pending_eviction` in
+            // bounded batches of `PRUNE_RETENTION_STAGE1_BATCH_LIMIT`.
             if prune_by_days || prune_by_items {
                 let cutoff_ms = now_ms.saturating_sub((policy.max_days as i64) * 86_400_000);
                 let mut conditions = Vec::new();
@@ -125,13 +155,18 @@ impl HistoryStore {
                     ));
                 }
 
+                bind_vals.push(rusqlite::types::Value::Integer(
+                    PRUNE_RETENTION_STAGE1_BATCH_LIMIT as i64,
+                ));
                 let stage1_sql = format!(
                     "SELECT id, COALESCE(sync_uuid, '')
                      FROM clip_items
                      WHERE {UNPROTECTED_ACTIVE_CLAUSE}
                        AND ({})
-                     ORDER BY updated_at ASC, id ASC",
-                    conditions.join(" OR ")
+                     ORDER BY updated_at ASC, id ASC
+                     LIMIT ?{}",
+                    conditions.join(" OR "),
+                    bind_vals.len()
                 );
 
                 let stage1_targets: Vec<(i64, String)> = {
@@ -174,16 +209,18 @@ impl HistoryStore {
                                 StorageError::Database(format!("prune stage1 update {id}: {err}"))
                             })?;
                         affected_ids.insert(id);
+                        removed_active.push(ClipItemId(id));
                     }
                 }
             }
 
-            // Stage 2: Tombstone pending-eviction items older than 72h or overflowing the 500-item pool cap.
+            // Stage 2: Tombstone pending-eviction items older than 72h, overflowing the 500-item
+            // pool cap, or exceeding the 256 MiB retained byte ceiling (oldest evicted first).
             let grace_cutoff_ms = now_ms.saturating_sub(PENDING_EVICTION_GRACE_MS);
-            let pool_rows: Vec<(i64, String, i64)> = {
+            let pool_rows: Vec<(i64, String, i64, u64)> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT id, COALESCE(sync_uuid, ''), COALESCE(deleted_at, 0)
+                        "SELECT id, COALESCE(sync_uuid, ''), COALESCE(deleted_at, 0), MAX(byte_size, 0)
                          FROM clip_items
                          WHERE lifecycle_state = 'pending_eviction'
                          ORDER BY COALESCE(deleted_at, 0) ASC, updated_at ASC, id ASC",
@@ -192,7 +229,10 @@ impl HistoryStore {
                         StorageError::Database(format!("prune stage2 prepare failed: {err}"))
                     })?;
                 let rows = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .query_map([], |r| {
+                        let size_i64: i64 = r.get(3)?;
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, size_i64.max(0) as u64))
+                    })
                     .map_err(|err| {
                         StorageError::Database(format!("prune stage2 query failed: {err}"))
                     })?;
@@ -203,14 +243,31 @@ impl HistoryStore {
                 list
             };
 
-            let overflow_count = pool_rows
-                .len()
-                .saturating_sub(MAX_PENDING_EVICTION_POOL_ITEMS);
+            let mut evict_flags = vec![false; pool_rows.len()];
+            let mut kept_items = 0usize;
+            let mut kept_bytes = 0u64;
+            for idx in (0..pool_rows.len()).rev() {
+                let (_, _, deleted_at, item_bytes) = &pool_rows[idx];
+                if *deleted_at <= grace_cutoff_ms {
+                    evict_flags[idx] = true;
+                    continue;
+                }
+                let next_bytes = kept_bytes.saturating_add(*item_bytes);
+                let exceeds_items = kept_items >= MAX_PENDING_EVICTION_POOL_ITEMS;
+                let exceeds_bytes = kept_items > 0 && next_bytes > MAX_PENDING_EVICTION_POOL_BYTES;
+                if exceeds_items || exceeds_bytes {
+                    evict_flags[idx] = true;
+                } else {
+                    kept_items += 1;
+                    kept_bytes = next_bytes;
+                }
+            }
+
             let mut blobs = BTreeSet::new();
             let mut tombstoned = false;
 
-            for (idx, (id, cur_uuid, deleted_at)) in pool_rows.into_iter().enumerate() {
-                if deleted_at <= grace_cutoff_ms || idx < overflow_count {
+            for (idx, (id, cur_uuid, _, _)) in pool_rows.into_iter().enumerate() {
+                if evict_flags[idx] {
                     let sync_uuid = ensure_item_uuid(cur_uuid, now_ms);
                     let hlc = self.next_hlc_sortable(now_ms);
                     for hash in tombstone_item_tx(&tx, id, &sync_uuid, &hlc, now_ms)? {
@@ -224,7 +281,7 @@ impl HistoryStore {
             tx.commit().map_err(|err| {
                 StorageError::Database(format!("prune_retention commit failed: {err}"))
             })?;
-            (affected_ids.len(), blobs, tombstoned)
+            (removed_active, affected_ids.len(), blobs, tombstoned)
         };
 
         for hash in orphaned_blobs {
@@ -233,7 +290,10 @@ impl HistoryStore {
         if tombstoned_any {
             let _ = self.reclaim_disk_space();
         }
-        Ok(affected_count)
+        Ok(PruneRetentionOutcome {
+            removed_active_ids,
+            affected_count,
+        })
     }
 
     /// Queries live item count, total retained payload bytes, and oldest eviction timestamp

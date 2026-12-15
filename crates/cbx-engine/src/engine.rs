@@ -841,18 +841,28 @@ impl CoreEngine {
     }
 
     pub fn prune_retention(&mut self) -> Result<usize, ClipboardXError> {
-        let deleted = self.service.prune_retention(&self.config.retention)?;
-        if deleted > 0 {
+        let outcome = self
+            .service
+            .prune_retention_returning_ids(&self.config.retention)?;
+        if outcome.affected_count > 0 {
             if self.daemon_headless {
                 self.service.shrink_memory();
                 self.notify_daemon_mutation();
             } else {
-                self.reload_hot_index()?;
+                if self.hot_index.is_complete_mirror() {
+                    for id in outcome.removed_active_ids {
+                        let _ = self.hot_index.remove(id);
+                    }
+                    self.hot_index
+                        .set_total_db_count(self.service.total_count()?);
+                } else {
+                    self.reload_hot_index()?;
+                }
                 self.refresh_tags_and_eviction_cache()?;
                 self.publish_background_snapshot()?;
             }
         }
-        Ok(deleted)
+        Ok(outcome.affected_count)
     }
 
     pub fn restore_all_pending_eviction(&mut self) -> Result<usize, ClipboardXError> {

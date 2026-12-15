@@ -211,20 +211,20 @@ impl HistoryStore {
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists tx failed: {err}"))
             })?;
-        let existing: Option<(i64, String)> = tx
+        let existing: Option<(i64, String, Option<i64>)> = tx
             .query_row(
-                "SELECT id, COALESCE(sync_uuid, '')
+                "SELECT id, COALESCE(sync_uuid, ''), pin_order
                  FROM clip_items
                  WHERE content_hash = ?1 AND lifecycle_state = 'active'",
                 params![content_hash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists lookup: {err}"))
             })?;
 
-        let Some((id, existing_uuid)) = existing else {
+        let Some((id, existing_uuid, pin_order)) = existing else {
             return Ok(None);
         };
 
@@ -236,6 +236,27 @@ impl HistoryStore {
         let hlc = self.next_hlc_sortable(now_ms);
 
         if move_to_top {
+            let bumped_at = if pin_order.is_none() {
+                let max_other_unpinned: Option<i64> = tx
+                    .query_row(
+                        "SELECT updated_at
+                         FROM clip_items
+                         WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
+                         ORDER BY updated_at DESC
+                         LIMIT 1",
+                        params![id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::Database(format!(
+                            "touch_if_content_hash_exists max unpinned: {err}"
+                        ))
+                    })?;
+                max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)))
+            } else {
+                now_ms
+            };
             tx.execute(
                 "UPDATE clip_items
                  SET updated_at = ?1,
@@ -243,7 +264,7 @@ impl HistoryStore {
                      sync_uuid = ?2,
                      hlc_clock = ?3
                  WHERE id = ?4",
-                params![now_ms, sync_uuid, hlc, id],
+                params![bumped_at, sync_uuid, hlc, id],
             )
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
@@ -313,8 +334,11 @@ impl HistoryStore {
         now_ms: i64,
         move_to_top: bool,
     ) -> Result<bool, StorageError> {
-        let conn = self.lock_conn()?;
-        let row: Option<(String, Option<i64>)> = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("record_paste_usage tx: {err}")))?;
+        let row: Option<(String, Option<i64>)> = tx
             .query_row(
                 "SELECT paste_apps_json, pin_order
                  FROM clip_items
@@ -332,7 +356,7 @@ impl HistoryStore {
         let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
         let should_promote = move_to_top && pin_order.is_none();
         if should_promote {
-            let max_other_unpinned: Option<i64> = conn
+            let max_other_unpinned: Option<i64> = tx
                 .query_row(
                     "SELECT updated_at
                      FROM clip_items
@@ -348,7 +372,7 @@ impl HistoryStore {
                 })?;
             let promoted_at =
                 max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)));
-            conn.execute(
+            tx.execute(
                 "UPDATE clip_items
                  SET paste_count = paste_count + 1,
                      last_pasted_at = ?1,
@@ -359,7 +383,7 @@ impl HistoryStore {
             )
             .map_err(|err| StorageError::Database(format!("record_paste_usage promote: {err}")))?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE clip_items
                  SET paste_count = paste_count + 1,
                      last_pasted_at = ?1,
@@ -369,6 +393,8 @@ impl HistoryStore {
             )
             .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
         }
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("record_paste_usage commit: {err}")))?;
         Ok(should_promote)
     }
 
@@ -671,6 +697,16 @@ impl HistoryStore {
         rec: &NewClipRecord,
         opts: &ImportClipOptions<'_>,
     ) -> Result<bool, StorageError> {
+        Ok(self.import_item_returning_id(rec, opts)?.1)
+    }
+
+    /// Inserts or resurrects an archived record idempotently by `content_hash`, returning both the
+    /// exact [`ClipItemId`] and whether a new/resurrected active row was created (`O(1)`).
+    pub fn import_item_returning_id(
+        &self,
+        rec: &NewClipRecord,
+        opts: &ImportClipOptions<'_>,
+    ) -> Result<(ClipItemId, bool), StorageError> {
         let effective_formats = resolve_effective_formats(rec);
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
         let mut conn = self.lock_conn()?;
@@ -776,7 +812,7 @@ impl HistoryStore {
                 )?;
                 tx.commit()
                     .map_err(|err| StorageError::Database(format!("import commit: {err}")))?;
-                return Ok(true);
+                return Ok((ClipItemId(id), true));
             }
 
             let was_pending =
@@ -823,7 +859,7 @@ impl HistoryStore {
             }
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("import merge commit: {err}")))?;
-            return Ok(was_pending);
+            return Ok((ClipItemId(id), was_pending));
         }
 
         let sync_uuid = UuidV7::generate(opts.created_at_ms).to_string();
@@ -885,7 +921,7 @@ impl HistoryStore {
         tx.commit()
             .map_err(|err| StorageError::Database(format!("import insert commit: {err}")))?;
 
-        Ok(true)
+        Ok((ClipItemId(id), true))
     }
 
     /// Soft-deletes a single item into a `'tombstone'` record inside one atomic transaction:
