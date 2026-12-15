@@ -85,16 +85,10 @@ impl HistoryPanel {
         }
     }
 
-    /// Concatenates the plain-text representation of all multi-selected clips in selection order,
-    /// pastes the merged string, and exits batch management mode.
-    pub(super) fn execute_multi_merge_paste(
-        &mut self,
-        separator: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn collect_multi_selected_plain_text(&self, separator: &str) -> String {
         let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
         if ids.is_empty() {
-            return;
+            return String::new();
         }
         let mut parts = Vec::with_capacity(ids.len());
         for id in ids {
@@ -118,7 +112,20 @@ impl HistoryPanel {
                 parts.push(text);
             }
         }
-        let merged = merge_clip_texts(&parts, separator);
+        merge_clip_texts(&parts, separator)
+    }
+
+    /// Concatenates the plain-text representation of all multi-selected clips in selection order,
+    /// pastes the merged string, and exits batch management mode.
+    pub(super) fn execute_multi_merge_paste(
+        &mut self,
+        separator: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.multi_selection.has_selection() {
+            return;
+        }
+        let merged = self.collect_multi_selected_plain_text(separator);
         self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
@@ -126,6 +133,27 @@ impl HistoryPanel {
         }
         self.runtime.execute_raw_text_paste(merged);
         cx.notify();
+        (self.on_request)(PanelRequest::AfterPaste);
+    }
+
+    /// Concatenates the plain-text representation of all multi-selected clips in selection order,
+    /// writes the merged string to the clipboard without auto-pasting, and dismisses the panel.
+    pub(super) fn execute_multi_merge_copy_only_and_dismiss(
+        &mut self,
+        separator: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.multi_selection.has_selection() {
+            return;
+        }
+        let merged = self.collect_multi_selected_plain_text(separator);
+        self.exit_batch_manage_mode(cx);
+        if merged.is_empty() {
+            self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
+            return;
+        }
+        self.runtime.execute_raw_text_copy_only(merged);
+        self.record_copied_feedback("clip".to_owned(), cx);
         (self.on_request)(PanelRequest::AfterPaste);
     }
 

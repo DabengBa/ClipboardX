@@ -1110,3 +1110,165 @@ async fn counterexample_headless_init_gpui_kit_with_fonts_avoids_missing_mono_fo
         );
     });
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisses(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("cmd_ctrl_enter_copy_and_dismiss");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let is_cmd = runtime.capabilities().primary_modifier_is_command;
+    let (chord_copy_only, chord_copy_dismiss, chord_edit) = if is_cmd {
+        ("cmd-c", "cmd-enter", "cmd-e")
+    } else {
+        ("ctrl-c", "ctrl-enter", "ctrl-e")
+    };
+
+    ingest_text(
+        &runtime,
+        "alpha-copy-dismiss-target",
+        "Editor",
+        1_700_000_010_000,
+    );
+    ingest_text(
+        &runtime,
+        "beta-secondary-clip",
+        "Browser",
+        1_700_000_020_000,
+    );
+
+    cx.update(gpui_kit::init);
+    let requests: Rc<RefCell<Vec<crate::view_types::PanelRequest>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let req_sink = Rc::clone(&requests);
+    let panel_slot: Rc<RefCell<Option<gpui_kit::Entity<crate::history::HistoryPanel>>>> =
+        Rc::new(RefCell::new(None));
+    let panel_capture = Rc::clone(&panel_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(760.0), px(480.0)), move |window, cx| {
+        cbx_ui_primitives::sync_component_theme(
+            &cbx_ui_primitives::ThemePalette::resolve_for_config(
+                &rt.snapshot_config(),
+                window.appearance(),
+            ),
+            Some(window),
+            cx,
+        );
+        let view = cx.new(|cx| {
+            let p = crate::history::HistoryPanel::new(
+                rt,
+                Rc::new(move |req| req_sink.borrow_mut().push(req)),
+                window,
+                cx,
+            );
+            p.focus_for_trigger(SearchFocusTrigger::PanelSummonOrRestore, window, cx);
+            p
+        });
+        *panel_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(history) = panel_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Ctrl/Cmd+C copies only without emitting AfterPaste or queuing auto-paste.
+    vcx.simulate_keystrokes(chord_copy_only);
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history
+            .read(cx)
+            .test_copied_feedback_key()
+            .map(str::to_owned)),
+        Some("clip".to_owned())
+    );
+    assert!(
+        !runtime.test_has_pending_auto_paste(),
+        "Ctrl/Cmd+C must never enqueue synthetic auto-paste"
+    );
+    assert!(
+        !requests
+            .borrow()
+            .iter()
+            .any(|req| matches!(req, crate::view_types::PanelRequest::AfterPaste)),
+        "Ctrl/Cmd+C must keep the panel open without emitting AfterPaste"
+    );
+
+    // 2. Ctrl/Cmd+Enter copies without queuing auto-paste AND emits AfterPaste to dismiss & restore focus.
+    requests.borrow_mut().clear();
+    vcx.simulate_keystrokes(chord_copy_dismiss);
+    redraw_headless(&mut vcx);
+    assert!(
+        !runtime.test_has_pending_auto_paste(),
+        "Ctrl/Cmd+Enter must perform copy-only without queuing synthetic auto-paste"
+    );
+    assert_eq!(
+        requests
+            .borrow()
+            .iter()
+            .filter(|req| matches!(req, crate::view_types::PanelRequest::AfterPaste))
+            .count(),
+        1,
+        "Ctrl/Cmd+Enter must emit PanelRequest::AfterPaste to dismiss the panel and restore focus"
+    );
+
+    // 3. Even when the search box is focused with a non-empty query, Ctrl/Cmd+Enter flushes search
+    //    and triggers copy-only + AfterPaste instead of being swallowed by the search input.
+    requests.borrow_mut().clear();
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
+            panel.test_set_search_query("alpha-copy-dismiss", cx);
+        });
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 1);
+    vcx.simulate_keystrokes(chord_copy_dismiss);
+    redraw_headless(&mut vcx);
+    assert!(!runtime.test_has_pending_auto_paste());
+    assert_eq!(
+        requests
+            .borrow()
+            .iter()
+            .filter(|req| matches!(req, crate::view_types::PanelRequest::AfterPaste))
+            .count(),
+        1,
+        "Ctrl/Cmd+Enter must work directly from a focused non-empty search box"
+    );
+
+    // 4. Inside inline content editing mode, Ctrl/Cmd+Enter keeps its save-edit priority and NEVER
+    //    dismisses the panel via AfterPaste.
+    requests.borrow_mut().clear();
+    vcx.simulate_keystrokes(chord_edit);
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| history.read(cx).test_is_content_editing()),
+        "Ctrl/Cmd+E should open inline content editing mode"
+    );
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_set_content_editor_value("alpha-edited-safely", window, cx);
+        });
+    });
+    redraw_headless(&mut vcx);
+    vcx.simulate_keystrokes(chord_copy_dismiss);
+    redraw_headless(&mut vcx);
+    assert!(
+        !vcx.read(|cx| history.read(cx).test_is_content_editing()),
+        "Ctrl/Cmd+Enter inside content editor must commit and exit editing mode"
+    );
+    assert!(
+        !requests
+            .borrow()
+            .iter()
+            .any(|req| matches!(req, crate::view_types::PanelRequest::AfterPaste)),
+        "Ctrl/Cmd+Enter inside content editor must save the edit rather than dismissing the panel"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

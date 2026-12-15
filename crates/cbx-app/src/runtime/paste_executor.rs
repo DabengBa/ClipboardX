@@ -202,6 +202,15 @@ impl AppRuntime {
         }
     }
 
+    /// Returns `true` when Stage-2 synthetic auto-paste is currently queued.
+    #[cfg(test)]
+    pub(crate) fn test_has_pending_auto_paste(&self) -> bool {
+        self.pending_auto_paste
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
     /// Resolves whether a paste invocation should strip rich formatting into plain text:
     /// - When `plain_by_default == false` (default): `Enter` preserves rich format, `Shift+Enter` pastes plain text.
     /// - When `plain_by_default == true`: `Enter` pastes plain text, `Shift+Enter` inverts back to rich format.
@@ -306,6 +315,17 @@ impl AppRuntime {
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, false);
         self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
+    }
+
+    /// Writes an ad-hoc plain-text string to the OS clipboard without dispatching auto-paste.
+    pub fn execute_raw_text_copy_only(&self, plain: String) {
+        let payload = ClipboardPayload::Text { plain };
+        if let Err(err) = self.write_clipboard_payload_checked(&payload) {
+            tracing::warn!(error = %err, "write raw text copy-only payload failed");
+            return;
+        }
+        let cfg = self.snapshot_config();
+        self.emit_paste_or_copy_sound_cue(&cfg, true);
     }
 
     /// Atomically writes sensitive vault text (password or TOTP code) to the OS clipboard with

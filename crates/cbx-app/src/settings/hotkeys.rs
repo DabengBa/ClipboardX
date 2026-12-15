@@ -285,10 +285,16 @@ impl SettingsView {
                 "settings.general.cheatsheet_enter",
             ),
             (
+                cbx_model::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_copy_dismiss",
+                cbx_model::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_copy_only",
+            ),
+            (
                 cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
                 "settings.general.cheatsheet_1_9",
-                cbx_model::cheatsheet_copy_and_select_all_label(is_cmd_mod),
-                "settings.general.cheatsheet_copy_select_all",
+                cbx_model::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_select_all",
             ),
             (
                 cbx_model::cheatsheet_edit_content_and_alias_label(is_cmd_mod),

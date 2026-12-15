@@ -757,6 +757,25 @@ impl HistoryPanel {
                 }
                 false
             }
+            ShortcutAction::CopyOnlyAndDismiss => {
+                self.flush_pending_search(cx);
+                if self.is_dual_batch_mode() {
+                    if self.multi_selection.has_selection() {
+                        self.execute_multi_merge_copy_only_and_dismiss("\n", cx);
+                    }
+                    return true;
+                }
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                {
+                    let id = summary.id;
+                    let _ = self.runtime.execute_paste_with_mode(id, false, true);
+                    self.record_copied_feedback("clip".to_owned(), cx);
+                    (self.on_request)(PanelRequest::AfterPaste);
+                    return true;
+                }
+                false
+            }
             ShortcutAction::HideOrClearSearch => {
                 if self.is_dual_batch_mode() {
                     self.exit_batch_manage_mode(cx);
@@ -942,6 +961,17 @@ impl HistoryPanel {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl HistoryPanel {
+    pub(crate) fn test_is_content_editing(&self) -> bool {
+        self.content_editing_id.is_some()
+    }
+
+    pub(crate) fn test_copied_feedback_key(&self) -> Option<&str> {
+        self.copied_feedback.as_ref().map(|(key, _)| key.as_str())
     }
 }
 

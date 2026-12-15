@@ -10,6 +10,7 @@ pub enum ShortcutAction {
     PasteOrAutofill,
     PastePlainOrPasswordOnly,
     CopyOnly,
+    CopyOnlyAndDismiss,
     QuickPasteIndex(u8),
     PinToScreen,
     ToggleTopPin,
@@ -54,6 +55,8 @@ impl ShortcutAction {
             (Self::PastePlainOrPasswordOnly, _) => "⇧↵",
             (Self::CopyOnly, true) => "⌘C",
             (Self::CopyOnly, false) => "^C",
+            (Self::CopyOnlyAndDismiss, true) => "⌘↵",
+            (Self::CopyOnlyAndDismiss, false) => "^↵",
             (Self::QuickPasteIndex(1), true) => "⌘1",
             (Self::QuickPasteIndex(1), false) => "^1",
             (Self::QuickPasteIndex(2), true) => "⌘2",
@@ -127,6 +130,8 @@ impl ShortcutAction {
         match (self, primary_is_command) {
             (Self::CopyOnly, true) => "⌘C",
             (Self::CopyOnly, false) => "Ctrl+C",
+            (Self::CopyOnlyAndDismiss, true) => "⌘Enter",
+            (Self::CopyOnlyAndDismiss, false) => "Ctrl+Enter",
             (Self::PinToScreen, true) => "⌘T",
             (Self::PinToScreen, false) => "Ctrl+T",
             (Self::ToggleTopPin, true) => "⌘P",
@@ -304,15 +309,6 @@ pub const fn cheatsheet_filter_tab_cycle_label() -> &'static str {
     "Tab / Shift+Tab"
 }
 
-/// Combined cheat-sheet keycap label for copy-only (`Ctrl/Cmd+C`) and select-all (`Ctrl/Cmd+A`).
-pub const fn cheatsheet_copy_and_select_all_label(primary_is_command: bool) -> &'static str {
-    if primary_is_command {
-        "⌘C / ⌘A"
-    } else {
-        "Ctrl+C / Ctrl+A"
-    }
-}
-
 /// Combined cheat-sheet keycap label for content/vault edit (`Ctrl/Cmd+E`) and alias rename (`F2`).
 pub const fn cheatsheet_edit_content_and_alias_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
@@ -369,6 +365,9 @@ pub fn resolve_panel_shortcut(
         return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::HideOrClearSearch);
     }
     if k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return") {
+        if primary_modifier && !shift && !alt {
+            return Some(ShortcutAction::CopyOnlyAndDismiss);
+        }
         if !primary_modifier && !alt {
             return Some(if shift {
                 ShortcutAction::PastePlainOrPasswordOnly
@@ -553,6 +552,7 @@ mod tests {
         match badge {
             "↵" => ("enter", false, false, false),
             "⇧↵" => ("enter", false, true, false),
+            "^↵" | "⌘↵" => ("enter", true, false, false),
             "F2" => ("f2", false, false, false),
             "Space" => ("space", false, false, false),
             "Del" => ("delete", false, false, false),
@@ -643,6 +643,7 @@ mod tests {
             ShortcutAction::PasteOrAutofill,
             ShortcutAction::PastePlainOrPasswordOnly,
             ShortcutAction::CopyOnly,
+            ShortcutAction::CopyOnlyAndDismiss,
             ShortcutAction::QuickPasteIndex(1),
             ShortcutAction::QuickPasteIndex(5),
             ShortcutAction::QuickPasteIndex(9),
@@ -822,6 +823,67 @@ mod tests {
                 net_steps = (net_steps - 1).rem_euclid(ring_len);
             }
             assert_eq!(cursor, FilterTab::ALL_FULL[net_steps as usize]);
+        }
+    }
+
+    #[test]
+    fn counterexample_cmd_or_ctrl_enter_resolves_to_copy_only_and_dismiss_without_yielding_to_search()
+     {
+        for key in ["enter", "Enter", "return", "RETURN"] {
+            assert_eq!(
+                resolve_panel_shortcut(key, true, false, false),
+                Some(ShortcutAction::CopyOnlyAndDismiss)
+            );
+            assert_eq!(
+                classify_passive_overlay_key(key, true, false, false, false),
+                Some(PassivePanelKeyEvent::Action(
+                    ShortcutAction::CopyOnlyAndDismiss
+                ))
+            );
+        }
+        assert_eq!(ShortcutAction::CopyOnlyAndDismiss.menu_badge(false), "^↵");
+        assert_eq!(ShortcutAction::CopyOnlyAndDismiss.menu_badge(true), "⌘↵");
+        assert_eq!(
+            ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(false),
+            "Ctrl+Enter"
+        );
+        assert_eq!(
+            ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(true),
+            "⌘Enter"
+        );
+        // Must execute directly from a focused non-empty search box and never steal OS focus
+        // while the window is in passive-overlay mode.
+        assert!(!ShortcutAction::CopyOnlyAndDismiss.yields_to_non_empty_focused_search());
+        assert!(!ShortcutAction::CopyOnlyAndDismiss.promotes_to_active_input());
+        // Ctrl/Cmd+C remains distinct and still yields to non-empty focused search inputs.
+        assert!(ShortcutAction::CopyOnly.yields_to_non_empty_focused_search());
+    }
+
+    #[test]
+    fn property_enter_modifier_matrix_separates_paste_plain_copy_dismiss_and_rejects_extra_mods() {
+        for key in ["enter", "return", "ENTER", "Return"] {
+            for primary in [false, true] {
+                for shift in [false, true] {
+                    for alt in [false, true] {
+                        let expected = match (primary, shift, alt) {
+                            (false, false, false) => Some(ShortcutAction::PasteOrAutofill),
+                            (false, true, false) => Some(ShortcutAction::PastePlainOrPasswordOnly),
+                            (true, false, false) => Some(ShortcutAction::CopyOnlyAndDismiss),
+                            _ => None,
+                        };
+                        assert_eq!(
+                            resolve_panel_shortcut(key, primary, shift, alt),
+                            expected,
+                            "unexpected Enter mapping for key={key} primary={primary} shift={shift} alt={alt}"
+                        );
+                        // Meta/Super+Enter must always pass through untouched in passive overlay.
+                        assert_eq!(
+                            classify_passive_overlay_key(key, primary, shift, alt, true),
+                            None
+                        );
+                    }
+                }
+            }
         }
     }
 }
