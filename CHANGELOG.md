@@ -4,6 +4,44 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.11-beta.4] - 2026-12-15
+
+> 包含 `v0.8.11-beta.1 ~ beta.3` 的全部更新（macOS 默认零 Metal 纯 2D `IOSurface` 渲染引擎、Linux Wayland 首登热键/零轮询/存储优化、`Cmd/Ctrl+Enter` 仅复制并收起与顶栏全图标悬停提示），并集中落地 Issue `#12` 的三项历史浏览/来源上下文/单栏右键体验升级，以及社区贡献的 macOS Homebrew Cask（含 Beta 通道）支持。
+
+### 🧭 搜索/筛选结果一键「定位到时间线」（#12）
+- **从搜索、标签、分组或分类结果直达原始时间上下文**：
+  - **单栏模式**：仅在搜索/筛选态的外置右键菜单中按需出现「定位到时间线」项；
+  - **双栏模式**：仅在搜索/筛选态的右侧详情顶部元信息区按需出现轻量「定位到时间线」按钮，平时默认全量时间线完全隐身零打扰；
+  - 点击后自动清空搜索词与分组筛选、切回无过滤时间线（兼容「在全部中隐藏收藏」设置避免收藏项跳空）、针对超出默认 `120` 条的深层历史自动扩展加载窗口、居中滚动并选中高亮目标条目，同时归还焦点至列表以支持直接按 `↑/↓` 翻阅前后历史。
+
+### 🪟 增强复制来源信息：轻量窗口标题展示（#12）
+- **仅在右栏详情与单栏 Hover 预览展示，列表行空间零侵占**：
+  - 复用三端既有轻量前景窗口标题（零 AppleScript / UI Automation 跨进程抓地址栏），自动清理控制/不可见字符与冗余应用/浏览器尾缀（如 `- Visual Studio Code`、`- Google Chrome`、`- 个人 - Microsoft Edge`），与来源应用名重复时自动省略；
+  - 双栏右侧预览顶部元信息区与单栏 Hover 预览卡片按需以柔和次要行展示（右栏支持悬停查看完整精简标题）；
+  - 严格守住隐私底线：无痕浏览器标题在采集出口即剥离、防肩窥脱敏凭据与含密钥标题自动抑制持久化/展示、云同步自动剥离本机窗口上下文，并新增全仓静态门禁保证 `tracing` 日志零输出窗口标题明文。
+
+### 🛠️ 修复单栏外置右键菜单弹出瞬间自动消失（#12）
+- 完善单栏外置右键弹窗与主面板的焦点协同、6px 间隙保护、外点宽限期及主窗 `Esc` 优先关闭逻辑，彻底消除弹出瞬间被焦点轮询误关的问题；同时维持“仅单栏用右键菜单、双栏由右栏操作”的清晰交互边界。
+
+### 🍺 macOS Homebrew Cask 与 Beta 通道支持（PR #40 / #41，鸣谢 `@ye4241`）
+- 新增官方 Homebrew Cask 配方，支持通过 `brew install --cask GXSZone/clipboardx/clipboardx`（稳定版）与 `brew install --cask GXSZone/clipboardx/clipboardx@beta`（测试版）安装、升级与清理，且发布流水线在发版后自动同步对应通道 Cask 与校验值；README 同步保留 `xattr -dr com.apple.quarantine` 备选命令。
+
+---
+
+### 🧭 Jump to Timeline, Lightweight Source Window Titles, Slim Context-Menu Fix & Homebrew Cask (English)
+> Includes all changes from `v0.8.11-beta.1 ~ beta.3` (macOS default zero-Metal 2D `IOSurface` renderer, Linux Wayland/daemon/storage/OCR hardening, `Cmd/Ctrl+Enter` copy-only & dismiss, and topbar icon tooltips), plus three Issue `#12` UX improvements and community-contributed macOS Homebrew Cask support.
+
+- **Jump to Timeline from Search & Filtered Views (#12)**:
+  - Adds a contextual **Jump to Timeline** entry strictly while searching or filtering—inside the slim-mode external right-click menu and as a compact top-meta chip in the dual-pane right preview pane (completely hidden on the unfiltered timeline).
+  - Clears active/pending search input and group filters, switches back to the target unfiltered timeline (respecting `hide_favorites_in_all`), computes the exact chronological index across hot/cold storage, expands the fetch window past `120` rows for deep history items, centers and selects the target clip, and returns keyboard focus to the list for immediate Up/Down context browsing.
+- **Lightweight Source Window Title in Preview Surfaces (#12)**:
+  - Reuses existing lightweight foreground window titles across Windows/macOS/Linux X11 (zero AppleScript/UI Automation address-bar scraping), strips BiDi/invisible characters and redundant trailing app/browser suffixes, suppresses pure app-name duplicates, and displays the cleaned title strictly in the dual-pane right preview header (with full-title hover tooltip) and slim hover preview card while keeping list rows untouched.
+  - Enforces privacy guardrails: strips private-browsing window titles at capture time, suppresses titles on masked sensitive credentials and high-confidence secret titles, excludes local window context from E2EE sync, and enforces zero plaintext window titles in `tracing` logs via a static workspace test gate.
+- **Slim External Context-Menu Stability Fix (#12)**:
+  - Fixes slim-mode external right-click popups auto-dismissing immediately on focus polling across Windows/macOS/Linux with coordinated own-surface focus checks, 6px bridge hover grace, outside-click grace, and `Esc`-first dismissal, keeping dual-pane actions cleanly in the right preview pane.
+- **macOS Homebrew Cask & Beta Channel (PR #40 / #41, thanks `@ye4241`)**:
+  - Adds official `clipboardx` (stable) and `clipboardx@beta` (prerelease) Homebrew Casks with automated post-release Cask sync in `release.yml`, while keeping the `xattr` quarantine fallback documented in both READMEs.
+
 ## [v0.8.11-beta.3] - 2026-12-15
 
 > 包含 `v0.8.11-beta.1`（macOS 默认零 Metal 纯 2D `IOSurface` 渲染引擎，#36）与 `v0.8.11-beta.2`（Linux KDE Wayland 首登热键、零轮询守护与存储/OCR 体检优化，#39），并新增全键盘「仅复制并收起」快捷键与顶栏全图标悬停提示。
