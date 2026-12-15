@@ -7,8 +7,8 @@ use cbx_model::ClipItem;
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, CursorStyle, FontWeight, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ScrollDelta, ScrollEvent, SharedString, div, img, px,
+    AnyElement, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ScrollDelta, ScrollEvent, SharedString, div, img, px,
 };
 
 use super::{
@@ -274,7 +274,7 @@ pub(super) fn render_image_main(
                         })
                         .child(if let Some(decoded) = image_preview {
                             let mut image_el =
-                                img(ImageSource::Image(decoded)).rounded(px(spx(ui_scale, 6.0)));
+                                img(decoded.into_image_source()).rounded(px(spx(ui_scale, 6.0)));
                             if !actual_size {
                                 image_el = image_el
                                     .min_w_0()

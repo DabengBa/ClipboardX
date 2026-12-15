@@ -18,7 +18,7 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::preview::PreparedPreview;
-use crate::image_registry::{png_dimensions, release_gpu_image};
+use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image};
 use crate::platform_bridge::start_sticker_window_drag;
 use crate::runtime::AppRuntime;
 use crate::t;
@@ -347,9 +347,9 @@ pub fn pin_window_total_size(base_w: f32, base_h: f32) -> (Pixels, Pixels) {
     (px(base_w + pad), px(base_h + pad))
 }
 
-/// Decodes an inline `data:image/...;base64,...` text clip into an `Arc<Image>` and dimensions
+/// Decodes an inline `data:image/...;base64,...` text clip into a [`CachedGpuImage`] and dimensions
 /// when pinning a Base64 data-URI image clip onto the desktop.
-pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(Arc<Image>, u32, u32)> {
+pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(CachedGpuImage, u32, u32)> {
     if item.summary.subtype != SmartSubtype::Base64 {
         return None;
     }
@@ -367,8 +367,19 @@ pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(Arc<Imag
         "gif" => ImageFormat::Gif,
         _ => return None,
     };
+    if format != ImageFormat::Gif
+        && let Some(bounded) = cbx_storage::decode_image_to_bgra_for_gpu(&bytes, FULL_GPU_MAX_EDGE)
+        && let Some(img) =
+            CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
+    {
+        return Some((img, bounded.orig_w, bounded.orig_h));
+    }
     let (w, h) = png_dimensions(&bytes).unwrap_or((360, 240));
-    Some((Arc::new(Image::from_bytes(format, bytes)), w, h))
+    Some((
+        CachedGpuImage::Encoded(Arc::new(Image::from_bytes(format, bytes))),
+        w,
+        h,
+    ))
 }
 
 /// Payload snapshot pinned onto the desktop in an independent always-on-top borderless window.
@@ -377,7 +388,7 @@ pub struct PinStickerPayload {
     pub sticker_id: u64,
     pub item: Rc<ClipItem>,
     pub prepared: Rc<PreparedPreview>,
-    pub image: Option<Arc<Image>>,
+    pub image: Option<CachedGpuImage>,
     pub base_w: f32,
     pub base_h: f32,
 }

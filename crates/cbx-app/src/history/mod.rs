@@ -37,7 +37,7 @@ use cbx_ui_primitives::{
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, Image, ListAlignment, ListState, MouseButton,
+    App, Context, Entity, FocusHandle, Focusable, ListAlignment, ListState, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Subscription, Task, Window, canvas, div,
     px,
 };
@@ -51,6 +51,7 @@ use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::history::preview_loader::{BoundedPreviewCache, search_placeholder_for_tab};
 use crate::history::undo::DeletedClipUndoStack;
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
@@ -78,7 +79,7 @@ pub enum HoverPreviewContent {
     Clip {
         item: Rc<ClipItem>,
         prepared: Rc<PreparedPreview>,
-        image: Option<Arc<Image>>,
+        image: Option<CachedGpuImage>,
         image_orig_dims: (u32, u32),
     },
     Vault(Rc<VaultRowMeta>),
@@ -292,7 +293,7 @@ pub struct HistoryPanel {
     pub(super) revealed_vault_secret: Option<(VaultEntryId, Zeroizing<String>)>,
     pub(super) vault_initialized: bool,
     pub(super) vault_has_passphrase: bool,
-    pub(super) cached_image: Option<(ClipItemId, Arc<Image>)>,
+    pub(super) cached_image: Option<(ClipItemId, CachedGpuImage)>,
     pub(super) cached_image_full_res: bool,
     pub(super) copied_feedback: Option<(String, Instant)>,
     pub(super) copied_clear_task: Option<Task<()>>,
@@ -1147,7 +1148,7 @@ impl Render for HistoryPanel {
             self.cached_image
                 .as_ref()
                 .filter(|(cached_id, _)| *cached_id == item.summary.id)
-                .map(|(_, img)| Arc::clone(img))
+                .map(|(_, img)| img.clone())
         });
 
         let has_update_badge = self.runtime.update_status().has_actionable_update();

@@ -3,7 +3,6 @@
 //! hover cards for `HoverPreviewPopupView`.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use cbx_model::{SmartSubtype, VaultRowMeta};
 use cbx_ui_primitives::{
@@ -12,8 +11,8 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, ImageSource, MouseButton, MouseDownEvent, ObjectFit,
-    SharedString, StyledText, div, hsla, img, px,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    StyledText, div, hsla, img, px,
 };
 
 use crate::history::preview::{
@@ -569,7 +568,7 @@ impl HoverPreviewPopupView {
                         .items_center()
                         .justify_center()
                         .child(
-                            img(ImageSource::Image(Arc::clone(&decoded_img)))
+                            img(decoded_img.into_image_source())
                                 .max_w_full()
                                 .max_h(px(148.0))
                                 .rounded(px(7.0))

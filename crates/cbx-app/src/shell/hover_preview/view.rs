@@ -12,13 +12,14 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, Image, ImageSource, MouseButton, MouseDownEvent,
-    ObjectFit, SharedString, div, img, px,
+    AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    div, img, px,
 };
 
 use crate::history::HoverPreviewContent;
 use crate::history::preview::{MAX_PREVIEW_TEXT_BYTES, PreparedPreview, format_relative_time};
 use crate::i18n::current_locale;
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::hover_preview::spec::{
@@ -30,7 +31,7 @@ use crate::t;
 pub(super) struct HoverPreviewRenderParams<'a> {
     pub(super) item: &'a ClipItem,
     pub(super) prep: &'a PreparedPreview,
-    pub(super) image: Option<Arc<Image>>,
+    pub(super) image: Option<CachedGpuImage>,
     pub(super) image_orig_dims: (u32, u32),
     pub(super) copied_key: Option<&'a str>,
     pub(super) palette: &'a ThemePalette,
@@ -60,7 +61,7 @@ impl HoverPreviewPopupView {
                     };
                     let (w, h) = *image_orig_dims;
                     let slot_content = if let Some(decoded) = image {
-                        img(ImageSource::Image(Arc::clone(decoded)))
+                        img(decoded.clone().into_image_source())
                             .size_full()
                             .rounded(px(HOVER_IMAGE_INNER_RADIUS))
                             .object_fit(fit)
@@ -752,7 +753,7 @@ impl HoverPreviewPopupView {
                             .justify_center()
                             .overflow_hidden()
                             .child(if let Some(decoded) = params.image {
-                                img(ImageSource::Image(decoded))
+                                img(decoded.into_image_source())
                                     .max_w_full()
                                     .max_h_full()
                                     .rounded(px(6.0))

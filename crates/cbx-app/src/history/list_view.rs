@@ -4,7 +4,6 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -21,9 +20,8 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, HighlightStyle, Hsla, Image, ImageSource, ListOffset,
-    MouseButton, ObjectFit, Pixels, Point, SharedString, StyledText, WeakEntity, div, img, list,
-    px, rgb,
+    AnyElement, App, Context, FontWeight, HighlightStyle, Hsla, ListOffset, MouseButton, ObjectFit,
+    Pixels, Point, SharedString, StyledText, WeakEntity, div, img, list, px, rgb,
 };
 
 use crate::history::chrome::PanelChromeCtx;
@@ -31,6 +29,7 @@ use crate::history::drag_paste::should_activate_pressed_clip;
 use crate::history::preview::{
     build_query_highlights, format_bytes, format_relative_time, slice_utf8_preview_window,
 };
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
@@ -65,7 +64,7 @@ pub(super) struct ClipRowActions {
 pub(super) struct ClipRowProps<'a> {
     ix: usize,
     summary: &'a ClipRowMeta,
-    thumb: Option<Arc<Image>>,
+    thumb: Option<CachedGpuImage>,
     group_label: Option<&'a str>,
     search_query: &'a str,
     mask_sensitive: bool,
@@ -936,7 +935,7 @@ fn render_clip_row(
                 .overflow_hidden()
                 .bg(palette.bg_recessed)
                 .child(
-                    img(ImageSource::Image(decoded))
+                    img(decoded.into_image_source())
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
@@ -1222,7 +1221,7 @@ fn render_clip_row_compact_single(
                 .overflow_hidden()
                 .bg(palette.bg_recessed)
                 .child(
-                    img(ImageSource::Image(decoded))
+                    img(decoded.into_image_source())
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )

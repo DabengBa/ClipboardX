@@ -10,7 +10,6 @@ pub mod text_code;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub use cbx_engine::format_bytes;
 pub use cbx_engine::parsers::{
@@ -23,10 +22,9 @@ use cbx_model::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, Sm
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, Image, Pixels, Point, SharedString, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, Entity, FontWeight, Pixels, Point, SharedString, Window, div, px};
 
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
 
 use self::header_footer::{render_clean_action_bar, render_clean_top_meta};
@@ -336,7 +334,7 @@ pub struct PreviewRenderProps<'a> {
     pub item: Option<&'a ClipItem>,
     pub prepared: Option<&'a PreparedPreview>,
     pub has_items: bool,
-    pub image_preview: Option<Arc<Image>>,
+    pub image_preview: Option<CachedGpuImage>,
     pub image_actual_size: bool,
     pub image_zoom_factor: f32,
     pub image_pan: (f32, f32),

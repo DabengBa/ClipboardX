@@ -2,14 +2,14 @@
 //! verification codes, supplementary insight strips, and masked sensitive credentials.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use cbx_engine::format_unix_timestamp_with_offset;
 use cbx_model::{ClipItem, CronDescription, SensitiveMatch, SmartSubtype};
 use cbx_ui_primitives::{ThemePalette, bento_subcard, mono_font_family, spx};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, Image, ImageSource, ObjectFit, SharedString, div, img, px};
+use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};
 
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
 
 use super::smart_cards::{
@@ -145,7 +145,7 @@ pub(super) fn render_timestamp_card(
 /// Renders the Base64 offline decoder card (inline image raster preview or UTF-8 text well).
 pub(super) fn render_base64_card(
     prep: &PreparedPreview,
-    inline_image: Option<Arc<Image>>,
+    inline_image: Option<CachedGpuImage>,
     copied_badge: Option<&str>,
     ui_scale: f32,
     palette: &ThemePalette,
@@ -182,7 +182,7 @@ pub(super) fn render_base64_card(
                     .items_center()
                     .justify_center()
                     .child(
-                        img(ImageSource::Image(decoded_img))
+                        img(decoded_img.into_image_source())
                             .max_w_full()
                             .max_h(px(spx(ui_scale, 180.0)))
                             .object_fit(ObjectFit::Contain)

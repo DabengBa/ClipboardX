@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cbx_model::{ClipItemId, ClipKind, ClipRowMeta, ClipSummary};
-use cbx_storage::downscale_image_for_gpu_budget;
-use gpui_kit::{Image, ImageFormat};
+use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
+use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
+use image::{Frame, RgbaImage};
 
 use crate::runtime::AppRuntime;
 
@@ -72,35 +73,79 @@ pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u3
     decoded_rgba.saturating_add(bytes.len()).max(bytes.len())
 }
 
-/// Releases a GPUI `Arc<Image>` from every window's active GPU sprite atlas (`cx.drop_image`)
-/// and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
+/// Cached GPU/software-atlas image handle.
+///
+/// Static images use [`Self::Render`] (`Arc<RenderImage>` built directly from BGRA8888 pixels) to
+/// avoid intermediate fast-PNG re-encoding, duplicate encoded buffers, and background GPUI PNG
+/// re-decoding; animated GIFs fall back to [`Self::Encoded`] (`Arc<Image>`) to preserve frames.
+#[derive(Clone)]
+pub enum CachedGpuImage {
+    Render(Arc<RenderImage>),
+    Encoded(Arc<Image>),
+}
+
+impl CachedGpuImage {
+    /// Builds a direct [`Self::Render`] handle from tightly-sized BGRA8888 pixel bytes.
+    pub fn from_bgra_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
+        let rgba = RgbaImage::from_raw(width, height, bgra)?;
+        Some(Self::Render(Arc::new(RenderImage::new([Frame::new(rgba)]))))
+    }
+
+    /// Returns `true` when both handles point to the exact same underlying image allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Render(a), Self::Render(b)) => Arc::ptr_eq(a, b),
+            (Self::Encoded(a), Self::Encoded(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Converts this cached handle into a GPUI [`ImageSource`] ready for `img(...)`.
+    pub fn into_image_source(self) -> ImageSource {
+        match self {
+            Self::Render(render_img) => ImageSource::Render(render_img),
+            Self::Encoded(encoded_img) => ImageSource::Image(encoded_img),
+        }
+    }
+}
+
+/// Releases a [`CachedGpuImage`] from every window's active GPU/software sprite atlas
+/// (`cx.drop_image`) and, for encoded handles, GPUI's `ImageDecoder` asset cache.
 pub fn release_gpu_image(
-    image: Arc<Image>,
+    image: CachedGpuImage,
     window: Option<&mut gpui_kit::Window>,
     cx: &mut gpui_kit::App,
 ) {
-    if let Some(win) = window
-        && let Some(render_img) = Arc::clone(&image).get_render_image(win, cx)
-    {
-        // `App::drop_image` evicts the image from every open window's sprite atlas plus `win`.
-        cx.drop_image(render_img, Some(win));
+    match image {
+        CachedGpuImage::Render(render_img) => {
+            // `App::drop_image` evicts `render_img` from every open window's sprite atlas
+            // even when `window` is `None`.
+            cx.drop_image(render_img, window);
+        }
+        CachedGpuImage::Encoded(encoded_img) => {
+            if let Some(win) = window
+                && let Some(render_img) = Arc::clone(&encoded_img).get_render_image(win, cx)
+            {
+                cx.drop_image(render_img, Some(win));
+            }
+            encoded_img.remove_asset(cx);
+        }
     }
-    image.remove_asset(cx);
 }
 
 /// Cached GPUI image handle plus original pixel dimensions and estimated decoded byte footprint
 /// shared across list thumbnails, right preview pane, and hover preview popups.
 #[derive(Clone)]
 pub struct CachedImageThumb {
-    pub image: Arc<Image>,
+    pub image: CachedGpuImage,
     pub orig_w: u32,
     pub orig_h: u32,
     pub estimated_bytes: usize,
     pub is_full_res: bool,
 }
 
-/// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted `Arc<Image>`
-/// handles so the UI thread can explicitly release their GPU textures via `window.drop_image`.
+/// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted [`CachedGpuImage`]
+/// handles so the UI thread can explicitly release their GPU textures via `cx.drop_image`.
 pub struct BoundedImageLruCache {
     entries: HashMap<ClipItemId, CachedImageThumb>,
     order: VecDeque<ClipItemId>,
@@ -131,13 +176,13 @@ impl BoundedImageLruCache {
 
     /// Inserts `entry` and evicts least-recently-used entries until both count and byte budget
     /// constraints are satisfied (always retaining the newly inserted entry), returning every
-    /// evicted `Arc<Image>` for explicit GPU atlas release.
-    pub fn insert(&mut self, id: ClipItemId, entry: CachedImageThumb) -> Vec<Arc<Image>> {
+    /// evicted [`CachedGpuImage`] for explicit GPU atlas release.
+    pub fn insert(&mut self, id: ClipItemId, entry: CachedImageThumb) -> Vec<CachedGpuImage> {
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
             self.order.retain(|&x| x != id);
-            if !Arc::ptr_eq(&prev.image, &entry.image) {
+            if !prev.image.ptr_eq(&entry.image) {
                 evicted.push(prev.image);
             }
         }
@@ -163,7 +208,7 @@ impl BoundedImageLruCache {
         evicted
     }
 
-    pub fn drain(&mut self) -> Vec<Arc<Image>> {
+    pub fn drain(&mut self) -> Vec<CachedGpuImage> {
         self.order.clear();
         self.order.shrink_to_fit();
         self.total_bytes = 0;
@@ -225,16 +270,16 @@ impl AppRuntime {
         }
     }
 
-    /// Takes any `Arc<Image>` handles evicted by the byte-bounded LRU so the UI thread can drop
-    /// their GPU textures explicitly via `window.drop_image`.
-    pub fn take_evicted_gpu_images(&self) -> Vec<Arc<Image>> {
+    /// Takes any [`CachedGpuImage`] handles evicted by the byte-bounded LRU so the UI thread can
+    /// drop their GPU textures explicitly via `cx.drop_image`.
+    pub fn take_evicted_gpu_images(&self) -> Vec<CachedGpuImage> {
         let mut pending = self.evicted_gpu_images.borrow_mut();
         std::mem::take(&mut *pending)
     }
 
-    /// Enqueues a detached `Arc<Image>` (such as a replaced Data URI or switched preview bitmap)
-    /// for explicit GPU sprite atlas eviction on the next UI render frame.
-    pub fn enqueue_evicted_gpu_image(&self, image: Arc<Image>) {
+    /// Enqueues a detached [`CachedGpuImage`] (such as a replaced Data URI or switched preview
+    /// bitmap) for explicit GPU sprite atlas eviction on the next UI render frame.
+    pub fn enqueue_evicted_gpu_image(&self, image: CachedGpuImage) {
         self.evicted_gpu_images.borrow_mut().push(image);
     }
 
@@ -259,6 +304,49 @@ impl AppRuntime {
         is_full_res: bool,
     ) -> CachedImageThumb {
         let raw_len = raw_bytes.len();
+        if let Some(bounded) = decode_image_to_bgra_for_gpu(&raw_bytes, max_edge) {
+            drop(raw_bytes);
+            let orig_w = if fallback_w > 0 {
+                fallback_w
+            } else {
+                bounded.orig_w
+            };
+            let orig_h = if fallback_h > 0 {
+                fallback_h
+            } else {
+                bounded.orig_h
+            };
+            let out_w = bounded.out_w;
+            let out_h = bounded.out_h;
+            let was_resized = bounded.was_resized;
+            let estimated_bytes = bounded.bgra.len();
+            if let Some(image) = CachedGpuImage::from_bgra_image(out_w, out_h, bounded.bgra) {
+                if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
+                    self.platform.system.trim_allocator_caches();
+                }
+                if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+                    self.mark_deferred_allocator_trim();
+                }
+                return CachedImageThumb {
+                    image,
+                    orig_w,
+                    orig_h,
+                    estimated_bytes,
+                    is_full_res,
+                };
+            }
+            return CachedImageThumb {
+                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    Vec::new(),
+                ))),
+                orig_w,
+                orig_h,
+                estimated_bytes: 0,
+                is_full_res,
+            };
+        }
+
         let (final_bytes, orig_w, orig_h, out_w, out_h, was_resized) =
             if let Some(bounded) = downscale_image_for_gpu_budget(&raw_bytes, max_edge) {
                 let ow = if fallback_w > 0 {
@@ -293,7 +381,10 @@ impl AppRuntime {
             self.mark_deferred_allocator_trim();
         }
         CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, final_bytes)),
+            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                final_bytes,
+            ))),
             orig_w,
             orig_h,
             estimated_bytes,
@@ -320,13 +411,13 @@ impl AppRuntime {
 
     /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
     /// standby) so large decoded bitmaps never stay resident in RAM/VRAM.
-    pub fn drain_full_image_cache(&self) -> Vec<Arc<Image>> {
+    pub fn drain_full_image_cache(&self) -> Vec<CachedGpuImage> {
         self.full_image_cache.borrow_mut().drain()
     }
 
     /// Evicts all cached thumbnail and full-preview handles (plus any pending evicted handles)
     /// during idle standby and shrinks backing storage.
-    pub fn drain_image_cache(&self) -> Vec<Arc<Image>> {
+    pub fn drain_image_cache(&self) -> Vec<CachedGpuImage> {
         let mut drained = self.image_cache.borrow_mut().drain();
         drained.extend(self.full_image_cache.borrow_mut().drain());
         let mut pending = self.evicted_gpu_images.borrow_mut();
@@ -451,7 +542,10 @@ mod tests {
 
     fn dummy_thumb(estimated_bytes: usize) -> CachedImageThumb {
         CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, vec![0_u8; 8])),
+            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                vec![0_u8; 8],
+            ))),
             orig_w: 100,
             orig_h: 100,
             estimated_bytes,
@@ -466,8 +560,8 @@ mod tests {
         let t2 = dummy_thumb(6 * 1024 * 1024);
         let t3 = dummy_thumb(6 * 1024 * 1024);
 
-        let img1 = Arc::clone(&t1.image);
-        let img2 = Arc::clone(&t2.image);
+        let img1 = t1.image.clone();
+        let img2 = t2.image.clone();
 
         assert!(cache.insert(ClipItemId(1), t1).is_empty());
         assert!(cache.insert(ClipItemId(2), t2).is_empty());
@@ -478,14 +572,14 @@ mod tests {
 
         let evicted = cache.insert(ClipItemId(3), t3);
         assert_eq!(evicted.len(), 1);
-        assert!(Arc::ptr_eq(&evicted[0], &img2));
+        assert!(evicted[0].ptr_eq(&img2));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
 
         let huge = dummy_thumb(20 * 1024 * 1024);
         let evicted_all = cache.insert(ClipItemId(4), huge);
         assert_eq!(evicted_all.len(), 2);
-        assert!(evicted_all.iter().any(|img| Arc::ptr_eq(img, &img1)));
+        assert!(evicted_all.iter().any(|img| img.ptr_eq(&img1)));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes(), 20 * 1024 * 1024);
 

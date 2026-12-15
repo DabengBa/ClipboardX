@@ -1,8 +1,8 @@
 //! Serial `config.toml` persistence worker, pre-ingestion payload privacy filtering,
 //! and localized Toast notification slots.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,9 +25,15 @@ enum ConfigPersistMsg {
 /// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
 /// [`AppConfig`] before persisting, eliminating out-of-order stale overwrites across concurrent
 /// settings or window updates and supporting deterministic shutdown flushing.
+///
+/// The background writer thread is spawned lazily on the first [`Self::schedule_save`] call so
+/// short-lived UI workers that never mutate settings incur zero resident writer thread overhead.
 #[derive(Clone)]
 pub(crate) struct ConfigPersister {
-    tx: Sender<ConfigPersistMsg>,
+    config_store: ConfigStore,
+    config: Arc<ArcSwap<AppConfig>>,
+    startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
+    tx: Arc<Mutex<Option<Sender<ConfigPersistMsg>>>>,
 }
 
 impl ConfigPersister {
@@ -36,8 +42,24 @@ impl ConfigPersister {
         config: Arc<ArcSwap<AppConfig>>,
         startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
     ) -> Self {
+        Self {
+            config_store,
+            config,
+            startup_sync,
+            tx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ensure_worker_tx(&self) -> Option<Sender<ConfigPersistMsg>> {
+        let mut slot = self.tx.lock().ok()?;
+        if let Some(existing) = slot.as_ref() {
+            return Some(existing.clone());
+        }
         let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
-        let _ = thread::Builder::new()
+        let config_store = self.config_store.clone();
+        let config = Arc::clone(&self.config);
+        let startup_sync = Arc::clone(&self.startup_sync);
+        let spawned = thread::Builder::new()
             .name("clipboardx-config-writer".to_owned())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
@@ -75,16 +97,30 @@ impl ConfigPersister {
                     }
                 }
             });
-        Self { tx }
+        if spawned.is_ok() {
+            *slot = Some(tx.clone());
+            Some(tx)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
-        let _ = self.tx.send(ConfigPersistMsg::Save { sync_startup });
+        if let Some(tx) = self.ensure_worker_tx() {
+            let _ = tx.send(ConfigPersistMsg::Save { sync_startup });
+        }
+    }
+
+    fn existing_worker_tx(&self) -> Option<Sender<ConfigPersistMsg>> {
+        self.tx.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub(crate) fn flush(&self) {
+        let Some(tx) = self.existing_worker_tx() else {
+            return;
+        };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+        if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
         }
     }
@@ -92,10 +128,18 @@ impl ConfigPersister {
     /// Synchronously flushes any queued dirty `config.toml` snapshot within a bounded `1500ms`
     /// shutdown budget.
     pub(crate) fn flush_now(&self) {
+        let Some(tx) = self.existing_worker_tx() else {
+            return;
+        };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+        if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT);
         }
+    }
+
+    #[cfg(test)]
+    fn is_worker_spawned(&self) -> bool {
+        self.tx.lock().is_ok_and(|slot| slot.is_some())
     }
 }
 
@@ -164,6 +208,9 @@ mod tests {
         let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
         let persister =
             ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+        assert!(!persister.is_worker_spawned());
+        persister.flush_now();
+        assert!(!persister.is_worker_spawned());
 
         for step in 1..=25u32 {
             let mut next = (**shared.load()).clone();
@@ -172,6 +219,7 @@ mod tests {
             shared.store(Arc::new(next));
             persister.schedule_save(None);
         }
+        assert!(persister.is_worker_spawned());
         persister.flush_now();
 
         let loaded = store.load_or_default().ok();

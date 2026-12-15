@@ -11,13 +11,13 @@ use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, FilterTab, GroupId, SmartSubtype, VaultFilterTab, VaultRowMeta,
 };
-use cbx_storage::downscale_image_for_gpu_budget;
+use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, Image, ImageFormat, ListOffset, Window, px};
 
 use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
-use crate::image_registry::{PREVIEW_GPU_MAX_EDGE, THUMB_GPU_MAX_EDGE};
+use crate::image_registry::{CachedGpuImage, PREVIEW_GPU_MAX_EDGE, THUMB_GPU_MAX_EDGE};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
 use super::{
@@ -338,7 +338,7 @@ pub(crate) fn filter_vault_rows_for_all_tab(
         .collect()
 }
 
-pub(crate) fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<Arc<Image>> {
+pub(crate) fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuImage> {
     if raw.len() > MAX_DATA_URI_IMAGE_CHARS {
         return None;
     }
@@ -352,16 +352,16 @@ pub(crate) fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<Arc<Image>
         _ => return None,
     };
     if fmt == ImageFormat::Gif {
-        if let Some(bounded) = downscale_image_for_gpu_budget(&bytes, max_edge) {
-            if !bounded.was_resized {
-                return Some(Arc::new(Image::from_bytes(ImageFormat::Gif, bytes)));
-            }
-            return Some(Arc::new(Image::from_bytes(ImageFormat::Png, bounded.bytes)));
+        let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
+        if !bounded.was_resized {
+            return Some(CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                ImageFormat::Gif,
+                bytes,
+            ))));
         }
-        return None;
     }
-    let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
-    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bounded.bytes)))
+    let bounded = decode_image_to_bgra_for_gpu(&bytes, max_edge)?;
+    CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
 }
 
 /// Returns the localized top search input placeholder string matching `tab`.
@@ -661,9 +661,9 @@ impl HistoryPanel {
 
     /// Replaces the currently bound preview image handle, enqueueing any replaced GPU image for
     /// immediate atlas eviction on the next UI render pass.
-    fn replace_cached_image(&mut self, next: Option<(ClipItemId, Arc<Image>)>, full_res: bool) {
+    fn replace_cached_image(&mut self, next: Option<(ClipItemId, CachedGpuImage)>, full_res: bool) {
         let same_ptr = match (&self.cached_image, &next) {
-            (Some((_, old_img)), Some((_, new_img))) => Arc::ptr_eq(old_img, new_img),
+            (Some((_, old_img)), Some((_, new_img))) => old_img.ptr_eq(new_img),
             _ => false,
         };
         if let Some((_, old_img)) = self.cached_image.take()
@@ -690,7 +690,7 @@ impl HistoryPanel {
 
     /// Releases the currently displayed full-resolution preview image handle, clears multi-selection,
     /// and zeroizes any revealed vault password when hiding the panel or collapsing to the mini-capsule.
-    pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
+    pub fn release_full_preview_image(&mut self) -> Option<CachedGpuImage> {
         let _ = self.stop_lan_drop_server();
         self.batch_manage_mode = false;
         self.batch_group_modal_open = false;
@@ -709,7 +709,7 @@ impl HistoryPanel {
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<CachedGpuImage> {
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
         self.fetch_limit = INITIAL_FETCH_LIMIT;
@@ -736,12 +736,12 @@ impl HistoryPanel {
     }
 
     /// Deep standby (`60s`) reclamation: runs light cleanup and also releases any retained
-    /// `Arc<Image>` preview handle so the shell can drop its GPU sprite atlas texture explicitly.
+    /// preview handle so the shell can drop its GPU sprite atlas texture explicitly.
     pub fn reclaim_deep_idle_caches(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<CachedGpuImage> {
         let light_img = self.reclaim_light_idle_caches(window, cx);
         self.cached_image.take().map(|(_, img)| img).or(light_img)
     }

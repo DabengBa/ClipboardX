@@ -2,7 +2,6 @@
 //! live TOTP evaluation, and reveal handlers for [`HistoryPanel`].
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
@@ -10,11 +9,12 @@ use cbx_model::{
     evaluate_totp_at,
 };
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_consumed};
-use gpui_kit::{AnyElement, Context, Image, Window};
+use gpui_kit::{AnyElement, Context, Window};
 use zeroize::Zeroizing;
 
 use crate::history::preview::media_file::{clamp_preview_image_pan, step_preview_image_zoom};
 use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_preview_card};
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
 use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
@@ -236,7 +236,7 @@ impl HistoryPanel {
         vault_unlocked: bool,
         cfg: &AppConfig,
         right_pane_width: f32,
-        cached_image: Option<Arc<Image>>,
+        cached_image: Option<CachedGpuImage>,
         copied_badge: Option<&str>,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,

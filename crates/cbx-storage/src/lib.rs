@@ -35,9 +35,9 @@ pub const SQLITE_WAL_AUTOCHECKPOINT_PAGES: i64 = 256;
 
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{
-    BlobStore, BoundedPreviewImage, CryptoKeys, compute_downscaled_dimensions,
-    decrypt_legacy_cxb_bytes, downscale_image_for_gpu_budget, generate_strong_password, sha256_hex,
-    write_legacy_encrypted_blob_fixture,
+    BlobStore, BoundedBgraImage, BoundedPreviewImage, CryptoKeys, compute_downscaled_dimensions,
+    decode_image_to_bgra_for_gpu, decrypt_legacy_cxb_bytes, downscale_image_for_gpu_budget,
+    generate_strong_password, sha256_hex, write_legacy_encrypted_blob_fixture,
 };
 pub use ditto::{
     DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, convert_dib_to_png,

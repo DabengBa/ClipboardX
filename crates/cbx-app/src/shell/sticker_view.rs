@@ -3,7 +3,6 @@
 //! swatch cards with derived soft-tint copy chips and bottom zoom steppers.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use cbx_model::{ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
@@ -12,8 +11,8 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Focusable, FontWeight, Hsla, ImageSource, MouseButton,
-    ObjectFit, Render, SharedString, StyledText, Window, WindowControlArea, div, hsla, img, px,
+    AnyElement, App, ClickEvent, Context, Focusable, FontWeight, Hsla, MouseButton, ObjectFit,
+    Render, SharedString, StyledText, Window, WindowControlArea, div, hsla, img, px,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -236,7 +235,7 @@ impl PinStickerView {
             );
 
         let media = if let Some(image) = &self.payload.image {
-            img(ImageSource::Image(Arc::clone(image)))
+            img(image.clone().into_image_source())
                 .size_full()
                 .rounded(px(PIN_SLOT_RADIUS))
                 .object_fit(ObjectFit::Contain)

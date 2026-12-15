@@ -41,7 +41,6 @@ use cbx_platform::{
 use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
-use gpui_kit::Image;
 
 pub(crate) use crate::daemon::shared::{
     UiWakeupSlot, dir_size, ensure_runtime_dirs, trigger_ui_wakeup,
@@ -49,8 +48,8 @@ pub(crate) use crate::daemon::shared::{
 pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::{
-    BoundedImageLruCache, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE, MAX_SHARED_IMAGE_BYTES,
-    MAX_SHARED_IMAGE_CACHE,
+    BoundedImageLruCache, CachedGpuImage, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE,
+    MAX_SHARED_IMAGE_BYTES, MAX_SHARED_IMAGE_CACHE,
 };
 
 pub(crate) use self::background_workers::prune_transient_disk_caches;
@@ -229,7 +228,7 @@ pub struct AppRuntime {
     pub last_foreground_app: Mutex<Option<String>>,
     pub(crate) image_cache: RefCell<BoundedImageLruCache>,
     pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
-    pub(crate) evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
+    pub(crate) evicted_gpu_images: RefCell<Vec<CachedGpuImage>>,
     pub(crate) deferred_allocator_trim_needed: AtomicBool,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
@@ -402,6 +401,13 @@ impl AppRuntime {
             None
         };
         let snapshot = engine.snapshot_handle();
+        if ephemeral_ui_worker {
+            // Reclaim SQLite hydration page cache immediately after the initial 200-row snapshot
+            // is published so the UI worker does not keep duplicate DB pages resident alongside
+            // the thin daemon.
+            let _ = engine.shrink_memory();
+            platform.system.trim_allocator_caches();
+        }
 
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));

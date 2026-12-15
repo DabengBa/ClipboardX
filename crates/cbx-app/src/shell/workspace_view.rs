@@ -2,7 +2,6 @@
 //! floating liquid-glass mini-capsule chrome, borderless 8-edge resize handles, and blind-drag handling.
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -21,11 +20,12 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Div, Entity, Image, MouseButton, MouseDownEvent,
+    AnyElement, App, Context, CursorStyle, Div, Entity, MouseButton, MouseDownEvent,
     MouseMoveEvent, Render, ResizeEdge, Stateful, Task, Window, div, px,
 };
 
 use crate::history::HistoryPanel;
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{
     global_platform_bundle, start_borderless_window_resize, window_shadow_margin,
 };
@@ -436,7 +436,10 @@ impl AppWorkspaceView {
             && self.page_transition.is_none()
     }
 
-    pub fn release_full_preview_image(&mut self, cx: &mut Context<'_, Self>) -> Option<Arc<Image>> {
+    pub fn release_full_preview_image(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<CachedGpuImage> {
         self.history
             .update(cx, |h, _cx| h.release_full_preview_image())
     }
@@ -445,7 +448,7 @@ impl AppWorkspaceView {
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<CachedGpuImage> {
         if self.page == ActivePage::History {
             self.settings = None;
         }
@@ -457,7 +460,7 @@ impl AppWorkspaceView {
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<Arc<Image>> {
+    ) -> Option<CachedGpuImage> {
         if self.page == ActivePage::History {
             self.settings = None;
         }
