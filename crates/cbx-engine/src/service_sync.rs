@@ -283,6 +283,7 @@ mod tests {
 
         let mut content_len = 0usize;
         let mut authed = false;
+        let mut if_none_match_star = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
@@ -291,6 +292,8 @@ mod tests {
                     && v.trim().starts_with("Basic ")
                 {
                     authed = true;
+                } else if k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == "*" {
+                    if_none_match_star = true;
                 }
             }
         }
@@ -319,11 +322,31 @@ mod tests {
                 );
             }
             "PUT" => {
-                store.insert(path.to_owned(), body);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+                if if_none_match_star && store.contains_key(path) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    store.insert(path.to_owned(), body);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
             }
+            "HEAD" => match store.get(path) {
+                Some(bytes) => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                }
+                None => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            },
             "GET" => match store.get(path) {
                 Some(bytes) => {
                     let hdr = format!(
@@ -411,12 +434,19 @@ mod tests {
             "ClipboardX-ActorTest".to_owned(),
         )?;
 
-        // Ingest LAN Quick Drop text and PNG image on Actor A.
+        // Ingest LAN Quick Drop regular text, an ephemeral OTP (must stay local-only), and a PNG
+        // image on Actor A.
         let id_txt = actor_a
+            .ingest_lan_drop_item(LanReceivedItem::Text {
+                plain: "mobile LAN drop project handoff notes".to_owned(),
+            })?
+            .ok_or("expected text item id")?;
+
+        let _id_otp = actor_a
             .ingest_lan_drop_item(LanReceivedItem::Text {
                 plain: "mobile LAN drop verification code 739104".to_owned(),
             })?
-            .ok_or("expected text item id")?;
+            .ok_or("expected otp item id")?;
 
         let mut img = RgbaImage::new(8, 8);
         img.put_pixel(2, 2, Rgba([10, 200, 120, 255]));
@@ -432,7 +462,7 @@ mod tests {
 
         actor_a.add_item_tag(id_txt, "#mobile")?;
         let snap_a = actor_a.current_snapshot();
-        assert_eq!(snap_a.total_clip_count, 2);
+        assert_eq!(snap_a.total_clip_count, 3);
         assert_eq!(
             snap_a.clips[0].source_app_name.as_deref(),
             Some(LAN_QUICK_DROP_SOURCE_APP)
@@ -446,6 +476,7 @@ mod tests {
             "ClipboardX-ActorTest".to_owned(),
             Zeroizing::new(b"shared-e2ee-master-pass".to_vec()),
         )?;
+        // Ephemeral OTP stays local-only; only the regular note and PNG image are uploaded.
         assert_eq!(report_a.pushed_events, 2);
         assert_eq!(report_a.pushed_blobs, 1);
 
