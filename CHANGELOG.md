@@ -4,6 +4,34 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.11-beta.3] - 2026-12-15
+
+> 包含 `v0.8.11-beta.1`（macOS 默认零 Metal 纯 2D `IOSurface` 渲染引擎，#36）与 `v0.8.11-beta.2`（Linux KDE Wayland 首登热键、零轮询守护与存储/OCR 体检优化，#39），并新增全键盘「仅复制并收起」快捷键与顶栏全图标悬停提示。
+
+### ⌨️ 新增 `Cmd+Enter` / `Ctrl+Enter` 仅复制并收起面板（#38）
+- **新增「仅复制到剪贴板并自动收起面板」快捷键**：
+  - macOS 使用 **`⌘Enter`**，Windows / Linux 使用 **`Ctrl+Enter`**，强制仅写入系统剪贴板（不触发模拟 `Cmd/Ctrl+V` 直贴），同时自动收起面板并将系统前台焦点归还给原应用（若开启了临时图钉置顶则保持面板打开）；
+  - 支持在搜索框聚焦且输入筛选词时直接按下触发（自动同步刷新防抖搜索结果），亦支持多选批量模式合并纯文本仅复制并收起；
+  - 完整保留 **`Enter`**（按设置默认直贴/复制并收起）、**`Shift+Enter`**（纯文本直贴）、**`Cmd/Ctrl+C`**（仅复制且保持面板打开）以及正文内联编辑态下 `Cmd/Ctrl+Enter` 优先保存编辑的既有行为；
+  - **设置 → 快捷键** 速查表同步更新，并排对照展示 `Cmd/Ctrl+Enter` 与 `Cmd/Ctrl+C`。
+
+### 💡 顶栏全部 9 个纯图标按钮补充悬停 Tooltip 提示
+- **全量覆盖主面板顶栏图标按钮悬停名称与快捷键提示**：
+  - 覆盖左上角图钉置顶（动态区分「固定窗口 / 取消固定窗口」）、顺序粘贴队列（动态显示录制态与待贴条数）、屏幕取色器、局域网扫码秒传、分组筛选（附 `⌘K` / `Ctrl+K`）、批量管理（动态区分进入/退出 `Esc`）、紧凑/双栏切换（附 `⌘\` / `Ctrl+\`）、设置（有新版本时自动提示）与收起面板（附 `Esc`）；
+  - 采用与当前主题色板和 `UiScale` 同步的轻量悬浮气泡（280 ms 悬停触发），不占静息空间、不裁切且完全不干扰窗口盲拖与点击。
+
+---
+
+### ⌨️ `Cmd/Ctrl+Enter` Copy-Only & Dismiss + Topbar Icon Hover Tooltips (English)
+> Includes the macOS default zero-Metal 2D `IOSurface` renderer from `v0.8.11-beta.1` (#36) and the Linux Wayland/daemon/storage/OCR hardening from `v0.8.11-beta.2` (#39), plus two keyboard and toolbar UX improvements.
+
+- **`Cmd+Enter` / `Ctrl+Enter` Copy-Only & Dismiss (#38)**:
+  - Adds `ShortcutAction::CopyOnlyAndDismiss` (`⌘Enter` on macOS, `Ctrl+Enter` on Windows/Linux) to copy the selected clip—or merged plain text in multi-select mode—to the clipboard without synthetic auto-paste, then dismiss the panel and restore OS foreground focus (respecting window-pin exemption).
+  - Works directly while the search box is focused with a non-empty query (flushing pending debounced queries first), while preserving `Enter`/`Shift+Enter` paste, `Cmd/Ctrl+C` copy-only (keep panel open), and inline content-editor save priority.
+  - Updates the Settings → Hotkeys cheat sheet to show `Cmd/Ctrl+Enter` alongside `Cmd/Ctrl+C`.
+- **Hover Tooltips for All 9 Topbar Icon Buttons**:
+  - Adds lightweight, theme-synced hover tooltips (280 ms dwell, with SSOT shortcut keycaps where applicable) to all 9 icon-only toolbar buttons: Brand/Window Pin, Sequential Paste Queue (showing recording/pending count), Screen Color Picker, LAN QR Quick Drop, Group Filter (`⌘K` / `Ctrl+K`), Batch Select (`Esc` to exit), Slim/Dual View Toggle (`⌘\` / `Ctrl+\`), Settings (highlighting available updates), and Hide Panel (`Esc`).
+
 ## [v0.8.11-beta.2] - 2026-12-15
 
 > 包含 `v0.8.11-beta.1` 的 macOS 默认零 Metal 纯 2D `IOSurface` 渲染后端（#36），并落地 Linux / 守护进程 / 存储层与日志子系统的 5 项实测体检优化（#39）。
