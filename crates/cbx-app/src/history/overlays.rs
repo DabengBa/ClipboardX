@@ -14,11 +14,10 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, Pixels, Point, SharedString,
-    Window, div, px,
+    AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, SharedString, Window, div, px,
 };
 
-use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold, window_shadow_margin};
+use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 
 use super::clean_transform_strip::{
     ContextActionDispatch, compute_clean_transform_block_height, render_clean_paste_block,
@@ -29,7 +28,6 @@ use super::{HistoryPanel, RowEntry};
 pub(super) const TEXT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 224.0;
 pub(super) const COMPACT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 206.0;
 pub(super) const VAULT_CONTEXT_MENU_WIDTH: f32 = 196.0;
-pub(super) const CONTEXT_MENU_MARGIN: f32 = 8.0;
 pub(super) const CONTEXT_MENU_OUTER_PAD: f32 = 6.5;
 pub(super) const CONTEXT_MENU_GROUP_PAD: f32 = 2.5;
 pub(super) const CONTEXT_MENU_ITEM_H: f32 = 24.0;
@@ -37,12 +35,6 @@ pub(super) const CONTEXT_MENU_ITEM_GAP: f32 = 1.5;
 pub(super) const CONTEXT_MENU_SECTION_GAP: f32 = 4.5;
 pub(super) const VAULT_MENU_SECTION_GAP: f32 = 4.0;
 pub(super) const VAULT_MENU_HEADER_H: f32 = 16.0;
-
-#[derive(Debug, Clone)]
-pub(crate) struct ContextMenuState {
-    pub(super) row_index: usize,
-    pub(super) position: Point<Pixels>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextMenuIcon {
@@ -166,15 +158,6 @@ pub(crate) struct BuiltContextMenu {
     pub(crate) base_width: f32,
     pub(crate) section_gap: f32,
     pub(crate) sections: Vec<ContextMenuSection>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ContextMenuLayout {
-    pub(super) left: f32,
-    pub(super) top: f32,
-    pub(super) width: f32,
-    pub(super) height: f32,
-    pub(super) flipped_upward: bool,
 }
 
 fn is_zh_locale() -> bool {
@@ -344,63 +327,6 @@ impl HistoryPanel {
             }),
             cx.listener(|this, _, _, cx| {
                 this.group_popover_open = false;
-                cx.notify();
-            }),
-        ))
-    }
-
-    /// Renders a borderless `r=14 bg_window` context menu on right-click with `modal_menu_shadows()`,
-    /// upward bottom-edge flip protection, and zero backdrop tint.
-    pub(super) fn render_context_menu_overlay(
-        &self,
-        slim_visual: bool,
-        ui_scale: f32,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        let menu_state = self.context_menu.as_ref()?;
-        let row = self.rows.get(menu_state.row_index)?;
-        let built = build_context_menu(row, self.can_jump_row_to_timeline(row));
-        if built.sections.is_empty() {
-            return None;
-        }
-
-        let cfg = self.runtime.snapshot_config();
-        let win_w = if slim_visual {
-            cfg.effective_slim_width()
-        } else {
-            cfg.effective_dual_width()
-        };
-        let win_h = cfg.effective_window_height();
-
-        let shadow_margin = window_shadow_margin();
-        let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
-        let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
-        let layout = compute_context_menu_layout(&built, ui_scale, raw_x, raw_y, win_w, win_h);
-
-        let weak = cx.weak_entity();
-        let dispatch: ContextActionDispatch = Rc::new(move |act, win, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.execute_context_menu_action(act, win, cx);
-            });
-        });
-
-        let card = render_standalone_context_menu_card(&built, ui_scale, palette, &dispatch)
-            .occlude()
-            .absolute()
-            .left(px(layout.left))
-            .top(px(layout.top))
-            .w(px(layout.width));
-
-        Some(dismissible_popover_backdrop(
-            "context-menu-backdrop",
-            card,
-            cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
                 cx.notify();
             }),
         ))
@@ -996,41 +922,9 @@ pub(crate) fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32
     outer_pad + sections_h + menu.sections.len().saturating_sub(1) as f32 * sec_gap
 }
 
-pub(super) fn compute_context_menu_layout(
-    menu: &BuiltContextMenu,
-    ui_scale: f32,
-    raw_x: f32,
-    raw_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> ContextMenuLayout {
-    let margin = spx(ui_scale, CONTEXT_MENU_MARGIN);
-    let width = spx(ui_scale, menu.base_width).min((win_w - margin * 2.0).max(160.0));
-    let height = compute_context_menu_height(menu, ui_scale);
-    let max_left = (win_w - width - margin).max(margin);
-    let max_top = (win_h - height - margin).max(margin);
-    let left = raw_x.clamp(margin, max_left);
-    let flipped_upward = raw_y + height + margin > win_h;
-    let preferred_top = if flipped_upward {
-        raw_y - height
-    } else {
-        raw_y
-    };
-    let top = preferred_top.clamp(margin, max_top);
-    ContextMenuLayout {
-        left,
-        top,
-        width,
-        height,
-        flipped_upward,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use cbx_model::{
-        ClipRowMeta, LayoutSpec, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta,
-    };
+    use cbx_model::{ClipRowMeta, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta};
 
     use super::*;
 
@@ -1147,99 +1041,21 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_bottom_click_flips_upward_without_clipping_delete_item() {
-        let menu = build_context_menu(
-            &RowEntry::Clip(sample_clip_summary(ClipKind::Text, "ocr text", false)),
-            false,
-        );
-        let layout = compute_context_menu_layout(
-            &menu,
-            1.0,
-            260.0,
-            390.0,
-            LayoutSpec::WINDOW_SLIM_WIDTH,
-            LayoutSpec::WINDOW_HEIGHT,
-        );
-        assert!(layout.flipped_upward);
-        assert!(
-            layout.left >= CONTEXT_MENU_MARGIN
-                && layout.left + layout.width
-                    <= LayoutSpec::WINDOW_SLIM_WIDTH - CONTEXT_MENU_MARGIN
-        );
-        assert!(
-            layout.top >= CONTEXT_MENU_MARGIN
-                && layout.top + layout.height <= LayoutSpec::WINDOW_HEIGHT - CONTEXT_MENU_MARGIN
-        );
-
-        let upper = compute_context_menu_layout(
-            &menu,
-            1.0,
-            80.0,
-            24.0,
-            LayoutSpec::WINDOW_DUAL_WIDTH,
-            LayoutSpec::WINDOW_HEIGHT,
-        );
-        assert!(!upper.flipped_upward);
-        assert_eq!(upper.top, 24.0);
-        assert_eq!(upper.left, 80.0);
-    }
-
-    #[test]
-    fn property_context_menu_layout_stays_within_panel_bounds_across_clicks_and_scales() {
+    fn property_context_menu_height_is_positive_and_monotone_in_ui_scale() {
         let rows = [
             RowEntry::Clip(sample_clip_summary(ClipKind::Text, "", false)),
             RowEntry::Clip(sample_clip_summary(ClipKind::Image, "ocr", true)),
             RowEntry::Vault(sample_vault_row()),
         ];
-
         for row in &rows {
             for allow_jump in [false, true] {
                 let menu = build_context_menu(row, allow_jump);
-                for ui_scale in [0.9_f32, 1.0, 1.15] {
-                    let margin = spx(ui_scale, CONTEXT_MENU_MARGIN);
-                    for (win_w, win_h) in [(768.0_f32, 480.0_f32), (960.0, 640.0), (540.0, 420.0)] {
-                        for raw_x in [
-                            -20.0_f32,
-                            0.0,
-                            120.0,
-                            win_w * 0.5,
-                            win_w - 8.0,
-                            win_w + 40.0,
-                        ] {
-                            for raw_y in [-20.0_f32, 16.0, win_h * 0.5, win_h - 12.0, win_h + 40.0]
-                            {
-                                let layout = compute_context_menu_layout(
-                                    &menu, ui_scale, raw_x, raw_y, win_w, win_h,
-                                );
-                                assert!(
-                                    layout.left >= margin - 0.01,
-                                    "left {} below margin {margin} for {win_w}x{win_h}",
-                                    layout.left
-                                );
-                                assert!(
-                                    layout.left + layout.width <= win_w - margin + 0.01,
-                                    "right overflow ({} + {} > {})",
-                                    layout.left,
-                                    layout.width,
-                                    win_w - margin
-                                );
-                                assert!(
-                                    layout.top >= margin - 0.01,
-                                    "top {} below margin {margin}",
-                                    layout.top
-                                );
-                                if layout.height + margin * 2.0 <= win_h {
-                                    assert!(
-                                        layout.top + layout.height <= win_h - margin + 0.01,
-                                        "bottom overflow ({} + {} > {})",
-                                        layout.top,
-                                        layout.height,
-                                        win_h - margin
-                                    );
-                                }
-                            }
-                        }
-                    }
+                let mut prev = 0.0_f32;
+                for &scale in &[0.85_f32, 1.0, 1.15, 1.35] {
+                    let h = compute_context_menu_height(&menu, scale);
+                    assert!(h.is_finite() && h > 0.0);
+                    assert!(h >= prev);
+                    prev = h;
                 }
             }
         }

@@ -276,11 +276,11 @@ mod tests {
     fn window_role_app_ids_target_wayland_compositor_distinctly() {
         assert_eq!(
             resolve_window_role_app_id("Wayland", AppWindowRole::MainPanel),
-            Some("clipboardx".to_owned())
+            Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert_eq!(
             resolve_window_role_app_id("Wayland", AppWindowRole::PinSticker),
-            Some("clipboardx".to_owned())
+            Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert_eq!(
             resolve_window_role_app_id("X11", AppWindowRole::MainPanel),

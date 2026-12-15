@@ -8,10 +8,12 @@ pub(crate) mod clean_transform_strip;
 pub(crate) mod color_picker;
 mod dialogs;
 mod drag_paste;
+mod hover_guard;
 mod lan_drop_modal;
 mod list_view;
 pub(crate) mod overlays;
 pub mod preview;
+pub(crate) mod preview_cache;
 pub(crate) mod preview_loader;
 mod right_pane;
 mod shared_ui;
@@ -47,9 +49,11 @@ use crate::focus_driver::{focus_raw_handle, focus_text_input};
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
+use crate::history::hover_guard::PointerDeadzoneGuard;
 use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
-use crate::history::preview_loader::{BoundedPreviewCache, search_placeholder_for_tab};
+use crate::history::preview_cache::{BoundedPreviewCache, search_placeholder_for_tab};
+use crate::history::right_pane::estimate_preview_image_viewport;
 use crate::history::undo::DeletedClipUndoStack;
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::window_shadow_margin;
@@ -57,12 +61,12 @@ use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
 pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
-pub(crate) use self::overlays::{ContextMenuAction, ContextMenuState};
+pub(crate) use self::overlays::ContextMenuAction;
 
 pub(super) const WARM_THUMB_BATCH: usize = 2;
 pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 76.0;
 pub(super) const INITIAL_FETCH_LIMIT: usize = 120;
-pub(super) const MAX_FETCH_LIMIT: usize = 2400;
+pub(super) const MAX_FETCH_LIMIT: usize = 10_000;
 pub(super) const SEARCH_DEBOUNCE_MS: u64 = 60;
 
 /// Spring parameters (`k = 420, d = 34`) driving the 8-tab active pill indicator.
@@ -277,14 +281,13 @@ pub struct HistoryPanel {
     pub(super) total_count: u64,
     pub(super) active_index: Option<usize>,
     pub(super) pointer_hovered_index: Option<usize>,
-    pub(super) hover_selection_guard_until: Option<Instant>,
+    pub(super) hover_deadzone: PointerDeadzoneGuard,
     pub(super) pressed_clip_id: Option<ClipItemId>,
     pub(super) multi_selection: MultiSelection,
     pub(super) undo_stack: DeletedClipUndoStack,
     pub(super) row_icon_drag: Option<RowIconDragState>,
     pub(super) native_drag_in_flight: Arc<AtomicBool>,
     pub(super) revealed_sensitive_id: Option<ClipItemId>,
-    pub(super) context_menu: Option<ContextMenuState>,
     pub(super) external_context_anchor_row: Option<usize>,
     pub(super) selected_item: Option<ClipItem>,
     pub(super) prepared_preview: Option<PreparedPreview>,
@@ -294,7 +297,10 @@ pub struct HistoryPanel {
     pub(super) vault_initialized: bool,
     pub(super) vault_has_passphrase: bool,
     pub(super) cached_image: Option<(ClipItemId, CachedGpuImage)>,
+    pub(super) cached_image_edge: u32,
     pub(super) cached_image_full_res: bool,
+    pub(super) last_panel_height: f32,
+    pub(super) last_preview_viewport: (f32, f32),
     pub(super) copied_feedback: Option<(String, Instant)>,
     pub(super) copied_clear_task: Option<Task<()>>,
     pub(super) toast_banner: Option<ToastBanner>,
@@ -441,14 +447,13 @@ impl HistoryPanel {
             total_count: 0,
             active_index: None,
             pointer_hovered_index: None,
-            hover_selection_guard_until: None,
+            hover_deadzone: PointerDeadzoneGuard::new(),
             pressed_clip_id: None,
             multi_selection: MultiSelection::new(),
             undo_stack: DeletedClipUndoStack::new(),
             row_icon_drag: None,
             native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,
-            context_menu: None,
             external_context_anchor_row: None,
             selected_item: None,
             prepared_preview: None,
@@ -458,7 +463,14 @@ impl HistoryPanel {
             vault_initialized: false,
             vault_has_passphrase: false,
             cached_image: None,
+            cached_image_edge: 0,
             cached_image_full_res: false,
+            last_panel_height: cfg.effective_window_height(),
+            last_preview_viewport: estimate_preview_image_viewport(
+                (cfg.effective_dual_width() - cfg.scaled_left_list_width() - 30.0).max(160.0),
+                cfg.effective_window_height(),
+                cfg.ui_scale_factor(),
+            ),
             copied_feedback: None,
             copied_clear_task: None,
             toast_banner: None,
@@ -529,7 +541,6 @@ impl HistoryPanel {
             || self.batch_group_modal_open
             || self.is_color_picker_open()
             || self.is_lan_drop_open()
-            || self.context_menu.is_some()
     }
 
     /// Returns `true` while the user is dragging a clip row (pin reorder or OS native drag-out).
@@ -563,7 +574,6 @@ impl HistoryPanel {
             || (clear_batch && (self.batch_manage_mode || !self.multi_selection.is_empty()))
             || self.batch_group_modal_open
             || self.color_picker.is_some()
-            || self.context_menu.is_some()
             || self.revealed_vault_secret.is_some();
         self.group_popover_open = false;
         self.confirm_clear_open = false;
@@ -574,7 +584,6 @@ impl HistoryPanel {
         }
         self.batch_group_modal_open = false;
         self.color_picker = None;
-        self.context_menu = None;
         self.external_context_anchor_row = None;
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
@@ -717,7 +726,6 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.is_slim = target_slim;
-        self.context_menu = None;
         self.external_context_anchor_row = None;
         if target_slim {
             self.batch_manage_mode = false;
@@ -744,7 +752,6 @@ impl HistoryPanel {
 
     /// Requests the shell controller to perform a smooth slim <-> dual drawer toggle.
     pub fn toggle_compact(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) {
-        self.context_menu = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
         (self.on_request)(PanelRequest::ToggleCompact);
     }
@@ -907,17 +914,6 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.restore_original_content(id, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_open_context_menu_for_first_row(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.rows.is_empty() {
-            self.context_menu = Some(ContextMenuState {
-                row_index: 0,
-                position: Point::new(px(48.0), px(48.0)),
-            });
-            cx.notify();
-        }
     }
 
     #[cfg(test)]
@@ -1108,12 +1104,19 @@ impl Render for HistoryPanel {
 
         let raw_win_w =
             (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
+        let raw_win_h =
+            (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
         let effective_win_w = if raw_win_w >= 200.0 {
             raw_win_w
         } else if slim_visual {
             cfg.effective_slim_width()
         } else {
             cfg.effective_dual_width()
+        };
+        let effective_win_h = if raw_win_h >= 200.0 {
+            raw_win_h
+        } else {
+            cfg.effective_window_height()
         };
         let right_pane_width = if let Some(layout) = drawer_layout {
             layout.target_right_w
@@ -1122,6 +1125,10 @@ impl Render for HistoryPanel {
         } else {
             (effective_win_w - body_px * 2.0).max(160.0)
         };
+        self.last_panel_height = effective_win_h;
+        self.last_preview_viewport =
+            estimate_preview_image_viewport(right_pane_width, effective_win_h, ui_scale);
+        let desired_img_edge = self.desired_preview_image_edge();
 
         let count_text = if is_accounts {
             crate::t!("vault.count_entries", count = self.total_count).to_string()
@@ -1133,10 +1140,11 @@ impl Render for HistoryPanel {
             && (self.selected_item.is_none()
                 || self.selected_item.as_ref().is_some_and(|item| {
                     item.summary.kind == ClipKind::Image
-                        && self
+                        && (self
                             .cached_image
                             .as_ref()
                             .is_none_or(|(cid, _)| *cid != item.summary.id)
+                            || self.cached_image_needs_bucket_upgrade(desired_img_edge))
                 }))
         {
             self.load_preview_entry();
@@ -1209,7 +1217,6 @@ impl Render for HistoryPanel {
         let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
         let color_picker_modal = self.render_color_picker_modal(ui_scale, &palette, cx);
         let lan_drop_modal = self.render_lan_drop_modal(ui_scale, &palette, cx);
-        let context_overlay = self.render_context_menu_overlay(slim_visual, ui_scale, &palette, cx);
         let group_popover_overlay =
             self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
 
@@ -1225,6 +1232,7 @@ impl Render for HistoryPanel {
                             return;
                         }
                         let _ = weak_move.update(cx, |this, cx| {
+                            this.observe_window_pointer_move(ev.position);
                             if this.row_icon_drag.is_some() {
                                 this.handle_row_icon_drag_move(ev, window, cx);
                             }
@@ -1350,7 +1358,6 @@ impl Render for HistoryPanel {
             .when_some(color_picker_modal, |el, modal| el.child(modal))
             .when_some(lan_drop_modal, |el, modal| el.child(modal))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
-            .when_some(context_overlay, |el, overlay| el.child(overlay))
     }
 }
 

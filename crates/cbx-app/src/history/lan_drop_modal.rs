@@ -123,7 +123,6 @@ impl HistoryPanel {
         self.group_popover_open = false;
         self.confirm_clear_open = false;
         self.color_picker = None;
-        self.context_menu = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;
 

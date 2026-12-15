@@ -267,6 +267,21 @@ impl AppRuntime {
         self.execute_paste_with_mode(id, effective_plain, copy_only)
     }
 
+    /// Records clip usage frequency (and optional `move_to_top_on_use` reordering) through one
+    /// canonical sink shared by regular paste, plain-text paste, OCR paste, clean-transform paste,
+    /// multi-select merge paste, and completed native drag-out drops.
+    pub fn commit_clip_usage(&self, id: ClipItemId) {
+        let cfg = self.snapshot_config();
+        let active_app = self.last_foreground_app_name();
+        if self
+            .engine
+            .record_paste_usage(id, active_app, cfg.move_to_top_on_use)
+            .unwrap_or(false)
+        {
+            self.notify_ui(UiEvent::HistoryUpdated);
+        }
+    }
+
     /// Writes `id`'s canonical and same-OS native raw formats to the OS clipboard in a single
     /// lock acquisition with an explicit plain-text override.
     pub fn execute_paste_with_mode(
@@ -289,14 +304,7 @@ impl AppRuntime {
         );
         self.write_clipboard_batch_checked(&batch)?;
 
-        let active_app = self.last_foreground_app_name();
-        if self
-            .engine
-            .record_paste_usage(id, active_app, cfg.move_to_top_on_use)
-            .unwrap_or(false)
-        {
-            self.notify_ui(UiEvent::HistoryUpdated);
-        }
+        self.commit_clip_usage(id);
 
         self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
         self.handle_auto_paste_dispatch(copy_only, cfg.paste_mode, "auto-paste");

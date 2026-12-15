@@ -64,7 +64,6 @@ impl HistoryPanel {
         if self.is_slim || self.active_tab == FilterTab::Accounts {
             return;
         }
-        self.context_menu = None;
         self.group_popover_open = false;
         self.batch_manage_mode = true;
         cx.notify();
@@ -85,12 +84,13 @@ impl HistoryPanel {
         }
     }
 
-    fn collect_multi_selected_plain_text(&self, separator: &str) -> String {
+    fn collect_multi_selected_plain_text(&self, separator: &str) -> (String, Vec<ClipItemId>) {
         let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
         if ids.is_empty() {
-            return String::new();
+            return (String::new(), Vec::new());
         }
         let mut parts = Vec::with_capacity(ids.len());
+        let mut used_ids = Vec::with_capacity(ids.len());
         for id in ids {
             let Ok(item) = self.runtime.engine.load_cold_clip(id) else {
                 continue;
@@ -110,13 +110,14 @@ impl HistoryPanel {
             };
             if !text.is_empty() {
                 parts.push(text);
+                used_ids.push(id);
             }
         }
-        merge_clip_texts(&parts, separator)
+        (merge_clip_texts(&parts, separator), used_ids)
     }
 
     /// Concatenates the plain-text representation of all multi-selected clips in selection order,
-    /// pastes the merged string, and exits batch management mode.
+    /// pastes the merged string, records usage for each contributing clip, and exits batch mode.
     pub(super) fn execute_multi_merge_paste(
         &mut self,
         separator: &str,
@@ -125,19 +126,23 @@ impl HistoryPanel {
         if !self.multi_selection.has_selection() {
             return;
         }
-        let merged = self.collect_multi_selected_plain_text(separator);
+        let (merged, used_ids) = self.collect_multi_selected_plain_text(separator);
         self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
         self.runtime.execute_raw_text_paste(merged);
+        for id in used_ids {
+            self.runtime.commit_clip_usage(id);
+        }
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
     }
 
     /// Concatenates the plain-text representation of all multi-selected clips in selection order,
-    /// writes the merged string to the clipboard without auto-pasting, and dismisses the panel.
+    /// writes the merged string to the clipboard without auto-pasting, records usage for each
+    /// contributing clip, and dismisses the panel.
     pub(super) fn execute_multi_merge_copy_only_and_dismiss(
         &mut self,
         separator: &str,
@@ -146,13 +151,16 @@ impl HistoryPanel {
         if !self.multi_selection.has_selection() {
             return;
         }
-        let merged = self.collect_multi_selected_plain_text(separator);
+        let (merged, used_ids) = self.collect_multi_selected_plain_text(separator);
         self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
         self.runtime.execute_raw_text_copy_only(merged);
+        for id in used_ids {
+            self.runtime.commit_clip_usage(id);
+        }
         self.record_copied_feedback("clip".to_owned(), cx);
         (self.on_request)(PanelRequest::AfterPaste);
     }
@@ -433,7 +441,7 @@ impl HistoryPanel {
             active_app: self.runtime.last_foreground_app_name(),
             limit: MAX_FETCH_LIMIT,
         });
-        let _ = self.runtime.engine.cas_thumb_bytes();
+        let _ = self.runtime.engine.sync_barrier();
         let snap = self.runtime.render_snapshot();
         let ids: Vec<ClipItemId> = snap
             .clips
@@ -448,7 +456,7 @@ impl HistoryPanel {
             active_app: self.runtime.last_foreground_app_name(),
             limit: self.fetch_limit,
         });
-        let _ = self.runtime.engine.cas_thumb_bytes();
+        let _ = self.runtime.engine.sync_barrier();
         ids
     }
 
@@ -460,7 +468,6 @@ impl HistoryPanel {
         }
         self.batch_group_modal_open = false;
         self.group_popover_open = false;
-        self.context_menu = None;
         if self.has_scoped_clear_filter() {
             let ids = self.collect_current_filter_unprotected_ids();
             if ids.is_empty() {
@@ -526,7 +533,6 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.content_editing_id = None;
-        self.context_menu = None;
         self.batch_group_modal_open = true;
         self.group_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -659,6 +665,7 @@ impl HistoryPanel {
         };
         let transformed = apply_text_transform(&raw, kind);
         self.runtime.execute_raw_text_paste(transformed);
+        self.runtime.commit_clip_usage(id);
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
     }

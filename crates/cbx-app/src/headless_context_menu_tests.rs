@@ -104,7 +104,7 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
             })
             .is_ok()
     );
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -824,7 +824,8 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
     let target_idx = vcx.read(|cx| history.read(cx).test_active_index());
     assert_eq!(target_idx, Some(29));
 
-    // Immediate passive hover over an unrelated row must NOT steal `active_index`.
+    // Immediate passive hover over an unrelated row (even 2s later without moving the pointer)
+    // must NOT steal `active_index` away from the jumped target row.
     let other_row = 24usize;
     vcx.update(|_, cx| {
         history.update(cx, |panel, cx| {
@@ -837,17 +838,19 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
         "immediate hover after timeline jump must keep target row highlighted"
     );
 
-    // Once the guard window elapses, normal hover selection resumes cleanly.
-    let after_guard = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // Deliberate pointer movement >= 6pt causally releases the deadzone guard with zero wait so
+    // normal hover selection resumes immediately.
     vcx.update(|_, cx| {
         history.update(cx, |panel, cx| {
-            panel.test_simulate_row_hover(other_row, true, after_guard, cx);
+            panel.test_simulate_pointer_move((100.0, 100.0));
+            panel.test_simulate_pointer_move((112.0, 100.0));
+            panel.test_simulate_row_hover(other_row, true, std::time::Instant::now(), cx);
         });
     });
     assert_eq!(
         vcx.read(|cx| history.read(cx).test_active_index()),
         Some(other_row),
-        "hover must update active_index again after the timeline-jump guard expires"
+        "hover must update active_index immediately once pointer moves beyond the 6pt deadzone"
     );
 
     runtime.shutdown_gracefully();

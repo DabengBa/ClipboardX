@@ -671,7 +671,7 @@ impl SettingsView {
                         .iter()
                         .copied()
                         .map(|pct| (format!("{pct}%"), pct)),
-                    |c, pct| c.ui_scale_percent = pct,
+                    |c, pct| c.apply_ui_scale_percent(pct),
                     cx,
                 ),
             )
@@ -705,10 +705,11 @@ impl SettingsView {
                 ui_scale,
                 cx.listener(move |_, _, _, cx| {
                     rt_dec.update_config(|c| {
-                        c.ui_scale_percent = AppConfig::step_ui_scale(
+                        let next = AppConfig::step_ui_scale(
                             c.normalized_ui_scale_percent(),
                             -(AppConfig::UI_SCALE_STEP as i16),
                         );
+                        c.apply_ui_scale_percent(next);
                     });
                     cx.notify();
                 }),
@@ -727,10 +728,11 @@ impl SettingsView {
                 ui_scale,
                 cx.listener(move |_, _, _, cx| {
                     rt_inc.update_config(|c| {
-                        c.ui_scale_percent = AppConfig::step_ui_scale(
+                        let next = AppConfig::step_ui_scale(
                             c.normalized_ui_scale_percent(),
                             AppConfig::UI_SCALE_STEP as i16,
                         );
+                        c.apply_ui_scale_percent(next);
                     });
                     cx.notify();
                 }),

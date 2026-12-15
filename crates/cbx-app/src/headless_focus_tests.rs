@@ -348,7 +348,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     };
 
     ingest_text(&runtime, "sticker-target-clip", "Editor", 1_700_000_020_000);
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
 
     cx.update(gpui_kit::init);
     let requests: Rc<RefCell<Vec<crate::view_types::PanelRequest>>> =
@@ -800,7 +800,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
 
     ingest_text(&runtime, "keep-top-pinned", "Notes", 1_700_000_000_100);
     ingest_text(&runtime, "keep-favorited", "Notes", 1_700_000_000_200);
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     let init_snap = runtime.render_snapshot();
     if let Some(pin_id) = init_snap
         .clips
@@ -826,7 +826,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
             1_700_000_001_000 + idx as i64,
         );
     }
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -1362,6 +1362,109 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
     assert!(
         vcx.read(|cx| history.read(cx).is_window_pinned()),
         "clicking topbar-brand-pin-btn must toggle window pin cleanly with tooltip attached"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mut TestAppContext) {
+    use cbx_model::{FilterTab, ShortcutAction, VaultCategory, VaultEntryDraft};
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("direct_type_to_search_and_vault_copy");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+    });
+
+    ingest_text(&runtime, "alpha-only-clip", "Notes", 1_700_400_001_000);
+    ingest_text(&runtime, "zebra-compiler-note", "Notes", 1_700_400_002_000);
+    assert!(
+        runtime
+            .engine
+            .init_vault_with_passphrase(b"VaultCopyTest!2026", false)
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .engine
+            .create_vault_entry(VaultEntryDraft {
+                title: "Build Server".to_owned(),
+                username: "deploy".to_owned(),
+                password: "super-secret-password".to_owned(),
+                login_url: "https://ci.example.com".to_owned(),
+                category: VaultCategory::Server,
+                totp_secret: String::new(),
+                note: String::new(),
+                auto_submit: false,
+            })
+            .is_ok()
+    );
+    let _ = runtime.engine.sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. With panel root focused (search unfocused), typing 'z' promotes and filters immediately.
+    let search_initially_focused =
+        vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx));
+    assert!(!search_initially_focused);
+    vcx.simulate_keystrokes("z");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    let search_focused_after_type =
+        vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx));
+    assert!(search_focused_after_type);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query().to_owned()),
+        "z"
+    );
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 1);
+
+    // 2. Escape clears the live search query cleanly; switching to Accounts and dispatching
+    //    `CopyOnly` on a `RowEntry::Vault` copies its secret.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query().to_owned()),
+        ""
+    );
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_switch_filter_tab(FilterTab::Accounts, cx);
+            let handled =
+                panel.dispatch_shortcut_action(ShortcutAction::CopyOnly, false, true, window, cx);
+            assert!(handled, "CopyOnly must handle selected RowEntry::Vault");
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history
+            .read(cx)
+            .test_copied_feedback_key()
+            .map(str::to_owned)),
+        Some("vault_password".to_owned())
     );
 
     runtime.shutdown_gracefully();

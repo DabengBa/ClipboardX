@@ -132,10 +132,51 @@ pub fn hover_zoom_ui_scale(zoom_steps: i32) -> f32 {
     }
 }
 
+/// Combines global `AppConfig::ui_scale_factor()` with per-card scroll-wheel `zoom_steps`
+/// into the effective hover preview typography/layout scale clamped into `[0.72, 1.95]`.
+pub fn effective_hover_ui_scale(global_ui_scale: f32, zoom_steps: i32) -> f32 {
+    let base = if global_ui_scale.is_finite() && global_ui_scale > 0.0 {
+        global_ui_scale.clamp(0.75, 1.6)
+    } else {
+        1.0
+    };
+    (base * hover_zoom_ui_scale(zoom_steps)).clamp(0.72, 1.95)
+}
+
 /// Returns the user-facing zoom percentage (`84%..=150%`) displayed in the header reset pill.
 pub fn hover_zoom_percent(zoom_steps: i32) -> u32 {
     let s = clamp_hover_zoom_steps(zoom_steps);
     (100_i32 + s * 10).max(50) as u32
+}
+
+/// Computes adaptive card dimensions combining global `global_ui_scale` (`AppConfig::ui_scale_factor`)
+/// and scroll-wheel `zoom_steps`, bounded cleanly within the pooled hover popup canvas.
+pub fn compute_spec_geometry_for_scale(
+    content: &HoverPreviewContent,
+    global_ui_scale: f32,
+    zoom_steps: i32,
+) -> HoverCardGeometry {
+    let g = compute_spec_geometry_with_zoom(content, zoom_steps);
+    let scale = if global_ui_scale.is_finite() && global_ui_scale > 0.0 {
+        global_ui_scale.clamp(0.75, 1.6)
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() <= 0.005 {
+        return g;
+    }
+    let min_w = if g.compact_image { 44.0 } else { 210.0 };
+    let min_h = if g.compact_image { 56.0 } else { 88.0 };
+    HoverCardGeometry {
+        card_w: (g.card_w * scale)
+            .round()
+            .clamp(min_w, HOVER_POPUP_CANVAS_WIDTH - 8.0),
+        card_h: (g.card_h * scale)
+            .round()
+            .clamp(min_h, HOVER_POPUP_CANVAS_HEIGHT - 12.0),
+        card_radius: (g.card_radius * scale.clamp(0.85, 1.25)).round(),
+        compact_image: g.compact_image,
+    }
 }
 
 /// Computes adaptive card dimensions scaled smoothly by `zoom_steps` across every clipboard
@@ -593,5 +634,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_hover_preview_follows_global_ui_scale_and_stays_in_canvas() {
+        let item = dummy_clip_item(ClipKind::Text, SmartSubtype::Plain, "hello scaled world");
+        let content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&item)),
+            item: Rc::new(item),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let g100 = compute_spec_geometry_for_scale(&content, 1.0, 0);
+        let g125 = compute_spec_geometry_for_scale(&content, 1.25, 0);
+        assert!(g125.card_w > g100.card_w);
+        assert!(g125.card_h > g100.card_h);
+        assert!(g125.card_w <= HOVER_POPUP_CANVAS_WIDTH);
+        assert!(g125.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
+        assert!((effective_hover_ui_scale(1.25, 0) - 1.25).abs() < 0.001);
+        assert!(effective_hover_ui_scale(1.25, 2) > effective_hover_ui_scale(1.0, 2));
     }
 }

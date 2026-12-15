@@ -74,6 +74,37 @@ pub(crate) fn should_handle_undo_shortcut(
     !in_subform && has_pending_undo && (!search_focused || search_empty)
 }
 
+/// Extracts a single printable character eligible for list-focused type-to-search promotion.
+///
+/// Enforces two strict safety invariants across Windows, macOS, and Linux:
+/// 1. Any active IME composition (`is_composing`) or modifier chord (`ctrl` / `alt` / `platform`)
+///    returns `None` so CJK candidate input and system/app shortcuts are never intercepted.
+/// 2. Whitespace (such as Space, reserved for quick preview) and control/named keys (`enter`,
+///    `escape`, `tab`, `backspace`, `up`, `f2`, etc.) return `None`.
+pub(crate) fn extract_type_to_search_char(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    platform: bool,
+    is_composing: bool,
+) -> Option<char> {
+    if is_composing || ctrl || alt || platform {
+        return None;
+    }
+    let single_printable = |s: &str| -> Option<char> {
+        let mut chars = s.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() || ch.is_control() || ch.is_whitespace() {
+            return None;
+        }
+        Some(ch)
+    };
+    key_char
+        .and_then(single_printable)
+        .or_else(|| single_printable(key))
+}
+
 impl HistoryPanel {
     /// Schedules search refresh: `0ms` immediate reset when clearing input, `60ms` debounce for typing.
     pub(super) fn schedule_search_query(&mut self, text: String, cx: &mut Context<'_, Self>) {
@@ -174,6 +205,7 @@ impl HistoryPanel {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
                     self.runtime
                         .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
+                    self.runtime.commit_clip_usage(summary.id);
                     (self.on_request)(PanelRequest::AfterPaste);
                     return;
                 }
@@ -211,7 +243,6 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.context_menu = None;
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
                 if plain {
@@ -298,7 +329,7 @@ impl HistoryPanel {
         }
     }
 
-    pub(super) fn is_subform_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn is_subform_focused(&self, window: &Window, cx: &App) -> bool {
         if self.vault_ui.editor_open
             || self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
@@ -372,6 +403,85 @@ impl HistoryPanel {
         );
     }
 
+    /// Runs the unified `Escape` dismissal cascade for nested modals, popovers, inline editors,
+    /// external context menu, and vault passphrase focus—shared identically between the active
+    /// GPUI key handler and the non-activating passive-overlay keyboard router.
+    ///
+    /// Returns `true` when an inner layer consumed `Escape` (so the caller must NOT dismiss the
+    /// main panel).
+    pub(crate) fn handle_escape_cascade(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.is_lan_drop_open() {
+            self.close_lan_drop_modal(window, cx);
+            return true;
+        }
+        if self.is_color_picker_open() {
+            self.close_color_picker(window, cx);
+            return true;
+        }
+        if self.batch_group_modal_open {
+            self.close_batch_group_modal(window, cx);
+            return true;
+        }
+        if self.confirm_clear_open {
+            self.confirm_clear_open = false;
+            self.scoped_clear_ids = None;
+            self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+            cx.notify();
+            return true;
+        }
+        if self.group_popover_open {
+            self.group_popover_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.external_context_anchor_row.is_some() {
+            self.external_context_anchor_row = None;
+            (self.on_request)(PanelRequest::CloseExternalContextMenu);
+            cx.notify();
+            return true;
+        }
+        if self.vault_ui.editor_open {
+            self.vault_ui.editor_open = false;
+            self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+            cx.notify();
+            return true;
+        }
+        if self.content_editing_id.is_some() {
+            self.close_content_editor(window, cx);
+            return true;
+        }
+        if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
+            self.close_note_and_group_editor(window, cx);
+            return true;
+        }
+        let pass_focused = self
+            .vault_ui
+            .passphrase_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if pass_focused {
+            let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
+            if has_val {
+                self.vault_ui
+                    .passphrase_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            } else {
+                self.active_tab = FilterTab::All;
+                self.retarget_tab_spring(FilterTab::All);
+                self.revealed_vault_secret = None;
+                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+                self.refresh_items_with_scroll(cx, true);
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn handle_capture_key_down(
         &mut self,
         ev: &KeyDownEvent,
@@ -397,88 +507,9 @@ impl HistoryPanel {
             HotkeyKeyDecision::PassThrough => {}
         }
 
-        if key == "escape" {
-            if self.is_lan_drop_open() {
-                self.close_lan_drop_modal(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.is_color_picker_open() {
-                self.close_color_picker(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.batch_group_modal_open {
-                self.close_batch_group_modal(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.confirm_clear_open {
-                self.confirm_clear_open = false;
-                self.scoped_clear_ids = None;
-                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.group_popover_open {
-                self.group_popover_open = false;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.context_menu.is_some() {
-                self.context_menu = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.external_context_anchor_row.is_some() {
-                self.external_context_anchor_row = None;
-                (self.on_request)(PanelRequest::CloseExternalContextMenu);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.vault_ui.editor_open {
-                self.vault_ui.editor_open = false;
-                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.content_editing_id.is_some() {
-                self.close_content_editor(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
-                self.close_note_and_group_editor(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            let pass_focused = self
-                .vault_ui
-                .passphrase_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
-            if pass_focused {
-                let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
-                if has_val {
-                    self.vault_ui
-                        .passphrase_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                } else {
-                    self.active_tab = FilterTab::All;
-                    self.retarget_tab_spring(FilterTab::All);
-                    self.revealed_vault_secret = None;
-                    self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
-                    self.refresh_items_with_scroll(cx, true);
-                }
-                cx.stop_propagation();
-                return;
-            }
+        if key == "escape" && self.handle_escape_cascade(window, cx) {
+            cx.stop_propagation();
+            return;
         }
 
         if key == "enter" && self.confirm_clear_open {
@@ -555,6 +586,23 @@ impl HistoryPanel {
         if let Some(action) = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt)
             && self.dispatch_shortcut_action(action, search_focused, search_empty, window, cx)
         {
+            cx.stop_propagation();
+            return;
+        }
+
+        // Direct type-to-search while list/panel root holds focus (consistent across Windows,
+        // macOS, and Linux, while guarding CJK IME composition and modifier shortcuts).
+        if !search_focused
+            && let Some(ch) = extract_type_to_search_char(
+                key,
+                ev.keystroke.key_char.as_deref(),
+                mods.control,
+                mods.alt,
+                mods.platform,
+                self.has_active_ime_composition(cx),
+            )
+        {
+            self.promote_and_type_into_search(ch, window, cx);
             cx.stop_propagation();
         }
     }
@@ -757,13 +805,21 @@ impl HistoryPanel {
                 true
             }
             ShortcutAction::CopyOnly => {
-                if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-                {
-                    let id = summary.id;
-                    let _ = self.runtime.execute_paste_with_mode(id, false, true);
-                    self.record_copied_feedback("clip".to_owned(), cx);
-                    return true;
+                if let Some(idx) = self.active_index {
+                    match self.rows.get(idx).cloned() {
+                        Some(RowEntry::Clip(summary)) => {
+                            let id = summary.id;
+                            let _ = self.runtime.execute_paste_with_mode(id, false, true);
+                            self.record_copied_feedback("clip".to_owned(), cx);
+                            return true;
+                        }
+                        Some(RowEntry::Vault(entry)) => {
+                            self.copy_vault_password_by_id(entry.id, cx);
+                            self.record_copied_feedback("vault_password".to_owned(), cx);
+                            return true;
+                        }
+                        None => {}
+                    }
                 }
                 false
             }
@@ -775,14 +831,23 @@ impl HistoryPanel {
                     }
                     return true;
                 }
-                if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-                {
-                    let id = summary.id;
-                    let _ = self.runtime.execute_paste_with_mode(id, false, true);
-                    self.record_copied_feedback("clip".to_owned(), cx);
-                    (self.on_request)(PanelRequest::AfterPaste);
-                    return true;
+                if let Some(idx) = self.active_index {
+                    match self.rows.get(idx).cloned() {
+                        Some(RowEntry::Clip(summary)) => {
+                            let id = summary.id;
+                            let _ = self.runtime.execute_paste_with_mode(id, false, true);
+                            self.record_copied_feedback("clip".to_owned(), cx);
+                            (self.on_request)(PanelRequest::AfterPaste);
+                            return true;
+                        }
+                        Some(RowEntry::Vault(entry)) => {
+                            self.copy_vault_password_by_id(entry.id, cx);
+                            self.record_copied_feedback("vault_password".to_owned(), cx);
+                            (self.on_request)(PanelRequest::AfterPaste);
+                            return true;
+                        }
+                        None => {}
+                    }
                 }
                 false
             }
@@ -824,7 +889,6 @@ impl HistoryPanel {
                     if self.is_slim {
                         self.begin_group_edit(window, cx);
                     } else {
-                        self.context_menu = None;
                         self.group_popover_open = !self.group_popover_open;
                         cx.notify();
                     }
@@ -1054,6 +1118,69 @@ mod tests {
             ShortcutAction::QuickPasteIndex(1),
         ] {
             assert!(!action.yields_to_non_empty_focused_search());
+        }
+    }
+
+    #[test]
+    fn counterexample_cjk_ime_and_modifier_chords_never_trigger_type_to_search() {
+        assert_eq!(
+            extract_type_to_search_char("a", Some("a"), false, false, false, true),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("c", Some("c"), true, false, false, false),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("v", Some("v"), false, true, false, false),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("f", Some("f"), false, false, true, false),
+            None
+        );
+        // Space stays reserved for ToggleSpacePreview; named navigation keys never type text.
+        assert_eq!(
+            extract_type_to_search_char("space", Some(" "), false, false, false, false),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("enter", None, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("escape", None, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            extract_type_to_search_char("a", Some("A"), false, false, false, false),
+            Some('A')
+        );
+        assert_eq!(
+            extract_type_to_search_char("3", Some("#"), false, false, false, false),
+            Some('#')
+        );
+    }
+
+    #[test]
+    fn property_extract_type_to_search_char_respects_modifiers_ime_and_printable_chars() {
+        for ch in ['a', 'Z', '0', '9', '#', ':', '-', '/', '.', '中'] {
+            let s = ch.to_string();
+            assert_eq!(
+                extract_type_to_search_char(&s, Some(&s), false, false, false, false),
+                Some(ch)
+            );
+            for (ctrl, alt, plat, ime) in [
+                (true, false, false, false),
+                (false, true, false, false),
+                (false, false, true, false),
+                (false, false, false, true),
+            ] {
+                assert_eq!(
+                    extract_type_to_search_char(&s, Some(&s), ctrl, alt, plat, ime),
+                    None
+                );
+            }
         }
     }
 }

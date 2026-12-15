@@ -28,6 +28,31 @@ fn current_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// Estimates the logical `(width, height)` of the right-pane image preview viewport from the
+/// live pane width, total panel height, and `ui_scale`, eliminating fixed `210.0` height guesses.
+pub(crate) fn estimate_preview_image_viewport(
+    right_pane_width: f32,
+    panel_height: f32,
+    ui_scale: f32,
+) -> (f32, f32) {
+    let s = if ui_scale.is_finite() {
+        ui_scale.clamp(0.75, 2.0)
+    } else {
+        1.0
+    };
+    let w = if right_pane_width.is_finite() {
+        (right_pane_width - 44.0 * s).max(120.0)
+    } else {
+        260.0
+    };
+    let h = if panel_height.is_finite() {
+        (panel_height - 220.0 * s).max(160.0)
+    } else {
+        240.0
+    };
+    (w, h)
+}
+
 impl HistoryPanel {
     /// Clears sensitive vault editor buffers and any revealed secret immediately when the vault
     /// is locked externally (for example via Settings -> Account Vault -> Lock Now).
@@ -54,7 +79,7 @@ impl HistoryPanel {
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.runtime.engine.lock_vault();
         self.runtime.notify_daemon_vault_locked();
-        let _ = self.runtime.engine.cas_thumb_bytes();
+        let _ = self.runtime.engine.sync_barrier();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
         self.vault_ui.clear_sensitive_editor(window, cx);
@@ -356,7 +381,11 @@ impl HistoryPanel {
             }),
             on_wheel_image_zoom: Rc::new({
                 let weak_wheel = cx.weak_entity();
-                let approx_vp = ((right_pane_width - 44.0).max(120.0), 210.0);
+                let approx_vp = estimate_preview_image_viewport(
+                    right_pane_width,
+                    self.last_panel_height,
+                    cfg.ui_scale_factor(),
+                );
                 move |wheel_steps, cx| {
                     let _ = weak_wheel.update(cx, |p, cx| {
                         let orig_dims = p
@@ -398,7 +427,11 @@ impl HistoryPanel {
             }),
             on_image_pan_move: Rc::new({
                 let weak_pan_m = cx.weak_entity();
-                let approx_vp = ((right_pane_width - 44.0).max(120.0), 210.0);
+                let approx_vp = estimate_preview_image_viewport(
+                    right_pane_width,
+                    self.last_panel_height,
+                    cfg.ui_scale_factor(),
+                );
                 move |pos, cx| {
                     let _ = weak_pan_m.update(cx, |p, cx| {
                         let Some((start_pos, start_pan)) = p.image_pan_drag else {
@@ -965,5 +998,40 @@ impl HistoryPanel {
             palette,
             &callbacks,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_preview_image_viewport_grows_with_panel_height_instead_of_pinning_210() {
+        let (_, h_short) = estimate_preview_image_viewport(420.0, 480.0, 1.0);
+        let (_, h_tall) = estimate_preview_image_viewport(420.0, 860.0, 1.0);
+        assert!(h_tall > h_short + 300.0);
+        assert!(h_tall > 500.0);
+    }
+
+    #[test]
+    fn property_preview_image_viewport_is_positive_finite_and_monotone() {
+        for &scale in &[0.85_f32, 1.0, 1.25, 1.5] {
+            let mut prev_w = 0.0_f32;
+            for &pane_w in &[120.0_f32, 240.0, 420.0, 720.0, 1200.0] {
+                let (w, _) = estimate_preview_image_viewport(pane_w, 600.0, scale);
+                assert!(w.is_finite() && w >= 120.0);
+                assert!(w >= prev_w);
+                prev_w = w;
+            }
+            let mut prev_h = 0.0_f32;
+            for &panel_h in &[320.0_f32, 480.0, 640.0, 960.0] {
+                let (_, h) = estimate_preview_image_viewport(420.0, panel_h, scale);
+                assert!(h.is_finite() && h >= 160.0);
+                assert!(h >= prev_h);
+                prev_h = h;
+            }
+        }
+        let (nan_w, nan_h) = estimate_preview_image_viewport(f32::NAN, f32::INFINITY, f32::NAN);
+        assert!(nan_w >= 120.0 && nan_h >= 160.0);
     }
 }

@@ -24,6 +24,42 @@ pub const PREVIEW_GPU_MAX_EDGE_1X: u32 = 480;
 /// Longest-edge bound for standard fit-to-pane right preview textures on 1.5x displays (`<= 1.75x`).
 pub const PREVIEW_GPU_MAX_EDGE_1_5X: u32 = 640;
 
+/// Discrete container-driven GPU longest-edge buckets preventing blurry upscaling on wide/HiDPI
+/// preview viewports while keeping texture allocations quantized to predictable memory steps.
+pub const PREVIEW_GPU_EDGE_BUCKETS: [u32; 5] = [512, 768, 1024, 1536, 2048];
+
+/// Quantizes a preview container's logical `(logical_w, logical_h)` extent and display
+/// `scale_factor` into the smallest bucket in [`PREVIEW_GPU_EDGE_BUCKETS`] that covers the
+/// physical pixel span 1:1 (clamped at [`FULL_GPU_MAX_EDGE`]).
+pub fn preview_gpu_bucket_for_physical_extent(
+    logical_w: f32,
+    logical_h: f32,
+    scale_factor: f32,
+) -> u32 {
+    let w = if logical_w.is_finite() {
+        logical_w.max(1.0)
+    } else {
+        384.0
+    };
+    let h = if logical_h.is_finite() {
+        logical_h.max(1.0)
+    } else {
+        256.0
+    };
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let physical_max = (w.max(h) * scale).ceil().max(1.0) as u32;
+    for &bucket in &PREVIEW_GPU_EDGE_BUCKETS {
+        if physical_max <= bucket {
+            return bucket;
+        }
+    }
+    FULL_GPU_MAX_EDGE
+}
+
 /// Selects a DPR-matched fit-to-pane preview longest edge so 1x displays avoid 3.5x pixel
 /// oversampling while HiDPI/Retina displays remain crisp 1:1 physical pixels.
 pub fn preview_gpu_max_edge_for_scale(scale_factor: f32) -> u32 {
@@ -160,8 +196,27 @@ pub struct CachedImageThumb {
     pub image: CachedGpuImage,
     pub orig_w: u32,
     pub orig_h: u32,
+    pub decoded_max_edge: u32,
     pub estimated_bytes: usize,
     pub is_full_res: bool,
+}
+
+impl CachedImageThumb {
+    /// Returns `true` when this cached texture already satisfies a container requiring at least
+    /// `target_edge` physical pixels on its longest side without blurry upscaling.
+    pub const fn satisfies_edge(&self, target_edge: u32) -> bool {
+        let orig_max = if self.orig_w > self.orig_h {
+            self.orig_w
+        } else {
+            self.orig_h
+        };
+        let effective_need = if orig_max > 0 && orig_max < target_edge {
+            orig_max
+        } else {
+            target_edge
+        };
+        self.decoded_max_edge >= effective_need
+    }
 }
 
 /// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted [`CachedGpuImage`]
@@ -324,10 +379,20 @@ impl AppRuntime {
         }
     }
 
+    /// Returns the last observed active monitor scale factor (`>= 0.5`).
+    pub fn display_scale_factor(&self) -> f32 {
+        (self.display_scale_milli.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.5, 4.0)
+    }
+
     /// Returns the DPR-matched longest-edge pixel bound for right-pane fit-to-pane image previews.
     pub fn preview_gpu_max_edge(&self) -> u32 {
-        let scale = self.display_scale_milli.load(Ordering::Relaxed) as f32 / 1000.0;
-        preview_gpu_max_edge_for_scale(scale)
+        preview_gpu_max_edge_for_scale(self.display_scale_factor())
+    }
+
+    /// Computes the quantized GPU longest-edge bucket matching a logical preview container
+    /// `(logical_w, logical_h)` on the current display scale factor.
+    pub fn preview_gpu_bucket_for_container(&self, logical_w: f32, logical_h: f32) -> u32 {
+        preview_gpu_bucket_for_physical_extent(logical_w, logical_h, self.display_scale_factor())
     }
 
     fn prepare_gpu_bounded_png(
@@ -366,6 +431,7 @@ impl AppRuntime {
                     image,
                     orig_w,
                     orig_h,
+                    decoded_max_edge: out_w.max(out_h).max(1),
                     estimated_bytes,
                     is_full_res,
                 };
@@ -377,6 +443,7 @@ impl AppRuntime {
                 ))),
                 orig_w,
                 orig_h,
+                decoded_max_edge: 0,
                 estimated_bytes: 0,
                 is_full_res,
             };
@@ -422,6 +489,11 @@ impl AppRuntime {
             ))),
             orig_w,
             orig_h,
+            decoded_max_edge: out_w.max(out_h).max(if was_resized {
+                1
+            } else {
+                orig_w.max(orig_h)
+            }),
             estimated_bytes,
             is_full_res,
         }
@@ -524,26 +596,36 @@ impl AppRuntime {
         Some(entry)
     }
 
+    /// Resolves a preview texture whose decoded longest edge covers `target_edge` physical pixels
+    /// (clamped into `[THUMB_GPU_MAX_EDGE, FULL_GPU_MAX_EDGE]`), reusing the active cache entry
+    /// whenever it already meets or exceeds `target_edge` (or matches native source dimensions).
+    pub fn get_or_load_image_for_bucket(
+        &self,
+        id: ClipItemId,
+        target_edge: u32,
+    ) -> Option<CachedImageThumb> {
+        let clamped_edge = target_edge.clamp(THUMB_GPU_MAX_EDGE, FULL_GPU_MAX_EDGE);
+        if let Some(hit) = self.cached_image_full(id)
+            && hit.satisfies_edge(clamped_edge)
+        {
+            return Some(hit);
+        }
+        let is_full = clamped_edge >= FULL_GPU_MAX_EDGE;
+        self.load_main_image_with_edge_cap(id, clamped_edge, is_full)
+    }
+
     /// Resolves a fit-to-pane main preview texture bounded to the active monitor's physical pixel
     /// density ([`Self::preview_gpu_max_edge`]) so default previews stay 1:1 crisp without
     /// oversampling memory on 1x displays or wasting unified VRAM on Retina displays.
     pub fn get_or_load_image_preview(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        if let Some(hit) = self.cached_image_full(id) {
-            return Some(hit);
-        }
-        self.load_main_image_with_edge_cap(id, self.preview_gpu_max_edge(), false)
+        self.get_or_load_image_for_bucket(id, self.preview_gpu_max_edge())
     }
 
     /// Resolves a high-resolution `CachedImageThumb` bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
     /// for `1:1` zoomed inspection and floating desktop stickers. Paste, drag, and save-to-disk
     /// always read the untouched lossless `blob_ref` directly from storage.
     pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        if let Some(hit) = self.cached_image_full(id)
-            && hit.is_full_res
-        {
-            return Some(hit);
-        }
-        self.load_main_image_with_edge_cap(id, FULL_GPU_MAX_EDGE, true)
+        self.get_or_load_image_for_bucket(id, FULL_GPU_MAX_EDGE)
     }
 
     fn load_main_image_with_edge_cap(
@@ -584,9 +666,47 @@ mod tests {
             ))),
             orig_w: 100,
             orig_h: 100,
+            decoded_max_edge: 100,
             estimated_bytes,
             is_full_res: false,
         }
+    }
+
+    #[test]
+    fn property_preview_gpu_bucket_is_monotone_and_bounded() {
+        for &scale in &[1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            let mut prev = 0_u32;
+            for &extent in &[120.0_f32, 260.0, 380.0, 520.0, 740.0, 1200.0, 2400.0] {
+                let bucket = preview_gpu_bucket_for_physical_extent(extent, extent * 0.6, scale);
+                assert!(PREVIEW_GPU_EDGE_BUCKETS.contains(&bucket));
+                assert!(bucket >= prev);
+                assert!(bucket <= FULL_GPU_MAX_EDGE);
+                let phys = (extent * scale).ceil() as u32;
+                if phys <= FULL_GPU_MAX_EDGE {
+                    assert!(bucket >= phys);
+                }
+                prev = bucket;
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_cached_thumb_satisfies_edge_triggers_upgrade_only_when_needed() {
+        let mut entry = dummy_thumb(1024);
+        entry.orig_w = 2400;
+        entry.orig_h = 1600;
+        entry.decoded_max_edge = 512;
+        assert!(entry.satisfies_edge(512));
+        assert!(!entry.satisfies_edge(768));
+        assert!(!entry.satisfies_edge(1024));
+
+        // Small native images (320x240) never request redundant re-decoding for larger buckets.
+        let mut small = dummy_thumb(1024);
+        small.orig_w = 320;
+        small.orig_h = 240;
+        small.decoded_max_edge = 320;
+        assert!(small.satisfies_edge(512));
+        assert!(small.satisfies_edge(2048));
     }
 
     #[test]

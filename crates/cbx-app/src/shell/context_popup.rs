@@ -217,7 +217,7 @@ pub fn should_close_external_context_menu(input: ExternalContextMenuCloseInput) 
         return true;
     }
     if input.non_activating {
-        if input.elapsed >= Duration::from_millis(240)
+        if input.elapsed >= Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS)
             && !input.os_fg
             && !input.transient_target_alive
         {

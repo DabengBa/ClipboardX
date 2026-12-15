@@ -640,7 +640,7 @@ impl SettingsView {
                             .engine
                             .restore_all_pending_eviction()
                             .unwrap_or(0);
-                        let _ = rt_restore.engine.cas_thumb_bytes();
+                        let _ = rt_restore.engine.sync_barrier();
                         let msg =
                             crate::t!("settings.storage.eviction_restored_msg", count = restored)
                                 .into_owned();

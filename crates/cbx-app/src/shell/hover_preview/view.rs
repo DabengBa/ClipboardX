@@ -23,7 +23,7 @@ use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::hover_preview::spec::{
-    HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_INNER_RADIUS, hover_zoom_percent, hover_zoom_ui_scale,
+    HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_INNER_RADIUS, hover_zoom_percent,
 };
 use crate::t;
 
@@ -84,7 +84,8 @@ impl HoverPreviewPopupView {
                             .child(label)
                             .into_any_element()
                     };
-                    let zoom_pill = self.render_zoom_reset_pill(1.0, palette, cx);
+                    let zoom_pill =
+                        self.render_zoom_reset_pill(self.effective_ui_scale(), palette, cx);
 
                     return div()
                         .relative()
@@ -215,7 +216,7 @@ impl HoverPreviewPopupView {
             },
         };
 
-        let ui_s = hover_zoom_ui_scale(self.zoom_steps);
+        let ui_s = self.effective_ui_scale();
         let zoom_pill = self.render_zoom_reset_pill(ui_s, palette, cx);
         let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
         let body = self.render_clip_body(

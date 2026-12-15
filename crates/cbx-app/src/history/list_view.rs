@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cbx_model::{
     BadgeTone, ClipItemId, ClipKind, ClipRowMeta, LayoutSpec, ListItemStyle, SmartSubtype,
@@ -120,15 +120,6 @@ fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
     }
 }
 
-/// Duration after jumping to a clip in the unfiltered timeline during which passive row hover
-/// events cannot steal `active_index` away from the focused target row.
-pub(super) const TIMELINE_JUMP_HOVER_GUARD: Duration = Duration::from_millis(650);
-
-/// Returns whether a passive row hover guard is still active at `now`.
-pub(crate) fn is_hover_selection_guard_active(guard_until: Option<Instant>, now: Instant) -> bool {
-    guard_until.is_some_and(|deadline| now < deadline)
-}
-
 fn build_shared_row_hover_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowHoverCb {
     let weak_hov = list_weak.clone();
     Rc::new(move |idx, entered, cx: &mut App| {
@@ -148,7 +139,6 @@ fn build_shared_row_context_menu_cb(list_weak: &WeakEntity<HistoryPanel>) -> Row
             (panel.on_request)(PanelRequest::HoverPreview(None));
             panel.select_index(idx, cx);
             panel.pointer_hovered_index = None;
-            panel.context_menu = None;
             panel.external_context_anchor_row = Some(idx);
             let row_top_y = panel.row_visual_top_y(idx);
             (panel.on_request)(PanelRequest::OpenExternalContextMenu {
@@ -332,11 +322,18 @@ fn build_vault_row_actions(
 impl HistoryPanel {
     pub(super) fn arm_timeline_jump_hover_guard(&mut self, now: Instant) {
         self.pointer_hovered_index = None;
-        self.hover_selection_guard_until = Some(now + TIMELINE_JUMP_HOVER_GUARD);
+        let cursor = self.runtime.platform.display.cursor_screen_pos();
+        self.hover_deadzone.arm(cursor, now);
     }
 
     pub(super) fn clear_hover_selection_guard(&mut self) {
-        self.hover_selection_guard_until = None;
+        self.hover_deadzone.clear();
+    }
+
+    pub(super) fn observe_window_pointer_move(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>) {
+        let _ = self
+            .hover_deadzone
+            .observe_window_pointer((f32::from(pos.x), f32::from(pos.y)));
     }
 
     pub(super) fn scroll_list_to_top(&mut self, cx: &mut Context<'_, Self>) {
@@ -356,17 +353,14 @@ impl HistoryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.context_menu.is_some() {
-            return;
-        }
-        if is_hover_selection_guard_active(self.hover_selection_guard_until, now) {
+        let screen_cursor = self.runtime.platform.display.cursor_screen_pos();
+        if self.hover_deadzone.check_and_update(screen_cursor, now) {
             if !entered && self.pointer_hovered_index == Some(idx) {
                 self.pointer_hovered_index = None;
                 cx.notify();
             }
             return;
         }
-        self.hover_selection_guard_until = None;
         if self.is_slim && self.external_context_anchor_row.is_some() {
             let (_, next_pointer) =
                 next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
@@ -411,6 +405,11 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.handle_row_hover_event(idx, entered, now, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_simulate_pointer_move(&mut self, pos: (f32, f32)) {
+        let _ = self.hover_deadzone.observe_window_pointer(pos);
     }
 
     #[cfg(test)]
@@ -1413,45 +1412,4 @@ fn render_list_empty_state(is_accounts: bool, ui_scale: f32, palette: &ThemePale
                 .child(hint),
         )
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counterexample_hover_selection_guard_expires_strictly_at_deadline() {
-        let t0 = Instant::now();
-        let deadline = t0 + TIMELINE_JUMP_HOVER_GUARD;
-        assert!(!is_hover_selection_guard_active(None, t0));
-        assert!(is_hover_selection_guard_active(Some(deadline), t0));
-        assert!(is_hover_selection_guard_active(
-            Some(deadline),
-            deadline - Duration::from_millis(1)
-        ));
-        assert!(!is_hover_selection_guard_active(Some(deadline), deadline));
-    }
-
-    #[test]
-    fn property_hover_selection_guard_is_active_iff_now_precedes_deadline() {
-        let t0 = Instant::now();
-        for guard_ms in [1u64, 50, 250, 650, 1200, 2000] {
-            let deadline = t0 + Duration::from_millis(guard_ms);
-            for elapsed_ms in [
-                0u64,
-                1,
-                guard_ms.saturating_sub(1),
-                guard_ms,
-                guard_ms + 1,
-                guard_ms + 500,
-            ] {
-                let now = t0 + Duration::from_millis(elapsed_ms);
-                assert_eq!(
-                    is_hover_selection_guard_active(Some(deadline), now),
-                    elapsed_ms < guard_ms,
-                    "guard_ms={guard_ms}, elapsed_ms={elapsed_ms}"
-                );
-            }
-        }
-    }
 }

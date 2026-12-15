@@ -22,6 +22,8 @@ use gpui_kit::{
 };
 
 use crate::focus_driver::focus_raw_handle;
+use crate::history::HoverPreviewContent;
+use crate::image_registry::preview_gpu_bucket_for_physical_extent;
 use crate::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
@@ -39,8 +41,30 @@ pub use self::spec::{
     HOVER_IMG_MIN_SIDE, HOVER_IMG_MIN_WIDTH, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
     HOVER_ZOOM_STEP_MAX, HOVER_ZOOM_STEP_MIN, HoverCardGeometry, HoverPreviewSpec,
     clamp_hover_zoom_steps, compute_hover_image_geometry, compute_spec_geometry,
-    compute_spec_geometry_with_zoom, hover_zoom_percent, hover_zoom_ui_scale,
+    compute_spec_geometry_for_scale, compute_spec_geometry_with_zoom, effective_hover_ui_scale,
+    hover_zoom_percent, hover_zoom_ui_scale,
 };
+
+/// Minimum cursor travel (physical pixels) required to release a post-wheel-zoom guard causally.
+const HOVER_RESIZE_POINTER_DEADZONE_PX: f32 = 6.0;
+/// Short fallback duration used only when global OS cursor coordinates are unavailable.
+const HOVER_RESIZE_FALLBACK_GUARD: Duration = Duration::from_millis(180);
+
+/// Returns whether a post-wheel-zoom pointer guard is still active for `cursor_pos` at `now`.
+pub(crate) fn is_hover_resize_guard_active(
+    guard: Option<(Option<(i32, i32)>, Instant)>,
+    cursor_pos: Option<(i32, i32)>,
+    now: Instant,
+) -> bool {
+    let Some((anchor, armed_at)) = guard else {
+        return false;
+    };
+    if let (Some((ax, ay)), Some((cx, cy))) = (anchor, cursor_pos) {
+        let dist = ((cx - ax) as f32).hypot((cy - ay) as f32);
+        return dist < HOVER_RESIZE_POINTER_DEADZONE_PX;
+    }
+    now.saturating_duration_since(armed_at) < HOVER_RESIZE_FALLBACK_GUARD
+}
 
 /// Borderless smart hover preview window:
 /// - Positioned without stealing OS foreground focus so scrubbing list rows keeps search typing active;
@@ -57,7 +81,7 @@ pub struct HoverPreviewPopupView {
     entrance_started_at: Option<Instant>,
     pointer_inside: bool,
     pub(super) zoom_steps: i32,
-    resize_finished_at: Option<Instant>,
+    resize_pointer_guard: Option<(Option<(i32, i32)>, Instant)>,
     copied_feedback: Option<(SharedString, Instant)>,
     feedback_clear_task: Option<Task<()>>,
 }
@@ -94,7 +118,7 @@ impl HoverPreviewPopupView {
             entrance_started_at: Some(Instant::now()),
             pointer_inside: false,
             zoom_steps: 0,
-            resize_finished_at: None,
+            resize_pointer_guard: None,
             copied_feedback: None,
             feedback_clear_task: None,
         }
@@ -102,6 +126,33 @@ impl HoverPreviewPopupView {
 
     pub fn current_zoom_steps(&self) -> i32 {
         self.zoom_steps
+    }
+
+    pub(super) fn effective_ui_scale(&self) -> f32 {
+        let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+        effective_hover_ui_scale(global_scale, self.zoom_steps)
+    }
+
+    fn upgrade_hover_image_bucket_if_needed(&mut self, window: &Window) {
+        let scale = window.scale_factor().max(0.5);
+        let geom = self.spec.geometry;
+        let desired_edge = preview_gpu_bucket_for_physical_extent(geom.card_w, geom.card_h, scale);
+        if let HoverPreviewContent::Clip {
+            item,
+            image,
+            image_orig_dims,
+            ..
+        } = &mut self.spec.content
+            && item.summary.kind == cbx_model::ClipKind::Image
+            && let Some(upgraded) = self
+                .runtime
+                .get_or_load_image_for_bucket(item.summary.id, desired_edge)
+        {
+            *image = Some(upgraded.image);
+            if upgraded.orig_w > 0 && upgraded.orig_h > 0 {
+                *image_orig_dims = (upgraded.orig_w, upgraded.orig_h);
+            }
+        }
     }
 
     pub fn update_spec(
@@ -120,15 +171,15 @@ impl HoverPreviewPopupView {
         if animate_entrance {
             self.zoom_steps = 0;
         }
-        if self.zoom_steps != 0 {
-            spec.geometry = compute_spec_geometry_with_zoom(&spec.content, self.zoom_steps);
-        }
+        spec.geometry =
+            compute_spec_geometry_for_scale(&spec.content, cfg.ui_scale_factor(), self.zoom_steps);
         let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
         self.spec = spec;
-        self.resize_finished_at = None;
+        self.upgrade_hover_image_bucket_if_needed(window);
+        self.resize_pointer_guard = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
         if animate_entrance {
@@ -150,17 +201,18 @@ impl HoverPreviewPopupView {
         self.pointer_inside || self.is_resize_guard_active()
     }
 
-    /// Returns `true` during a brief post-wheel-zoom grace window so shrinking a card under the
-    /// stationary cursor never prematurely dismisses the hover preview popup.
+    /// Returns `true` while the cursor remains stationary after a scroll-wheel zoom resize so
+    /// shrinking a card under an unmoved cursor never prematurely dismisses the popup, while
+    /// deliberate cursor movement (`>= 6px`) releases the guard with zero delay.
     pub fn is_resize_guard_active(&self) -> bool {
-        self.resize_finished_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(650))
+        let cursor = self.runtime.platform.display.cursor_screen_pos();
+        is_hover_resize_guard_active(self.resize_pointer_guard, cursor, Instant::now())
     }
 
     pub fn clear_pointer_inside(&mut self) {
         self.pointer_inside = false;
         self.zoom_steps = 0;
-        self.resize_finished_at = None;
+        self.resize_pointer_guard = None;
     }
 
     fn sync_popup_hitbox(&self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -188,8 +240,11 @@ impl HoverPreviewPopupView {
     pub(super) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.zoom_steps != 0 {
             self.zoom_steps = 0;
-            self.resize_finished_at = Some(Instant::now());
-            self.spec.geometry = compute_spec_geometry(&self.spec.content);
+            let cursor = self.runtime.platform.display.cursor_screen_pos();
+            self.resize_pointer_guard = Some((cursor, Instant::now()));
+            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            self.spec.geometry =
+                compute_spec_geometry_for_scale(&self.spec.content, global_scale, 0);
             self.sync_popup_hitbox(window, cx);
             cx.notify();
         }
@@ -217,8 +272,12 @@ impl HoverPreviewPopupView {
         let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
-            self.resize_finished_at = Some(Instant::now());
-            self.spec.geometry = compute_spec_geometry_with_zoom(&self.spec.content, next_steps);
+            let cursor = self.runtime.platform.display.cursor_screen_pos();
+            self.resize_pointer_guard = Some((cursor, Instant::now()));
+            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            self.spec.geometry =
+                compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
+            self.upgrade_hover_image_bucket_if_needed(window);
             self.sync_popup_hitbox(window, cx);
             cx.notify();
         }
@@ -345,6 +404,9 @@ impl Render for HoverPreviewPopupView {
                         }
                         if this.pointer_inside != *hovered {
                             this.pointer_inside = *hovered;
+                            if *hovered {
+                                this.resize_pointer_guard = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -364,5 +426,37 @@ impl Render for HoverPreviewPopupView {
                             .child(interior),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_hover_resize_guard_releases_immediately_on_6px_move_and_protects_stationary()
+    {
+        let t0 = Instant::now();
+        let guard = Some((Some((300, 300)), t0));
+        // Stationary cursor remains protected even long after wheel zoom.
+        assert!(is_hover_resize_guard_active(
+            guard,
+            Some((302, 303)),
+            t0 + Duration::from_secs(3)
+        ));
+        // Deliberate movement >= 6px unlocks with zero wait.
+        assert!(!is_hover_resize_guard_active(guard, Some((306, 300)), t0));
+        // Missing global coordinates fall back cleanly to short 180ms grace.
+        let fallback = Some((None, t0));
+        assert!(is_hover_resize_guard_active(
+            fallback,
+            None,
+            t0 + Duration::from_millis(120)
+        ));
+        assert!(!is_hover_resize_guard_active(
+            fallback,
+            None,
+            t0 + Duration::from_millis(180)
+        ));
     }
 }

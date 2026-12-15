@@ -840,6 +840,34 @@ impl AppConfig {
         let next = i32::from(current) + i32::from(delta);
         next.clamp(i32::from(Self::UI_SCALE_MIN), i32::from(Self::UI_SCALE_MAX)) as u16
     }
+
+    /// Updates `ui_scale_percent` to `next_pct` (clamped to `[UI_SCALE_MIN, UI_SCALE_MAX]`)
+    /// while proportionally rescaling any user-remembered window dimensions so changing global
+    /// UI scale keeps manual resize adjustments proportional rather than pinning stale sizes.
+    pub fn apply_ui_scale_percent(&mut self, next_pct: u16) {
+        let old_pct = self.normalized_ui_scale_percent();
+        let clamped_next = next_pct.clamp(Self::UI_SCALE_MIN, Self::UI_SCALE_MAX);
+        self.ui_scale_percent = clamped_next;
+        if old_pct == clamped_next {
+            return;
+        }
+        let ratio = f32::from(clamped_next) / f32::from(old_pct);
+        if let Some(w) = self.remembered_slim_width
+            && w.is_finite()
+        {
+            self.remembered_slim_width = Some(Self::clamp_slim_width(w * ratio));
+        }
+        if let Some(w) = self.remembered_dual_width
+            && w.is_finite()
+        {
+            self.remembered_dual_width = Some(Self::clamp_dual_width(w * ratio));
+        }
+        if let Some(h) = self.remembered_window_height
+            && h.is_finite()
+        {
+            self.remembered_window_height = Some(Self::clamp_window_height(h * ratio));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1166,6 +1194,65 @@ mod tests {
         if let Some(cfg) = parsed {
             assert!(!cfg.sound_on_copy);
             assert!(!cfg.sound_on_paste);
+        }
+    }
+
+    #[test]
+    fn counterexample_apply_ui_scale_percent_rescales_user_resized_window_instead_of_pinning_old_size()
+     {
+        let mut cfg = AppConfig {
+            ui_scale_percent: 100,
+            remembered_slim_width: Some(360.0),
+            remembered_dual_width: Some(820.0),
+            remembered_window_height: Some(540.0),
+            ..AppConfig::default()
+        };
+        cfg.apply_ui_scale_percent(125);
+        assert_eq!(cfg.ui_scale_percent, 125);
+        assert_eq!(cfg.remembered_slim_width, Some(450.0));
+        assert_eq!(cfg.remembered_dual_width, Some(1025.0));
+        assert_eq!(cfg.remembered_window_height, Some(675.0));
+
+        cfg.apply_ui_scale_percent(125);
+        assert_eq!(cfg.remembered_slim_width, Some(450.0));
+        assert_eq!(cfg.remembered_dual_width, Some(1025.0));
+        assert_eq!(cfg.remembered_window_height, Some(675.0));
+    }
+
+    #[test]
+    fn property_apply_ui_scale_percent_keeps_dimensions_bounded_and_monotone() {
+        for &start in &[80_u16, 90, 100, 115, 130, 150] {
+            for &target in &[70_u16, 80, 90, 100, 115, 125, 150, 180] {
+                let mut cfg = AppConfig {
+                    ui_scale_percent: start,
+                    remembered_slim_width: Some(350.0),
+                    remembered_dual_width: Some(800.0),
+                    remembered_window_height: Some(520.0),
+                    ..AppConfig::default()
+                };
+                cfg.apply_ui_scale_percent(target);
+                assert!(
+                    (AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX)
+                        .contains(&cfg.ui_scale_percent)
+                );
+                let slim = cfg.remembered_slim_width.unwrap_or_default();
+                let dual = cfg.remembered_dual_width.unwrap_or_default();
+                let height = cfg.remembered_window_height.unwrap_or_default();
+                assert!((AppConfig::SLIM_WIDTH_MIN..=AppConfig::SLIM_WIDTH_MAX).contains(&slim));
+                assert!((AppConfig::DUAL_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX).contains(&dual));
+                assert!(
+                    (AppConfig::WINDOW_HEIGHT_MIN..=AppConfig::WINDOW_HEIGHT_MAX).contains(&height)
+                );
+                if cfg.ui_scale_percent > start {
+                    assert!(slim >= 350.0);
+                    assert!(dual >= 800.0);
+                    assert!(height >= 520.0);
+                } else if cfg.ui_scale_percent < start {
+                    assert!(slim <= 350.0);
+                    assert!(dual <= 800.0);
+                    assert!(height <= 520.0);
+                }
+            }
         }
     }
 }

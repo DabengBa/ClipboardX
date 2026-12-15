@@ -535,6 +535,19 @@ impl ShellController {
                             view.update(cx, |ws, cx| {
                                 if !ws.is_on_settings() {
                                     ws.history.update(cx, |h, cx| {
+                                        if action == ShortcutAction::HideOrClearSearch
+                                            && h.handle_escape_cascade(window, cx)
+                                        {
+                                            return;
+                                        }
+                                        if matches!(
+                                            action,
+                                            ShortcutAction::NextFilterTab
+                                                | ShortcutAction::PrevFilterTab
+                                        ) && h.is_subform_focused(window, cx)
+                                        {
+                                            return;
+                                        }
                                         let search_empty = h.search_query.is_empty();
                                         let _ = h.dispatch_shortcut_action(
                                             action,
@@ -706,9 +719,10 @@ impl ShellController {
             }
             if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                 let now = Instant::now();
-                let just_opened = self
-                    .context_popup_window
-                    .is_some_and(|(_, opened_at)| opened_at.elapsed() < Duration::from_millis(400));
+                let just_opened = self.context_popup_window.is_some_and(|(_, opened_at)| {
+                    opened_at.elapsed()
+                        < Duration::from_millis(cbx_shell_fsm::TRAY_MENU_FOCUS_BLUR_GRACE_MS)
+                });
                 let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
                 let over_preview = self.is_pointer_over_hover_preview(cx);
                 let over_context = just_opened

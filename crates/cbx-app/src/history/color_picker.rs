@@ -235,7 +235,6 @@ impl HistoryPanel {
                         if !was_blind_drag_consumed() {
                             this.group_popover_open = false;
                             this.confirm_clear_open = false;
-                            this.context_menu = None;
                             (this.on_request)(super::PanelRequest::StartScreenColorPick);
                             cx.notify();
                         }

@@ -136,7 +136,6 @@ impl HistoryPanel {
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;
         self.color_picker = None;
-        self.context_menu = None;
         self.content_editing_id = None;
         self.alias_editing_id = Some(target_id);
         self.group_editing_id = Some(target_id);

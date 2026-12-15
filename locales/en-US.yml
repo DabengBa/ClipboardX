@@ -270,6 +270,7 @@ toast:
   copied_file_paths: "Copied file paths (plain text)"
   merge_paste_empty: "No mergeable text in selected items"
   moved_to_favorites: "Moved to ★ Favorites tab"
+  timeline_jump_too_deep: "Item sits beyond the %{limit}-item timeline window; current search was preserved"
 multi_select:
   selected_count: "%{count} selected"
   manage_mode: "Batch Select"

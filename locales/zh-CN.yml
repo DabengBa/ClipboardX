@@ -270,6 +270,7 @@ toast:
   copied_file_paths: "已复制文件路径（纯文本）"
   merge_paste_empty: "所选条目无可合并的文本内容"
   moved_to_favorites: "已归入「★ 收藏」列表"
+  timeline_jump_too_deep: "该记录位于超过 %{limit} 条的深层历史中，已保留当前搜索结果"
 multi_select:
   selected_count: "已选 %{count} 条"
   manage_mode: "批量管理"

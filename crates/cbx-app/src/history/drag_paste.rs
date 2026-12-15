@@ -431,6 +431,7 @@ impl HistoryPanel {
                 if drag_backend.start_native_drag_with_badge(&drag_data, Some(&badge))
                     == NativeDragOutcome::Dropped
                 {
+                    runtime_for_drag.commit_clip_usage(id);
                     runtime_for_drag.emit_paste_sound_cue_if_enabled();
                 }
             })

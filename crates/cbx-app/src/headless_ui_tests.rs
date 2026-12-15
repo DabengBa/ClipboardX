@@ -388,7 +388,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     let insert_res = runtime.engine.create_vault_entry(draft);
     assert!(insert_res.is_ok(), "vault insert failed: {insert_res:?}");
     let _ = runtime.engine.lock_vault();
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     assert!(!runtime.render_snapshot().vault_unlocked);
 
     cx.update(gpui_kit::init);
@@ -442,7 +442,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
 
     // Re-lock and refresh UI: immediately clears visible vault rows and selection.
     let _ = runtime.engine.lock_vault();
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
         let _ = window.draw(cx);
@@ -821,31 +821,47 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     let history = vcx.read(|cx| workspace.read(cx).test_history());
     assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
 
-    // 2. Open right-click context menu on a text entry and verify all 13 transform chips render cleanly.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| h.test_open_context_menu_for_first_row(cx));
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    for chip_sel in [
-        "ctx-clean-trim",
-        "ctx-clean-single-line",
-        "ctx-clean-lower",
-        "ctx-clean-upper",
-        "ctx-clean-merge-pdf",
-        "ctx-clean-dedup-sort",
-        "ctx-clean-escape-quotes",
-        "ctx-clean-unescape-quotes",
-        "ctx-case-camel",
-        "ctx-case-pascal",
-        "ctx-case-snake",
-        "ctx-case-kebab",
-        "ctx-case-screaming-snake",
-    ] {
-        assert!(
-            vcx.debug_bounds(chip_sel).is_some(),
-            "expected context-menu transform chip `{chip_sel}` to be rendered"
-        );
+    // 2. Render the real standalone external context-menu popup for the first text clip and verify
+    //    all 13 transform chips render cleanly.
+    let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
+    assert!(built_menu.is_some());
+    if let Some(menu) = built_menu {
+        let rt_popup = Rc::clone(&runtime);
+        let popup_handle = cx.open_window(size(px(300.0), px(520.0)), move |window, cx| {
+            let view = cx.new(|cx| {
+                crate::shell::context_popup::ExternalContextPopupView::new(
+                    rt_popup,
+                    menu,
+                    Rc::new(|_| {}),
+                    Rc::new(|| {}),
+                    window,
+                    cx,
+                )
+            });
+            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+        });
+        let mut popup_vcx = VisualTestContext::from_window(popup_handle.into(), cx);
+        redraw_headless(&mut popup_vcx);
+        for chip_sel in [
+            "ctx-clean-trim",
+            "ctx-clean-single-line",
+            "ctx-clean-lower",
+            "ctx-clean-upper",
+            "ctx-clean-merge-pdf",
+            "ctx-clean-dedup-sort",
+            "ctx-clean-escape-quotes",
+            "ctx-clean-unescape-quotes",
+            "ctx-case-camel",
+            "ctx-case-pascal",
+            "ctx-case-snake",
+            "ctx-case-kebab",
+            "ctx-case-screaming-snake",
+        ] {
+            assert!(
+                popup_vcx.debug_bounds(chip_sel).is_some(),
+                "expected external context-menu transform chip `{chip_sel}` to be rendered"
+            );
+        }
     }
 
     // Dismiss context menu, multi-select all 3 clips, and verify `[Queue Paste]` button in floating card.
@@ -1171,7 +1187,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
     runtime.update_config(|c| c.retention.max_items = 1);
     assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 1);
     assert_eq!(runtime.render_snapshot().total_clip_count, 3);
 
@@ -1193,7 +1209,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     assert_eq!(runtime.render_snapshot().total_clip_count, 4);
 
     assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     redraw_headless(&mut vcx);
 
     click_debug_selector(
@@ -1398,7 +1414,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     ingest_text(&runtime, "starred-protected", "Notes", 1_700_000_002_000);
     ingest_text(&runtime, "temp-alpha", "Editor", 1_700_000_003_000);
     ingest_text(&runtime, "temp-beta", "Browser", 1_700_000_004_000);
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
     let snap = runtime.render_snapshot();
     if let Some(pin_id) = snap
         .clips
@@ -1416,7 +1432,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     {
         let _ = runtime.engine.toggle_favorite(fav_id);
     }
-    let _ = runtime.engine.cas_thumb_bytes();
+    let _ = runtime.engine.sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =

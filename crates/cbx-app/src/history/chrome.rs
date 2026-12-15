@@ -261,7 +261,6 @@ impl HistoryPanel {
                         kit_icon(KitIcon::Folder, spx(ui_scale, 13.0), g_fg),
                         resolve_topbar_tooltip_spec(TopbarIconButton::GroupFilter, tooltip_ctx),
                         cx.listener(|this, _, _, cx| {
-                            this.context_menu = None;
                             this.group_popover_open = !this.group_popover_open;
                             cx.notify();
                         }),
