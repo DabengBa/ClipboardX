@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use cbx_model::{
     BadgeTone, ClipItemId, ClipKind, ClipRowMeta, LayoutSpec, ListItemStyle, SmartSubtype,
@@ -20,8 +21,9 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, HighlightStyle, Hsla, Image, ImageSource, MouseButton,
-    ObjectFit, Pixels, Point, SharedString, StyledText, WeakEntity, div, img, list, px, rgb,
+    AnyElement, App, Context, FontWeight, HighlightStyle, Hsla, Image, ImageSource, ListOffset,
+    MouseButton, ObjectFit, Pixels, Point, SharedString, StyledText, WeakEntity, div, img, list,
+    px, rgb,
 };
 
 use crate::history::chrome::PanelChromeCtx;
@@ -119,54 +121,20 @@ fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
     }
 }
 
+/// Duration after jumping to a clip in the unfiltered timeline during which passive row hover
+/// events cannot steal `active_index` away from the focused target row.
+pub(super) const TIMELINE_JUMP_HOVER_GUARD: Duration = Duration::from_millis(650);
+
+/// Returns whether a passive row hover guard is still active at `now`.
+pub(crate) fn is_hover_selection_guard_active(guard_until: Option<Instant>, now: Instant) -> bool {
+    guard_until.is_some_and(|deadline| now < deadline)
+}
+
 fn build_shared_row_hover_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowHoverCb {
     let weak_hov = list_weak.clone();
     Rc::new(move |idx, entered, cx: &mut App| {
         let _ = weak_hov.update(cx, |panel, cx| {
-            if panel.context_menu.is_some() {
-                return;
-            }
-            if panel.is_slim && panel.external_context_anchor_row.is_some() {
-                let (_, next_pointer) = next_hover_state(
-                    panel.active_index,
-                    panel.pointer_hovered_index,
-                    idx,
-                    entered,
-                );
-                if panel.pointer_hovered_index == next_pointer {
-                    return;
-                }
-                panel.pointer_hovered_index = next_pointer;
-                let hover_req =
-                    next_pointer.and_then(|ix| panel.hover_preview_request_for_index(ix, false));
-                (panel.on_request)(PanelRequest::HoverPreview(hover_req));
-                cx.notify();
-                return;
-            }
-            let (next_active, next_pointer) = next_hover_state(
-                panel.active_index,
-                panel.pointer_hovered_index,
-                idx,
-                entered,
-            );
-            let active_changed = panel.active_index != next_active;
-            let pointer_changed = panel.pointer_hovered_index != next_pointer;
-            if !active_changed && !pointer_changed {
-                return;
-            }
-            panel.active_index = next_active;
-            panel.pointer_hovered_index = next_pointer;
-
-            if !panel.is_slim && !panel.is_editing_inline() {
-                if active_changed {
-                    panel.load_preview_entry();
-                }
-            } else if panel.is_slim {
-                let hover_req =
-                    next_pointer.and_then(|ix| panel.hover_preview_request_for_index(ix, false));
-                (panel.on_request)(PanelRequest::HoverPreview(hover_req));
-            }
-            cx.notify();
+            panel.handle_row_hover_event(idx, entered, Instant::now(), cx);
         });
     })
 }
@@ -363,6 +331,98 @@ fn build_vault_row_actions(
 }
 
 impl HistoryPanel {
+    pub(super) fn arm_timeline_jump_hover_guard(&mut self, now: Instant) {
+        self.pointer_hovered_index = None;
+        self.hover_selection_guard_until = Some(now + TIMELINE_JUMP_HOVER_GUARD);
+    }
+
+    pub(super) fn clear_hover_selection_guard(&mut self) {
+        self.hover_selection_guard_until = None;
+    }
+
+    pub(super) fn scroll_list_to_top(&mut self, cx: &mut Context<'_, Self>) {
+        self.list_state.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        self.pointer_hovered_index = None;
+        (self.on_request)(PanelRequest::HoverPreview(None));
+        cx.notify();
+    }
+
+    pub(super) fn handle_row_hover_event(
+        &mut self,
+        idx: usize,
+        entered: bool,
+        now: Instant,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.context_menu.is_some() {
+            return;
+        }
+        if is_hover_selection_guard_active(self.hover_selection_guard_until, now) {
+            if !entered && self.pointer_hovered_index == Some(idx) {
+                self.pointer_hovered_index = None;
+                cx.notify();
+            }
+            return;
+        }
+        self.hover_selection_guard_until = None;
+        if self.is_slim && self.external_context_anchor_row.is_some() {
+            let (_, next_pointer) =
+                next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
+            if self.pointer_hovered_index == next_pointer {
+                return;
+            }
+            self.pointer_hovered_index = next_pointer;
+            let hover_req =
+                next_pointer.and_then(|ix| self.hover_preview_request_for_index(ix, false));
+            (self.on_request)(PanelRequest::HoverPreview(hover_req));
+            cx.notify();
+            return;
+        }
+        let (next_active, next_pointer) =
+            next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
+        let active_changed = self.active_index != next_active;
+        let pointer_changed = self.pointer_hovered_index != next_pointer;
+        if !active_changed && !pointer_changed {
+            return;
+        }
+        self.active_index = next_active;
+        self.pointer_hovered_index = next_pointer;
+
+        if !self.is_slim && !self.is_editing_inline() {
+            if active_changed {
+                self.load_preview_entry();
+            }
+        } else if self.is_slim {
+            let hover_req =
+                next_pointer.and_then(|ix| self.hover_preview_request_for_index(ix, false));
+            (self.on_request)(PanelRequest::HoverPreview(hover_req));
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_simulate_row_hover(
+        &mut self,
+        idx: usize,
+        entered: bool,
+        now: Instant,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_row_hover_event(idx, entered, now, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_scroll_to_item(&mut self, item_ix: usize, cx: &mut Context<'_, Self>) {
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.0),
+        });
+        cx.notify();
+    }
+
     pub(super) fn render_history_list(
         &self,
         ctx: &PanelChromeCtx<'_>,
@@ -385,6 +445,8 @@ impl HistoryPanel {
                         if panel.vault_ui.active_category_tab != tab {
                             panel.vault_ui.active_category_tab = tab;
                             panel.refresh_items_with_scroll(cx, true);
+                        } else {
+                            panel.scroll_list_to_top(cx);
                         }
                     });
                 });
@@ -1352,4 +1414,45 @@ fn render_list_empty_state(is_accounts: bool, ui_scale: f32, palette: &ThemePale
                 .child(hint),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_hover_selection_guard_expires_strictly_at_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + TIMELINE_JUMP_HOVER_GUARD;
+        assert!(!is_hover_selection_guard_active(None, t0));
+        assert!(is_hover_selection_guard_active(Some(deadline), t0));
+        assert!(is_hover_selection_guard_active(
+            Some(deadline),
+            deadline - Duration::from_millis(1)
+        ));
+        assert!(!is_hover_selection_guard_active(Some(deadline), deadline));
+    }
+
+    #[test]
+    fn property_hover_selection_guard_is_active_iff_now_precedes_deadline() {
+        let t0 = Instant::now();
+        for guard_ms in [1u64, 50, 250, 650, 1200, 2000] {
+            let deadline = t0 + Duration::from_millis(guard_ms);
+            for elapsed_ms in [
+                0u64,
+                1,
+                guard_ms.saturating_sub(1),
+                guard_ms,
+                guard_ms + 1,
+                guard_ms + 500,
+            ] {
+                let now = t0 + Duration::from_millis(elapsed_ms);
+                assert_eq!(
+                    is_hover_selection_guard_active(Some(deadline), now),
+                    elapsed_ms < guard_ms,
+                    "guard_ms={guard_ms}, elapsed_ms={elapsed_ms}"
+                );
+            }
+        }
+    }
 }

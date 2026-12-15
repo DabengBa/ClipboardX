@@ -593,6 +593,7 @@ impl HistoryPanel {
 
     pub(super) fn switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
         if self.active_tab == tab {
+            self.scroll_list_to_top(cx);
             return;
         }
         self.search_debounce_task = None;
@@ -1036,6 +1037,7 @@ impl HistoryPanel {
         if self.rows.is_empty() {
             return;
         }
+        self.clear_hover_selection_guard();
         let clamped = index.min(self.rows.len() - 1);
         if self.active_index != Some(clamped)
             || (self.selected_item.is_none() && self.selected_vault.is_none())
@@ -1203,6 +1205,7 @@ impl HistoryPanel {
         } else {
             self.select_index(new_idx, cx);
         }
+        self.arm_timeline_jump_hover_guard(Instant::now());
         self.focus_panel_host(window, cx);
         true
     }

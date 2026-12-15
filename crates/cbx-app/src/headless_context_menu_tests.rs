@@ -739,3 +739,250 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_timeline_jump_protects_selection_highlight_against_immediate_hover(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("timeline_jump_hover_guard");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = true;
+        c.smooth_collapse_animation = false;
+    });
+
+    let mut deep_id = None;
+    for i in 0..40 {
+        let body = if i == 10 {
+            "HOVER_GUARD_TARGET_CLIP".to_owned()
+        } else {
+            format!("hover-guard-filler-{i:03}")
+        };
+        let id = runtime
+            .engine
+            .ingest_event(CapturedClipboardEvent {
+                payload: ClipboardPayload::Text { plain: body },
+                native_formats: Vec::new(),
+                source_app_name: Some("Editor".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 1_700_300_000_000 + i64::from(i) * 1000,
+            })
+            .ok()
+            .flatten();
+        if i == 10 {
+            deep_id = id;
+        }
+    }
+    let Some(deep_id) = deep_id else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(380.0), px(460.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // Filter down to the target clip, then jump to the unfiltered All timeline.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_set_search_query("HOVER_GUARD_TARGET_CLIP", cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.execute_external_context_action(
+                ContextMenuAction::ClipJumpToTimeline(deep_id),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let target_idx = vcx.read(|cx| history.read(cx).test_active_index());
+    assert_eq!(target_idx, Some(29));
+
+    // Immediate passive hover over an unrelated row must NOT steal `active_index`.
+    let other_row = 24usize;
+    vcx.update(|_, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_simulate_row_hover(other_row, true, std::time::Instant::now(), cx);
+        });
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(29),
+        "immediate hover after timeline jump must keep target row highlighted"
+    );
+
+    // Once the guard window elapses, normal hover selection resumes cleanly.
+    let after_guard = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    vcx.update(|_, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_simulate_row_hover(other_row, true, after_guard, cx);
+        });
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(other_row),
+        "hover must update active_index again after the timeline-jump guard expires"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vault_to_top(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("reclick_active_tab_scroll_top");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+    });
+
+    for i in 0..45 {
+        ingest_text(
+            &runtime,
+            &format!("scroll-top-item-{i:03}"),
+            "Editor",
+            1_700_400_000_000 + i * 1000,
+        );
+    }
+
+    // Also populate vault accounts so `FilterTab::Accounts` re-click scroll-to-top is verified.
+    let vault_ready = runtime
+        .engine
+        .init_vault_with_passphrase(b"TestPassphrase#123", false)
+        .is_ok();
+    assert!(vault_ready);
+    for i in 0..25 {
+        let _ = runtime.engine.create_vault_entry(VaultEntryDraft {
+            title: format!("Account {i:02}"),
+            username: format!("user{i:02}@example.test"),
+            password: format!("Secret#{i:02}"),
+            login_url: format!("https://example-{i:02}.test"),
+            category: VaultCategory::Common,
+            totp_secret: String::new(),
+            note: String::new(),
+            auto_submit: false,
+        });
+    }
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(480.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Ordinary history tab (`All`): scroll down, re-click `All` -> jumps back to row 0.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_scroll_to_item(25, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) > 0,
+        "precondition: history list must be scrolled away from top"
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_switch_filter_tab(FilterTab::All, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
+        0,
+        "re-clicking active All tab must scroll history list back to top"
+    );
+
+    // 2. Vault accounts tab (`Accounts`): switch, scroll down, re-click `Accounts` -> jumps back to row 0.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_switch_filter_tab(FilterTab::Accounts, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).test_visible_row_count()) >= 20);
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_scroll_to_item(15, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) > 0,
+        "precondition: vault list must be scrolled away from top"
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_switch_filter_tab(FilterTab::Accounts, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Accounts
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
+        0,
+        "re-clicking active Accounts tab must scroll vault list back to top"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
