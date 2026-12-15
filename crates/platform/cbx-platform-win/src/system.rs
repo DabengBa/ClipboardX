@@ -430,12 +430,12 @@ pub(crate) fn resolve_winrt_language_tag(lang_hint: Option<&str>) -> Option<&'st
 
 #[cfg(any(target_os = "windows", test))]
 fn is_clipboardx_host_binary(exe: &Path) -> bool {
-    exe.file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.eq_ignore_ascii_case("clipboardx")
-                || stem.eq_ignore_ascii_case("clipboardx-daemon")
-        })
+    let raw = exe.to_string_lossy();
+    let file_name = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(base, _)| base);
+    stem.eq_ignore_ascii_case("clipboardx") || stem.eq_ignore_ascii_case("clipboardx-daemon")
 }
 
 #[cfg(target_os = "windows")]
@@ -1166,6 +1166,10 @@ mod tests {
         )));
         assert!(is_clipboardx_host_binary(Path::new(
             r"C:\Program Files\ClipboardX\clipboardx-daemon.exe"
+        )));
+        assert!(is_clipboardx_host_binary(Path::new("/opt/bin/clipboardx")));
+        assert!(!is_clipboardx_host_binary(Path::new(
+            r"C:\Program Files\ClipboardX\clipboardx.exe.bak"
         )));
         assert!(!is_clipboardx_host_binary(Path::new(
             r"C:\target\debug\deps\cbx_platform_win-1234.exe"
