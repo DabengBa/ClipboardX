@@ -11,9 +11,10 @@ use cbx_platform_shared::{should_use_x11_own_window_bridge, x11_keymap_has_keyco
 
 use super::resolve_linux_monitor_work_areas;
 use super::x11::{
-    ANY_PROPERTY_TYPE, CLIENT_MESSAGE, CURRENT_TIME, NONE, X11Api, XA_ATOM, XA_CARDINAL, XA_WINDOW,
-    XClientMessageData, XClientMessageEvent, XEvent, has_display_env, load_x11_api,
-    open_x11_display, u64_to_ulong, ulong_to_clong, ulong_to_u64, ulong_to_usize, usize_to_ulong,
+    ANY_PROPERTY_TYPE, CLIENT_MESSAGE, CURRENT_TIME, NONE, PROP_MODE_REPLACE, X11Api, XA_ATOM,
+    XA_CARDINAL, XA_WINDOW, XClientMessageData, XClientMessageEvent, XEvent, has_display_env,
+    i64_to_clong, load_x11_api, open_x11_display, u64_to_ulong, ulong_to_clong, ulong_to_u64,
+    ulong_to_usize, usize_to_ulong,
 };
 
 const REVERT_TO_POINTER_ROOT: c_int = 1;
@@ -204,6 +205,51 @@ impl X11Conn {
             let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
         }
         if focus_win > 1 { Some(focus_win) } else { None }
+    }
+
+    /// Returns the current X11 keyboard input focus window (`XGetInputFocus`).
+    ///
+    /// Supplements `_NET_ACTIVE_WINDOW` for bare X11 sessions without an EWMH WM and for
+    /// transient override-redirect popups owned by this process.
+    pub(crate) fn input_focus_window(&self) -> Option<c_ulong> {
+        let mut focus_win: c_ulong = 0;
+        let mut revert: c_int = 0;
+        // SAFETY: Queries the X server's current keyboard focus window on `self.dpy`.
+        unsafe {
+            let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
+        }
+        if focus_win > 1 { Some(focus_win) } else { None }
+    }
+
+    /// Lists direct children of the root window in topmost-first stacking order.
+    fn root_children_topmost_first(&mut self) -> Vec<c_ulong> {
+        let root = self.root();
+        let mut root_ret: c_ulong = 0;
+        let mut parent_ret: c_ulong = 0;
+        let mut children: *mut c_ulong = null_mut();
+        let mut nchildren: c_uint = 0;
+        // SAFETY: `XQueryTree` allocates `children` on success and requires `XFree`.
+        let status = unsafe {
+            (self.api.query_tree)(
+                self.dpy,
+                root,
+                &mut root_ret,
+                &mut parent_ret,
+                &mut children,
+                &mut nchildren,
+            )
+        };
+        if status == 0 || children.is_null() || nchildren == 0 {
+            return Vec::new();
+        }
+        // SAFETY: The X server guarantees `children` holds `nchildren` valid window IDs.
+        let raw: Vec<c_ulong> =
+            unsafe { std::slice::from_raw_parts(children, nchildren as usize).to_vec() };
+        // SAFETY: Releases the array allocated by `XQueryTree`.
+        unsafe {
+            let _ = (self.api.free)(children.cast());
+        }
+        raw.into_iter().rev().collect()
     }
 
     pub(crate) fn window_pid(&mut self, win: c_ulong) -> Option<u32> {
@@ -401,6 +447,63 @@ impl X11Conn {
                 0,
             ],
         );
+    }
+
+    /// Writes `_MOTIF_WM_HINTS` with `MWM_HINTS_DECORATIONS` set and `decorations = 0` so
+    /// WM-managed floating windows drop server titlebars and borders without triggering CSD insets.
+    pub(crate) fn set_window_borderless_motif_hints(&mut self, win: c_ulong, hints: [u32; 5]) {
+        let motif_atom = self.atom("_MOTIF_WM_HINTS");
+        if motif_atom == NONE {
+            return;
+        }
+        // Xlib `format = 32` expects an array of `c_long` elements regardless of pointer width.
+        let raw: [c_long; 5] = hints.map(|v| i64_to_clong(i64::from(v)));
+        // SAFETY: `raw` holds 5 valid `c_long` values for `format = 32` `XChangeProperty`.
+        unsafe {
+            let _ = (self.api.change_property)(
+                self.dpy,
+                win,
+                motif_atom,
+                motif_atom,
+                32,
+                PROP_MODE_REPLACE,
+                raw.as_ptr().cast::<c_uchar>(),
+                5,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    /// Marks a WM-managed panel as `_NET_WM_WINDOW_TYPE_UTILITY` so stacking and tiling window
+    /// managers keep it floating while supporting `_NET_ACTIVE_WINDOW` and `_NET_WM_MOVERESIZE`.
+    pub(crate) fn set_window_type_utility(&mut self, win: c_ulong) {
+        let type_atom = self.atom("_NET_WM_WINDOW_TYPE");
+        let utility_atom = self.atom("_NET_WM_WINDOW_TYPE_UTILITY");
+        if type_atom == NONE || utility_atom == NONE {
+            return;
+        }
+        let raw: [c_long; 1] = [ulong_to_clong(utility_atom)];
+        // SAFETY: `raw` holds 1 valid `c_long` atom for `format = 32` `XChangeProperty`.
+        unsafe {
+            let _ = (self.api.change_property)(
+                self.dpy,
+                win,
+                type_atom,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                raw.as_ptr().cast::<c_uchar>(),
+                1,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    /// Applies frameless floating chrome to a WM-managed X11 panel window.
+    pub(crate) fn apply_borderless_floating_chrome(&mut self, win: c_ulong, motif_hints: [u32; 5]) {
+        self.set_window_borderless_motif_hints(win, motif_hints);
+        self.set_window_type_utility(win);
+        self.set_window_skip_taskbar_and_pager(win);
     }
 
     pub(crate) fn activate_window(&mut self, win: c_ulong) {
@@ -602,7 +705,13 @@ impl X11Conn {
                 return Some(win);
             }
         }
-        None
+        // Fallback for freshly created windows before the WM updates `_NET_CLIENT_LIST`,
+        // bare X11 sessions without an EWMH WM, or override-redirect popups.
+        self.root_children_topmost_first().into_iter().find(|&win| {
+            win != 0
+                && self.window_pid(win) == Some(self_pid)
+                && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)
+        })
     }
 
     pub(crate) fn resolve_main_window(&mut self) -> Option<c_ulong> {

@@ -72,9 +72,16 @@ pub fn resolve_x11_app_identity(
     (app_name, app_id)
 }
 
+/// Combines EWMH `_NET_ACTIVE_WINDOW` ownership and X11 keyboard input focus ownership to
+/// determine whether this process currently holds X11 foreground focus.
+pub const fn is_own_x11_foreground_match(active_is_own: bool, input_focus_is_own: bool) -> bool {
+    active_is_own || input_focus_is_own
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::BTreeSet;
+    use std::ffi::c_ulong;
 
     use cbx_model::{
         ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
@@ -161,13 +168,15 @@ mod imp {
 
     pub(super) fn is_own_process_foreground() -> bool {
         with_x11(|conn| {
-            let Some(active) = conn.active_window() else {
-                return false;
+            let self_pid = std::process::id();
+            let is_own = |conn: &mut crate::ffi::x11_conn::X11Conn, win: c_ulong| {
+                conn.window_pid(win) == Some(self_pid)
+                    || global_window_roles().role_of(ulong_to_usize(win)).is_some()
             };
-            conn.window_pid(active) == Some(std::process::id())
-                || global_window_roles()
-                    .role_of(ulong_to_usize(active))
-                    .is_some()
+            let active_is_own = conn.active_window().is_some_and(|w| is_own(conn, w));
+            let focus_is_own =
+                !active_is_own && conn.input_focus_window().is_some_and(|w| is_own(conn, w));
+            super::is_own_x11_foreground_match(active_is_own, focus_is_own)
         })
         .unwrap_or(false)
     }
@@ -845,5 +854,13 @@ mod tests {
             assert_eq!((ox + ow) - margin, vx + vw);
             assert_eq!((oy + oh) - margin, vy + vh);
         }
+    }
+
+    #[test]
+    fn counterexample_own_x11_foreground_match_combines_active_and_input_focus() {
+        assert!(!is_own_x11_foreground_match(false, false));
+        assert!(is_own_x11_foreground_match(true, false));
+        assert!(is_own_x11_foreground_match(false, true));
+        assert!(is_own_x11_foreground_match(true, true));
     }
 }

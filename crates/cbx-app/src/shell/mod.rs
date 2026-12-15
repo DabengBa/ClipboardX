@@ -40,15 +40,14 @@ use cbx_ui_primitives::{
     is_hotkey_held, poll_hotkey_physical_release, reset_window_input_arbiter,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowKind, WindowOptions, px, size,
-};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, effective_blur_behavior, is_panel_initially_focused,
-    resolve_window_role_app_id, restore_borderless_window_decorations, static_capabilities,
+    main_panel_window_kind, resolve_window_role_app_id, restore_borderless_window_decorations,
+    static_capabilities,
 };
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
@@ -643,7 +642,7 @@ impl ShellController {
                 app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
                 focus: request_toolkit_focus,
                 show: true,
-                kind: WindowKind::PopUp,
+                kind: main_panel_window_kind(),
                 is_movable: true,
                 is_resizable: true,
                 is_minimizable: false,

@@ -19,7 +19,8 @@ use cbx_shell_fsm::{
 };
 use cbx_ui_primitives::ui_weight_bold_for;
 use gpui_kit::{
-    FontWeight, ResizeEdge, Window, WindowBackgroundAppearance, WindowDecorations, WindowOptions,
+    FontWeight, ResizeEdge, Window, WindowBackgroundAppearance, WindowDecorations, WindowKind,
+    WindowOptions,
 };
 
 /// Returns a process-lifetime shared [`PlatformBundle`] for read-only OS queries and window actions.
@@ -114,6 +115,25 @@ pub fn primary_shortcut_modifier_label() -> &'static str {
 /// Returns the platform meta/super modifier key token (`"Cmd"` or `"Win"`).
 pub fn platform_meta_key_label() -> &'static str {
     platform_meta_key_label_for(static_capabilities())
+}
+
+/// Resolves the GPUI [`WindowKind`] for the main floating panel.
+///
+/// Linux X11 uses WM-managed [`WindowKind::Floating`] (paired with Motif borderless hints and
+/// EWMH utility/skip-taskbar states) so window managers natively track `_NET_ACTIVE_WINDOW`,
+/// drive 8-edge `_NET_WM_MOVERESIZE`, and keep IME and fullscreen stacking intact. Windows,
+/// macOS, and Wayland keep [`WindowKind::PopUp`].
+pub fn main_panel_window_kind_for(caps: &PlatformCapabilities) -> WindowKind {
+    if caps.session.is_x11() {
+        WindowKind::Floating
+    } else {
+        WindowKind::PopUp
+    }
+}
+
+/// Returns the GPUI [`WindowKind`] for the active platform's main floating panel.
+pub fn main_panel_window_kind() -> WindowKind {
+    main_panel_window_kind_for(static_capabilities())
 }
 
 /// Returns `true` when the main window handle should be captured immediately after setup.
@@ -298,6 +318,25 @@ mod tests {
 
         let x11_opts = apply_borderless_window_chrome(WindowOptions::default(), "X11");
         assert_eq!(x11_opts.window_decorations, None);
+        assert_eq!(
+            main_panel_window_kind_for(&PlatformCapabilities::linux_x11()),
+            WindowKind::Floating
+        );
+        assert_eq!(
+            main_panel_window_kind_for(&PlatformCapabilities::windows_desktop()),
+            WindowKind::PopUp
+        );
+        assert_eq!(
+            main_panel_window_kind_for(&PlatformCapabilities::macos_cocoa(false)),
+            WindowKind::PopUp
+        );
+        assert_eq!(
+            main_panel_window_kind_for(&PlatformCapabilities::linux_wayland(
+                false,
+                cbx_model::ClipboardWatchMode::EventDriven,
+            )),
+            WindowKind::PopUp
+        );
         assert_eq!(
             x11_opts.window_background,
             WindowBackgroundAppearance::Transparent

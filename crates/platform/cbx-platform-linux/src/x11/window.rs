@@ -22,6 +22,12 @@ impl LinuxX11WindowFrameBackend {
     }
 }
 
+/// Returns the `_MOTIF_WM_HINTS` 32-bit tuple (`flags = MWM_HINTS_DECORATIONS`, `decorations = 0`)
+/// used to strip X11 server titlebars/borders on WM-managed floating windows.
+pub const fn motif_borderless_hints() -> [u32; 5] {
+    [1 << 1, 0, 0, 0, 0]
+}
+
 /// Converts a visual card box `(x, y, w, h)` and transparent shadow margin into outer X11 bounds.
 pub const fn visual_to_outer_frame(
     vis_x: i32,
@@ -56,7 +62,10 @@ mod imp {
         global_window_chrome, global_window_roles, select_work_area_for_point,
     };
 
-    use super::{outer_to_visual_rect, visual_to_outer_frame, x11_moveresize_direction};
+    use super::{
+        motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,
+        x11_moveresize_direction,
+    };
     use crate::ffi::x11::{
         NET_WM_MOVERESIZE_MOVE, cint_to_clong, i64_to_clong, ulong_to_usize, usize_to_ulong,
         with_x11,
@@ -66,6 +75,7 @@ mod imp {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.find_own_window_for_role(WindowRole::Main) {
                 global_window_roles().register(WindowRole::Main, ulong_to_usize(win));
+                conn.apply_borderless_floating_chrome(win, motif_borderless_hints());
             }
         });
     }
@@ -84,7 +94,9 @@ mod imp {
                 return false;
             };
             if visible {
+                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
                 conn.map_raised(win);
+                conn.set_window_skip_taskbar_and_pager(win);
             } else {
                 conn.unmap_window(win);
             }
@@ -96,7 +108,9 @@ mod imp {
     pub(super) fn bring_main_window_to_front(keep_topmost: bool) {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.resolve_main_window() {
+                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
                 conn.map_raised(win);
+                conn.set_window_skip_taskbar_and_pager(win);
                 conn.set_window_above(win, keep_topmost);
                 conn.activate_window(win);
             }
@@ -500,5 +514,6 @@ mod tests {
         global_window_roles().register(WindowRole::Main, 0xABCD);
         backend.reset_main_window();
         assert_eq!(global_window_roles().get(WindowRole::Main), 0);
+        assert_eq!(motif_borderless_hints(), [2, 0, 0, 0, 0]);
     }
 }

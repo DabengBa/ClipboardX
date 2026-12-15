@@ -528,6 +528,14 @@ pub(crate) struct X11Api {
     pub(super) set_input_focus: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int,
     pub(super) get_input_focus:
         unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int,
+    pub(crate) query_tree: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_ulong,
+        *mut c_uint,
+    ) -> c_int,
     pub(crate) grab_pointer: unsafe extern "C" fn(
         *mut c_void,
         c_ulong,
@@ -934,6 +942,17 @@ pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
                     get_input_focus: sym!(
                         c"XGetInputFocus",
                         unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int
+                    ),
+                    query_tree: sym!(
+                        c"XQueryTree",
+                        unsafe extern "C" fn(
+                            *mut c_void,
+                            c_ulong,
+                            *mut c_ulong,
+                            *mut c_ulong,
+                            *mut *mut c_ulong,
+                            *mut c_uint,
+                        ) -> c_int
                     ),
                     grab_pointer: sym!(
                         c"XGrabPointer",
