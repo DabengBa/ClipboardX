@@ -16,6 +16,7 @@ cask "clipboardx" do
   end
 
   auto_updates true
+  conflicts_with cask: "clipboardx@beta"
   depends_on macos: :ventura
 
   app "ClipboardX.app"

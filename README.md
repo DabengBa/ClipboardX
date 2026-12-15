@@ -90,12 +90,20 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/GXSZone
 
 ### Homebrew (macOS 13 or later, Apple Silicon and Intel)
 
-This repository doubles as a tap. The [Homebrew Cask](Casks/clipboardx.rb) selects the right architecture automatically. To install:
+This repository doubles as a Homebrew tap. Both casks select the right architecture automatically. Add the tap once, then choose one channel:
 
 ```bash
 brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
-brew install --cask gxszone/clipboardx/clipboardx
 ```
+
+| Channel | Install command |
+| :--- | :--- |
+| [Stable](Casks/clipboardx.rb) | `brew install --cask gxszone/clipboardx/clipboardx` |
+| [Beta](Casks/clipboardx@beta.rb) | `brew install --cask gxszone/clipboardx/clipboardx@beta` |
+
+Both channels share `ClipboardX.app` and local data, so they cannot coexist. To switch, back up your data, uninstall the current cask **without `--zap`**, then install the other one. Older versions may not read newer data. Homebrew does not change the in-app update channel. If you use the in-app updater, select the matching channel in **Settings → About**.
+
+The examples below use the stable cask. For beta, replace `clipboardx` with `clipboardx@beta` but keep the tap name unchanged.
 
 - **Upgrade**: Use the in-app updater or run `brew upgrade --cask --greedy clipboardx`.
 - **Uninstall**: `brew uninstall --cask clipboardx` keeps local data and settings. If you enabled launch at login, turn it off in the app first.
