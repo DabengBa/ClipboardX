@@ -22,7 +22,7 @@ mod undo;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, ListItemStyle,
@@ -299,6 +299,7 @@ pub struct HistoryPanel {
     pub(super) toast_banner: Option<ToastBanner>,
     pub(super) toast_clear_task: Option<Task<()>>,
     pub(super) vault_delete_confirm_task: Option<Task<()>>,
+    pub(super) deferred_allocator_trim_task: Option<Task<()>>,
 }
 
 impl Focusable for HistoryPanel {
@@ -462,6 +463,7 @@ impl HistoryPanel {
             toast_banner: None,
             toast_clear_task: None,
             vault_delete_confirm_task: None,
+            deferred_allocator_trim_task: None,
         };
         actions::ensure_history_panel_key_bindings(cx);
         panel.refresh_items(cx);
@@ -963,6 +965,21 @@ impl HistoryPanel {
         self.external_context_anchor_row
     }
 
+    /// Coalesces a deferred OS allocator trim after new image textures enter the render pipeline
+    /// so transient pages left by GPUI's background PNG decoder are returned promptly.
+    fn schedule_deferred_allocator_trim_if_needed(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.runtime.take_deferred_allocator_trim() {
+            return;
+        }
+        let runtime = Rc::clone(&self.runtime);
+        self.deferred_allocator_trim_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            runtime.platform.system.trim_allocator_caches();
+        }));
+    }
+
     #[cfg(test)]
     pub(crate) fn test_first_clip_summary(&self) -> Option<cbx_model::ClipRowMeta> {
         self.rows.iter().find_map(|r| match r {
@@ -1124,6 +1141,7 @@ impl Render for HistoryPanel {
             self.load_preview_entry();
         }
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
+        self.schedule_deferred_allocator_trim_if_needed(cx);
 
         let cached_image = self.selected_item.as_ref().and_then(|item| {
             self.cached_image

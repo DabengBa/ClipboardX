@@ -237,7 +237,7 @@ opt-level = 3
 # (`wl_shm`/X11-SHM) and macOS (`IOSurface` + `CALayer`, zero Metal), plus fixes tracked in
 # zed-industries/gpui#375 and #388.
 [patch.crates-io]
-gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
-gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
-gpui-pre-apple = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
-gpui-pre-macos = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "5a1c560cf5ba1c39cd9db0077daca6b51fe08597" }
+gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "8bd2fd375a7566c2a00c2467189c3029a3cd2e76" }
+gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "8bd2fd375a7566c2a00c2467189c3029a3cd2e76" }
+gpui-pre-apple = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "8bd2fd375a7566c2a00c2467189c3029a3cd2e76" }
+gpui-pre-macos = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "8bd2fd375a7566c2a00c2467189c3029a3cd2e76" }

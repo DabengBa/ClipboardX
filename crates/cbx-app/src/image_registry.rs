@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use cbx_model::{ClipItemId, ClipKind, ClipRowMeta, ClipSummary};
 use cbx_storage::downscale_image_for_gpu_budget;
@@ -11,22 +12,47 @@ use gpui_kit::{Image, ImageFormat};
 
 use crate::runtime::AppRuntime;
 
-/// Maximum longest-edge pixel bound for list and hover thumbnail GPU textures (`<= 256 KiB` RGBA).
-pub const THUMB_GPU_MAX_EDGE: u32 = 256;
-/// Maximum longest-edge pixel bound for standard fit-to-pane right preview GPU textures.
-pub const PREVIEW_GPU_MAX_EDGE: u32 = 1024;
+/// Maximum longest-edge pixel bound for list and hover thumbnail textures (`<= 64 KiB` RGBA;
+/// list icons render at `36pt` = `72px@2x`, so `128px` retains `1.78x` supersampling sharpness).
+pub const THUMB_GPU_MAX_EDGE: u32 = 128;
+/// Maximum longest-edge pixel bound for standard fit-to-pane right preview textures.
+pub const PREVIEW_GPU_MAX_EDGE: u32 = 800;
 /// Maximum longest-edge pixel bound for zoomed `1:1` inspection and floating desktop stickers.
 pub const FULL_GPU_MAX_EDGE: u32 = 2048;
-/// Raw payload threshold above which downscaling trims process allocator caches immediately.
-const LARGE_IMAGE_DECODE_TRIM_THRESHOLD_BYTES: usize = 512 * 1024;
+/// Decoded source RGBA byte threshold above which downscaling trims allocator caches immediately.
+const LARGE_IMAGE_DECODED_TRIM_THRESHOLD_BYTES: usize = 512 * 1024;
+/// Encoded payload threshold above which downscaling trims allocator caches even when dimensions
+/// are unavailable from header metadata.
+const LARGE_IMAGE_RAW_TRIM_THRESHOLD_BYTES: usize = 256 * 1024;
+/// Decoded cache-entry threshold above which a coalesced post-render allocator trim is scheduled
+/// to reclaim transient heap pages left by GPUI's background `ImageDecoder`.
+const DEFERRED_RENDER_TRIM_THRESHOLD_BYTES: usize = 64 * 1024;
 
-pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 16;
-/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`4 MiB`).
-pub const MAX_SHARED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 10;
+/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`2 MiB`).
+pub const MAX_SHARED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Strict entry cap for the dedicated main preview image cache (only one active preview is visible).
 pub const MAX_FULL_IMAGE_CACHE: usize = 1;
-/// Upper bound on decoded RGBA texture + encoded byte budget for the active main preview image (`8 MiB`).
-pub const MAX_FULL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on decoded RGBA texture + encoded byte budget for the active main preview image (`4 MiB`).
+pub const MAX_FULL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns whether downscaling an image allocated a large enough transient RGBA decode buffer
+/// (or encoded payload) to justify returning reusable heap pages to the OS allocator immediately.
+pub fn should_trim_allocator_after_image_decode(
+    raw_len: usize,
+    orig_w: u32,
+    orig_h: u32,
+    was_resized: bool,
+) -> bool {
+    if !was_resized {
+        return false;
+    }
+    let decoded_rgba = (orig_w as usize)
+        .saturating_mul(orig_h as usize)
+        .saturating_mul(4);
+    decoded_rgba >= LARGE_IMAGE_DECODED_TRIM_THRESHOLD_BYTES
+        || raw_len >= LARGE_IMAGE_RAW_TRIM_THRESHOLD_BYTES
+}
 
 /// Reads width and height directly from a PNG IHDR chunk header with zero external dependencies.
 pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -212,6 +238,18 @@ impl AppRuntime {
         self.evicted_gpu_images.borrow_mut().push(image);
     }
 
+    /// Requests a coalesced post-render allocator trim once GPUI finishes background PNG decoding.
+    pub(crate) fn mark_deferred_allocator_trim(&self) {
+        self.deferred_allocator_trim_needed
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes a pending post-render allocator trim request.
+    pub(crate) fn take_deferred_allocator_trim(&self) -> bool {
+        self.deferred_allocator_trim_needed
+            .swap(false, Ordering::AcqRel)
+    }
+
     fn prepare_gpu_bounded_png(
         &self,
         raw_bytes: Vec<u8>,
@@ -247,10 +285,13 @@ impl AppRuntime {
                 let oh = if fallback_h > 0 { fallback_h } else { ph };
                 (raw_bytes, ow, oh, pw, ph, false)
             };
-        if was_resized && raw_len >= LARGE_IMAGE_DECODE_TRIM_THRESHOLD_BYTES {
+        if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
             self.platform.system.trim_allocator_caches();
         }
         let estimated_bytes = estimate_image_memory_bytes(&final_bytes, out_w, out_h);
+        if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+            self.mark_deferred_allocator_trim();
+        }
         CachedImageThumb {
             image: Arc::new(Image::from_bytes(ImageFormat::Png, final_bytes)),
             orig_w,
@@ -260,15 +301,21 @@ impl AppRuntime {
         }
     }
 
-    /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache.
+    /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache, immediately
+    /// returning freed large tile pages back to the OS allocator.
     pub fn flush_evicted_gpu_images(
         &self,
         mut window: Option<&mut gpui_kit::Window>,
         cx: &mut gpui_kit::App,
     ) {
-        for image in self.take_evicted_gpu_images() {
+        let evicted = self.take_evicted_gpu_images();
+        if evicted.is_empty() {
+            return;
+        }
+        for image in evicted {
             release_gpu_image(image, window.as_deref_mut(), cx);
         }
+        self.platform.system.trim_allocator_caches();
     }
 
     /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
@@ -536,10 +583,73 @@ mod tests {
             assert!(THUMB_GPU_MAX_EDGE < PREVIEW_GPU_MAX_EDGE);
             assert!(PREVIEW_GPU_MAX_EDGE < FULL_GPU_MAX_EDGE);
             assert!(MAX_FULL_IMAGE_CACHE == 1);
+            assert!(THUMB_GPU_MAX_EDGE * THUMB_GPU_MAX_EDGE * 4 <= 64 * 1024);
         }
-        // A 16:9 1024x576 fit preview stays well under 3 MiB decoded RGBA (vs 8.3 MiB at 1080p
+        // A 16:9 800x450 fit preview stays well under 1.5 MiB decoded RGBA (vs 8.3 MiB at 1080p
         // and 33.2 MiB at 4K).
-        let preview_rgba = (PREVIEW_GPU_MAX_EDGE as usize) * 576 * 4;
-        assert!(preview_rgba < 3 * 1024 * 1024);
+        let preview_rgba = (PREVIEW_GPU_MAX_EDGE as usize) * 450 * 4;
+        assert!(preview_rgba < 1_500_000);
+    }
+
+    #[test]
+    fn counterexample_compressed_large_png_downscale_still_triggers_allocator_trim() {
+        // A highly compressible 1600x1000 screenshot PNG can be only ~120 KiB on disk yet
+        // expands to a 6.4 MiB RGBA buffer during downscaling; allocator trim must fire so
+        // macOS MALLOC_LARGE_REUSABLE pages are returned promptly.
+        assert!(should_trim_allocator_after_image_decode(
+            120 * 1024,
+            1600,
+            1000,
+            true
+        ));
+        // Unresized icons or tiny thumbnails must never pay allocator-trim overhead.
+        assert!(!should_trim_allocator_after_image_decode(
+            120 * 1024,
+            1600,
+            1000,
+            false
+        ));
+        assert!(!should_trim_allocator_after_image_decode(
+            8 * 1024,
+            128,
+            128,
+            true
+        ));
+    }
+
+    #[test]
+    fn property_allocator_trim_predicate_is_monotone_and_overflow_safe() {
+        let raw_samples = [0usize, 16 * 1024, 256 * 1024, 1024 * 1024];
+        let dim_samples = [0u32, 64, 256, 362, 512, 1600, u32::MAX];
+        for &raw_len in &raw_samples {
+            for &w in &dim_samples {
+                for &h in &dim_samples {
+                    assert!(!should_trim_allocator_after_image_decode(
+                        raw_len, w, h, false
+                    ));
+                    let base = should_trim_allocator_after_image_decode(raw_len, w, h, true);
+                    if base {
+                        assert!(should_trim_allocator_after_image_decode(
+                            raw_len.saturating_add(1024),
+                            w,
+                            h,
+                            true
+                        ));
+                        assert!(should_trim_allocator_after_image_decode(
+                            raw_len,
+                            w.saturating_add(1),
+                            h,
+                            true
+                        ));
+                        assert!(should_trim_allocator_after_image_decode(
+                            raw_len,
+                            w,
+                            h.saturating_add(1),
+                            true
+                        ));
+                    }
+                }
+            }
+        }
     }
 }

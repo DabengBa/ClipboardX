@@ -1351,6 +1351,10 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
             && release_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35"),
         "Linux CI and Release workflows must build in the ubuntu:22.04 baseline container and enforce GLIBC <= 2.35"
     );
+    assert!(
+        release_yml.contains("NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac"),
+        "macOS Info.plist must disable speculative AutoFill helper spawning for search inputs"
+    );
 }
 
 #[test]
