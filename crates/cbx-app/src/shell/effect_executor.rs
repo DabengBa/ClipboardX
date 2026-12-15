@@ -416,6 +416,10 @@ pub(super) fn handle_worker_ui_events(
                 shell.runtime.sync_remote_ignore_next_copy(armed);
                 state_changed = true;
             }
+            UiEvent::WorkerVaultLocked => {
+                let _ = shell.runtime.engine.lock_vault();
+                state_changed = true;
+            }
             UiEvent::WorkerOpenSettings(tab) => {
                 if let Some(t) = tab {
                     shell.show_settings_tab_inline(t, cx);

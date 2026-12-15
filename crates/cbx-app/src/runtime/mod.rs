@@ -83,6 +83,7 @@ pub enum UiEvent {
     WorkerHistoryReload,
     WorkerPausedChanged(bool),
     WorkerIgnoreNextCopyChanged(bool),
+    WorkerVaultLocked,
     WorkerShutdown,
 }
 
@@ -387,6 +388,7 @@ impl AppRuntime {
                     WorkerPushEvent::IgnoreNextCopyChanged(a) => {
                         UiEvent::WorkerIgnoreNextCopyChanged(a)
                     }
+                    WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
                     WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
                         UiEvent::WorkerShutdown
                     }
@@ -394,8 +396,14 @@ impl AppRuntime {
                 let _ = ipc_tx.send(mapped);
                 trigger_ui_wakeup(&ipc_wakeup);
             }));
-            if let Some(dek) = client.query_vault_dek() {
-                let _ = engine.restore_vault_dek(dek);
+            let active_client = Arc::clone(&client);
+            let expired_client = Arc::clone(&client);
+            let _ = engine.set_vault_session_hooks(
+                Arc::new(move || active_client.touch_vault_activity()),
+                Arc::new(move || expired_client.lock_vault_session()),
+            );
+            if let Some((dek, remaining_ttl_ms)) = client.query_vault_dek() {
+                let _ = engine.restore_vault_dek(dek, remaining_ttl_ms);
             }
             Some(client)
         } else {

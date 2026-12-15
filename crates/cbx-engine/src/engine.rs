@@ -203,9 +203,25 @@ impl CoreEngine {
         self.vault.export_unlocked_dek()
     }
 
-    /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon.
-    pub fn restore_vault_dek(&mut self, dek: Zeroizing<[u8; 32]>) -> Result<(), ClipboardXError> {
-        self.vault.restore_unlocked_session_with_dek(dek)?;
+    /// Registers lifecycle callbacks triggered on explicit user vault activity and timeout lock.
+    pub fn set_vault_session_hooks(
+        &self,
+        on_active_activity: Arc<dyn Fn() + Send + Sync>,
+        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.vault
+            .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
+    }
+
+    /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon,
+    /// preserving the remaining idle TTL without extending timeout expiration.
+    pub fn restore_vault_dek(
+        &mut self,
+        dek: Zeroizing<[u8; 32]>,
+        remaining_ttl_ms: Option<u64>,
+    ) -> Result<(), ClipboardXError> {
+        self.vault
+            .restore_unlocked_session_with_dek(dek, remaining_ttl_ms)?;
         self.invalidate_vault_cache();
         if !self.daemon_headless {
             self.publish_snapshot()?;

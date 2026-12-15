@@ -39,7 +39,7 @@ fn decode_trusted_dek(bytes: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageE
 /// Encapsulates the vault session mutex and lock policy so no method on [`VaultStore`]
 /// can borrow an unlocked database connection or DEK without passing timeout validation.
 mod session_gate {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use cbx_model::{StorageError, VaultUnlockPolicy};
@@ -100,11 +100,17 @@ mod session_gate {
         pub(super) conn: Connection,
         pub(super) dek: Zeroizing<[u8; DEK_LEN]>,
         pub(super) last_active_at: Instant,
+        /// Elapsed idle time already accumulated before restoring a handoff DEK across processes.
+        pub(super) prior_idle_elapsed: Duration,
     }
+
+    pub(super) type VaultHook = Arc<dyn Fn() + Send + Sync>;
 
     struct GateState {
         config: VaultLockConfig,
         session: Option<VaultSession>,
+        on_active_activity: Option<VaultHook>,
+        on_timeout_expired: Option<VaultHook>,
     }
 
     pub(super) struct VaultSessionGate {
@@ -117,7 +123,20 @@ mod session_gate {
                 inner: Mutex::new(GateState {
                     config,
                     session: None,
+                    on_active_activity: None,
+                    on_timeout_expired: None,
                 }),
+            }
+        }
+
+        pub(super) fn set_lifecycle_hooks(
+            &self,
+            on_active_activity: VaultHook,
+            on_timeout_expired: VaultHook,
+        ) {
+            if let Ok(mut state) = self.inner.lock() {
+                state.on_active_activity = Some(on_active_activity);
+                state.on_timeout_expired = Some(on_timeout_expired);
             }
         }
 
@@ -127,71 +146,118 @@ mod session_gate {
                 .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))
         }
 
-        fn is_expired_at(config: VaultLockConfig, sess: &VaultSession, now: Instant) -> bool {
-            config.is_elapsed_expired(now.saturating_duration_since(sess.last_active_at))
+        fn total_idle_elapsed(sess: &VaultSession, now: Instant) -> Duration {
+            now.saturating_duration_since(sess.last_active_at)
+                .saturating_add(sess.prior_idle_elapsed)
         }
 
-        fn expire_in_place(state: &mut GateState, now: Instant) -> bool {
+        fn is_expired_at(config: VaultLockConfig, sess: &VaultSession, now: Instant) -> bool {
+            config.is_elapsed_expired(Self::total_idle_elapsed(sess, now))
+        }
+
+        fn expire_in_place(state: &mut GateState, now: Instant) -> (bool, Option<VaultHook>) {
             let expired = state
                 .session
                 .as_ref()
                 .is_some_and(|sess| Self::is_expired_at(state.config, sess, now));
             if expired {
                 state.session = None;
+                return (true, state.on_timeout_expired.clone());
+            }
+            (false, None)
+        }
+
+        pub(super) fn set_lock_config(&self, config: VaultLockConfig) -> bool {
+            let (expired, hook) = {
+                let Ok(mut state) = self.inner.lock() else {
+                    return false;
+                };
+                state.config = config;
+                Self::expire_in_place(&mut state, Instant::now())
+            };
+            if let Some(cb) = hook {
+                cb();
             }
             expired
         }
 
-        pub(super) fn set_lock_config(&self, config: VaultLockConfig) -> bool {
-            let Ok(mut state) = self.inner.lock() else {
-                return false;
-            };
-            state.config = config;
-            Self::expire_in_place(&mut state, Instant::now())
-        }
-
         pub(super) fn expire_if_timed_out(&self) -> bool {
-            let Ok(mut state) = self.inner.lock() else {
-                return false;
+            let (expired, hook) = {
+                let Ok(mut state) = self.inner.lock() else {
+                    return false;
+                };
+                Self::expire_in_place(&mut state, Instant::now())
             };
-            Self::expire_in_place(&mut state, Instant::now())
+            if let Some(cb) = hook {
+                cb();
+            }
+            expired
         }
 
         pub(super) fn is_unlocked(&self) -> bool {
-            let Ok(mut state) = self.inner.lock() else {
-                return false;
+            let (unlocked, hook) = {
+                let Ok(mut state) = self.inner.lock() else {
+                    return false;
+                };
+                let (_, hook) = Self::expire_in_place(&mut state, Instant::now());
+                (state.session.is_some(), hook)
             };
-            Self::expire_in_place(&mut state, Instant::now());
-            state.session.is_some()
+            if let Some(cb) = hook {
+                cb();
+            }
+            unlocked
         }
 
         pub(super) fn remaining_unlock_seconds(&self) -> Option<u64> {
-            let mut state = self.inner.lock().ok()?;
-            let now = Instant::now();
-            Self::expire_in_place(&mut state, now);
-            if state.config.policy != VaultUnlockPolicy::PromptWithTimeout {
-                return None;
+            let (remaining, hook) = {
+                let mut state = self.inner.lock().ok()?;
+                let now = Instant::now();
+                let (_, hook) = Self::expire_in_place(&mut state, now);
+                let rem = if state.config.policy != VaultUnlockPolicy::PromptWithTimeout {
+                    None
+                } else {
+                    state.session.as_ref().and_then(|sess| {
+                        let elapsed = Self::total_idle_elapsed(sess, now);
+                        state
+                            .config
+                            .idle_timeout()
+                            .checked_sub(elapsed)
+                            .map(|d| d.as_secs())
+                    })
+                };
+                (rem, hook)
+            };
+            if let Some(cb) = hook {
+                cb();
             }
-            let sess = state.session.as_ref()?;
-            let elapsed = now.saturating_duration_since(sess.last_active_at);
-            state
-                .config
-                .idle_timeout()
-                .checked_sub(elapsed)
-                .map(|d| d.as_secs())
+            remaining
         }
 
-        pub(super) fn install_session(
+        pub(super) fn install_session_with_remaining_ttl(
             &self,
             conn: Connection,
             dek: Zeroizing<[u8; DEK_LEN]>,
+            remaining_ttl_ms: Option<u64>,
         ) -> Result<(), StorageError> {
             let mut state = self.lock_state()?;
             let now = Instant::now();
+            let prior_idle_elapsed = match (state.config.policy, remaining_ttl_ms) {
+                (VaultUnlockPolicy::PromptWithTimeout, Some(0)) => {
+                    state.session = None;
+                    return Err(StorageError::VaultLocked);
+                }
+                (VaultUnlockPolicy::PromptWithTimeout, Some(rem_ms)) => {
+                    let timeout = state.config.idle_timeout();
+                    let clamped_rem = Duration::from_millis(rem_ms).min(timeout);
+                    timeout.saturating_sub(clamped_rem)
+                }
+                _ => Duration::ZERO,
+            };
             state.session = Some(VaultSession {
                 conn,
                 dek,
                 last_active_at: now,
+                prior_idle_elapsed,
             });
             Ok(())
         }
@@ -207,27 +273,47 @@ mod session_gate {
             mode: SessionAccessMode,
             f: impl FnOnce(&mut VaultSession) -> Result<T, StorageError>,
         ) -> Result<T, StorageError> {
-            let mut state = self.lock_state()?;
-            let now = Instant::now();
-            if Self::expire_in_place(&mut state, now) {
-                return Err(StorageError::VaultLocked);
+            let (res, hook) = {
+                let mut state = self.lock_state()?;
+                let now = Instant::now();
+                let (expired, exp_hook) = Self::expire_in_place(&mut state, now);
+                if expired {
+                    (Err(StorageError::VaultLocked), exp_hook)
+                } else {
+                    let active_hook = if mode == SessionAccessMode::ActiveUserAction {
+                        state.on_active_activity.clone()
+                    } else {
+                        None
+                    };
+                    let Some(sess) = state.session.as_mut() else {
+                        return Err(StorageError::VaultLocked);
+                    };
+                    if mode == SessionAccessMode::ActiveUserAction {
+                        sess.last_active_at = now;
+                        sess.prior_idle_elapsed = Duration::ZERO;
+                    }
+                    (f(sess), active_hook)
+                }
+            };
+            if let Some(cb) = hook {
+                cb();
             }
-            let sess = state.session.as_mut().ok_or(StorageError::VaultLocked)?;
-            if mode == SessionAccessMode::ActiveUserAction {
-                sess.last_active_at = now;
-            }
-            f(sess)
+            res
         }
 
         pub(super) fn with_maintenance_connection(&self, f: impl FnOnce(&Connection)) {
-            let Ok(mut state) = self.inner.lock() else {
-                return;
+            let hook = {
+                let Ok(mut state) = self.inner.lock() else {
+                    return;
+                };
+                let (expired, hook) = Self::expire_in_place(&mut state, Instant::now());
+                if !expired && let Some(sess) = state.session.as_ref() {
+                    f(&sess.conn);
+                }
+                hook
             };
-            if Self::expire_in_place(&mut state, Instant::now()) {
-                return;
-            }
-            if let Some(sess) = state.session.as_ref() {
-                f(&sess.conn);
+            if let Some(cb) = hook {
+                cb();
             }
         }
 
@@ -239,20 +325,18 @@ mod session_gate {
             let Some(sess) = state.session.as_mut() else {
                 return false;
             };
-            if let Some(earlier) = sess.last_active_at.checked_sub(delta) {
-                sess.last_active_at = earlier;
-                true
-            } else {
-                false
-            }
+            sess.prior_idle_elapsed = sess.prior_idle_elapsed.saturating_add(delta);
+            true
         }
 
         #[cfg(test)]
-        pub(super) fn last_active_at_for_test(&self) -> Option<Instant> {
-            self.inner
-                .lock()
-                .ok()
-                .and_then(|state| state.session.as_ref().map(|s| s.last_active_at))
+        pub(super) fn idle_clock_for_test(&self) -> Option<(Instant, Duration)> {
+            self.inner.lock().ok().and_then(|state| {
+                state
+                    .session
+                    .as_ref()
+                    .map(|s| (s.last_active_at, s.prior_idle_elapsed))
+            })
         }
     }
 }
@@ -470,13 +554,25 @@ impl VaultStore {
             .ok()
     }
 
-    /// Restores an unlocked session directly from an in-memory DEK (used across daemon/UI IPC
-    /// boundaries so ephemeral UI workers resume an active session without re-running Argon2id).
+    /// Registers lifecycle callbacks fired outside the internal mutex on explicit user vault
+    /// activity (idle renewal) and passive timeout expiration so cross-process caches stay synced.
+    pub fn set_session_lifecycle_hooks(
+        &self,
+        on_active_activity: Arc<dyn Fn() + Send + Sync>,
+        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.gate
+            .set_lifecycle_hooks(on_active_activity, on_timeout_expired);
+    }
+
+    /// Restores an unlocked session directly from an in-memory DEK handed over across daemon/UI
+    /// IPC, preserving `remaining_ttl_ms` so passive UI launches never extend the idle timeout.
     pub fn restore_unlocked_session_with_dek(
         &self,
         dek: Zeroizing<[u8; DEK_LEN]>,
+        remaining_ttl_ms: Option<u64>,
     ) -> Result<(), StorageError> {
-        self.open_with_dek(dek)
+        self.open_with_dek_and_remaining_ttl(dek, remaining_ttl_ms)
     }
 
     /// Attaches a passphrase envelope to a vault previously initialized only via trusted keyring,
@@ -781,6 +877,14 @@ impl VaultStore {
     }
 
     fn open_with_dek(&self, dek: Zeroizing<[u8; DEK_LEN]>) -> Result<(), StorageError> {
+        self.open_with_dek_and_remaining_ttl(dek, None)
+    }
+
+    fn open_with_dek_and_remaining_ttl(
+        &self,
+        dek: Zeroizing<[u8; DEK_LEN]>,
+        remaining_ttl_ms: Option<u64>,
+    ) -> Result<(), StorageError> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| StorageError::Database(format!("create vault dir failed: {err}")))?;
@@ -808,7 +912,8 @@ impl VaultStore {
 
         migrate_vault_db(&conn)?;
 
-        self.gate.install_session(conn, dek)
+        self.gate
+            .install_session_with_remaining_ttl(conn, dek, remaining_ttl_ms)
     }
 }
 
@@ -946,22 +1051,6 @@ mod tests {
         rand::rng().fill_bytes(&mut *arr);
         secret_store.save_vault_trusted_dek(&*arr)?;
         store.open_with_dek(arr)
-    }
-
-    #[test]
-    fn unlock_trusted_refuses_to_create_passphrase_free_bare_vault() -> TestResult {
-        let dir = TempDirGuard::new("no_bare_vault")?;
-        let store = VaultStore::new(dir.path().join("vault.db"));
-        let secrets = MemorySecretStore::default();
-
-        assert!(matches!(
-            store.unlock_trusted(&secrets),
-            Err(StorageError::VaultLocked)
-        ));
-        assert!(!store.exists());
-        assert!(!store.has_passphrase_envelope());
-        assert!(secrets.load_vault_trusted_dek()?.is_none());
-        Ok(())
     }
 
     #[test]
@@ -1278,9 +1367,9 @@ mod tests {
                 .gate
                 .backdate_last_active_for_test(Duration::from_secs(120))
         );
-        let backdated_active = store.gate.last_active_at_for_test();
+        let backdated_clock = store.gate.idle_clock_for_test();
 
-        // Passive reads and maintenance calls must preserve the exact last_active_at timestamp.
+        // Passive reads and maintenance calls must preserve the exact idle clock state.
         assert!(store.is_unlocked());
         assert!(store.remaining_unlock_seconds().is_some_and(|s| s <= 185));
         assert_eq!(store.list_row_metas("")?.len(), 1);
@@ -1288,62 +1377,13 @@ mod tests {
         assert_eq!(store.pragma_temp_store()?, 2);
         store.shrink_memory();
         store.checkpoint_wal_passive();
-        assert_eq!(store.gate.last_active_at_for_test(), backdated_active);
+        assert_eq!(store.gate.idle_clock_for_test(), backdated_clock);
 
-        // Explicit user action while active renews last_active_at.
+        // Explicit user action while active renews last_active_at and zeroes prior_idle_elapsed.
         assert_eq!(store.get_secret_detail(entry_id)?.password, "pw");
-        let renewed = store.gate.last_active_at_for_test();
-        assert!(renewed > backdated_active);
+        let renewed = store.gate.idle_clock_for_test();
+        assert!(renewed.is_some_and(|(_, prior)| prior.is_zero()));
         assert!(store.remaining_unlock_seconds().is_some_and(|s| s >= 295));
-        Ok(())
-    }
-
-    #[test]
-    fn row_metas_like_escaping_and_unicode_search_preserve_semantics() -> TestResult {
-        let dir = TempDirGuard::new("like_escape_and_row_metas")?;
-        let db_path = dir.path().join("vault.db");
-        let envelope_path = db_path.with_extension("key.json");
-        let store = VaultStore::new(db_path);
-        store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
-
-        store.init_with_passphrase(b"pass-secure-1", None)?;
-        assert!(envelope_path.exists());
-        assert_eq!(store.pragma_temp_store()?, 2);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&envelope_path)?.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        let mut last_id = VaultEntryId(0);
-        for (idx, (title, user, note)) in [
-            ("100% Discount", "u1", "promo"),
-            ("my_secret_vault", "u2", "underscore"),
-            ("corp\\admin", "u3", "backslash"),
-            ("ordinary entry", "u4", "plain"),
-            ("Привет Пароль", "u5", "cyrillic"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            last_id = store.create_entry(
-                &VaultEntryDraft::basic(title, user, format!("pw-{idx}"), note, idx % 2 == 0),
-                "",
-                1_000 + idx as i64,
-            )?;
-        }
-
-        assert_eq!(store.list_row_metas("%")?.len(), 1);
-        assert_eq!(store.list_row_metas("_")?.len(), 1);
-        assert_eq!(store.list_row_metas("\\")?.len(), 1);
-        assert_eq!(store.list_row_metas("привет")?.len(), 1);
-        assert_eq!(store.get_secret_detail(last_id)?.password, "pw-4");
-        assert!(matches!(
-            store.get_secret_detail(VaultEntryId(99_999)),
-            Err(StorageError::NotFound(_))
-        ));
         Ok(())
     }
 

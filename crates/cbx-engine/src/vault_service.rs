@@ -122,12 +122,25 @@ impl VaultService {
         self.store.export_unlocked_dek()
     }
 
-    /// Restores an unlocked session directly from a zeroizing DEK handed over via daemon IPC.
+    /// Registers lifecycle callbacks fired on explicit user vault activity or timeout expiration.
+    pub fn set_session_lifecycle_hooks(
+        &self,
+        on_active_activity: Arc<dyn Fn() + Send + Sync>,
+        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.store
+            .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
+    }
+
+    /// Restores an unlocked session directly from a zeroizing DEK handed over via daemon IPC,
+    /// preserving `remaining_ttl_ms` so passive UI summons never extend idle expiration.
     pub fn restore_unlocked_session_with_dek(
         &self,
         dek: Zeroizing<[u8; 32]>,
+        remaining_ttl_ms: Option<u64>,
     ) -> Result<(), ClipboardXError> {
-        self.store.restore_unlocked_session_with_dek(dek)?;
+        self.store
+            .restore_unlocked_session_with_dek(dek, remaining_ttl_ms)?;
         Ok(())
     }
 

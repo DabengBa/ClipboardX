@@ -350,8 +350,20 @@ impl CoreEngineActor {
         self.exec_val(|e| e.export_vault_dek())
     }
 
-    pub fn restore_vault_dek(&self, dek: Zeroizing<[u8; 32]>) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.restore_vault_dek(dek))
+    pub fn set_vault_session_hooks(
+        &self,
+        on_active_activity: Arc<dyn Fn() + Send + Sync>,
+        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), ClipboardXError> {
+        self.exec_val(move |e| e.set_vault_session_hooks(on_active_activity, on_timeout_expired))
+    }
+
+    pub fn restore_vault_dek(
+        &self,
+        dek: Zeroizing<[u8; 32]>,
+        remaining_ttl_ms: Option<u64>,
+    ) -> Result<(), ClipboardXError> {
+        self.exec(move |e| e.restore_vault_dek(dek, remaining_ttl_ms))
     }
 
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {

@@ -1,13 +1,72 @@
 //! Magic-prefixed line-delimited JSON-RPC framing over anonymous parent/child stdio pipes
 //! coordinating the zero-GPU thin background daemon and ephemeral GPUI UI worker process.
 
+use std::fmt;
+use std::ops::Deref;
+
 use cbx_model::{
     ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, SettingsTab, VaultCategory,
     VaultSecretDetail,
 };
 use cbx_platform::AutofillAction;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
+
+/// Sensitive UTF-8 string wrapper that zeroes heap bytes on drop and redacts `Debug` formatting.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ZeroizedString(Zeroizing<String>);
+
+impl ZeroizedString {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub fn from_zeroizing(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Deref for ZeroizedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for ZeroizedString {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for ZeroizedString {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
+    }
+}
+
+impl fmt::Debug for ZeroizedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"<redacted>\"")
+    }
+}
+
+impl Serialize for ZeroizedString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroizedString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
 
 /// Magic frame prefix ensuring stray C-library or GPU driver stdout noise is safely ignored.
 pub const IPC_FRAME_PREFIX: &str = "CBX_IPC_V1:";
@@ -23,8 +82,11 @@ pub enum DaemonToWorkerMsg {
     },
     VaultDekReply {
         req_id: u64,
-        dek_hex: Option<String>,
+        dek_hex: Option<ZeroizedString>,
+        #[serde(default)]
+        remaining_ttl_ms: Option<u64>,
     },
+    VaultLocked,
     ShowPanel,
     TogglePanel,
     OpenSettings {
@@ -55,7 +117,7 @@ pub enum WorkerToDaemonMsg {
     },
     WriteConfidentialText {
         req_id: u64,
-        secret: String,
+        secret: ZeroizedString,
     },
     AutoPaste {
         target: Option<ForegroundWindowToken>,
@@ -63,19 +125,21 @@ pub enum WorkerToDaemonMsg {
     },
     VaultAutofill {
         target: Option<ForegroundWindowToken>,
-        username: String,
-        password: String,
-        totp_code: Option<String>,
+        username: ZeroizedString,
+        password: ZeroizedString,
+        totp_code: Option<ZeroizedString>,
         auto_submit: bool,
         action_code: u8,
         restore_clipboard: bool,
     },
     CacheVaultDek {
-        dek_hex: String,
+        dek_hex: ZeroizedString,
     },
     QueryVaultDek {
         req_id: u64,
     },
+    /// Renews the daemon vault DEK idle timeout strictly on explicit user vault interaction.
+    TouchVaultActivity,
     LockVaultSession,
     ReloadConfig,
     SetPaused {
@@ -104,10 +168,16 @@ pub enum WorkerToDaemonMsg {
     RelaunchDaemon,
 }
 
-/// Encodes an IPC message into a single newline-terminated magic-prefixed frame.
-pub fn encode_ipc_frame<T: Serialize>(msg: &T) -> Result<String, serde_json::Error> {
-    let json = serde_json::to_string(msg)?;
-    Ok(format!("{IPC_FRAME_PREFIX}{json}\n"))
+/// Encodes an IPC message into a single newline-terminated magic-prefixed zeroizing frame.
+pub fn encode_ipc_frame<T: Serialize>(msg: &T) -> Result<Zeroizing<String>, serde_json::Error> {
+    let json = Zeroizing::new(serde_json::to_string(msg)?);
+    let mut frame = Zeroizing::new(String::with_capacity(
+        IPC_FRAME_PREFIX.len() + json.len() + 1,
+    ));
+    frame.push_str(IPC_FRAME_PREFIX);
+    frame.push_str(&json);
+    frame.push('\n');
+    Ok(frame)
 }
 
 /// Decodes a line from an IPC pipe, returning `None` for non-framed noise lines.
@@ -171,19 +241,19 @@ pub const fn decode_autofill_action(code: u8) -> AutofillAction {
 
 /// Builds a transient [`VaultSecretDetail`] for daemon-side serial autofill execution.
 pub fn build_transient_autofill_secret(
-    username: String,
-    password: String,
-    totp_secret: Option<String>,
+    username: ZeroizedString,
+    password: ZeroizedString,
+    totp_secret: Option<ZeroizedString>,
     auto_submit: bool,
 ) -> VaultSecretDetail {
     VaultSecretDetail {
         id: cbx_model::VaultEntryId(0),
         title: String::new(),
-        username,
-        password,
+        username: username.as_str().to_owned(),
+        password: password.as_str().to_owned(),
         login_url: String::new(),
         category: VaultCategory::Common,
-        totp_secret: totp_secret.unwrap_or_default(),
+        totp_secret: totp_secret.map_or_else(String::new, |s| s.as_str().to_owned()),
         note: String::new(),
         auto_submit,
     }
@@ -197,8 +267,9 @@ mod tests {
     fn frame_codec_roundtrips_messages_and_ignores_driver_stdout_noise() {
         let msg = WorkerToDaemonMsg::WriteConfidentialText {
             req_id: 42,
-            secret: "top-secret".to_owned(),
+            secret: ZeroizedString::from("top-secret"),
         };
+        assert!(!format!("{msg:?}").contains("top-secret"));
         let encoded = encode_ipc_frame(&msg).unwrap_or_default();
         assert!(encoded.starts_with(IPC_FRAME_PREFIX));
         assert!(encoded.ends_with('\n'));

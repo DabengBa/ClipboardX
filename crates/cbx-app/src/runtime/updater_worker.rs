@@ -136,12 +136,12 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
         .spawn(move || {
             let mut ticks: u64 = 0;
             let mut retention_tracker =
-                crate::daemon::host::RetentionPruneTracker::new(Instant::now());
+                crate::daemon::state::RetentionPruneTracker::new(Instant::now());
             loop {
                 thread::sleep(Duration::from_millis(280));
                 ticks = ticks.wrapping_add(1);
                 let _ = confidential_scrubber.poll_and_scrub_due(&platform);
-                if crate::daemon::host::should_poll_wakeup_signal_file(has_native_wakeup_listener)
+                if crate::daemon::state::should_poll_wakeup_signal_file(has_native_wakeup_listener)
                     && let Some(signal) = poll_single_instance_wakeup(&data_dir)
                 {
                     let ev = match signal {
@@ -181,7 +181,7 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
-                    if reason == crate::daemon::host::RetentionPruneReason::PeriodicMaintenance {
+                    if reason == crate::daemon::state::RetentionPruneReason::PeriodicMaintenance {
                         let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
                         engine.checkpoint_wal_passive();
                         platform.system.trim_allocator_caches();

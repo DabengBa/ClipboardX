@@ -7,6 +7,7 @@ pub mod ipc;
 pub(crate) mod launch;
 pub(crate) mod paste_worker;
 pub(crate) mod shared;
+pub(crate) mod state;
 #[cfg(feature = "gui")]
 pub mod worker_bridge;
 
