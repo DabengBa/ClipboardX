@@ -125,7 +125,7 @@ impl HistoryPanel {
             ui_scale,
         };
 
-        let group_active = self.active_group.is_some() || self.group_popover_open;
+        let group_active = self.active_group.is_some() || self.is_group_popover_open();
         let ctrl_box_sz = bar_h;
         let show_dual_extras = (!slim_visual || in_transition) && drawer_open > 0.01;
         let color_picker_btn = if show_dual_extras && !is_accounts {
@@ -260,9 +260,8 @@ impl HistoryPanel {
                         palette,
                         kit_icon(KitIcon::Folder, spx(ui_scale, 13.0), g_fg),
                         resolve_topbar_tooltip_spec(TopbarIconButton::GroupFilter, tooltip_ctx),
-                        cx.listener(|this, _, _, cx| {
-                            this.group_popover_open = !this.group_popover_open;
-                            cx.notify();
+                        cx.listener(|this, _, win, cx| {
+                            this.toggle_group_popover(win, cx);
                         }),
                     ))
                     .child(recessed_topbar_btn(

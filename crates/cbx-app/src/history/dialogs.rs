@@ -131,7 +131,7 @@ impl HistoryPanel {
             return;
         };
 
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;
@@ -141,8 +141,14 @@ impl HistoryPanel {
         self.group_editing_id = Some(target_id);
         self.alias_input
             .update(cx, |s, cx| s.set_value(initial_alias, window, cx));
-        self.group_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.group_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                crate::t!("groups.create_placeholder").to_string(),
+                window,
+                cx,
+            );
+            s.set_value("", window, cx);
+        });
         self.tag_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         if focus_alias {
@@ -218,6 +224,19 @@ impl HistoryPanel {
     }
 
     pub(super) fn commit_group_create(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.group_popover.open {
+            match self.group_popover.mode {
+                super::group_popover::GroupPopoverMode::Creating => {
+                    self.commit_popover_group_create(window, cx);
+                    return;
+                }
+                super::group_popover::GroupPopoverMode::Renaming(gid) => {
+                    self.commit_popover_group_rename(gid, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.batch_group_modal_open {
             self.commit_batch_group_create(window, cx);
             return;
@@ -314,7 +333,7 @@ impl HistoryPanel {
             self.open_note_and_group_editor(true, window, cx);
             return;
         }
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;

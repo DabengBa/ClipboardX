@@ -3,10 +3,13 @@
 use std::fs;
 use std::sync::Arc;
 
-use cbx_engine::ClipboardService;
-use cbx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab};
-use cbx_storage::BlobStore;
-use cbx_storage::HistoryStore;
+use cbx_engine::{ClipboardService, CoreEngine, VaultService};
+use cbx_model::{
+    AppConfig, CapturedClipboardEvent, ClipboardPayload, ClipboardXError, FilterTab, SecretStore,
+    StorageError,
+};
+use cbx_storage::{BlobStore, HistoryStore, VaultStore};
+use zeroize::Zeroizing;
 
 fn make_service(
     name: &str,
@@ -135,6 +138,96 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
     assert!(
         svc.query_summaries(FilterTab::Favorites, None, "", true, 20)?
             .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct DummySecretStore;
+
+impl SecretStore for DummySecretStore {
+    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        Ok(Zeroizing::new(vec![0x33; 32]))
+    }
+    fn save_vault_trusted_dek(&self, _: &[u8]) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        Ok(None)
+    }
+    fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn counterexample_engine_rename_and_delete_group_refresh_snapshots_and_preserve_items()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, svc) = make_service("engine_group_rename_delete")?;
+    let vault = VaultService::new(
+        VaultStore::new(dir.join("vault.db")),
+        Arc::new(DummySecretStore),
+    );
+    let mut engine = CoreEngine::new(svc, vault, AppConfig::default())?;
+
+    let gid_a = engine.create_group("Alpha")?;
+    let gid_b = engine.create_group("Beta")?;
+    let item_id = engine
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: "group-lifecycle-clip".to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Editor".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 10_000,
+        })?
+        .ok_or("expected ingested clip id")?;
+    engine.assign_group(item_id, Some(gid_a))?;
+
+    // Conflict rejection leaves snapshot untouched.
+    assert!(matches!(
+        engine.rename_group(gid_a, "Beta"),
+        Err(ClipboardXError::Storage(StorageError::Conflict(_)))
+    ));
+    assert!(
+        engine
+            .current_snapshot()
+            .groups
+            .iter()
+            .any(|g| g.id == gid_a && g.name == "Alpha")
+    );
+
+    // Renaming updates published snapshot groups while preserving hot-index membership.
+    assert_eq!(engine.rename_group(gid_a, "Gamma")?, "Gamma");
+    let snap = engine.current_snapshot();
+    assert!(
+        snap.groups
+            .iter()
+            .any(|g| g.id == gid_a && g.name == "Gamma")
+    );
+    assert!(
+        snap.groups
+            .iter()
+            .any(|g| g.id == gid_b && g.name == "Beta")
+    );
+    assert!(
+        snap.clips
+            .iter()
+            .any(|c| c.id == item_id && c.group_id == Some(gid_a))
+    );
+
+    // Deleting removes the group from snapshot and clears group_id while keeping the clip intact.
+    engine.delete_group(gid_a)?;
+    let snap_after = engine.current_snapshot();
+    assert!(!snap_after.groups.iter().any(|g| g.id == gid_a));
+    assert!(
+        snap_after
+            .clips
+            .iter()
+            .any(|c| c.id == item_id && c.group_id.is_none())
     );
 
     let _ = fs::remove_dir_all(&dir);

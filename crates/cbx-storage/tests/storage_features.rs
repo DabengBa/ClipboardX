@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cbx_model::{
-    BlobStorePort, ClipKind, FilterTab, PinMoveDirection, RetentionPolicy, SmartSubtype,
+    BlobStorePort, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
+    RetentionPolicy, SmartSubtype, StorageError,
 };
-use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, NewClipRecord, sha256_hex};
+use cbx_storage::{
+    BlobStore, CryptoKeys, HistoryStore, NewClipRecord, sha256_hex, validate_group_name,
+};
 use rusqlite::Connection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -402,4 +405,127 @@ fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_li
     assert!(!orphan_path.exists());
     assert_eq!(blobs.get_bytes(&live_hash)?, b"live-payload-bytes");
     Ok(())
+}
+
+#[test]
+fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplog() -> TestResult {
+    let dir = TempDirGuard::new("group_rename_delete_oplog")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+    let work_id = store.create_group("Work", 1_000)?;
+    let personal_id = store.create_group("Personal", 2_000)?;
+    let clip_a = store.upsert_item(&make_text_record("grouped alpha", 3_000))?;
+    let clip_b = store.upsert_item(&make_text_record("grouped beta", 4_000))?;
+    store.assign_group_batch(&[clip_a, clip_b], Some(work_id))?;
+
+    // Advance watermark past initial creation/assignment.
+    let (_, baseline_seq) = store.export_sync_events_since(0, 100)?;
+
+    // Reject empty, whitespace, control characters, overlong names, conflicts, and unknown IDs.
+    assert!(matches!(
+        store.rename_group(work_id, "   \t "),
+        Err(StorageError::Database(_))
+    ));
+    assert!(matches!(
+        store.rename_group(work_id, "Work\nInjected"),
+        Err(StorageError::Database(_))
+    ));
+    let too_long = "g".repeat(MAX_GROUP_NAME_CHARS + 1);
+    assert!(matches!(
+        store.rename_group(work_id, &too_long),
+        Err(StorageError::Database(_))
+    ));
+    assert!(matches!(
+        store.rename_group(work_id, "Personal"),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.rename_group(GroupId(99_999), "Ghost"),
+        Err(StorageError::NotFound(_))
+    ));
+
+    // Idempotent rename with surrounding whitespace emits zero extra oplog rows.
+    assert_eq!(store.rename_group(work_id, "  Work  ")?, "Work");
+    let (idempotent_events, idempotent_seq) = store.export_sync_events_since(baseline_seq, 100)?;
+    assert!(idempotent_events.is_empty());
+    assert_eq!(idempotent_seq, baseline_seq);
+
+    // Valid rename updates group row, preserves clip group membership, and emits sync oplog rows.
+    assert_eq!(
+        store.rename_group(work_id, "  Engineering  ")?,
+        "Engineering"
+    );
+    let groups = store.list_groups()?;
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == work_id && g.name == "Engineering")
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == personal_id && g.name == "Personal")
+    );
+    assert_eq!(store.get_item(clip_a)?.summary.group_id, Some(work_id));
+    assert_eq!(store.get_item(clip_b)?.summary.group_id, Some(work_id));
+
+    let (rename_events, after_rename_seq) = store.export_sync_events_since(baseline_seq, 100)?;
+    assert_eq!(rename_events.len(), 2);
+    for ev in &rename_events {
+        assert_eq!(
+            ev.clip.as_ref().and_then(|c| c.group_name.as_deref()),
+            Some("Engineering")
+        );
+    }
+
+    // Deleting the group preserves both clips as ungrouped and emits sync oplog updates clearing group_name.
+    store.delete_group(work_id)?;
+    assert!(!store.list_groups()?.iter().any(|g| g.id == work_id));
+    assert_eq!(store.get_item(clip_a)?.summary.group_id, None);
+    assert_eq!(store.get_item(clip_b)?.summary.group_id, None);
+
+    let (delete_events, _) = store.export_sync_events_since(after_rename_seq, 100)?;
+    assert_eq!(delete_events.len(), 2);
+    for ev in &delete_events {
+        assert_eq!(ev.clip.as_ref().and_then(|c| c.group_name.as_deref()), None);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn property_validate_group_name_enforces_trim_control_and_length_invariants() {
+    for len in [
+        0usize,
+        1,
+        16,
+        MAX_GROUP_NAME_CHARS,
+        MAX_GROUP_NAME_CHARS + 1,
+    ] {
+        let ascii = "x".repeat(len);
+        let padded = format!("  {ascii}  ");
+        let res = validate_group_name(&padded);
+        if len == 0 || len > MAX_GROUP_NAME_CHARS {
+            assert!(res.is_err(), "expected error for ascii len={len}");
+        } else {
+            assert_eq!(res.ok(), Some(ascii.as_str()));
+        }
+
+        let unicode = "组".repeat(len);
+        let ures = validate_group_name(&unicode);
+        if len == 0 || len > MAX_GROUP_NAME_CHARS {
+            assert!(ures.is_err(), "expected error for unicode len={len}");
+        } else {
+            assert_eq!(ures.ok(), Some(unicode.as_str()));
+        }
+    }
+
+    for ctrl in ['\0', '\n', '\r', '\t', '\x1b'] {
+        let candidate = format!("foo{ctrl}bar");
+        assert!(
+            validate_group_name(&candidate).is_err(),
+            "control char {ctrl:?} must be rejected"
+        );
+    }
 }

@@ -233,7 +233,7 @@ impl HistoryPanel {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !was_blind_drag_consumed() {
-                            this.group_popover_open = false;
+                            this.close_group_popover();
                             this.confirm_clear_open = false;
                             (this.on_request)(super::PanelRequest::StartScreenColorPick);
                             cx.notify();

@@ -8,6 +8,7 @@ pub(crate) mod clean_transform_strip;
 pub(crate) mod color_picker;
 mod dialogs;
 mod drag_paste;
+pub(crate) mod group_popover;
 mod hover_guard;
 mod lan_drop_modal;
 mod list_view;
@@ -18,6 +19,8 @@ pub(crate) mod preview_loader;
 mod right_pane;
 mod shared_ui;
 mod tag_editor;
+#[cfg(test)]
+mod test_hooks;
 mod topbar_tooltips;
 mod undo;
 
@@ -49,6 +52,7 @@ use crate::focus_driver::{focus_raw_handle, focus_text_input};
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
+use crate::history::group_popover::GroupPopoverState;
 use crate::history::hover_guard::PointerDeadzoneGuard;
 use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
@@ -247,7 +251,7 @@ pub struct HistoryPanel {
     pub(super) last_synced_preview_sig: Option<(ClipItemId, usize, usize)>,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
-    pub(super) group_popover_open: bool,
+    pub(super) group_popover: GroupPopoverState,
     pub(super) confirm_clear_open: bool,
     pub(super) batch_manage_mode: bool,
     pub(super) batch_group_modal_open: bool,
@@ -375,11 +379,21 @@ impl HistoryPanel {
             }
         });
 
-        let group_sub = cx.subscribe_in(&group_input, window, |this, state, ev, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                this.commit_group_create(window, cx);
-            }
-        });
+        let group_sub = cx.subscribe_in(
+            &group_input,
+            window,
+            |this, state, ev, window, cx| match ev {
+                InputEvent::Change => {
+                    if this.group_popover.error_message.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    this.commit_group_create(window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let tag_sub = cx.subscribe_in(&tag_input, window, |this, state, ev, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
@@ -414,7 +428,7 @@ impl HistoryPanel {
             last_synced_preview_sig: None,
             color_picker: None,
             lan_drop: None,
-            group_popover_open: false,
+            group_popover: GroupPopoverState::default(),
             confirm_clear_open: false,
             batch_manage_mode: false,
             batch_group_modal_open: false,
@@ -536,7 +550,7 @@ impl HistoryPanel {
     /// Returns `true` while an inline form or context popover is open and blur-auto-hide must pause.
     pub fn is_editing_inline(&self) -> bool {
         self.is_editing_inline_form()
-            || self.group_popover_open
+            || self.is_group_popover_open()
             || self.confirm_clear_open
             || self.batch_group_modal_open
             || self.is_color_picker_open()
@@ -569,13 +583,13 @@ impl HistoryPanel {
         let clear_batch = !self.window_pinned;
         let stopped_lan_drop = self.stop_lan_drop_server();
         let had = stopped_lan_drop
-            || self.group_popover_open
+            || self.is_group_popover_open()
             || self.confirm_clear_open
             || (clear_batch && (self.batch_manage_mode || !self.multi_selection.is_empty()))
             || self.batch_group_modal_open
             || self.color_picker.is_some()
             || self.revealed_vault_secret.is_some();
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         if clear_batch {
@@ -599,6 +613,7 @@ impl HistoryPanel {
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
             || self.vault_ui.editor_open
+            || self.is_group_popover_text_editing()
     }
 
     /// Returns `true` when the top search text input currently owns keyboard focus.
@@ -817,151 +832,6 @@ impl HistoryPanel {
         cfg.scaled_list_row_stride_for(base_h, base_gap)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_visible_row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_active_tab(&self) -> FilterTab {
-        self.active_tab
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
-        self.switch_filter_tab(tab, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_set_search_query(&mut self, query: &str, cx: &mut Context<'_, Self>) {
-        self.search_query = query.to_owned();
-        self.pending_search_query = None;
-        self.search_debounce_task = None;
-        self.refresh_items(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_first_clip_id(&self) -> Option<ClipItemId> {
-        self.rows.iter().find_map(|row| match row {
-            RowEntry::Clip(summary) => Some(summary.id),
-            RowEntry::Vault(_) => None,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_delete_clip_with_undo(
-        &mut self,
-        id: ClipItemId,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.delete_clip_with_undo(id, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
-        self.undo_last_delete(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_has_undo_banner(&self) -> bool {
-        self.toast_banner.as_ref().is_some_and(|b| b.undoable)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_selected_vault_is_some(&self) -> bool {
-        self.selected_vault.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_begin_content_edit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.begin_content_edit(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_content_editor_value(&self, cx: &App) -> String {
-        self.content_input.read(cx).value().to_string()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_set_content_editor_value(
-        &mut self,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.content_input
-            .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_save_content_edit_in_place(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.save_content_edit(false, false, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_restore_original_content(
-        &mut self,
-        id: ClipItemId,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.restore_original_content(id, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_select_all_visible_clips(&mut self, cx: &mut Context<'_, Self>) -> usize {
-        self.multi_selection.clear();
-        if self.is_slim || self.active_tab == FilterTab::Accounts {
-            self.batch_manage_mode = false;
-            cx.notify();
-            return 0;
-        }
-        self.batch_manage_mode = true;
-        for (idx, row) in self.rows.iter().enumerate() {
-            if let RowEntry::Clip(summary) = row {
-                self.multi_selection.toggle(summary.id, idx);
-            }
-        }
-        cx.notify();
-        self.multi_selection.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_is_batch_manage_mode(&self) -> bool {
-        self.is_dual_batch_mode()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_visible_clip_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| matches!(r, RowEntry::Clip(_)))
-            .count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_is_search_focused(&self, window: &Window, cx: &App) -> bool {
-        self.is_search_focused(window, cx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_active_index(&self) -> Option<usize> {
-        self.active_index
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_external_context_anchor_row(&self) -> Option<usize> {
-        self.external_context_anchor_row
-    }
-
     /// Coalesces a deferred OS allocator trim after new image textures enter the render pipeline
     /// so transient pages left by GPUI's background PNG decoder are returned promptly.
     fn schedule_deferred_allocator_trim_if_needed(&mut self, cx: &mut Context<'_, Self>) {
@@ -975,19 +845,6 @@ impl HistoryPanel {
                 .await;
             runtime.platform.system.trim_allocator_caches();
         }));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_first_clip_summary(&self) -> Option<cbx_model::ClipRowMeta> {
-        self.rows.iter().find_map(|r| match r {
-            RowEntry::Clip(s) => Some((**s).clone()),
-            RowEntry::Vault(_) => None,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_toast_message(&self) -> Option<String> {
-        self.toast_banner.as_ref().map(|b| b.message.clone())
     }
 }
 

@@ -581,6 +581,13 @@ impl CoreEngine {
         Ok(gid)
     }
 
+    pub fn rename_group(&mut self, id: GroupId, new_name: &str) -> Result<String, ClipboardXError> {
+        let renamed = self.service.rename_group(id, new_name)?;
+        self.groups_cache = Arc::from(self.service.list_groups()?);
+        self.publish_snapshot()?;
+        Ok(renamed)
+    }
+
     pub fn delete_group(&mut self, id: GroupId) -> Result<(), ClipboardXError> {
         self.service.delete_group(id)?;
         if self.view_filter.active_group_id == Some(id) {

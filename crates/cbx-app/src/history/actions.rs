@@ -336,6 +336,7 @@ impl HistoryPanel {
             || self.content_editing_id.is_some()
             || self.confirm_clear_open
             || self.batch_group_modal_open
+            || self.is_group_popover_interactive_submode()
             || self.is_color_picker_open()
             || self.is_lan_drop_open()
         {
@@ -433,9 +434,13 @@ impl HistoryPanel {
             cx.notify();
             return true;
         }
-        if self.group_popover_open {
-            self.group_popover_open = false;
-            cx.notify();
+        if self.is_group_popover_open() {
+            if self.is_group_popover_interactive_submode() {
+                self.cancel_popover_group_mode(window, cx);
+            } else {
+                self.close_group_popover();
+                cx.notify();
+            }
             return true;
         }
         if self.external_context_anchor_row.is_some() {
@@ -514,6 +519,11 @@ impl HistoryPanel {
 
         if key == "enter" && self.confirm_clear_open {
             self.confirm_clear_unpinned_history(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "enter" && self.handle_popover_group_confirm_key(window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -889,8 +899,7 @@ impl HistoryPanel {
                     if self.is_slim {
                         self.begin_group_edit(window, cx);
                     } else {
-                        self.group_popover_open = !self.group_popover_open;
-                        cx.notify();
+                        self.toggle_group_popover(window, cx);
                     }
                 }
                 true

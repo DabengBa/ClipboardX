@@ -508,6 +508,10 @@ impl ClipboardService {
         Ok(self.store.create_group(name, current_unix_ms())?)
     }
 
+    pub fn rename_group(&self, id: GroupId, new_name: &str) -> Result<String, ClipboardXError> {
+        Ok(self.store.rename_group(id, new_name)?)
+    }
+
     pub fn delete_group(&self, id: GroupId) -> Result<(), ClipboardXError> {
         Ok(self.store.delete_group(id)?)
     }

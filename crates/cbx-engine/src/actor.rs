@@ -226,6 +226,15 @@ impl CoreEngineActor {
         self.exec(move |e| e.create_group(&name))
     }
 
+    pub fn rename_group(
+        &self,
+        id: GroupId,
+        new_name: impl Into<String>,
+    ) -> Result<String, ClipboardXError> {
+        let new_name = new_name.into();
+        self.exec(move |e| e.rename_group(id, &new_name))
+    }
+
     pub fn delete_group(&self, id: GroupId) -> Result<(), ClipboardXError> {
         self.exec(move |e| e.delete_group(id))
     }

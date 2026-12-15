@@ -120,7 +120,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let _ = self.stop_lan_drop_server();
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.confirm_clear_open = false;
         self.color_picker = None;
         self.alias_editing_id = None;

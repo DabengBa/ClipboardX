@@ -736,6 +736,9 @@ pub fn normalize_source_window_title(
     Some(format!("{}…", prefix.trim_end()))
 }
 
+/// Maximum character count accepted for a custom group name.
+pub const MAX_GROUP_NAME_CHARS: usize = 64;
+
 /// Custom collection group; grouped items are exempt from automatic retention eviction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {

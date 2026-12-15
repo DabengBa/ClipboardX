@@ -64,7 +64,7 @@ impl HistoryPanel {
         if self.is_slim || self.active_tab == FilterTab::Accounts {
             return;
         }
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.batch_manage_mode = true;
         cx.notify();
     }
@@ -467,7 +467,7 @@ impl HistoryPanel {
             return;
         }
         self.batch_group_modal_open = false;
-        self.group_popover_open = false;
+        self.close_group_popover();
         if self.has_scoped_clear_filter() {
             let ids = self.collect_current_filter_unprotected_ids();
             if ids.is_empty() {
@@ -527,15 +527,21 @@ impl HistoryPanel {
         if !self.multi_selection.has_selection() {
             return;
         }
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.content_editing_id = None;
         self.batch_group_modal_open = true;
-        self.group_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.group_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                crate::t!("groups.create_placeholder").to_string(),
+                window,
+                cx,
+            );
+            s.set_value("", window, cx);
+        });
         focus_text_input(&self.group_input, None, window, cx);
         cx.notify();
     }

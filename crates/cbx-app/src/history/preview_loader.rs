@@ -877,7 +877,7 @@ impl HistoryPanel {
             .update(cx, |state, cx| state.set_value("", window, cx));
 
         self.active_group = None;
-        self.group_popover_open = false;
+        self.close_group_popover();
         self.external_context_anchor_row = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;

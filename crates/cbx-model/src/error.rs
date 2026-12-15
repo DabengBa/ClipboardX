@@ -50,6 +50,9 @@ pub enum StorageError {
 
     #[error("record not found: {0}")]
     NotFound(String),
+
+    #[error("record conflict: {0}")]
+    Conflict(String),
 }
 
 /// Native OS windowing, clipboard, hotkey, tray, and synthetic input errors.

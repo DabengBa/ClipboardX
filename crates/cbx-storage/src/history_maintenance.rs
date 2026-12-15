@@ -8,8 +8,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use cbx_model::{
-    ClipItemId, ClipLifecycleState, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind,
-    UuidV7,
+    ClipItemId, ClipLifecycleState, Group, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
+    StorageError, SyncOpKind, UuidV7,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -31,6 +31,28 @@ pub(crate) const UNPROTECTED_ACTIVE_CLAUSE: &str = "
     AND group_id IS NULL
     AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = clip_items.id)
 ";
+
+/// Validates and trims a custom group name, rejecting empty strings, control characters,
+/// and overly long names.
+pub fn validate_group_name(raw: &str) -> Result<&str, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::Database(
+            "group name cannot be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StorageError::Database(
+            "group name cannot contain control characters".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_GROUP_NAME_CHARS {
+        return Err(StorageError::Database(format!(
+            "group name cannot exceed {MAX_GROUP_NAME_CHARS} characters"
+        )));
+    }
+    Ok(trimmed)
+}
 
 impl HistoryStore {
     /// Asks SQLite to release non-essential page cache memory during idle standby.
@@ -228,12 +250,7 @@ impl HistoryStore {
 
     /// Creates a new custom group (or returns the existing group ID with the same name).
     pub fn create_group(&self, name: &str, now_ms: i64) -> Result<GroupId, StorageError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(StorageError::Database(
-                "group name cannot be empty".to_owned(),
-            ));
-        }
+        let trimmed = validate_group_name(name)?;
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
@@ -249,6 +266,106 @@ impl HistoryStore {
             )
             .map_err(|err| StorageError::Database(format!("lookup group failed: {err}")))?;
         Ok(GroupId(id))
+    }
+
+    /// Renames an existing custom group atomically, returning [`StorageError::NotFound`] if the
+    /// group does not exist or [`StorageError::Conflict`] if another group already owns `new_name`.
+    /// Active clips assigned to this group emit `Metadata` oplog entries so E2EE sync converges.
+    pub fn rename_group(&self, id: GroupId, new_name: &str) -> Result<String, StorageError> {
+        let trimmed = validate_group_name(new_name)?;
+        let now_ms = current_unix_ms();
+        let payload = json!({ "field": "group_name", "value": trimmed }).to_string();
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("rename_group tx: {err}")))?;
+
+        let current_name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM groups WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("rename_group lookup: {err}")))?;
+        let Some(current_name) = current_name else {
+            return Err(StorageError::NotFound(format!("group {}", id.0)));
+        };
+
+        if current_name == trimmed {
+            return Ok(current_name);
+        }
+
+        let conflicting: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM groups WHERE name = ?1 AND id != ?2",
+                params![trimmed, id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("rename_group conflict check: {err}")))?;
+        if conflicting.is_some() {
+            return Err(StorageError::Conflict(format!(
+                "group name '{trimmed}' already exists"
+            )));
+        }
+
+        tx.execute(
+            "UPDATE groups SET name = ?1 WHERE id = ?2",
+            params![trimmed, id.0],
+        )
+        .map_err(|err| StorageError::Database(format!("rename_group update: {err}")))?;
+
+        let affected: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE group_id = ?1 AND lifecycle_state = 'active'",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("rename_group members prepare: {err}"))
+                })?;
+            let rows = stmt
+                .query_map(params![id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|err| {
+                    StorageError::Database(format!("rename_group members query: {err}"))
+                })?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            }
+            list
+        };
+
+        if !affected.is_empty() {
+            let mut upd = tx
+                .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
+                .map_err(|err| {
+                    StorageError::Database(format!("rename_group sync stamp prepare: {err}"))
+                })?;
+            for (item_id, cur_uuid) in affected {
+                let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                upd.execute(params![sync_uuid, hlc, item_id])
+                    .map_err(|err| {
+                        StorageError::Database(format!("rename_group sync stamp update: {err}"))
+                    })?;
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &hlc,
+                    &payload,
+                    now_ms,
+                )?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("rename_group commit: {err}")))?;
+        Ok(trimmed.to_owned())
     }
 
     /// Assigns (or clears when `None`) the custom group for an active history item and appends
@@ -407,11 +524,68 @@ impl HistoryStore {
         Ok(deleted)
     }
 
-    /// Deletes a user group (items remain in history with `group_id = NULL`).
+    /// Deletes a user group inside an atomic `IMMEDIATE` transaction (items remain in history
+    /// with `group_id = NULL`) and emits `Metadata` oplog entries for affected active clips so
+    /// E2EE sync propagates the ungrouping.
     pub fn delete_group(&self, id: GroupId) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM groups WHERE id = ?1", params![id.0])
+        let now_ms = current_unix_ms();
+        let payload = json!({ "field": "group_id", "value": serde_json::Value::Null }).to_string();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("delete_group tx: {err}")))?;
+
+        let affected: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE group_id = ?1 AND lifecycle_state = 'active'",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("delete_group members prepare: {err}"))
+                })?;
+            let rows = stmt
+                .query_map(params![id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|err| {
+                    StorageError::Database(format!("delete_group members query: {err}"))
+                })?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            }
+            list
+        };
+
+        tx.execute("DELETE FROM groups WHERE id = ?1", params![id.0])
             .map_err(|err| StorageError::Database(format!("delete_group failed: {err}")))?;
+
+        if !affected.is_empty() {
+            let mut upd = tx
+                .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
+                .map_err(|err| {
+                    StorageError::Database(format!("delete_group sync stamp prepare: {err}"))
+                })?;
+            for (item_id, cur_uuid) in affected {
+                let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                upd.execute(params![sync_uuid, hlc, item_id])
+                    .map_err(|err| {
+                        StorageError::Database(format!("delete_group sync stamp update: {err}"))
+                    })?;
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &hlc,
+                    &payload,
+                    now_ms,
+                )?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("delete_group commit: {err}")))?;
         Ok(())
     }
 

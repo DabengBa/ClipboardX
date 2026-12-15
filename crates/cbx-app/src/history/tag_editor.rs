@@ -463,7 +463,7 @@ impl HistoryPanel {
                         palette.text_secondary
                     })
                     .on_click(cx.listener(move |this, _, win, cx| {
-                        this.group_popover_open = false;
+                        this.close_group_popover_and_restore_focus(win, cx);
                         this.toggle_tag_search_filter(&name, Some(win), cx);
                     }))
                     .child(label),

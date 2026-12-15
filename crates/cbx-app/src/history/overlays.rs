@@ -1,11 +1,11 @@
-//! Zero-border elevated context menus (clipboard history and account vault),
-//! floating multi-select batch action card, and group-filter popover for [`HistoryPanel`].
+//! Zero-border elevated context menus (clipboard history and account vault)
+//! and floating multi-select batch action card for [`HistoryPanel`].
 
 use std::rc::Rc;
 
 use cbx_model::{
-    ClipItemId, ClipKind, FilterTab, PinMoveDirection, ShortcutAction, TextTransformKind,
-    VaultEntryId, VaultRowMeta,
+    ClipItemId, ClipKind, PinMoveDirection, ShortcutAction, TextTransformKind, VaultEntryId,
+    VaultRowMeta,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
@@ -13,16 +13,13 @@ use cbx_ui_primitives::{
     kit_icon, spx,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, SharedString, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, Window, div, px};
 
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 
 use super::clean_transform_strip::{
     ContextActionDispatch, compute_clean_transform_block_height, render_clean_paste_block,
 };
-use super::shared_ui::dismissible_popover_backdrop;
 use super::{HistoryPanel, RowEntry};
 
 pub(super) const TEXT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 224.0;
@@ -186,235 +183,6 @@ impl HistoryPanel {
     ) {
         self.execute_context_menu_action(action, window, cx);
     }
-
-    /// Renders the zero-border floating group filter popover (`w=176 r=12 p=8 gap=3`)
-    /// anchored below the dual-pane top toolbar group icon button.
-    pub(super) fn render_group_popover_overlay(
-        &self,
-        slim_visual: bool,
-        ui_scale: f32,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        if !self.group_popover_open || slim_visual || self.active_tab == FilterTab::Accounts {
-            return None;
-        }
-
-        let snap = self.runtime.render_snapshot();
-        let all_clip_count = snap.clips.len();
-
-        let dot_colors = [
-            palette.accent_blue,
-            palette.accent_purple,
-            palette.accent_green,
-            palette.accent_amber,
-            palette.text_muted,
-        ];
-
-        let all_active = self.active_group.is_none();
-        let mut card = div()
-            .id("group-popover-card")
-            .occlude()
-            .absolute()
-            .right(px(spx(ui_scale, 12.0)))
-            .top(px(spx(ui_scale, 48.0)))
-            .w(px(spx(ui_scale, 176.0)))
-            .rounded(px(spx(ui_scale, 12.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.popover_shadows())
-            .p(px(spx(ui_scale, 8.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 3.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(spx(ui_scale, 2.0)))
-                    .pb(px(spx(ui_scale, 4.0)))
-                    .px(px(spx(ui_scale, 8.0)))
-                    .text_size(px(spx(ui_scale, 10.0)))
-                    .line_height(px(spx(ui_scale, 14.0)))
-                    .font_weight(ui_weight_bold())
-                    .text_color(palette.text_placeholder)
-                    .child(crate::t!("topbar.group_filter_title").to_string()),
-            )
-            .child(group_popover_row(
-                "group-pop-all".into(),
-                crate::t!("groups.all").to_string(),
-                snap.total_clip_count.max(all_clip_count as u64).to_string(),
-                palette.accent_blue,
-                all_active,
-                ui_scale,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.active_group = None;
-                    this.group_popover_open = false;
-                    this.refresh_items(cx);
-                }),
-            ));
-
-        let mut scroll_list = div()
-            .id("group-popover-scroll")
-            .max_h(px(spx(ui_scale, 208.0)))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 3.0)));
-
-        for (idx, g) in self.groups.iter().enumerate() {
-            let gid = g.id;
-            let dot_color = dot_colors[(idx + 1) % dot_colors.len()];
-            let group_cnt = snap
-                .clips
-                .iter()
-                .filter(|c| c.group_id == Some(gid))
-                .count();
-            scroll_list = scroll_list.child(group_popover_row(
-                SharedString::from(format!("group-pop-{}", gid.0)),
-                g.name.clone(),
-                group_cnt.to_string(),
-                dot_color,
-                self.active_group == Some(gid),
-                ui_scale,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.active_group = Some(gid);
-                    this.group_popover_open = false;
-                    this.refresh_items(cx);
-                }),
-            ));
-        }
-
-        if !self.groups.is_empty() {
-            card = card.child(scroll_list);
-        }
-
-        if let Some(tag_sec) =
-            self.render_popover_tags_section(&snap.all_tags, ui_scale, palette, cx)
-        {
-            card = card.child(tag_sec);
-        }
-
-        card = card.child(
-            div()
-                .id("group-pop-new")
-                .cursor_pointer()
-                .w_full()
-                .h(px(spx(ui_scale, 27.0)))
-                .rounded(px(spx(ui_scale, 8.0)))
-                .hover(|s| s.bg(palette.bg_hover))
-                .px(px(spx(ui_scale, 8.0)))
-                .flex()
-                .items_center()
-                .text_size(px(spx(ui_scale, 11.0)))
-                .line_height(px(spx(ui_scale, 15.0)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.accent_blue)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.group_popover_open = false;
-                    this.open_note_and_group_editor(false, window, cx);
-                }))
-                .child(crate::t!("groups.new_btn").to_string()),
-        );
-
-        Some(dismissible_popover_backdrop(
-            "group-popover-backdrop",
-            card,
-            cx.listener(|this, _, _, cx| {
-                this.group_popover_open = false;
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.group_popover_open = false;
-                cx.notify();
-            }),
-        ))
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "group popover row binds id, label, count badge, indicator color, active state, scale, palette, and click handler"
-)]
-fn group_popover_row(
-    id: SharedString,
-    label: String,
-    count_text: String,
-    dot_color: gpui_kit::Hsla,
-    active: bool,
-    ui_scale: f32,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .w_full()
-        .h(px(spx(ui_scale, 27.0)))
-        .flex_shrink_0()
-        .rounded(px(spx(ui_scale, 8.0)))
-        .bg(if active {
-            palette.accent_blue_soft
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-        .px(px(spx(ui_scale, 8.0)))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spx(ui_scale, 6.0)))
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(spx(ui_scale, 6.0)))
-                .child(
-                    div()
-                        .size(px(spx(ui_scale, 6.0)))
-                        .rounded(px(999.0))
-                        .flex_shrink_0()
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 15.0)))
-                        .font_weight(if active {
-                            ui_weight_bold()
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            palette.accent_blue
-                        } else {
-                            palette.text_primary
-                        })
-                        .truncate()
-                        .child(label),
-                ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(inter_font_family())
-                .text_size(px(spx(ui_scale, 10.0)))
-                .line_height(px(spx(ui_scale, 13.0)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    palette.accent_blue
-                } else {
-                    palette.text_placeholder
-                })
-                .child(count_text),
-        )
-        .into_any_element()
 }
 
 /// Renders the shared borderless `r=14 bg_window` context-menu card consumed by both the

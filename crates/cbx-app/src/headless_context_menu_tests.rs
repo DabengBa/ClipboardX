@@ -989,3 +989,230 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_and_delete_confirm(
+    cx: &mut TestAppContext,
+) {
+    use crate::history::group_popover::GroupPopoverMode;
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("group_popover_crud_and_escape");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+    });
+
+    cx.update(gpui_kit::init);
+    let panel_slot: Rc<RefCell<Option<gpui_kit::Entity<crate::history::HistoryPanel>>>> =
+        Rc::new(RefCell::new(None));
+    let panel_capture = Rc::clone(&panel_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(800.0), px(520.0)), move |window, cx| {
+        cbx_ui_primitives::sync_component_theme(
+            &cbx_ui_primitives::ThemePalette::resolve_for_config(
+                &rt.snapshot_config(),
+                window.appearance(),
+            ),
+            Some(window),
+            cx,
+        );
+        let view = cx.new(|cx| crate::history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        *panel_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(history) = panel_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Even with zero history items, creating a group directly from the popover works.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_open_group_popover(window, cx);
+            panel.test_begin_popover_group_create(window, cx);
+            assert!(panel.is_editing_inline_form());
+            assert!(panel.is_subform_focused(window, cx));
+            panel.test_set_group_input_text("Work", window, cx);
+            panel.test_commit_group_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let (open, mode, err, groups) = vcx.read(|cx| {
+        let p = history.read(cx);
+        let (o, m, e) = p.test_group_popover_state();
+        (o, m, e, p.test_groups())
+    });
+    assert!(open);
+    assert_eq!(mode, GroupPopoverMode::Browse);
+    assert!(err.is_none());
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Work");
+    let work_gid = groups[0].id;
+
+    // 2. Duplicate create surfaces an inline error, and first Esc exits only Creating while keeping
+    //    the popover open; second Esc dismisses the popover.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_begin_popover_group_create(window, cx);
+            panel.test_set_group_input_text("  Work  ", window, cx);
+            panel.test_commit_group_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(open);
+    assert_eq!(mode, GroupPopoverMode::Creating);
+    assert!(err.is_some());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(
+        open,
+        "first Esc must return to Browse without closing popover"
+    );
+    assert_eq!(mode, GroupPopoverMode::Browse);
+    assert!(err.is_none());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    let (open, _, _) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(!open, "second Esc must close the popover");
+
+    // 3. Seed a second group and an assigned clip, filter by Work, then test duplicate rename block
+    //    and successful inline rename.
+    let personal_gid = runtime
+        .engine
+        .create_group("Personal")
+        .unwrap_or(cbx_model::GroupId(0));
+    let clip_id = ingest_text_id(&runtime, "grouped-ui-clip", "Editor", 1_700_500_000_000);
+    assert!(clip_id.is_some());
+    if let Some(cid) = clip_id {
+        let _ = runtime.engine.assign_group(cid, Some(work_gid));
+    }
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_set_active_group(Some(work_gid), cx);
+            panel.test_open_group_popover(window, cx);
+            panel.test_begin_popover_group_rename(work_gid, window, cx);
+            panel.test_set_group_input_text("Personal", window, cx);
+            panel.test_commit_group_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    let (_, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert_eq!(mode, GroupPopoverMode::Renaming(work_gid));
+    assert!(
+        err.is_some(),
+        "renaming to existing sibling must report conflict"
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_set_group_input_text("Architecture", window, cx);
+            panel.test_commit_group_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let (mode, err, groups, active_grp, visible_rows) = vcx.read(|cx| {
+        let p = history.read(cx);
+        let (_, m, e) = p.test_group_popover_state();
+        (
+            m,
+            e,
+            p.test_groups(),
+            p.test_active_group(),
+            p.test_visible_row_count(),
+        )
+    });
+    assert_eq!(mode, GroupPopoverMode::Browse);
+    assert!(err.is_none());
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == work_gid && g.name == "Architecture")
+    );
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == personal_gid && g.name == "Personal")
+    );
+    assert_eq!(active_grp, Some(work_gid));
+    assert_eq!(visible_rows, 1);
+
+    // 4. Delete requires explicit confirmation: entering ConfirmDelete keeps the group until
+    //    confirmed, Esc cancels cleanly, and confirming deletes the group while preserving the clip.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_begin_popover_group_delete_confirm(work_gid, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(&mut vcx);
+    let (_, mode, _) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert_eq!(mode, GroupPopoverMode::ConfirmDelete(work_gid));
+    assert!(
+        vcx.read(|cx| history.read(cx).test_groups())
+            .iter()
+            .any(|g| g.id == work_gid)
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_group_popover_state().1),
+        GroupPopoverMode::Browse
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_groups())
+            .iter()
+            .any(|g| g.id == work_gid),
+        "Esc during delete confirmation must cancel without deleting group"
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_begin_popover_group_delete_confirm(work_gid, window, cx);
+            panel.test_confirm_popover_group_delete(work_gid, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    vcx.read(|cx| {
+        let p = history.read(cx);
+        assert_eq!(p.test_group_popover_state().1, GroupPopoverMode::Browse);
+        assert!(!p.test_groups().iter().any(|g| g.id == work_gid));
+        assert_eq!(
+            p.test_active_group(),
+            None,
+            "deleting the active filtered group must reset active_group to None"
+        );
+        assert_eq!(
+            p.test_visible_row_count(),
+            1,
+            "clips in a deleted group must remain in history as ungrouped"
+        );
+    });
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
