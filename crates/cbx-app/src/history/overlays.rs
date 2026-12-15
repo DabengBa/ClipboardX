@@ -70,6 +70,7 @@ pub(crate) enum ContextMenuAction {
         kind: TextTransformKind,
     },
     ClipPinToScreen(ClipItemId),
+    ClipJumpToTimeline(ClipItemId),
     ClipToggleTopPin {
         id: ClipItemId,
         is_top_pinned: bool,
@@ -189,7 +190,8 @@ fn action_badge(action: ShortcutAction) -> String {
 impl HistoryPanel {
     /// Builds the context-menu specification for row `row_index`, if valid.
     pub(crate) fn build_context_menu_for_row(&self, row_index: usize) -> Option<BuiltContextMenu> {
-        self.rows.get(row_index).map(build_context_menu)
+        let row = self.rows.get(row_index)?;
+        Some(build_context_menu(row, self.can_jump_row_to_timeline(row)))
     }
 
     /// Executes an action chosen from the external side-docked context-menu popup window.
@@ -358,7 +360,7 @@ impl HistoryPanel {
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
         let row = self.rows.get(menu_state.row_index)?;
-        let built = build_context_menu(row);
+        let built = build_context_menu(row, self.can_jump_row_to_timeline(row));
         if built.sections.is_empty() {
             return None;
         }
@@ -676,8 +678,10 @@ fn render_ctx_menu_row(
         })
     };
 
+    let item_id = item.id;
     div()
-        .id(item.id)
+        .id(item_id)
+        .debug_selector(move || item_id.to_owned())
         .cursor_pointer()
         .w_full()
         .h(px(spx(ui_scale, CONTEXT_MENU_ITEM_H)))
@@ -714,7 +718,7 @@ fn render_ctx_menu_row(
         .into_any_element()
 }
 
-pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
+pub(crate) fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -> BuiltContextMenu {
     let zh = is_zh_locale();
     match row {
         RowEntry::Clip(summary) => {
@@ -756,7 +760,17 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                 ));
             }
 
-            let mut manage_group = vec![
+            let mut manage_group = Vec::with_capacity(5);
+            if allow_jump_to_timeline {
+                manage_group.push(ContextMenuItem::standard(
+                    "ctx-jump-timeline",
+                    ContextMenuIcon::App(AppIcon::Clock),
+                    crate::t!("context_menu.jump_to_timeline").to_string(),
+                    None,
+                    ContextMenuAction::ClipJumpToTimeline(id),
+                ));
+            }
+            manage_group.extend([
                 ContextMenuItem::standard(
                     "ctx-pin-screen",
                     ContextMenuIcon::App(AppIcon::PinScreen),
@@ -800,7 +814,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     Some(action_badge(ShortcutAction::ToggleFavorite)),
                     ContextMenuAction::ClipToggleFavorite(id),
                 ),
-            ];
+            ]);
             if !ocr_text.is_empty() {
                 manage_group.push(ContextMenuItem::standard(
                     "ctx-copy-ocr",
@@ -1073,14 +1087,14 @@ mod tests {
 
     #[test]
     fn context_menu_entries_match_grouped_history_and_vault_specs() {
-        let img_menu = build_context_menu(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Image,
-            "",
+        let img_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(ClipKind::Image, "", false)),
             false,
-        )));
+        );
         assert_eq!(img_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
-        // Image menu intelligently omits plain-text paste and text-clean strip.
+        // Image menu intelligently omits plain-text paste, text-clean strip, and timeline jump in unfiltered view.
         assert!(!has_item_id(&img_menu, "ctx-paste-plain"));
+        assert!(!has_item_id(&img_menu, "ctx-jump-timeline"));
         assert!(
             !img_menu
                 .sections
@@ -1088,20 +1102,24 @@ mod tests {
                 .any(|s| matches!(s, ContextMenuSection::CleanPasteBlock { .. }))
         );
 
-        let file_menu = build_context_menu(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Files,
-            "",
+        let filtered_img_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(ClipKind::Image, "", false)),
+            true,
+        );
+        assert!(has_item_id(&filtered_img_menu, "ctx-jump-timeline"));
+
+        let file_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(ClipKind::Files, "", false)),
             false,
-        )));
+        );
         assert_eq!(file_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
         assert!(has_item_id(&file_menu, "ctx-copy-paths"));
         assert!(!has_item_id(&file_menu, "ctx-paste-plain"));
 
-        let text_menu = build_context_menu(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Text,
-            "ocr snippet",
+        let text_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(ClipKind::Text, "ocr snippet", true)),
             true,
-        )));
+        );
         assert_eq!(text_menu.base_width, TEXT_HISTORY_CONTEXT_MENU_WIDTH);
         assert!(
             text_menu
@@ -1109,6 +1127,7 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, ContextMenuSection::CleanPasteBlock { .. }))
         );
+        assert!(has_item_id(&text_menu, "ctx-jump-timeline"));
         assert!(has_item_id(&text_menu, "ctx-edit-content"));
         assert!(has_item_id(&text_menu, "ctx-copy-ocr"));
         // Top-pinned item attaches inline reorder chips directly onto `ctx-top-pin`.
@@ -1120,19 +1139,19 @@ mod tests {
         });
         assert!(top_pin_has_reorder);
 
-        let vault_menu = build_context_menu(&RowEntry::Vault(sample_vault_row()));
+        let vault_menu = build_context_menu(&RowEntry::Vault(sample_vault_row()), true);
         assert_eq!(vault_menu.base_width, VAULT_CONTEXT_MENU_WIDTH);
+        assert!(!has_item_id(&vault_menu, "ctx-jump-timeline"));
         assert!(has_item_id(&vault_menu, "ctx-v-autofill"));
         assert!(has_item_id(&vault_menu, "ctx-v-del"));
     }
 
     #[test]
     fn context_menu_bottom_click_flips_upward_without_clipping_delete_item() {
-        let menu = build_context_menu(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Text,
-            "ocr text",
+        let menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(ClipKind::Text, "ocr text", false)),
             false,
-        )));
+        );
         let layout = compute_context_menu_layout(
             &menu,
             1.0,
@@ -1174,47 +1193,50 @@ mod tests {
         ];
 
         for row in &rows {
-            let menu = build_context_menu(row);
-            for ui_scale in [0.9_f32, 1.0, 1.15] {
-                let margin = spx(ui_scale, CONTEXT_MENU_MARGIN);
-                for (win_w, win_h) in [(768.0_f32, 480.0_f32), (960.0, 640.0), (540.0, 420.0)] {
-                    for raw_x in [
-                        -20.0_f32,
-                        0.0,
-                        120.0,
-                        win_w * 0.5,
-                        win_w - 8.0,
-                        win_w + 40.0,
-                    ] {
-                        for raw_y in [-20.0_f32, 16.0, win_h * 0.5, win_h - 12.0, win_h + 40.0] {
-                            let layout = compute_context_menu_layout(
-                                &menu, ui_scale, raw_x, raw_y, win_w, win_h,
-                            );
-                            assert!(
-                                layout.left >= margin - 0.01,
-                                "left {} below margin {margin} for {win_w}x{win_h}",
-                                layout.left
-                            );
-                            assert!(
-                                layout.left + layout.width <= win_w - margin + 0.01,
-                                "right overflow ({} + {} > {})",
-                                layout.left,
-                                layout.width,
-                                win_w - margin
-                            );
-                            assert!(
-                                layout.top >= margin - 0.01,
-                                "top {} below margin {margin}",
-                                layout.top
-                            );
-                            if layout.height + margin * 2.0 <= win_h {
-                                assert!(
-                                    layout.top + layout.height <= win_h - margin + 0.01,
-                                    "bottom overflow ({} + {} > {})",
-                                    layout.top,
-                                    layout.height,
-                                    win_h - margin
+            for allow_jump in [false, true] {
+                let menu = build_context_menu(row, allow_jump);
+                for ui_scale in [0.9_f32, 1.0, 1.15] {
+                    let margin = spx(ui_scale, CONTEXT_MENU_MARGIN);
+                    for (win_w, win_h) in [(768.0_f32, 480.0_f32), (960.0, 640.0), (540.0, 420.0)] {
+                        for raw_x in [
+                            -20.0_f32,
+                            0.0,
+                            120.0,
+                            win_w * 0.5,
+                            win_w - 8.0,
+                            win_w + 40.0,
+                        ] {
+                            for raw_y in [-20.0_f32, 16.0, win_h * 0.5, win_h - 12.0, win_h + 40.0]
+                            {
+                                let layout = compute_context_menu_layout(
+                                    &menu, ui_scale, raw_x, raw_y, win_w, win_h,
                                 );
+                                assert!(
+                                    layout.left >= margin - 0.01,
+                                    "left {} below margin {margin} for {win_w}x{win_h}",
+                                    layout.left
+                                );
+                                assert!(
+                                    layout.left + layout.width <= win_w - margin + 0.01,
+                                    "right overflow ({} + {} > {})",
+                                    layout.left,
+                                    layout.width,
+                                    win_w - margin
+                                );
+                                assert!(
+                                    layout.top >= margin - 0.01,
+                                    "top {} below margin {margin}",
+                                    layout.top
+                                );
+                                if layout.height + margin * 2.0 <= win_h {
+                                    assert!(
+                                        layout.top + layout.height <= win_h - margin + 0.01,
+                                        "bottom overflow ({} + {} > {})",
+                                        layout.top,
+                                        layout.height,
+                                        win_h - margin
+                                    );
+                                }
                             }
                         }
                     }

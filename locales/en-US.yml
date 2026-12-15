@@ -131,6 +131,7 @@ preview:
   semantic_masked_hint: "Shoulder-surfing mask active · Paste still uses full value"
   semantic_reveal: "Reveal"
   semantic_hide: "Hide"
+  jump_to_timeline: "Jump to Timeline"
 context_menu:
   paste: "Paste Now"
   paste_plain: "Paste as Plain Text"
@@ -141,6 +142,7 @@ context_menu:
   clean_lowercase: "lowercase"
   clean_uppercase: "UPPERCASE"
   pin_to_screen: "Pin to Screen (Sticker)"
+  jump_to_timeline: "Jump to Timeline"
   pin_top: "Pin to Top"
   unpin_top: "Unpin from Top"
   move_pin_up: "Move Pin Up"

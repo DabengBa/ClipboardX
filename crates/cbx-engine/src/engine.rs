@@ -285,6 +285,28 @@ impl CoreEngine {
             .query_summaries_with_search_context(tab, group_id, query, hide, ctx, limit)
     }
 
+    /// Resolves the exact 0-based index of `id` inside the unfiltered timeline for `tab`,
+    /// answering in memory when [`HotIndex`] is a complete mirror and falling back to an indexed
+    /// SQLite rank query for cold histories.
+    pub fn locate_clip_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+    ) -> Result<Option<usize>, ClipboardXError> {
+        if tab == FilterTab::Accounts {
+            return Ok(None);
+        }
+        let hide = self.config.hide_favorites_in_all;
+        if self.hot_index.is_complete_mirror() {
+            return Ok(self.hot_index.locate_timeline_index(id, tab, hide));
+        }
+        let exclude_favorites = hide && tab == FilterTab::All;
+        Ok(self
+            .service
+            .store()
+            .locate_clip_timeline_index(id, tab, exclude_favorites)?)
+    }
+
     pub fn set_filter(&mut self, next: ViewFilterState) -> Result<(), ClipboardXError> {
         // Explicit UI view-filter queries always prove a live foreground panel is reading snapshots,
         // so self-heal `ui_visible` and flush any deferred background mutations even when the

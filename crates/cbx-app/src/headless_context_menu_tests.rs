@@ -1,21 +1,29 @@
-//! Headless GPUI end-to-end regression tests for real `MouseButton::Right` routing:
-//! dual-pane rows intentionally keep right-click menus disabled (actions live in the right
-//! preview/detail pane), while slim single-column rows route to the external side-docked popup
-//! without overlapping inline overlays and prioritize `Esc` dismissal.
+//! Headless GPUI end-to-end regression tests for real `MouseButton::Right` routing and
+//! search/filter jump-to-timeline interactions across dual-pane and slim modes.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{FilterTab, VaultCategory, VaultEntryDraft};
+use cbx_model::{
+    CapturedClipboardEvent, ClipItemId, ClipboardPayload, FilterTab, GroupId, VaultCategory,
+    VaultEntryDraft,
+};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
 
 use crate::headless_ui_tests::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
-    redraw_headless,
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
+    ingest_text, redraw_headless,
 };
+use crate::history::ContextMenuAction;
+use crate::history::overlays::{BuiltContextMenu, ContextMenuItem, ContextMenuSection};
+use crate::history::preview_loader::{
+    compute_centered_scroll_top_index, compute_timeline_jump_fetch_limit,
+    resolve_timeline_jump_target,
+};
+use crate::runtime::AppRuntime;
 use crate::shell::AppWorkspaceView;
 
 fn right_click_debug_selector(vcx: &mut VisualTestContext, selector: &'static str) {
@@ -30,6 +38,32 @@ fn right_click_debug_selector(vcx: &mut VisualTestContext, selector: &'static st
         vcx.run_until_parked();
         redraw_headless(vcx);
     }
+}
+
+fn ingest_text_id(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) -> Option<ClipItemId> {
+    let event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: text.to_owned(),
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some(app_name.to_owned()),
+        source_app_id: None,
+        captured_at_ms: ts_ms,
+    };
+    let res = rt.engine.ingest_event(event);
+    assert!(
+        res.is_ok(),
+        "ingest_event should succeed for test fixture: {res:?}"
+    );
+    res.ok().flatten()
+}
+
+fn find_menu_item(menu: &BuiltContextMenu, id: &str) -> Option<ContextMenuItem> {
+    menu.sections.iter().find_map(|sec| match sec {
+        ContextMenuSection::Group(items) => items.iter().find(|it| it.id == id).cloned(),
+        ContextMenuSection::DangerItem(item) if item.id == id => Some((**item).clone()),
+        _ => None,
+    })
 }
 
 #[gpui_kit::test]
@@ -209,6 +243,329 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
             .any(|req| matches!(req, crate::view_types::PanelRequest::HideWindow)),
         "Escape while external context menu is open must not hide the main panel"
     );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[test]
+fn property_timeline_jump_policy_limit_and_centering_invariants() {
+    // Unfiltered default `All` view hides the jump action for ordinary clips.
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::All, None, "", None, false, true),
+        None
+    );
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::All, None, "   ", None, false, false),
+        None
+    );
+
+    // Any active search query (live or pending), group filter, or non-`All` tab enables jumping
+    // ordinary clips back to the unfiltered `All` timeline.
+    for (tab, group, query, pending) in [
+        (FilterTab::All, None, "needle", None),
+        (FilterTab::All, None, "#rust", None),
+        (FilterTab::All, None, "", Some("pending")),
+        (FilterTab::All, Some(GroupId(1)), "", None),
+        (FilterTab::Text, None, "", None),
+        (FilterTab::Image, None, "", None),
+        (FilterTab::Code, None, "", None),
+        (FilterTab::Files, None, "", None),
+    ] {
+        assert_eq!(
+            resolve_timeline_jump_target(tab, group, query, pending, false, true),
+            Some(FilterTab::All),
+            "ordinary clip must jump to All from tab={tab:?} group={group:?} query={query:?} pending={pending:?}"
+        );
+    }
+
+    // Favorited clips respect `hide_favorites_in_all`: when hidden from `All`, they never jump
+    // into `All` (where they would vanish); instead they jump to `Favorites` only while filtered.
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::Favorites, None, "", None, true, true),
+        None
+    );
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::Favorites, None, "secret", None, true, true),
+        Some(FilterTab::Favorites)
+    );
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::All, None, "fav-hit", None, true, true),
+        Some(FilterTab::Favorites)
+    );
+    assert_eq!(
+        resolve_timeline_jump_target(FilterTab::Favorites, None, "", None, true, false),
+        Some(FilterTab::All)
+    );
+
+    // Fetch limit expansion always covers `pos + 1` plus trailing context within bounds.
+    for pos in [0usize, 10, 119, 120, 150, 500, 2500, 9980] {
+        let limit = compute_timeline_jump_fetch_limit(Some(pos), 120);
+        assert!(limit >= 120);
+        assert!(limit > pos);
+        assert!(limit <= 10_000);
+    }
+
+    // Centered scroll top stays within `[0, total_rows - visible]` and keeps target centered.
+    for total in [0usize, 1, 5, 12, 160] {
+        for visible in [1usize, 6, 10] {
+            for target in 0..total {
+                let top = compute_centered_scroll_top_index(target, total, visible);
+                assert!(top <= target);
+                assert!(top <= total.saturating_sub(visible));
+                assert!(target < top + visible || total <= visible);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_history_and_hides_in_all(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("dual_pane_jump_to_timeline");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+    });
+
+    // Ingest 150 items (> INITIAL_FETCH_LIMIT = 120) so the sentinel lives deep in history (index 145).
+    let mut deep_id = None;
+    for i in 0..150_i64 {
+        let text = if i == 4 {
+            "ANCIENT_TIMELINE_SENTINEL_145 payload".to_owned()
+        } else {
+            format!("ordinary timeline clip #{i:03}")
+        };
+        let id = ingest_text_id(&runtime, &text, "Editor", 1_700_000_000_000 + i * 1_000);
+        if i == 4 {
+            deep_id = id;
+        }
+    }
+    assert!(deep_id.is_some());
+    let Some(deep_id) = deep_id else {
+        return;
+    };
+    let group_res = runtime.engine.create_group("TimelineJumpGroup");
+    assert!(group_res.is_ok());
+    let Ok(group_id) = group_res else {
+        return;
+    };
+    assert!(runtime.engine.assign_group(deep_id, Some(group_id)).is_ok());
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Default unfiltered `All` view must NOT render the jump-to-timeline button.
+    assert!(
+        vcx.debug_bounds("top-jump-timeline-chip").is_none(),
+        "unfiltered All timeline must keep the right preview pane free of jump-to-timeline button"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_visible_row_count()),
+        120
+    );
+
+    // 2. Filtering by group + live focused search input surfaces the deep sentinel and reveals `top-jump-timeline-chip`.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_set_active_group(Some(group_id), cx);
+            panel.test_set_live_search_input_focused("ANCIENT_TIMELINE_SENTINEL_145", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    vcx.update(|window, cx| {
+        let p = history.read(cx);
+        assert_eq!(p.test_selected_clip_id(), Some(deep_id));
+        assert_eq!(
+            p.test_search_input_value(cx),
+            "ANCIENT_TIMELINE_SENTINEL_145"
+        );
+        assert!(p.test_is_search_focused(window, cx));
+    });
+    assert!(
+        vcx.debug_bounds("top-jump-timeline-chip").is_some(),
+        "filtered search result in dual-pane mode must render `top-jump-timeline-chip`"
+    );
+
+    // 3. Clicking `top-jump-timeline-chip` clears search/group/input, returns focus to panel host,
+    //    switches to `All`, auto-expands past 120 rows, selects the exact deep item, scrolls to it,
+    //    and hides the button again.
+    click_debug_selector(&mut vcx, "top-jump-timeline-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    vcx.update(|window, cx| {
+        let p = history.read(cx);
+        assert_eq!(p.test_active_tab(), FilterTab::All);
+        assert_eq!(p.test_active_group(), None);
+        assert_eq!(p.test_search_query(), "");
+        assert_eq!(p.test_search_input_value(cx), "");
+        assert!(
+            !p.test_is_search_focused(window, cx),
+            "jumping to timeline must return keyboard focus to panel root for immediate Up/Down browsing"
+        );
+        assert_eq!(p.test_selected_clip_id(), Some(deep_id));
+        assert!(
+            p.test_visible_row_count() >= 150,
+            "jump to deep history must expand fetch window past INITIAL_FETCH_LIMIT, got {}",
+            p.test_visible_row_count()
+        );
+        assert_eq!(p.test_active_index(), Some(145));
+        assert!(
+            p.test_logical_scroll_top_item() > 100,
+            "list must scroll near the jumped deep row, got top={}",
+            p.test_logical_scroll_top_item()
+        );
+    });
+    assert!(
+        vcx.debug_bounds("top-jump-timeline-chip").is_none(),
+        "returning to unfiltered All timeline must hide `top-jump-timeline-chip`"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_visibility(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("slim_jump_to_timeline");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = true;
+        c.smooth_collapse_animation = false;
+    });
+
+    let mut deep_id = None;
+    for i in 0..136_i64 {
+        let text = if i == 5 {
+            "SLIM_DEEP_TIMELINE_NEEDLE_130".to_owned()
+        } else {
+            format!("slim history row #{i:03}")
+        };
+        let id = ingest_text_id(&runtime, &text, "Terminal", 1_700_100_000_000 + i * 1_000);
+        if i == 5 {
+            deep_id = id;
+        }
+    }
+    assert!(deep_id.is_some());
+    let Some(deep_id) = deep_id else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let panel_slot: Rc<RefCell<Option<gpui_kit::Entity<crate::history::HistoryPanel>>>> =
+        Rc::new(RefCell::new(None));
+    let panel_capture = Rc::clone(&panel_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(360.0), px(480.0)), move |window, cx| {
+        cbx_ui_primitives::sync_component_theme(
+            &cbx_ui_primitives::ThemePalette::resolve_for_config(
+                &rt.snapshot_config(),
+                window.appearance(),
+            ),
+            Some(window),
+            cx,
+        );
+        let view = cx.new(|cx| crate::history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        *panel_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(history) = panel_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Default unfiltered `All` timeline omits `ctx-jump-timeline`.
+    let default_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
+    assert!(default_menu.is_some());
+    if let Some(menu) = default_menu {
+        assert!(
+            find_menu_item(&menu, "ctx-jump-timeline").is_none(),
+            "unfiltered All timeline in slim mode must not show Jump to Timeline"
+        );
+    }
+
+    // 2. Non-All tab (`Text`) and search state expose `ctx-jump-timeline`.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_switch_filter_tab(FilterTab::Text, cx);
+            panel.test_set_search_query("SLIM_DEEP_TIMELINE_NEEDLE_130", cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let filtered_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
+    assert!(filtered_menu.is_some());
+    if let Some(menu) = filtered_menu {
+        assert!(
+            find_menu_item(&menu, "ctx-jump-timeline").is_some(),
+            "filtered slim context menu must expose ctx-jump-timeline"
+        );
+    }
+
+    // 3. Executing the external context-menu action jumps to the deep timeline entry.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.execute_external_context_action(
+                ContextMenuAction::ClipJumpToTimeline(deep_id),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let active_idx = vcx.read(|cx| {
+        let p = history.read(cx);
+        assert_eq!(p.test_active_tab(), FilterTab::All);
+        assert_eq!(p.test_active_group(), None);
+        assert_eq!(p.test_search_query(), "");
+        assert_eq!(p.test_selected_clip_id(), Some(deep_id));
+        assert!(p.test_visible_row_count() >= 136);
+        assert_eq!(p.test_active_index(), Some(130));
+        p.test_active_index().unwrap_or(0)
+    });
+
+    // 4. Once back on the unfiltered `All` timeline, the menu hides `ctx-jump-timeline` again.
+    let post_jump_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(active_idx));
+    assert!(post_jump_menu.is_some());
+    if let Some(menu) = post_jump_menu {
+        assert!(
+            find_menu_item(&menu, "ctx-jump-timeline").is_none(),
+            "post-jump unfiltered All timeline must hide Jump to Timeline again"
+        );
+    }
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

@@ -310,6 +310,96 @@ impl HistoryStore {
         )
     }
 
+    /// Returns the exact 0-based row index of `id` inside the unfiltered timeline ordered by
+    /// `ACTIVE_ORDER_BY` for `(tab, exclude_favorites)`, or `Ok(None)` if the item is missing,
+    /// inactive, or excluded by `(tab, exclude_favorites)`.
+    pub fn locate_clip_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+        exclude_favorites: bool,
+    ) -> Result<Option<usize>, StorageError> {
+        if tab == FilterTab::Accounts {
+            return Ok(None);
+        }
+
+        let conn = self.lock_conn()?;
+        let mut target_clauses = Vec::new();
+        let mut target_binds: Vec<rusqlite::types::Value> = Vec::new();
+        append_base_filter_clauses(
+            tab,
+            None,
+            exclude_favorites,
+            &mut target_clauses,
+            &mut target_binds,
+        );
+        target_binds.push(rusqlite::types::Value::Integer(id.0));
+        let id_bind_idx = target_binds.len();
+        target_clauses.push(format!("c.id = ?{id_bind_idx}"));
+
+        let target_sql = format!(
+            "SELECT c.pin_order, c.updated_at FROM clip_items c WHERE {}",
+            target_clauses.join(" AND ")
+        );
+        let target: Option<(Option<i64>, i64)> = conn
+            .query_row(
+                &target_sql,
+                rusqlite::params_from_iter(target_binds.iter()),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| {
+                StorageError::Database(format!("locate_clip_timeline_index target failed: {err}"))
+            })?;
+        let Some((pin_order, updated_at)) = target else {
+            return Ok(None);
+        };
+
+        let mut rank_clauses = Vec::new();
+        let mut rank_binds: Vec<rusqlite::types::Value> = Vec::new();
+        append_base_filter_clauses(
+            tab,
+            None,
+            exclude_favorites,
+            &mut rank_clauses,
+            &mut rank_binds,
+        );
+        if let Some(po) = pin_order {
+            rank_binds.push(rusqlite::types::Value::Integer(po));
+            let po_idx = rank_binds.len();
+            rank_binds.push(rusqlite::types::Value::Integer(updated_at));
+            let upd_idx = rank_binds.len();
+            rank_binds.push(rusqlite::types::Value::Integer(id.0));
+            let cid_idx = rank_binds.len();
+            rank_clauses.push(format!(
+                "(c.pin_order IS NOT NULL AND (c.pin_order < ?{po_idx} OR (c.pin_order = ?{po_idx} AND (c.updated_at > ?{upd_idx} OR (c.updated_at = ?{upd_idx} AND c.id > ?{cid_idx})))))"
+            ));
+        } else {
+            rank_binds.push(rusqlite::types::Value::Integer(updated_at));
+            let upd_idx = rank_binds.len();
+            rank_binds.push(rusqlite::types::Value::Integer(id.0));
+            let cid_idx = rank_binds.len();
+            rank_clauses.push(format!(
+                "(c.pin_order IS NOT NULL OR c.updated_at > ?{upd_idx} OR (c.updated_at = ?{upd_idx} AND c.id > ?{cid_idx}))"
+            ));
+        }
+
+        let rank_sql = format!(
+            "SELECT COUNT(*) FROM clip_items c WHERE {}",
+            rank_clauses.join(" AND ")
+        );
+        let before_count: i64 = conn
+            .query_row(
+                &rank_sql,
+                rusqlite::params_from_iter(rank_binds.iter()),
+                |row| row.get(0),
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("locate_clip_timeline_index rank failed: {err}"))
+            })?;
+        Ok(Some(before_count.max(0) as usize))
+    }
+
     /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
     /// using direct SQL FTS5 prefix matching and escaped multi-token `LIKE` recall.
     ///
@@ -1017,6 +1107,68 @@ mod tests {
         );
         let total_bytes: usize = budgeted.iter().map(estimate_search_candidate_bytes).sum();
         assert!(total_bytes <= 40 * 1024 || budgeted.len() == 1);
+        Ok(())
+    }
+
+    #[test]
+    fn property_locate_clip_timeline_index_matches_query_summary_order_exactly() -> TestResult {
+        let dir = TempDirGuard::new("locate_timeline_rank")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let mut ids = Vec::new();
+        for i in 0..48_i64 {
+            // Deliberately create tied timestamps across multiple rows to exercise `id DESC`.
+            let ts = 10_000 + (i / 3) * 100;
+            let id = store.upsert_item(&sample_text_rec(
+                &format!("h_tl_{i}"),
+                &format!("timeline entry {i}"),
+                ts,
+            ))?;
+            ids.push(id);
+        }
+        // Pin three rows to the top and favorite four rows (including one top-pinned favorite).
+        store.pin_item(ids[5])?;
+        store.pin_item(ids[22])?;
+        store.pin_item(ids[37])?;
+        for &fav_idx in &[5_usize, 11, 29, 44] {
+            store.toggle_pin(ids[fav_idx])?;
+        }
+
+        for (tab, exclude_favorites) in [
+            (FilterTab::All, false),
+            (FilterTab::All, true),
+            (FilterTab::Favorites, false),
+            (FilterTab::Text, false),
+        ] {
+            let ordered = store.query_summary_rows_only(tab, None, exclude_favorites, 200)?;
+            for (expected_idx, summary) in ordered.iter().enumerate() {
+                let located =
+                    store.locate_clip_timeline_index(summary.id, tab, exclude_favorites)?;
+                assert_eq!(
+                    located,
+                    Some(expected_idx),
+                    "rank mismatch for id {:?} on tab {tab:?} (exclude_favorites={exclude_favorites})",
+                    summary.id
+                );
+            }
+            for &id in &ids {
+                if !ordered.iter().any(|s| s.id == id) {
+                    assert_eq!(
+                        store.locate_clip_timeline_index(id, tab, exclude_favorites)?,
+                        None
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            store.locate_clip_timeline_index(ClipItemId(999_999), FilterTab::All, false)?,
+            None
+        );
+        assert_eq!(
+            store.locate_clip_timeline_index(ids[0], FilterTab::Accounts, false)?,
+            None
+        );
         Ok(())
     }
 }

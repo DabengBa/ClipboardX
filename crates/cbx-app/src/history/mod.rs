@@ -12,7 +12,7 @@ mod lan_drop_modal;
 mod list_view;
 pub(crate) mod overlays;
 pub mod preview;
-mod preview_loader;
+pub(crate) mod preview_loader;
 mod right_pane;
 mod shared_ui;
 mod tag_editor;

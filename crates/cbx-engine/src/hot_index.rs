@@ -704,6 +704,38 @@ impl HotIndex {
         filter_and_rank_candidate_refs_top_k(&matched_refs, &parsed, effective_ctx, limit)
     }
 
+    /// Returns the exact 0-based index of `id` inside the unfiltered timeline for `tab`,
+    /// matching [`Self::query`] (`sorted_slots` ordering and `hide_favorites_in_all` filtering).
+    pub fn locate_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+        hide_favorites_in_all: bool,
+    ) -> Option<usize> {
+        if tab == FilterTab::Accounts || !self.id_to_slot.contains_key(&id) {
+            return None;
+        }
+        let exclude_favorites = hide_favorites_in_all && tab == FilterTab::All;
+        let mut pos = 0usize;
+        for &slot in &self.sorted_slots {
+            if (exclude_favorites && self.is_pinned[slot])
+                || !columns_match_filter_tab(
+                    self.kinds[slot],
+                    self.subtypes[slot],
+                    self.is_pinned[slot],
+                    tab,
+                )
+            {
+                continue;
+            }
+            if self.ids[slot] == id {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    }
+
     /// Verifies structural SoA invariants, `char_masks` and `subseq_pair_masks` synchronization,
     /// `id_to_slot` bijection, `sorted_slots` ordering, and soft-cap eviction rules.
     pub fn validate_invariants(&self) -> Result<(), String> {

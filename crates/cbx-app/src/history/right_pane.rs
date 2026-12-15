@@ -472,6 +472,17 @@ impl HistoryPanel {
                     (on_req_pin_screen)(PanelRequest::PinToScreen(id));
                 }
             }),
+            on_jump_to_timeline: Rc::new({
+                let weak_jump = cx.weak_entity();
+                move |id, window, cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_jump.update(cx, |panel, cx| {
+                        let _ = panel.jump_to_clip_in_timeline(id, window, cx);
+                    });
+                }
+            }),
             on_edit_alias: Rc::new(move |window, cx| {
                 if was_blind_drag_consumed() {
                     return;
@@ -558,6 +569,10 @@ impl HistoryPanel {
             .selected_item
             .as_ref()
             .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
+        let show_jump_to_timeline = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.can_jump_clip_to_timeline(it.summary.is_pinned));
         let custom_bottom_dock =
             self.render_right_pane_batch_dock(cfg.ui_scale_factor(), right_pane_width, palette, cx);
         render_preview_card(
@@ -582,6 +597,7 @@ impl HistoryPanel {
                 selected_snippet,
                 mask_sensitive: cfg.mask_sensitive_preview,
                 reveal_sensitive,
+                show_jump_to_timeline,
                 custom_bottom_dock,
             },
             palette,

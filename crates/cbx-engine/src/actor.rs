@@ -446,6 +446,15 @@ impl CoreEngineActor {
         self.exec(move |e| e.load_cold_clip(id))
     }
 
+    /// Resolves the exact 0-based index of `id` in the unfiltered timeline for `tab`.
+    pub fn locate_clip_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+    ) -> Result<Option<usize>, ClipboardXError> {
+        self.exec(move |e| e.locate_clip_timeline_index(id, tab))
+    }
+
     /// Checks membership independently of the current view filters and snapshot limit.
     pub fn missing_clip_ids(
         &self,

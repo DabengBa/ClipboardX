@@ -890,3 +890,84 @@ fn partial_mirror_page_matches_sqlite_even_when_old_protected_rows_fill_it() -> 
     }
     Ok(())
 }
+
+#[test]
+fn property_locate_clip_timeline_index_matches_complete_and_partial_mirrors() -> TestResult {
+    for (label, soft_cap, hide_favorites_in_all) in [
+        ("complete_hide_fav", 200usize, true),
+        ("complete_show_fav", 200usize, false),
+        ("partial_hide_fav", 8usize, true),
+        ("partial_show_fav", 8usize, false),
+    ] {
+        let dir = TempDirGuard::new(&format!("locate_tl_{label}"))?;
+        let (service, vault) = open_services(dir.path())?;
+        let config = AppConfig {
+            hide_favorites_in_all,
+            ..AppConfig::default()
+        };
+
+        let mut engine = CoreEngine::with_options(service, vault, config, soft_cap, None)?;
+        let mut ids = Vec::with_capacity(32);
+        for idx in 0..32_i64 {
+            let id = engine
+                .ingest_event(CapturedClipboardEvent {
+                    payload: ClipboardPayload::Text {
+                        plain: format!("timeline clip #{idx:02}"),
+                    },
+                    native_formats: Vec::new(),
+                    source_app_name: Some("Editor".to_owned()),
+                    source_app_id: None,
+                    captured_at_ms: 50_000 + (idx / 2) * 100,
+                })?
+                .ok_or("expected ingested clip id")?;
+            ids.push(id);
+        }
+        engine.pin_item(ids[3])?;
+        engine.pin_item(ids[19])?;
+        engine.toggle_favorite(ids[7])?;
+        engine.toggle_favorite(ids[25])?;
+
+        assert_eq!(engine.hot_index().is_complete_mirror(), soft_cap >= 32);
+
+        for tab in [FilterTab::All, FilterTab::Favorites, FilterTab::Text] {
+            let ordered = engine.query_summaries_hybrid(tab, None, "", None, 100)?;
+            for (expected_idx, summary) in ordered.iter().enumerate() {
+                assert_eq!(
+                    engine.locate_clip_timeline_index(summary.id, tab)?,
+                    Some(expected_idx),
+                    "engine rank mismatch in {label} on {tab:?} for {:?}",
+                    summary.id
+                );
+            }
+            for &id in &ids {
+                if !ordered.iter().any(|s| s.id == id) {
+                    assert_eq!(engine.locate_clip_timeline_index(id, tab)?, None);
+                }
+            }
+        }
+
+        let actor = CoreEngineActor::spawn(engine)?;
+        let deepest_ordinary = ids[0];
+        let full_all = actor.current_snapshot();
+        let expected_pos = actor.locate_clip_timeline_index(deepest_ordinary, FilterTab::All)?;
+        assert!(expected_pos.is_some());
+        if let Some(pos) = expected_pos {
+            actor.set_filter(ViewFilterState {
+                active_tab: FilterTab::All,
+                active_group_id: None,
+                search_query: String::new(),
+                active_app: None,
+                limit: pos + 5,
+            })?;
+            actor.sync_barrier()?;
+            let refreshed = actor.current_snapshot();
+            assert_eq!(
+                refreshed.clips.get(pos).map(|c| c.id),
+                Some(deepest_ordinary)
+            );
+            let _ = full_all;
+        }
+        actor.shutdown();
+    }
+    Ok(())
+}

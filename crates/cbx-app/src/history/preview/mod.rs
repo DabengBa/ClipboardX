@@ -110,6 +110,7 @@ pub struct PreviewCallbacks {
     pub on_run_ocr: Rc<dyn Fn(ClipItemId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
     pub on_pin_to_screen: Rc<dyn Fn(ClipItemId)>,
+    pub on_jump_to_timeline: ClipWindowAction,
     pub on_edit_alias: WindowAction,
     pub on_edit_group: WindowAction,
     pub on_edit_content: WindowAction,
@@ -346,6 +347,7 @@ pub struct PreviewRenderProps<'a> {
     pub selected_snippet: Option<String>,
     pub mask_sensitive: bool,
     pub reveal_sensitive: bool,
+    pub show_jump_to_timeline: bool,
     pub custom_bottom_dock: Option<AnyElement>,
 }
 

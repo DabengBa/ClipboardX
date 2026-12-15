@@ -235,6 +235,9 @@ impl HistoryPanel {
                 (self.on_request)(PanelRequest::PinToScreen(id));
                 cx.notify();
             }
+            ContextMenuAction::ClipJumpToTimeline(id) => {
+                let _ = self.jump_to_clip_in_timeline(id, window, cx);
+            }
             ContextMenuAction::ClipToggleTopPin { id, is_top_pinned } => {
                 self.toggle_top_pin_and_follow(id, is_top_pinned, cx);
             }

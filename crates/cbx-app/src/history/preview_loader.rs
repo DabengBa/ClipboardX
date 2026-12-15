@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultFilterTab, VaultRowMeta,
+    ClipItem, ClipItemId, ClipKind, FilterTab, GroupId, SmartSubtype, VaultFilterTab, VaultRowMeta,
 };
 use cbx_storage::downscale_image_for_gpu_budget;
 use cbx_ui_primitives::sync_readonly_textarea;
-use gpui_kit::{Context, Image, ImageFormat, Window, px};
+use gpui_kit::{Context, Image, ImageFormat, ListOffset, Window, px};
 
 use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
@@ -35,6 +35,74 @@ pub(crate) const MAX_ITEM_CACHE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_ITEM_BYTES: usize = 512 * 1024;
 /// Maximum encoded Base64 payload size accepted for inline `data:image/*` preview rendering.
 const MAX_DATA_URI_IMAGE_CHARS: usize = 16 * 1024 * 1024;
+/// Extra trailing rows loaded beyond a jumped clip so surrounding history context is immediately
+/// scrollable below the focused item.
+const TIMELINE_JUMP_TRAILING_BUFFER: usize = 40;
+/// Hard ceiling for automatic window expansion during a deep-history timeline jump.
+const TIMELINE_JUMP_MAX_FETCH_LIMIT: usize = 10_000;
+
+/// Determines which unfiltered timeline tab a clip item can jump to from the current view.
+///
+/// Returns `None` when the panel is already displaying that clip's unfiltered timeline so the
+/// action stays hidden during ordinary browsing:
+/// - Ordinary clips (and favorited clips when `hide_favorites_in_all == false`) jump to
+///   `FilterTab::All` whenever the active tab is not `All`, a group filter is active, or the
+///   search query (committed or pending) is non-empty.
+/// - Favorited clips when `hide_favorites_in_all == true` are intentionally excluded from the
+///   unfiltered `All` timeline, so they jump to the unfiltered `FilterTab::Favorites` timeline
+///   only while a search query, group filter, or non-`Favorites` tab narrows the list.
+pub(crate) fn resolve_timeline_jump_target(
+    active_tab: FilterTab,
+    active_group: Option<GroupId>,
+    search_query: &str,
+    pending_search_query: Option<&str>,
+    clip_is_favorited: bool,
+    hide_favorites_in_all: bool,
+) -> Option<FilterTab> {
+    let effective_query = pending_search_query.unwrap_or(search_query);
+    let has_query = !effective_query.trim().is_empty();
+    let has_group = active_group.is_some();
+    let target_tab = if clip_is_favorited && hide_favorites_in_all {
+        FilterTab::Favorites
+    } else {
+        FilterTab::All
+    };
+    if active_tab == target_tab && !has_group && !has_query {
+        None
+    } else {
+        Some(target_tab)
+    }
+}
+
+/// Computes the list fetch limit needed so a clip at 0-based `target_pos` is loaded along with
+/// trailing timeline context rows.
+pub(crate) fn compute_timeline_jump_fetch_limit(
+    target_pos: Option<usize>,
+    current_limit: usize,
+) -> usize {
+    match target_pos {
+        Some(pos) => pos
+            .saturating_add(1)
+            .saturating_add(TIMELINE_JUMP_TRAILING_BUFFER)
+            .clamp(INITIAL_FETCH_LIMIT, TIMELINE_JUMP_MAX_FETCH_LIMIT),
+        None => current_limit.clamp(INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT),
+    }
+}
+
+/// Computes the top row index that centers `target_idx` within a viewport showing `visible_rows`
+/// rows without overscrolling past the tail of `total_rows`.
+pub(crate) fn compute_centered_scroll_top_index(
+    target_idx: usize,
+    total_rows: usize,
+    visible_rows: usize,
+) -> usize {
+    if total_rows == 0 {
+        return 0;
+    }
+    let visible = visible_rows.max(1);
+    let max_top = total_rows.saturating_sub(visible);
+    target_idx.saturating_sub(visible / 2).min(max_top)
+}
 
 /// Estimates the heap footprint in bytes of a cached `(ClipItem, PreparedPreview)` pair.
 pub(crate) fn estimate_cached_preview_bytes(item: &ClipItem, prep: &PreparedPreview) -> usize {
@@ -997,6 +1065,203 @@ impl HistoryPanel {
         {
             self.select_index(new_idx, cx);
         }
+    }
+
+    /// Returns whether jumping a clip with `clip_is_favorited` to its unfiltered timeline should
+    /// be offered under the current tab, group, and search filter state.
+    pub(super) fn can_jump_clip_to_timeline(&self, clip_is_favorited: bool) -> bool {
+        let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+        resolve_timeline_jump_target(
+            self.active_tab,
+            self.active_group,
+            &self.search_query,
+            self.pending_search_query.as_deref(),
+            clip_is_favorited,
+            hide_fav,
+        )
+        .is_some()
+    }
+
+    /// Returns whether `row` supports jumping to the unfiltered timeline from the current view.
+    pub(super) fn can_jump_row_to_timeline(&self, row: &RowEntry) -> bool {
+        match row {
+            RowEntry::Clip(summary) => self.can_jump_clip_to_timeline(summary.is_pinned),
+            RowEntry::Vault(_) => false,
+        }
+    }
+
+    /// Clears active search/group/tab filters, expands the list fetch window if the target clip
+    /// lives deeper than `INITIAL_FETCH_LIMIT`, and centers + selects `id` inside its unfiltered
+    /// timeline so neighboring historical items can be browsed immediately.
+    pub(super) fn jump_to_clip_in_timeline(
+        &mut self,
+        id: ClipItemId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+        let is_favorited = self
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                RowEntry::Clip(s) if s.id == id => Some(s.is_pinned),
+                _ => None,
+            })
+            .or_else(|| {
+                self.selected_item
+                    .as_ref()
+                    .filter(|it| it.summary.id == id)
+                    .map(|it| it.summary.is_pinned)
+            })
+            .unwrap_or(false);
+
+        let target_tab = resolve_timeline_jump_target(
+            self.active_tab,
+            self.active_group,
+            &self.search_query,
+            self.pending_search_query.as_deref(),
+            is_favorited,
+            hide_fav,
+        )
+        .unwrap_or(if is_favorited && hide_fav {
+            FilterTab::Favorites
+        } else {
+            FilterTab::All
+        });
+
+        let target_pos = self
+            .runtime
+            .engine
+            .locate_clip_timeline_index(id, target_tab)
+            .ok()
+            .flatten();
+        if target_pos.is_none() {
+            return false;
+        }
+
+        // Clear search fields BEFORE syncing `search_input` so the `InputEvent::Change` listener
+        // sees `"" == self.search_query` and becomes a zero-side-effect no-op.
+        self.search_debounce_task = None;
+        self.pending_search_query = None;
+        self.search_query.clear();
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+
+        self.active_group = None;
+        self.group_popover_open = false;
+        self.context_menu = None;
+        self.external_context_anchor_row = None;
+        self.alias_editing_id = None;
+        self.group_editing_id = None;
+        self.content_editing_id = None;
+        self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_manage_mode = false;
+        self.batch_group_modal_open = false;
+        self.color_picker = None;
+        self.multi_selection.clear();
+        let _ = self.stop_lan_drop_server();
+        if self.is_slim {
+            (self.on_request)(PanelRequest::HoverPreview(None));
+        }
+
+        if self.active_tab != target_tab {
+            self.active_tab = target_tab;
+            self.retarget_tab_spring(target_tab);
+        }
+        self.fetch_limit = compute_timeline_jump_fetch_limit(target_pos, self.fetch_limit);
+        self.active_index = None;
+        self.pointer_hovered_index = None;
+
+        self.refresh_items_with_scroll(cx, true);
+
+        let Some(new_idx) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
+        else {
+            return false;
+        };
+
+        let cfg = self.runtime.snapshot_config();
+        let stride = self.current_list_row_stride(&cfg).max(1.0);
+        let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
+        let effective_h = if vp_h >= stride {
+            vp_h
+        } else {
+            (cfg.effective_window_height() - 120.0).max(stride)
+        };
+        let visible_rows = ((effective_h / stride).floor() as usize).max(1);
+        let top_ix = compute_centered_scroll_top_index(new_idx, self.rows.len(), visible_rows);
+        self.list_state.scroll_to(ListOffset {
+            item_ix: top_ix,
+            offset_in_item: px(0.0),
+        });
+        if self.active_index == Some(new_idx) {
+            self.list_state.scroll_to_reveal_item(new_idx);
+            cx.notify();
+        } else {
+            self.select_index(new_idx, cx);
+        }
+        self.focus_panel_host(window, cx);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_active_group(
+        &mut self,
+        group_id: Option<GroupId>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.active_group = group_id;
+        self.refresh_items_with_scroll(cx, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_group(&self) -> Option<GroupId> {
+        self.active_group
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_selected_clip_id(&self) -> Option<ClipItemId> {
+        self.active_index
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(|row| match row {
+                RowEntry::Clip(s) => Some(s.id),
+                RowEntry::Vault(_) => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_logical_scroll_top_item(&self) -> usize {
+        self.list_state.logical_scroll_top().item_ix
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_live_search_input_focused(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::ExplicitShortcut,
+            window,
+            cx,
+        );
+        self.search_input
+            .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+        let _ = self.flush_pending_search(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_search_input_value(&self, cx: &gpui_kit::App) -> String {
+        self.search_input.read(cx).value().to_string()
     }
 
     pub(super) fn current_copied_label(&mut self) -> Option<String> {

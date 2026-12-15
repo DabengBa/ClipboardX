@@ -131,6 +131,7 @@ preview:
   semantic_masked_hint: "已启用防肩窥脱敏预览 · 直贴仍为完整原文"
   semantic_reveal: "显示原文"
   semantic_hide: "隐藏原文"
+  jump_to_timeline: "定位到时间线"
 context_menu:
   paste: "直贴上屏"
   paste_plain: "纯文本粘贴"
@@ -141,6 +142,7 @@ context_menu:
   clean_lowercase: "转小写"
   clean_uppercase: "转大写"
   pin_to_screen: "贴到屏幕（置顶贴纸）"
+  jump_to_timeline: "定位到时间线"
   pin_top: "固定到顶部"
   unpin_top: "取消固定"
   move_pin_up: "上移置顶"

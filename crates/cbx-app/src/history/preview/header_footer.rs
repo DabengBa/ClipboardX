@@ -398,6 +398,55 @@ pub(super) fn render_clean_top_meta(
         }
     };
 
+    let jump_timeline_chip: Option<AnyElement> = props.show_jump_to_timeline.then(|| {
+        let jump_cb = Rc::clone(&callbacks.on_jump_to_timeline);
+        let jump_id = summary.id;
+        div()
+            .id("top-jump-timeline-chip")
+            .debug_selector(|| "top-jump-timeline-chip".to_owned())
+            .cursor_pointer()
+            .px(px(spx(ui_scale, 7.5)))
+            .py(px(spx(ui_scale, 3.0)))
+            .rounded(px(spx(ui_scale, 6.0)))
+            .bg(palette.accent_blue_soft)
+            .hover(|s| s.opacity(0.86))
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 3.5)))
+            .text_size(px(spx(ui_scale, 10.0)))
+            .line_height(px(spx(ui_scale, 14.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent_blue)
+            .on_click(move |_, win, cx| {
+                if !was_blind_drag_consumed() {
+                    jump_cb(jump_id, win, cx);
+                }
+            })
+            .child(app_icon(
+                AppIcon::Clock,
+                spx(ui_scale, 10.5),
+                palette.accent_blue,
+            ))
+            .child(crate::t!("preview.jump_to_timeline").to_string())
+            .into_any_element()
+    });
+
+    let right_chips: Option<AnyElement> = match (jump_timeline_chip, utility_chip) {
+        (Some(jump_chip), Some(util_chip)) => Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 4.0)))
+                .child(jump_chip)
+                .child(util_chip)
+                .into_any_element(),
+        ),
+        (Some(jump_chip), None) => Some(div().flex_shrink_0().child(jump_chip).into_any_element()),
+        (None, Some(util_chip)) => Some(div().flex_shrink_0().child(util_chip).into_any_element()),
+        (None, None) => None,
+    };
+
     div()
         .w_full()
         .h(px(spx(ui_scale, 20.0)))
@@ -485,9 +534,7 @@ pub(super) fn render_clean_top_meta(
                         .child(meta_summary),
                 ),
         )
-        .when_some(utility_chip, |el, chip| {
-            el.child(div().flex_shrink_0().child(chip))
-        })
+        .when_some(right_chips, |el, chips| el.child(chips))
         .into_any_element()
 }
 
