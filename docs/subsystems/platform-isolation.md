@@ -20,7 +20,7 @@
      - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、两态无抢焦覆盖层被动按键路由、全局热键槽位规划与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
      - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）。托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（透明度蒙版）统一提供。macOS 菜单栏使用系统着色的模板，Windows、Linux 托盘和 macOS 小胶囊沿用彩色图标。
-     - `system` & `audio_cue`（能力探测契约、工作集修剪、系统原生 OCR 契约、回滚安全原子目录交换、外部 URL 与文件定位安全校验、零依赖内存 RIFF/WAVE 微音效合成与 75ms 突发节流 `play_sound_cue`）
+     - `system` & `audio_cue`（能力探测契约、工作集修剪、系统原生 OCR 契约、默认外置文本编辑器契约 `default_text_editor_command`、回滚安全原子目录交换、外部 URL 与文件定位安全校验、零依赖内存 RIFF/WAVE 微音效合成与 75ms 突发节流 `play_sound_cue`）
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - **全仓唯一允许 `unsafe_code` 的隔离区**，每块 `unsafe` 必附 `// SAFETY:`。
    - **三端互不依赖**，且同端内部严格划分为两层：
@@ -44,15 +44,15 @@
 | 故障现象 | 唯一落刀文件 |
 | :--- | :--- |
 | Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
-| Windows 系统路径定位（`explorer.exe /select,"<path>"` 剥离 `\\?\` / `\\?\UNC\`、解码 `file://` URI 与相对路径绝对化）、确认弹窗与 WinRT OCR | `crates/platform/cbx-platform-win/src/system.rs` |
-| Windows `Win+V` 钩子或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` |
-| Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、失效 `CF_HDROP` 过滤、双格式图片写入与单锁原子 4 项隐私标记发射 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
+| Windows 系统路径定位（`explorer.exe /select,"<path>"` 剥离 `\\?\` / `\\?\UNC\`、解码 `file://` URI 与相对路径绝对化）、确认弹窗、默认编辑器、WinMM `waveOut` 15s 租约音效与 WinRT OCR | `crates/platform/cbx-platform-win/src/system.rs` + `src/ffi/audio.rs` |
+| Windows `Win+V` 无锁环形缓冲钩子（15s 静默卸钩自愈看门狗）或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` + `src/ffi/kbd_hook.rs` |
+| Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、锁外 `CF_HDROP` 本地卷探盘、挂起延迟渲染 owner 防死锁、双格式图片写入与单锁原子 4 项隐私标记发射 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
 | Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护） | `crates/platform/cbx-platform-win/src/display.rs` |
 | Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略、盲拖仅走原生门禁（`performWindowDragWithEvent:` 校验 `LeftMouseDown` 与 `windowNumber` + `NSEventTrackingRunLoopMode` 回退） | `crates/platform/cbx-platform-macos/src/window.rs` |
 | macOS 屏幕放大镜像素网格 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
-| macOS `NSPasteboard` 剪贴板读写（`NSArray`/`NSData`/`NSString` 全量 `isKindOfClass:` 类型防护、`max_text_bytes` 有界文本、UTF-16 原始 `NSData` BOM/字节序有界回退解码、按已声明 UTI 过滤与 `Oversized` 别名短路/禁超限 PNG 回退 TIFF、单次事务隐私标记发射） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc}.rs` |
+| macOS `NSPasteboard` 剪贴板读写（原子多格式合并写入、只读 `read_clipboard_for_capture` 与隐私标记发射、UTF-16 有界回退解码、`NSArray`/`NSData`/`NSString` 全量类型防护与 `Oversized` 别名短路） | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `src/ffi/{appkit,objc,pasteboard}.rs` |
 | macOS 原生拖出（优先非辅助可见主面板/贴纸，拒选 `NSStatusBarWindow` 与辅助弹窗，校验 `windowNumber > 0`） | `crates/platform/cbx-platform-macos/src/drag.rs` |
 | macOS `NonactivatingPanel` 被动 keyWindow 追踪、`yieldActivationToApplication:` 焦点排空栅栏与悬停预览/托盘/右键/取色浮窗透明自绘阴影（禁用 `Titled` 原生黑线） | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS 托盘（左键切换面板 + 零 GPU 原生 `NSMenu` 右键菜单）、零 GPU 常驻主线程 `NSApplication` Accessory 事件泵、纯原生零 Metal `NSPanel + NSVisualEffectView + CAGradientLayer` 侧边小胶囊、双进程热分离（60s 热驻留后无闪烁原地交接退出 `ClipboardX-ui`），以及默认零 Metal 纯 2D `IOSurface + CALayer` 软件光栅呈现（`gpui-pre-apple`/`gpui-pre-macos` 共享 `gpui-pre-swrast` 内核，空闲 100ms/2s 与遮挡期自动 `IOSurfaceSetPurgeable` 回收，支持 `GPUI_MACOS_RENDERER=metal` 回退） | `crates/platform/cbx-platform-macos/src/desktop.rs` + `src/ffi/{daemon_host,capsule}.rs` + `GXSZone/gpui-pre-patches` |
@@ -61,8 +61,8 @@
 | Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |
 | Linux X11 剪贴板读写与 `INCR` 增量分片（写侧引用计数退订外部 `PropertyChangeMask`、同槽位非 `INCR` 复用取消与零窗口拦截；读侧 600ms 块间刷新 + 5s 总上限、`bytes_after` 显式删属性、按目标隔离属性、非文本超限 Fail-Closed 与读后 owner 防撕裂） | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `src/ffi/x11_clipboard.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽（原生 X11 与强制 XWayland 启动） | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
-| Linux Wayland 剪贴板受控探针读写、`wl-paste --watch` 消费 `CLIPBOARD_STATE`（`data`/`nil`/`clear`/`sensitive` 短路零触碰明文）与基于 `resume_baseline_epoch` 的暂停/恢复基线重建、`wl-copy` 后台 `EINTR` 安全防僵尸回收与失败路径原地回收、`write_batch` 按需探测 `wl-copy --sensitive`（v2.3.0+ 原生发射 `x-kde-passwordManagerHint`；旧版由延长自回环抑制与上层 30 秒智能自毁清理兜底） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
-| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴（`CLOCK_MONOTONIC` 时间戳、单帧单键原子发送、`EINTR` 重试与短写撕裂防污染回滚）、`restore_token` 与原生 Wayland 拖拽诚实能力降级（含 XWayland 存在时仍返回 `Unsupported` 并与 `PlatformCapabilities::native_drag_out = false` 对齐） | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` + `src/ffi/eis.rs` |
+| Linux Wayland 原生零子进程 Data-Control 协议（纯 Rust 直连 `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`，优先 `ext_data_control_manager_v1` 回退 `zwlr_data_control_manager_v1`、单连接多 MIME 原子读写与 `x-kde-passwordManagerHint` 隐私发射、0Hz `poll(2)` 事件流监视 + 极端受限回退） | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` + `src/ffi/{wayland_wire,wayland_data_control}.rs` |
+| Linux Wayland XDG Portal `GlobalShortcuts`（沙箱感知免误注册）、`RemoteDesktop` 会话、`EIS` 直贴（含 `SCM_RIGHTS` XKB v1 keymap 动态 `'v'` 映射支持 Dvorak/Colemak/AZERTY）与原生 Wayland 拖拽诚实能力降级 | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` + `src/ffi/{eis,eis_wire,eis_keymap,portal,portal_remote_desktop}.rs` |
 | 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
 | 局域网扫码秒传（按需随机端口 + 一次性 Token）与客户端 E2EE WebDAV 增量同步 | `crates/cbx-sync/src/` |
 | 全局界面等比缩放与无描边色阶 | `crates/cbx-ui-primitives` + `crates/cbx-model/src/settings.rs` |
@@ -82,4 +82,4 @@
 
 ## 4. 自动化架构公理门禁
 
-由 `cargo test -p cbx-model --test architecture_axioms` 自动校验全部架构不变量。
+由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene}.rs`）结合词法状态机剥离注释与字符串字面量，自动校验全部 21 项架构不变量（涵盖 14-Crate DAG、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、三端 PE/GLIBC 打包校验门禁及 1,500 行高内聚上限）。

@@ -96,6 +96,160 @@ pub trait SystemBackend: Send + Sync {
     fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+
+    /// Resolves the OS default blocking text-editor executable and arguments for `file_path`
+    /// when the user has not configured a custom external editor command.
+    fn default_text_editor_command(&self, file_path: &Path) -> (String, Vec<String>) {
+        (
+            "xdg-open".to_owned(),
+            vec![file_path.to_string_lossy().into_owned()],
+        )
+    }
+}
+
+/// Splits a user-configured editor command string into executable and argument tokens,
+/// supporting single-quoted and double-quoted paths with spaces while preserving Windows
+/// path backslashes (`\`).
+pub fn parse_editor_command_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' && chars.peek() == Some(&'"') {
+                let _ = chars.next();
+                current.push('"');
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+
+    tokens
+}
+
+fn editor_requires_auto_wait_flag(program: &str, existing_args: &[String]) -> bool {
+    let has_wait = existing_args
+        .iter()
+        .any(|arg| arg == "--wait" || arg == "-w");
+    if has_wait {
+        return false;
+    }
+    let exe_name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        exe_name.as_str(),
+        "code"
+            | "code.exe"
+            | "code.cmd"
+            | "code-insiders"
+            | "code-insiders.exe"
+            | "zed"
+            | "zed.exe"
+            | "subl"
+            | "subl.exe"
+    )
+}
+
+/// Builds a blocking `(program, args)` invocation from a user- or env-configured editor command,
+/// auto-injecting `--wait` for known detached GUI editors (`code`, `zed`, `subl`) when omitted
+/// and substituting `{file}` placeholders (or appending `file_str`).
+pub fn build_configured_editor_invocation(
+    raw_cmd: &str,
+    file_str: &str,
+) -> Result<(String, Vec<String>), String> {
+    let tokens = parse_editor_command_tokens(raw_cmd);
+    let Some((program_raw, tail)) = tokens.split_first() else {
+        return Err("external editor command contains no executable token".to_owned());
+    };
+    let program = program_raw.trim();
+    if program.is_empty() {
+        return Err("external editor executable name is empty".to_owned());
+    }
+
+    let raw_args = tail.to_vec();
+    let mut final_args = Vec::with_capacity(raw_args.len() + 2);
+    if editor_requires_auto_wait_flag(program, &raw_args) {
+        final_args.push("--wait".to_owned());
+    }
+
+    let mut replaced_placeholder = false;
+    for arg in raw_args {
+        if arg.contains("{file}") {
+            final_args.push(arg.replace("{file}", file_str));
+            replaced_placeholder = true;
+        } else {
+            final_args.push(arg);
+        }
+    }
+
+    if !replaced_placeholder {
+        final_args.push(file_str.to_owned());
+    }
+
+    Ok((program.to_owned(), final_args))
+}
+
+/// Resolves Linux's default text editor command by checking `VISUAL`, then `EDITOR`, and
+/// finally falling back to `xdg-open`.
+pub fn resolve_linux_default_editor_command(
+    file_path: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> (String, Vec<String>) {
+    let file_str = file_path.to_string_lossy().into_owned();
+    for var_name in ["VISUAL", "EDITOR"] {
+        if let Some(env_cmd) = env_lookup(var_name)
+            && !env_cmd.trim().is_empty()
+            && let Ok(inv) = build_configured_editor_invocation(&env_cmd, &file_str)
+        {
+            return inv;
+        }
+    }
+    ("xdg-open".to_owned(), vec![file_str])
 }
 
 /// Validates that `url` is a safe `http://` or `https://` URL without control characters.

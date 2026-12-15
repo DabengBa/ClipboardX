@@ -603,6 +603,24 @@ impl PlatformCapabilities {
         self.session.is_wayland() && !self.global_hotkey_supported && !self.portal_global_shortcuts
     }
 
+    /// Returns `true` when the main floating panel must use WM-managed `WindowKind::Floating`
+    /// rather than override-redirect `WindowKind::PopUp` so 8-edge resize and focus tracking work.
+    pub const fn uses_floating_main_panel_window(&self) -> bool {
+        self.session.is_x11()
+    }
+
+    /// Returns `true` when blind-drag window moves must route through toolkit `xdg_toplevel.move`
+    /// rather than direct OS native drag APIs.
+    pub const fn uses_toolkit_window_move_for_blind_drag(&self) -> bool {
+        self.session.is_wayland()
+    }
+
+    /// Returns `true` when login autostart settings should surface the Wayland compositor /
+    /// Background Portal hint banner.
+    pub const fn requires_autostart_portal_hint(&self) -> bool {
+        self.session.is_wayland()
+    }
+
     pub const fn has_custom_shadow_margin(&self) -> bool {
         self.custom_shadow_margin_logical > 0.0
     }
@@ -1143,5 +1161,39 @@ mod tests {
         assert!(!linux.daemon_requires_main_thread_event_pump());
         assert!(!linux.supports_native_standby_capsule());
         assert_eq!(linux.ephemeral_ui_worker_warm_standby_secs(), 0);
+    }
+
+    #[test]
+    fn property_orthogonal_semantic_capability_predicates_match_display_sessions() {
+        let win = PlatformCapabilities::windows_desktop();
+        let mac = PlatformCapabilities::macos_cocoa(true);
+        let x11 = PlatformCapabilities::linux_x11();
+        let xwayland = PlatformCapabilities::linux_wayland(
+            true,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+        );
+        let pure_wayland = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandCompositorRestricted,
+        );
+
+        let presets = [win, mac, x11, xwayland, pure_wayland];
+        for caps in presets {
+            assert_eq!(
+                caps.uses_floating_main_panel_window(),
+                caps.session.is_x11(),
+                "floating main panel must only activate on X11"
+            );
+            assert_eq!(
+                caps.uses_toolkit_window_move_for_blind_drag(),
+                caps.session.is_wayland(),
+                "toolkit blind-drag move must only activate on Wayland"
+            );
+            assert_eq!(
+                caps.requires_autostart_portal_hint(),
+                caps.session.is_wayland(),
+                "autostart portal hint must only activate on Wayland"
+            );
+        }
     }
 }

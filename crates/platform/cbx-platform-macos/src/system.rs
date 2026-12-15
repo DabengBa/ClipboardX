@@ -619,6 +619,17 @@ impl SystemBackend for MacosSystemBackend {
             let _ = cue;
         }
     }
+
+    fn default_text_editor_command(&self, file_path: &Path) -> (String, Vec<String>) {
+        (
+            "open".to_owned(),
+            vec![
+                "-W".to_owned(),
+                "-t".to_owned(),
+                file_path.to_string_lossy().into_owned(),
+            ],
+        )
+    }
 }
 
 #[cfg(test)]

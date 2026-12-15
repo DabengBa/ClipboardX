@@ -154,6 +154,15 @@
 - **铁证**：社区实测目录膨胀 `14.2 GB` 排查记录（2026-12-11；已固化为 `disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced`）。
 - **Seen**：1（2026-12-11）
 
+### 20. 业务层严禁隐式平台分支与 `cas_thumb_bytes()` 伪屏障，公理扫描器必须用词法状态机剥离注释与字符串
+- **规则**：
+  1. `cbx-app` 与 `cbx-shell-fsm` 生产代码严禁出现 `.is_wayland()`、`.is_x11()`、`OsKind::Windows/MacOs/Linux` 分支或 `#[cfg(unix|windows)]`；任何平台行为差异必须收口为 `PlatformCapabilities` 的正交语义能力位或下沉到 `cbx-platform-shared` 的 Trait（例如 `SystemBackend::default_text_editor_command`）。
+  2. 同步等待单写者 `CoreEngineActor` 完成前置异步命令必须调用零 I/O 的 `engine.sync_barrier()`，严禁把扫描磁盘目录的 `cas_thumb_bytes()` 当作伪屏障。
+  3. 架构公理源码扫描不得用 `line.split("//")` 粗糙截断，必须使用词法状态机跳过嵌套块注释、原始字符串和含 `https://` 的普通字符串字面量，防止误报或漏检。
+- **原因**：分散的 `.is_wayland()` / `OsKind::` 分支会让平台逻辑反复渗透进 UI 与状态机；用 `cas_thumb_bytes()` 做屏障会在每次锁库、筛选和恢复时无谓触发全目录磁盘统计；简单 `//` 切分会把含 URL 的同一行后半截误当注释跳过检查。
+- **铁证**：全仓历史 Issue 深度治理重构与模块化公理门禁升级（2026-12-16；已固化为 `business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching`、`production_app_forbids_cas_thumb_bytes_as_sync_barrier`、`counterexample_lexical_scanner_handles_nested_block_comments_urls_and_raw_strings`）。
+- **Seen**：1（2026-12-16）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引

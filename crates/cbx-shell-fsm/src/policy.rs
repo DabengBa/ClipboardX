@@ -156,7 +156,7 @@ pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bo
 /// non-`LeftMouseDown` event into `-[NSWindow performWindowDragWithEvent:]` (raising an AppKit
 /// exception), and on X11 duplicates `_NET_WM_MOVERESIZE`.
 pub const fn should_use_toolkit_window_move_for_blind_drag(caps: &PlatformCapabilities) -> bool {
-    caps.session.is_wayland()
+    caps.uses_toolkit_window_move_for_blind_drag()
 }
 
 /// Evaluates whether the custom tray context menu should close based on outside clicks and focus.

@@ -710,6 +710,12 @@ impl SystemBackend for LinuxSystemBackend {
             Vec::new()
         }
     }
+
+    fn default_text_editor_command(&self, file_path: &Path) -> (String, Vec<String>) {
+        cbx_platform_shared::resolve_linux_default_editor_command(file_path, |k| {
+            std::env::var(k).ok()
+        })
+    }
 }
 
 #[cfg(test)]

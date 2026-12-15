@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::CoreEngineActor;
-use cbx_model::{ClipItemId, ClipboardPayload, OsKind, SmartSubtype};
+use cbx_model::{ClipItemId, ClipboardPayload, SmartSubtype};
+use cbx_platform::{SystemBackend, build_configured_editor_invocation};
 
 use super::config_persister::push_toast_to_slot;
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
@@ -82,168 +83,26 @@ pub(crate) fn resolve_scratch_extension(
     }
 }
 
-/// Splits a user-configured editor command string into executable and argument tokens,
-/// supporting single-quoted and double-quoted paths with spaces while preserving Windows
-/// path backslashes (`\`).
-pub(crate) fn parse_editor_command_tokens(raw: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = raw.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-
-        if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '\\' && chars.peek() == Some(&'"') {
-                let _ = chars.next();
-                current.push('"');
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-
-        match ch {
-            '\'' => {
-                in_single = true;
-                in_token = true;
-            }
-            '"' => {
-                in_double = true;
-                in_token = true;
-            }
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            other => {
-                current.push(other);
-                in_token = true;
-            }
-        }
-    }
-
-    if in_token {
-        tokens.push(current);
-    }
-
-    tokens
-}
-
-fn editor_requires_auto_wait_flag(program: &str, existing_args: &[String]) -> bool {
-    let has_wait = existing_args
-        .iter()
-        .any(|arg| arg == "--wait" || arg == "-w");
-    if has_wait {
-        return false;
-    }
-    let exe_name = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    matches!(
-        exe_name.as_str(),
-        "code"
-            | "code.exe"
-            | "code.cmd"
-            | "code-insiders"
-            | "code-insiders.exe"
-            | "zed"
-            | "zed.exe"
-            | "subl"
-            | "subl.exe"
-    )
-}
-
-fn build_configured_invocation(
-    raw_cmd: &str,
-    file_str: &str,
-) -> Result<(String, Vec<String>), String> {
-    let tokens = parse_editor_command_tokens(raw_cmd);
-    let Some((program_raw, tail)) = tokens.split_first() else {
-        return Err("external editor command contains no executable token".to_owned());
-    };
-    let program = program_raw.trim();
-    if program.is_empty() {
-        return Err("external editor executable name is empty".to_owned());
-    }
-
-    let raw_args = tail.to_vec();
-    let mut final_args = Vec::with_capacity(raw_args.len() + 2);
-    if editor_requires_auto_wait_flag(program, &raw_args) {
-        final_args.push("--wait".to_owned());
-    }
-
-    let mut replaced_placeholder = false;
-    for arg in raw_args {
-        if arg.contains("{file}") {
-            final_args.push(arg.replace("{file}", file_str));
-            replaced_placeholder = true;
-        } else {
-            final_args.push(arg);
-        }
-    }
-
-    if !replaced_placeholder {
-        final_args.push(file_str.to_owned());
-    }
-
-    Ok((program.to_owned(), final_args))
-}
-
 /// Resolves the executable and argument list used to open `file_path` in an external editor
-/// and block until editing finishes, driven purely by [`OsKind`] and `configured_cmd`.
+/// and block until editing finishes, preferring `configured_cmd` and falling back to the active
+/// platform [`SystemBackend::default_text_editor_command`].
 pub(crate) fn build_external_editor_invocation(
-    os: OsKind,
+    system: &dyn SystemBackend,
     configured_cmd: &str,
     file_path: &Path,
-    env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, Vec<String>), String> {
-    let file_str = file_path.to_string_lossy().into_owned();
     let trimmed = configured_cmd.trim();
     if !trimmed.is_empty() {
-        return build_configured_invocation(trimmed, &file_str);
+        let file_str = file_path.to_string_lossy();
+        return build_configured_editor_invocation(trimmed, &file_str);
     }
-
-    match os {
-        OsKind::Windows => Ok(("notepad.exe".to_owned(), vec![file_str])),
-        OsKind::MacOs => Ok((
-            "open".to_owned(),
-            vec!["-W".to_owned(), "-t".to_owned(), file_str],
-        )),
-        OsKind::Linux => {
-            for var_name in ["VISUAL", "EDITOR"] {
-                if let Some(env_cmd) = env_lookup(var_name)
-                    && !env_cmd.trim().is_empty()
-                    && let Ok(inv) = build_configured_invocation(&env_cmd, &file_str)
-                {
-                    return Ok(inv);
-                }
-            }
-            Ok(("xdg-open".to_owned(), vec![file_str]))
-        }
-    }
+    Ok(system.default_text_editor_command(file_path))
 }
 
 struct ExternalEditorSessionDeps {
     engine: CoreEngineActor,
     data_dir: PathBuf,
-    os_kind: OsKind,
+    system: Arc<dyn SystemBackend>,
     configured_cmd: String,
     id: ClipItemId,
     toast_slot: PendingToastSlot,
@@ -268,7 +127,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
     let ExternalEditorSessionDeps {
         engine,
         data_dir,
-        os_kind,
+        system,
         configured_cmd,
         id,
         toast_slot,
@@ -319,9 +178,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
     }
 
     let (program, args) =
-        match build_external_editor_invocation(os_kind, &configured_cmd, &scratch_path, |key| {
-            std::env::var(key).ok()
-        }) {
+        match build_external_editor_invocation(system.as_ref(), &configured_cmd, &scratch_path) {
             Ok(inv) => inv,
             Err(err) => {
                 tracing::warn!(error = %err, "invalid external editor command configuration");
@@ -389,7 +246,7 @@ impl AppRuntime {
         let deps = ExternalEditorSessionDeps {
             engine: self.engine.clone(),
             data_dir: self.data_dir.clone(),
-            os_kind: self.cached_capabilities.os_kind(),
+            system: Arc::clone(&self.platform.system),
             configured_cmd: self.snapshot_config().external_editor_command.clone(),
             id,
             toast_slot: Arc::clone(&self.pending_toast),
@@ -472,6 +329,8 @@ mod tests {
 
     #[test]
     fn parse_editor_command_tokens_handles_quotes_spaces_and_windows_backslashes() {
+        use cbx_platform::parse_editor_command_tokens;
+
         let win_vscode = "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait";
         assert_eq!(
             parse_editor_command_tokens(win_vscode),
@@ -500,14 +359,14 @@ mod tests {
 
     #[test]
     fn build_external_editor_invocation_auto_injects_wait_and_supports_placeholder() {
+        let bundle = cbx_platform::PlatformBundle::detect();
         let sample = Path::new("/tmp/editor_scratch/clip-7.rs");
 
         // Auto-injects `--wait` for VS Code, Zed, and Sublime Text when omitted.
         let (prog, args) = build_external_editor_invocation(
-            OsKind::Windows,
+            bundle.system.as_ref(),
             "\"C:\\Program Files\\Microsoft VS Code\\Code.exe\"",
             sample,
-            |_| None,
         )
         .unwrap_or_default();
         assert_eq!(prog, "C:\\Program Files\\Microsoft VS Code\\Code.exe");
@@ -518,10 +377,9 @@ mod tests {
 
         // Does not duplicate `--wait` when `-w` or `--wait` is already passed, and honors `{file}`.
         let (prog2, args2) = build_external_editor_invocation(
-            OsKind::MacOs,
+            bundle.system.as_ref(),
             "subl -w --new-window {file}",
             sample,
-            |_| None,
         )
         .unwrap_or_default();
         assert_eq!(prog2, "subl");
@@ -535,7 +393,7 @@ mod tests {
         );
 
         let (prog3, args3) =
-            build_external_editor_invocation(OsKind::Linux, "zed", sample, |_| None)
+            build_external_editor_invocation(bundle.system.as_ref(), "zed", sample)
                 .unwrap_or_default();
         assert_eq!(prog3, "zed");
         assert_eq!(
@@ -545,63 +403,51 @@ mod tests {
     }
 
     #[test]
-    fn build_external_editor_invocation_resolves_os_defaults_and_linux_env_chain() {
+    fn build_external_editor_invocation_delegates_empty_cmd_to_system_backend_and_linux_env_chain()
+    {
+        use cbx_platform::resolve_linux_default_editor_command;
+
+        let bundle = cbx_platform::PlatformBundle::detect();
         let sample = Path::new("/tmp/clip-1.txt");
         let expected_path = sample.to_string_lossy().into_owned();
 
-        // Windows default -> notepad.exe <file>
-        let win_def = build_external_editor_invocation(OsKind::Windows, "   ", sample, |_| None);
+        let delegated = build_external_editor_invocation(bundle.system.as_ref(), "   ", sample);
         assert_eq!(
-            win_def,
-            Ok(("notepad.exe".to_owned(), vec![expected_path.clone()]))
-        );
-
-        // macOS default -> open -W -t <file>
-        let mac_def = build_external_editor_invocation(OsKind::MacOs, "", sample, |_| None);
-        assert_eq!(
-            mac_def,
-            Ok((
-                "open".to_owned(),
-                vec!["-W".to_owned(), "-t".to_owned(), expected_path.clone()]
-            ))
+            delegated,
+            Ok(bundle.system.default_text_editor_command(sample))
         );
 
         // Linux prefers VISUAL over EDITOR, and auto-completes `--wait` if VISUAL is `code`.
-        let linux_visual =
-            build_external_editor_invocation(OsKind::Linux, "", sample, |k| match k {
-                "VISUAL" => Some("code".to_owned()),
-                "EDITOR" => Some("nano".to_owned()),
-                _ => None,
-            });
+        let linux_visual = resolve_linux_default_editor_command(sample, |k| match k {
+            "VISUAL" => Some("code".to_owned()),
+            "EDITOR" => Some("nano".to_owned()),
+            _ => None,
+        });
         assert_eq!(
             linux_visual,
-            Ok((
+            (
                 "code".to_owned(),
                 vec!["--wait".to_owned(), expected_path.clone()]
-            ))
+            )
         );
 
         // Linux falls back to EDITOR when VISUAL is unset/blank.
-        let linux_editor =
-            build_external_editor_invocation(OsKind::Linux, "", sample, |k| match k {
-                "VISUAL" => Some("   ".to_owned()),
-                "EDITOR" => Some("nvim -u NONE".to_owned()),
-                _ => None,
-            });
+        let linux_editor = resolve_linux_default_editor_command(sample, |k| match k {
+            "VISUAL" => Some("   ".to_owned()),
+            "EDITOR" => Some("nvim -u NONE".to_owned()),
+            _ => None,
+        });
         assert_eq!(
             linux_editor,
-            Ok((
+            (
                 "nvim".to_owned(),
                 vec!["-u".to_owned(), "NONE".to_owned(), expected_path.clone()]
-            ))
+            )
         );
 
         // Linux falls back to xdg-open when neither VISUAL nor EDITOR is set.
-        let linux_fallback = build_external_editor_invocation(OsKind::Linux, "", sample, |_| None);
-        assert_eq!(
-            linux_fallback,
-            Ok(("xdg-open".to_owned(), vec![expected_path]))
-        );
+        let linux_fallback = resolve_linux_default_editor_command(sample, |_| None);
+        assert_eq!(linux_fallback, ("xdg-open".to_owned(), vec![expected_path]));
     }
 
     #[test]
@@ -656,23 +502,19 @@ mod tests {
         assert!(fs::write(&fixture_path, b"external-edited-line\nsecond-line").is_ok());
 
         // Fast cross-OS stub command (pure cmd.exe `copy` on Windows, `cp` on Unix; never powershell.exe).
-        let os_kind = OsKind::from_std_env();
-        let stub_cmd = match os_kind {
-            OsKind::Windows => {
-                format!(
-                    "cmd.exe /d /c copy /y \"{}\" {{file}}",
-                    fixture_path.display()
-                )
-            }
-            OsKind::MacOs | OsKind::Linux => {
-                format!("cp \"{}\" {{file}}", fixture_path.display())
-            }
+        let stub_cmd = if std::env::consts::OS == "windows" {
+            format!(
+                "cmd.exe /d /c copy /y \"{}\" {{file}}",
+                fixture_path.display()
+            )
+        } else {
+            format!("cp \"{}\" {{file}}", fixture_path.display())
         };
 
         run_external_editor_session(ExternalEditorSessionDeps {
             engine: rt.engine.clone(),
             data_dir: dir.clone(),
-            os_kind,
+            system: Arc::clone(&rt.platform.system),
             configured_cmd: stub_cmd,
             id: item_id,
             toast_slot: Arc::clone(&rt.pending_toast),

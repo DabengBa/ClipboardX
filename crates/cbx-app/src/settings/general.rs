@@ -267,7 +267,7 @@ impl SettingsView {
             ))
             .child(row_b)
             .when(
-                cfg.launch_at_startup && self.cached_capabilities.session.is_wayland(),
+                cfg.launch_at_startup && self.cached_capabilities.requires_autostart_portal_hint(),
                 |el| {
                     el.child(
                         status_banner(

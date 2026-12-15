@@ -124,7 +124,7 @@ pub fn platform_meta_key_label() -> &'static str {
 /// drive 8-edge `_NET_WM_MOVERESIZE`, and keep IME and fullscreen stacking intact. Windows,
 /// macOS, and Wayland keep [`WindowKind::PopUp`].
 pub fn main_panel_window_kind_for(caps: &PlatformCapabilities) -> WindowKind {
-    if caps.session.is_x11() {
+    if caps.uses_floating_main_panel_window() {
         WindowKind::Floating
     } else {
         WindowKind::PopUp
