@@ -73,6 +73,7 @@ fn seed_text_clip(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
         native_formats: Vec::new(),
         source_app_name: Some(app_name.to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: ts_ms,
     };
     let res = rt.engine.ingest_event(event);

@@ -312,6 +312,7 @@ fn cold_storage_fts5_fallback_recalls_evicted_entries_with_zero_misses() -> Test
                 native_formats: Vec::new(),
                 source_app_name: Some(app_name.to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 10_000 + (idx as i64) * 100,
             })?
             .ok_or("expected ingested clip id")?;
@@ -471,6 +472,7 @@ fn actor_concurrent_commands_publish_password_free_snapshots_and_load_vault_secr
                     native_formats: Vec::new(),
                     source_app_name: Some(format!("WorkerApp{tid}")),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 50_000 + (tid * 100 + step) as i64,
                 })?;
                 if step % 3 == 0
@@ -612,6 +614,7 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
                                 native_formats: Vec::new(),
                                 source_app_name: Some("PropSuite".to_owned()),
                                 source_app_id: None,
+                                source_window_title: None,
                                 captured_at_ms: ts,
                             })
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -704,6 +707,7 @@ fn counterexample_engine_batch_delete_624_items_publishes_single_snapshot_and_re
             native_formats: Vec::new(),
             source_app_name: Some("Notes".to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: 1_000,
         })?
         .ok_or("expected pinned item id")?;
@@ -717,6 +721,7 @@ fn counterexample_engine_batch_delete_624_items_publishes_single_snapshot_and_re
             native_formats: Vec::new(),
             source_app_name: Some("Notes".to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: 2_000,
         })?
         .ok_or("expected favorited item id")?;
@@ -732,6 +737,7 @@ fn counterexample_engine_batch_delete_624_items_publishes_single_snapshot_and_re
                 native_formats: Vec::new(),
                 source_app_name: Some("Capture".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 3_000 + idx as i64,
             })?
             .ok_or("expected ephemeral item id")?;
@@ -917,6 +923,7 @@ fn property_locate_clip_timeline_index_matches_complete_and_partial_mirrors() ->
                     native_formats: Vec::new(),
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 50_000 + (idx / 2) * 100,
                 })?
                 .ok_or("expected ingested clip id")?;

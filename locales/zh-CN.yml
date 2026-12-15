@@ -80,6 +80,7 @@ footer:
   password_only: "仅贴密码"
 preview:
   source: "来源"
+  source_window: "窗口"
   size: "大小"
   time: "时间"
   chars_lines: "字符 / 行"

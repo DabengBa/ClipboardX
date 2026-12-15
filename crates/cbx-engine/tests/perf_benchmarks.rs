@@ -203,6 +203,7 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
             native_formats: Vec::new(),
             source_app_name: Some("BenchApp".to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: base_ms + i as i64,
         })?;
     }

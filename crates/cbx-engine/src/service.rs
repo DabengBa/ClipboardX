@@ -24,7 +24,10 @@ use crate::inspector::inspect_text;
 use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
 use crate::search::SearchContext;
-use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
+use crate::text_hygiene::{
+    SEARCH_TEXT_INDEX_LIMIT_BYTES, attach_source_window_title_meta, truncate_preview,
+    truncate_utf8_bytes,
+};
 
 pub use crate::text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
@@ -153,9 +156,12 @@ impl ClipboardService {
             native_formats,
             source_app_name,
             source_app_id,
+            source_window_title,
             captured_at_ms,
         } = event;
 
+        let raw_win_title = source_window_title.as_deref();
+        let src_app = source_app_name.as_deref();
         let mut exact_plain_for_merge: Option<String> = None;
         let mut plain_sha256: Option<String> = None;
 
@@ -211,6 +217,9 @@ impl ClipboardService {
                 meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
                 meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
                 attach_semantic_meta(&mut meta, &inspected.insights);
+                let mask_title =
+                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
                     content_hash: hash,
@@ -301,6 +310,9 @@ impl ClipboardService {
                 meta.insert("has_html".to_owned(), json!(html.is_some()));
                 meta.insert("has_rtf".to_owned(), json!(rtf.is_some()));
                 attach_semantic_meta(&mut meta, &inspected.insights);
+                let mask_title =
+                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
                     content_hash: hash,
@@ -360,12 +372,12 @@ impl ClipboardService {
                 formats.extend(self.stage_native_formats(native_formats)?);
 
                 let preview = format!("截图 {width}×{height} · {}", format_bytes(stored_size));
-                let meta = json!({
-                    "width": width,
-                    "height": height,
-                    "format": format_tag,
-                    "original_bytes": raw_size,
-                });
+                let mut meta = Map::new();
+                meta.insert("width".to_owned(), json!(width));
+                meta.insert("height".to_owned(), json!(height));
+                meta.insert("format".to_owned(), json!(format_tag));
+                meta.insert("original_bytes".to_owned(), json!(raw_size));
+                attach_source_window_title_meta(&mut meta, raw_win_title, src_app, false);
 
                 NewClipRecord {
                     content_hash: hash,
@@ -378,7 +390,7 @@ impl ClipboardService {
                     payload_inline: None,
                     blob_ref: Some(blob_ref),
                     thumb_ref,
-                    meta_json: meta.to_string(),
+                    meta_json: Value::Object(meta).to_string(),
                     source_app_name,
                     source_app_id,
                     byte_size: stored_size,
@@ -405,7 +417,10 @@ impl ClipboardService {
                 };
                 let indexed_text = truncate_utf8_bytes(&joined, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
-                let meta = json!({ "file_count": paths.len(), "paths": paths });
+                let mut meta = Map::new();
+                meta.insert("file_count".to_owned(), json!(paths.len()));
+                meta.insert("paths".to_owned(), json!(paths));
+                attach_source_window_title_meta(&mut meta, raw_win_title, src_app, false);
 
                 let mut formats =
                     vec![self.stage_canonical_bytes(CANONICAL_MIME_URI_LIST, joined.as_bytes())?];
@@ -422,7 +437,7 @@ impl ClipboardService {
                     payload_inline: Some(serialized),
                     blob_ref: None,
                     thumb_ref: None,
-                    meta_json: meta.to_string(),
+                    meta_json: Value::Object(meta).to_string(),
                     source_app_name,
                     source_app_id,
                     byte_size: 0,
@@ -1117,6 +1132,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 1000,
                 },
                 &cfg,
@@ -1187,6 +1203,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 10_000,
                 },
                 &cfg,
@@ -1219,6 +1236,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 20_000,
                 },
                 &cfg,
@@ -1272,6 +1290,7 @@ mod tests {
                     ],
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 1_000,
                 },
                 &cfg,
@@ -1318,6 +1337,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("Browser".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 2_000,
                 },
                 &cfg,
@@ -1361,6 +1381,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("Notes".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 5_000,
                 },
                 &cfg,
@@ -1410,6 +1431,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 42_000,
                 },
                 &cfg,
@@ -1447,6 +1469,7 @@ mod tests {
                     native_formats: Vec::new(),
                     source_app_name: Some("Feishu".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: 88_000,
                 },
                 &cfg,

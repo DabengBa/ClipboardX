@@ -187,6 +187,7 @@ pub fn sanitize_meta_json_for_sync(raw: &str) -> String {
         return "{}".to_owned();
     };
     const FORBIDDEN_MACHINE_KEYS: &[&str] = &[
+        cbx_model::META_KEY_SOURCE_WINDOW_TITLE,
         "window_origin",
         "remembered_window_origin",
         "window_bounds",
@@ -1370,6 +1371,7 @@ mod tests {
             thumb_ref: None,
             meta_json: json!({
                 "chars": plain.len(),
+                "source_window_title": "Confidential Spec - Google Chrome",
                 "window_origin": [120, 340],
                 "toggle_hotkey": "Alt+V"
             })
@@ -1412,6 +1414,7 @@ mod tests {
         let clip = ev.clip.as_ref().ok_or("expected clip envelope")?;
         assert_eq!(clip.formats.len(), 2, "NativeRaw stream must be stripped");
         assert!(clip.formats.iter().all(|f| f.format_name != "Biff12"));
+        assert!(!clip.meta_json.contains("source_window_title"));
         assert!(!clip.meta_json.contains("window_origin"));
         assert!(!clip.meta_json.contains("toggle_hotkey"));
         assert_eq!(clip.group_name.as_deref(), Some("Architecture"));

@@ -48,6 +48,7 @@ fn ingest_text_id(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) -> Op
         native_formats: Vec::new(),
         source_app_name: Some(app_name.to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: ts_ms,
     };
     let res = rt.engine.ingest_event(event);
@@ -566,6 +567,174 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
             "post-jump unfiltered All timeline must hide Jump to Timeline again"
         );
     }
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_source_window_title_renders_only_in_right_preview_and_hover_card(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("source_window_title_preview_and_hover");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+        c.mask_sensitive_preview = true;
+    });
+
+    let ingest_with_title =
+        |text: &str, app: &str, title: Option<&str>, ts_ms: i64| -> Option<ClipItemId> {
+            runtime
+                .engine
+                .ingest_event(CapturedClipboardEvent {
+                    payload: ClipboardPayload::Text {
+                        plain: text.to_owned(),
+                    },
+                    native_formats: Vec::new(),
+                    source_app_name: Some(app.to_owned()),
+                    source_app_id: None,
+                    source_window_title: title.map(str::to_owned),
+                    captured_at_ms: ts_ms,
+                })
+                .ok()
+                .flatten()
+        };
+
+    // Row 2 (oldest): sensitive credential whose window title must be suppressed when masked.
+    let sensitive_id = ingest_with_title(
+        "ghp_0123456789abcdef0123456789abcdef0123",
+        "chrome.exe",
+        Some("API Tokens - GitHub - Google Chrome"),
+        1_700_200_010_000,
+    );
+    // Row 1 (middle): pure app title redundant with `source_app_name` -> must stay hidden.
+    let redundant_id = ingest_with_title(
+        "redundant-app-title-clip",
+        "Code",
+        Some("Visual Studio Code"),
+        1_700_200_020_000,
+    );
+    // Row 0 (newest): distinct cleaned window title -> visible in right preview & hover card only.
+    let titled_id = ingest_with_title(
+        "distinct-window-title-clip",
+        "chrome.exe",
+        Some("Issue #12 · GXSZone/ClipboardX - Google Chrome"),
+        1_700_200_030_000,
+    );
+    assert!(sensitive_id.is_some() && redundant_id.is_some() && titled_id.is_some());
+    let (Some(titled_id), Some(redundant_id), Some(sensitive_id)) =
+        (titled_id, redundant_id, sensitive_id)
+    else {
+        return;
+    };
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Dual-pane right preview renders `preview-source-window-title` for row 0 (distinct title).
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(titled_id)
+    );
+    assert!(
+        vcx.debug_bounds("preview-source-window-title").is_some(),
+        "right preview pane must render `preview-source-window-title` for distinct cleaned window title"
+    );
+
+    // 2. Selecting row 1 (redundant pure-app title) hides `preview-source-window-title`.
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(redundant_id)
+    );
+    assert!(
+        vcx.debug_bounds("preview-source-window-title").is_none(),
+        "redundant pure-app window title must not render `preview-source-window-title`"
+    );
+
+    // 3. Selecting row 2 (masked sensitive token) suppresses `preview-source-window-title`.
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(sensitive_id)
+    );
+    assert!(
+        vcx.debug_bounds("preview-source-window-title").is_none(),
+        "masked sensitive credential clip must suppress `preview-source-window-title`"
+    );
+
+    // 4. Verify slim HoverPreviewPopupView renders `hover-source-window-title` ONLY for titled_id.
+    let render_hover_has_title = |target_id: ClipItemId, cx: &mut TestAppContext| -> bool {
+        let Ok(item) = runtime.engine.load_cold_clip(target_id) else {
+            return false;
+        };
+        let prepared = crate::history::preview::PreparedPreview::from_item(&item);
+        let content = crate::history::HoverPreviewContent::Clip {
+            item: Rc::new(item),
+            prepared: Rc::new(prepared),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let geometry = crate::shell::hover_preview::compute_spec_geometry(&content);
+        let spec = crate::shell::hover_preview::HoverPreviewSpec {
+            content,
+            geometry,
+            opened_on_left: false,
+            anchor_row_center_y: 120,
+        };
+        let rt_hov = Rc::clone(&runtime);
+        let hov_handle = cx.open_window(size(px(480.0), px(520.0)), move |window, cx| {
+            let view = cx.new(|cx| {
+                crate::shell::hover_preview::HoverPreviewPopupView::new(
+                    rt_hov,
+                    spec,
+                    Rc::new(std::cell::Cell::new(1)),
+                    window,
+                    cx,
+                )
+            });
+            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+        });
+        let mut hov_vcx = VisualTestContext::from_window(hov_handle.into(), cx);
+        redraw_headless(&mut hov_vcx);
+        hov_vcx.debug_bounds("hover-source-window-title").is_some()
+    };
+
+    assert!(
+        render_hover_has_title(titled_id, cx),
+        "slim HoverPreviewPopupView must render `hover-source-window-title` for distinct cleaned window title"
+    );
+    assert!(
+        !render_hover_has_title(redundant_id, cx),
+        "slim HoverPreviewPopupView must omit `hover-source-window-title` when redundant with source_app_name"
+    );
+    assert!(
+        !render_hover_has_title(sensitive_id, cx),
+        "slim HoverPreviewPopupView must suppress `hover-source-window-title` for masked sensitive clips"
+    );
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

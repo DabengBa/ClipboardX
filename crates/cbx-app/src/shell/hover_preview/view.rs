@@ -258,6 +258,14 @@ impl HoverPreviewPopupView {
                 })
             };
 
+        let mask_sensitive = self.runtime.snapshot_config().mask_sensitive_preview
+            && prep.semantic.sensitive.is_some()
+            && summary.subtype != SmartSubtype::Jwt;
+        let hover_source_title: Option<String> = (!mask_sensitive)
+            .then_some(prep.source_window_title.as_deref())
+            .flatten()
+            .map(str::to_owned);
+
         div()
             .size_full()
             .rounded(px(self.spec.geometry.card_radius))
@@ -343,6 +351,42 @@ impl HoverPreviewPopupView {
                         )
                     }),
             )
+            .when_some(hover_source_title, |el, title| {
+                el.child(
+                    div()
+                        .id("hover-source-window-title")
+                        .debug_selector(|| "hover-source-window-title".to_owned())
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_s, 4.5)))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(spx(ui_s, 4.5)))
+                                .py(px(spx(ui_s, 0.5)))
+                                .rounded(px(spx(ui_s, 3.5)))
+                                .bg(palette.bg_surface)
+                                .text_size(px(spx(ui_s, 8.5)))
+                                .line_height(px(spx(ui_s, 11.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_muted)
+                                .child(t!("preview.source_window").into_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(spx(ui_s, 9.5)))
+                                .line_height(px(spx(ui_s, 13.0)))
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(title),
+                        ),
+                )
+            })
             .when_some(
                 hover_semantic_badge,
                 |el, (tag, detail, pill_bg, pill_fg)| {

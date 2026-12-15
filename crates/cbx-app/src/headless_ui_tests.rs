@@ -88,6 +88,7 @@ pub(crate) fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i6
         native_formats: Vec::new(),
         source_app_name: Some(app_name.to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: ts_ms,
     };
     let res = rt.engine.ingest_event(event);
@@ -541,6 +542,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         }],
         source_app_name: Some("Excel".to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: 1_700_000_050_000,
     });
     assert!(
@@ -1231,6 +1233,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         native_formats: Vec::new(),
         source_app_name: Some("Snipaste".to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: 1_700_000_500_000,
     };
     assert!(runtime.engine.ingest_event(img_event).is_ok());

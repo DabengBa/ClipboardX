@@ -129,6 +129,7 @@ fn counterexample_hidden_fullscreen_cycle_never_freezes_tab_switch_or_vault_crea
         native_formats: Vec::new(),
         source_app_name: Some("Browser".to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: now_ms + 10_000,
     })?;
     assert!(ingested.is_some());
@@ -191,6 +192,7 @@ fn prop_background_deferral_never_blocks_interactive_filters_or_vault_mutations(
                     native_formats: Vec::new(),
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
+                    source_window_title: None,
                     captured_at_ms: ts,
                 })?;
                 assert!(id.is_some());

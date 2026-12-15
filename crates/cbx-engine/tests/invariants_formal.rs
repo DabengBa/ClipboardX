@@ -280,6 +280,7 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
             native_formats: Vec::new(),
             source_app_name: Some((*app).to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: 1_750_000_000_000 + (idx as i64) * 5_000,
         };
         let id = service
@@ -377,6 +378,7 @@ fn fuzzy_hits_do_not_depend_on_recent_window() -> Result<(), Box<dyn std::error:
                 native_formats: Vec::new(),
                 source_app_name: None,
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 1_750_000_000_000 + i * 5_000,
             },
             &cfg,

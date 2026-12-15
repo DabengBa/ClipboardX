@@ -255,73 +255,89 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
             prepared,
             image,
             image_orig_dims,
-        } => match item.summary.kind {
-            ClipKind::Image => {
-                let (w, h) = *image_orig_dims;
-                compute_hover_image_geometry(w, h)
-            }
-            ClipKind::Files => {
-                let rows = prepared.file_entries.len().clamp(1, 5) as f32;
-                let has_ocr = !item.summary.ocr_text.trim().is_empty();
-                let ocr_extra = if has_ocr { 104.0 } else { 0.0 };
-                let h = (66.0 + rows * 31.0 + ocr_extra).clamp(110.0, 296.0);
-                HoverCardGeometry::structured(320.0, h)
-            }
-            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-                SmartSubtype::Color => HoverCardGeometry::structured(320.0, 178.0),
-                SmartSubtype::Url => {
-                    let param_rows = prepared
-                        .url_parts
-                        .as_ref()
-                        .map_or(0, |p| p.params.len())
-                        .min(4) as f32;
-                    let h = if param_rows == 0.0 {
-                        152.0
-                    } else {
-                        (162.0 + param_rows * 26.0).clamp(184.0, 276.0)
-                    };
-                    HoverCardGeometry::structured(328.0, h)
+        } => {
+            let source_title_extra = if prepared.source_window_title.is_some() {
+                18.0
+            } else {
+                0.0
+            };
+            match item.summary.kind {
+                ClipKind::Image => {
+                    let (w, h) = *image_orig_dims;
+                    compute_hover_image_geometry(w, h)
                 }
-                SmartSubtype::Jwt => HoverCardGeometry::structured(336.0, 224.0),
-                SmartSubtype::Timestamp => HoverCardGeometry::structured(308.0, 176.0),
-                SmartSubtype::Base64 => {
-                    if image.is_some() {
-                        HoverCardGeometry::structured(280.0, 204.0)
-                    } else {
-                        HoverCardGeometry::structured(320.0, 204.0)
-                    }
-                }
-                SmartSubtype::Json | SmartSubtype::Code => {
-                    let wrapped = if prepared.code_visible.is_empty() {
-                        prepared.code_total_lines
-                    } else {
-                        estimate_hover_wrapped_lines(&prepared.code_visible, 28.0)
-                    };
-                    let lines = wrapped.max(prepared.code_total_lines).clamp(3, 14) as f32;
-                    let h = (76.0 + lines * 16.5).round().clamp(128.0, 316.0);
-                    HoverCardGeometry::structured(340.0, h)
-                }
-                SmartSubtype::Plain => {
-                    let sample = if prepared.plain_truncated.is_empty() {
-                        item.summary.preview_text.as_str()
-                    } else {
-                        prepared.plain_truncated.as_str()
-                    };
-                    let est_wrapped =
-                        estimate_hover_wrapped_lines(sample, 23.0).max(prepared.line_count);
-                    let lines = est_wrapped.clamp(2, 13) as f32;
-                    let rtf_extra = if item.summary.kind == ClipKind::RichText {
-                        6.0
-                    } else {
-                        0.0
-                    };
-                    let h = (76.0 + lines * 18.0 + rtf_extra)
-                        .round()
-                        .clamp(112.0, 316.0);
+                ClipKind::Files => {
+                    let rows = prepared.file_entries.len().clamp(1, 5) as f32;
+                    let has_ocr = !item.summary.ocr_text.trim().is_empty();
+                    let ocr_extra = if has_ocr { 104.0 } else { 0.0 };
+                    let h =
+                        (66.0 + rows * 31.0 + ocr_extra + source_title_extra).clamp(110.0, 314.0);
                     HoverCardGeometry::structured(320.0, h)
                 }
-            },
-        },
+                ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+                    SmartSubtype::Color => {
+                        HoverCardGeometry::structured(320.0, 178.0 + source_title_extra)
+                    }
+                    SmartSubtype::Url => {
+                        let param_rows = prepared
+                            .url_parts
+                            .as_ref()
+                            .map_or(0, |p| p.params.len())
+                            .min(4) as f32;
+                        let h = if param_rows == 0.0 {
+                            152.0 + source_title_extra
+                        } else {
+                            (162.0 + param_rows * 26.0 + source_title_extra).clamp(184.0, 294.0)
+                        };
+                        HoverCardGeometry::structured(328.0, h)
+                    }
+                    SmartSubtype::Jwt => {
+                        HoverCardGeometry::structured(336.0, 224.0 + source_title_extra)
+                    }
+                    SmartSubtype::Timestamp => {
+                        HoverCardGeometry::structured(308.0, 176.0 + source_title_extra)
+                    }
+                    SmartSubtype::Base64 => {
+                        if image.is_some() {
+                            HoverCardGeometry::structured(280.0, 204.0 + source_title_extra)
+                        } else {
+                            HoverCardGeometry::structured(320.0, 204.0 + source_title_extra)
+                        }
+                    }
+                    SmartSubtype::Json | SmartSubtype::Code => {
+                        let wrapped = if prepared.code_visible.is_empty() {
+                            prepared.code_total_lines
+                        } else {
+                            estimate_hover_wrapped_lines(&prepared.code_visible, 28.0)
+                        };
+                        let lines = wrapped.max(prepared.code_total_lines).clamp(3, 14) as f32;
+                        let h = (76.0 + lines * 16.5 + source_title_extra)
+                            .round()
+                            .clamp(128.0, 334.0);
+                        HoverCardGeometry::structured(340.0, h)
+                    }
+                    SmartSubtype::Plain => {
+                        let sample = if prepared.plain_truncated.is_empty() {
+                            item.summary.preview_text.as_str()
+                        } else {
+                            prepared.plain_truncated.as_str()
+                        };
+                        let est_wrapped =
+                            estimate_hover_wrapped_lines(sample, 23.0).max(prepared.line_count);
+                        let lines = est_wrapped.clamp(2, 13) as f32;
+                        let rtf_extra = if item.summary.kind == ClipKind::RichText {
+                            6.0
+                        } else {
+                            0.0
+                        };
+                        let h = (76.0 + lines * 18.0 + rtf_extra + source_title_extra)
+                            .round()
+                            .clamp(112.0, 334.0);
+                        HoverCardGeometry::structured(320.0, h)
+                    }
+                },
+            }
+        }
         HoverPreviewContent::Vault(entry) => {
             let has_note = !entry.note.trim().is_empty();
             HoverCardGeometry::structured(296.0, if has_note { 178.0 } else { 148.0 })

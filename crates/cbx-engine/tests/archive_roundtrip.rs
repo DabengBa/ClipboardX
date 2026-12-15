@@ -72,6 +72,7 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
                 native_formats: Vec::new(),
                 source_app_name: Some("Editor".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 123_456,
             },
             &cfg,

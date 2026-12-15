@@ -322,6 +322,7 @@ mod tests {
             native_formats: Vec::new(),
             source_app_name: app.map(str::to_owned),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: ts,
         }
     }
@@ -400,6 +401,7 @@ mod tests {
                 native_formats: Vec::new(),
                 source_app_name: Some("Browser".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 5_000,
             },
             &mut engine,
@@ -443,6 +445,7 @@ mod tests {
                 native_formats: Vec::new(),
                 source_app_name: Some("Browser".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 12_040,
             },
             &mut engine,
@@ -569,6 +572,7 @@ mod tests {
                 }],
                 source_app_name: Some("RustRover".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 20_000,
             })?
             .ok_or("expected initial plain code item")?;
@@ -594,6 +598,7 @@ mod tests {
                 }],
                 source_app_name: Some("rustrover".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 20_095,
             })?
             .ok_or("expected merged RichText item")?;
@@ -749,6 +754,7 @@ mod tests {
                                     native_formats: Vec::new(),
                                     source_app_name: Some("ide".to_owned()),
                                     source_app_id: None,
+                                    source_window_title: None,
                                     captured_at_ms: clock,
                                 })
                                 .map_err(|e| TestCaseError::fail(e.to_string()))?;

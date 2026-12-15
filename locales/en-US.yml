@@ -80,6 +80,7 @@ footer:
   password_only: "Password Only"
 preview:
   source: "Source"
+  source_window: "Window"
   size: "Size"
   time: "Time"
   chars_lines: "Chars / Lines"

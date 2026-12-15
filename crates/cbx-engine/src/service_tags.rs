@@ -316,6 +316,7 @@ mod tests {
                 native_formats: Vec::new(),
                 source_app_name: Some("Editor".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 1_000,
             })?
             .ok_or("expected id1")?;
@@ -327,6 +328,7 @@ mod tests {
                 native_formats: Vec::new(),
                 source_app_name: Some("Editor".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 2_000,
             })?
             .ok_or("expected id2")?;
@@ -338,6 +340,7 @@ mod tests {
                 native_formats: Vec::new(),
                 source_app_name: Some("Editor".to_owned()),
                 source_app_id: None,
+                source_window_title: None,
                 captured_at_ms: 3_000,
             })?
             .ok_or("expected id3")?;

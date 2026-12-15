@@ -4,7 +4,9 @@
 
 use std::sync::OnceLock;
 
+use cbx_model::{META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title};
 use regex::{Regex, RegexBuilder};
+use serde_json::{Map, Value};
 
 use crate::search::MAX_REGEX_PATTERN_BYTES;
 
@@ -394,6 +396,59 @@ pub(crate) fn truncate_preview(s: &str) -> String {
     truncate_sanitized_grapheme_safe(&sanitized_full, PREVIEW_TRUNCATE_CHARS)
 }
 
+/// Sanitizes a captured foreground window title before persistence:
+/// - Suppresses the title when `suppress_for_sensitive_item` is set (shoulder-surfing protection
+///   for detected credentials).
+/// - Applies [`normalize_source_window_title`] to strip BiDi controls, redundant app/browser
+///   suffixes, duplicate pure-app names, and oversized length.
+/// - Drops titles that themselves contain high-confidence secret credentials.
+pub fn sanitize_captured_source_window_title(
+    raw_title: Option<&str>,
+    source_app_name: Option<&str>,
+    suppress_for_sensitive_item: bool,
+) -> Option<String> {
+    if suppress_for_sensitive_item {
+        return None;
+    }
+    let cleaned = normalize_source_window_title(raw_title, source_app_name)?;
+    if is_high_confidence_secret_text(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Inserts a cleaned `source_window_title` field into `meta` when present and safe.
+pub(crate) fn attach_source_window_title_meta(
+    meta: &mut Map<String, Value>,
+    raw_title: Option<&str>,
+    source_app_name: Option<&str>,
+    suppress_for_sensitive_item: bool,
+) {
+    if let Some(title) = sanitize_captured_source_window_title(
+        raw_title,
+        source_app_name,
+        suppress_for_sensitive_item,
+    ) {
+        meta.insert(
+            META_KEY_SOURCE_WINDOW_TITLE.to_owned(),
+            Value::String(title),
+        );
+    }
+}
+
+/// Extracts and re-normalizes `source_window_title` from a serialized `meta_json` payload.
+pub fn extract_source_window_title_from_meta(
+    meta_json: &str,
+    source_app_name: Option<&str>,
+) -> Option<String> {
+    if meta_json.is_empty() || !meta_json.contains(META_KEY_SOURCE_WINDOW_TITLE) {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(meta_json).ok()?;
+    let raw = val.get(META_KEY_SOURCE_WINDOW_TITLE)?.as_str()?;
+    sanitize_captured_source_window_title(Some(raw), source_app_name, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +579,108 @@ mod tests {
         assert_eq!(truncate_sanitized_grapheme_safe("x👋🏽y", 2), "x…");
         assert_eq!(truncate_sanitized_grapheme_safe("x🇨🇳y", 2), "x…");
         assert_eq!(truncate_sanitized_grapheme_safe("xe\u{0301}y", 2), "x…");
+    }
+
+    #[test]
+    fn sanitize_captured_source_window_title_blocks_sensitive_items_and_secret_titles() {
+        assert_eq!(
+            sanitize_captured_source_window_title(
+                Some("Issue #12 · ClipboardX - Google Chrome"),
+                Some("chrome.exe"),
+                false,
+            )
+            .as_deref(),
+            Some("Issue #12 · ClipboardX")
+        );
+        // Suppress window title when the copied clip itself is a masked sensitive credential.
+        assert_eq!(
+            sanitize_captured_source_window_title(
+                Some("Production Secrets - 1Password"),
+                Some("Browser"),
+                true,
+            ),
+            None
+        );
+        // Drop any window title that embeds a high-confidence API token.
+        assert_eq!(
+            sanitize_captured_source_window_title(
+                Some("Debug ghp_0123456789abcdef0123456789abcdef0123 - Terminal"),
+                Some("Terminal"),
+                false,
+            ),
+            None
+        );
+        let meta = serde_json::json!({
+            "chars": 12,
+            "source_window_title": "main.rs - ClipboardX - Visual Studio Code"
+        })
+        .to_string();
+        assert_eq!(
+            extract_source_window_title_from_meta(&meta, Some("Code")).as_deref(),
+            Some("main.rs - ClipboardX")
+        );
+        assert_eq!(
+            extract_source_window_title_from_meta("{}", Some("Code")),
+            None
+        );
+    }
+
+    #[test]
+    fn property_normalize_source_window_title_is_idempotent_bounded_and_never_echoes_app() {
+        let apps: &[Option<&str>] = &[
+            None,
+            Some("Code"),
+            Some("chrome.exe"),
+            Some("msedge.exe"),
+            Some("Safari"),
+            Some("WeChat"),
+            Some("Terminal"),
+        ];
+        let titles: &[&str] = &[
+            "",
+            "   \t\r\n\u{200B}\u{202E}",
+            "Code",
+            "Visual Studio Code",
+            "Google Chrome",
+            "Microsoft Edge",
+            "Issue #12 · ClipboardX - Google Chrome",
+            "README.md - ClipboardX - Visual Studio Code",
+            "架构评审 - 个人 - Microsoft Edge",
+            "Safari — Apple Developer",
+            "WeChat",
+            "会议纪要 | 飞书",
+            "a\u{202E}b\u{FEFF}c\n\td - Profile 1 - Google Chrome",
+            "超级长的网页文章标题用于测试多字节UTF8截断边界_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_中文标题不会被截断破坏UTF8字符完整性_TAIL_END",
+        ];
+
+        for &app in apps {
+            for &raw in titles {
+                let once = normalize_source_window_title(Some(raw), app);
+                if let Some(ref cleaned) = once {
+                    assert!(!cleaned.is_empty());
+                    assert!(
+                        cleaned.chars().count() <= cbx_model::MAX_SOURCE_WINDOW_TITLE_CHARS,
+                        "cleaned title exceeded char cap: {cleaned}"
+                    );
+                    assert!(
+                        !cleaned.chars().any(|c| c.is_control()),
+                        "cleaned title must not retain control chars: {cleaned:?}"
+                    );
+                    if let Some(app_name) = app {
+                        let stem = app_name
+                            .strip_suffix(".exe")
+                            .or_else(|| app_name.strip_suffix(".EXE"))
+                            .unwrap_or(app_name);
+                        assert!(
+                            !cleaned.eq_ignore_ascii_case(app_name)
+                                && !cleaned.eq_ignore_ascii_case(stem),
+                            "cleaned title `{cleaned}` must not echo app `{app_name}`"
+                        );
+                    }
+                    let twice = normalize_source_window_title(Some(cleaned), app);
+                    assert_eq!(twice.as_deref(), Some(cleaned.as_str()));
+                }
+            }
+        }
     }
 }

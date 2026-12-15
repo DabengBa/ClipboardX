@@ -93,6 +93,7 @@ impl CoreEngine {
             native_formats: Vec::new(),
             source_app_name: Some(LAN_QUICK_DROP_SOURCE_APP.to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: now_unix_ms(),
         };
         self.ingest_event(event)

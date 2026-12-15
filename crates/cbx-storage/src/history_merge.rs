@@ -11,10 +11,11 @@
 use std::collections::BTreeSet;
 
 use cbx_model::{
-    CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind, StorageError, SyncOpKind, UuidV7,
+    CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind, META_KEY_SOURCE_WINDOW_TITLE, StorageError,
+    SyncOpKind, UuidV7,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::history_formats::{
     NewFormatRecord, append_sync_oplog_tx, collect_item_format_blob_hashes_tx,
@@ -66,6 +67,37 @@ pub fn source_apps_compatible(prev_app: Option<&str>, next_app: Option<&str>) ->
     }
 }
 
+fn merge_source_window_title_meta_json(
+    existing_meta_json: &str,
+    incoming_meta_json: &str,
+) -> Option<String> {
+    let incoming_title = serde_json::from_str::<Value>(incoming_meta_json)
+        .ok()
+        .and_then(|v| {
+            v.get(META_KEY_SOURCE_WINDOW_TITLE)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })?;
+    let mut map = match serde_json::from_str::<Value>(existing_meta_json) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if map
+        .get(META_KEY_SOURCE_WINDOW_TITLE)
+        .and_then(Value::as_str)
+        == Some(incoming_title.as_str())
+    {
+        return None;
+    }
+    map.insert(
+        META_KEY_SOURCE_WINDOW_TITLE.to_owned(),
+        Value::String(incoming_title),
+    );
+    Some(Value::Object(map).to_string())
+}
+
 impl HistoryStore {
     /// Persists an ingested clipboard record inside a single `IMMEDIATE` SQLite transaction,
     /// combining exact `content_hash` deduplication, short-window (`<= merge_window_ms`)
@@ -88,22 +120,26 @@ impl HistoryStore {
             let mut stale = BTreeSet::new();
 
             // 1. Exact active `content_hash` hit: bump `updated_at` and `use_count`, merge missing
-            //    `1:N` formats, and keep every user attribute untouched.
-            let active_exact: Option<(i64, String)> = tx
+            //    `1:N` formats, refresh lightweight source window title metadata when present, and
+            //    keep every user attribute untouched.
+            let active_exact: Option<(i64, String, String)> = tx
                 .query_row(
-                    "SELECT id, COALESCE(sync_uuid, '')
+                    "SELECT id, COALESCE(sync_uuid, ''), COALESCE(meta_json, '{}')
                      FROM clip_items
                      WHERE content_hash = ?1 AND lifecycle_state = 'active'",
                     params![rec.content_hash],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(|err| {
                     StorageError::Database(format!("active dedup lookup failed: {err}"))
                 })?;
 
-            let outcome = if let Some((id, cur_uuid)) = active_exact {
+            let outcome = if let Some((id, cur_uuid, cur_meta_json)) = active_exact {
                 let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+                let next_meta_json =
+                    merge_source_window_title_meta_json(&cur_meta_json, &rec.meta_json)
+                        .unwrap_or(cur_meta_json);
                 tx.execute(
                     "UPDATE clip_items
                      SET sync_uuid = ?1,
@@ -113,13 +149,15 @@ impl HistoryStore {
                          use_count = use_count + 1,
                          source_app_name = COALESCE(?3, source_app_name),
                          source_app_id = COALESCE(?4, source_app_id),
-                         hlc_clock = ?5
-                     WHERE id = ?6",
+                         meta_json = ?5,
+                         hlc_clock = ?6
+                     WHERE id = ?7",
                     params![
                         sync_uuid,
                         rec.timestamp_ms,
                         rec.source_app_name,
                         rec.source_app_id,
+                        next_meta_json,
                         hlc,
                         id,
                     ],
@@ -1230,6 +1268,55 @@ mod tests {
             })
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_dedup_refreshes_source_window_title_without_losing_existing_meta()
+    -> TestResult {
+        let dir = TempDirGuard::new("dedup_source_title")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let mut rec1 = make_plain_rec("shared snippet", Some("Chrome"), 1_000);
+        rec1.meta_json = json!({
+            "chars": 14,
+            "lines": 1,
+            META_KEY_SOURCE_WINDOW_TITLE: "Page A"
+        })
+        .to_string();
+        let out1 =
+            store.ingest_record(&rec1, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+
+        // Re-copying the exact same snippet from Page B refreshes `source_window_title` while
+        // keeping `chars` and `lines` intact.
+        let mut rec2 = make_plain_rec("shared snippet", Some("Chrome"), 5_000);
+        rec2.meta_json = json!({
+            "chars": 14,
+            "lines": 1,
+            META_KEY_SOURCE_WINDOW_TITLE: "Page B"
+        })
+        .to_string();
+        let out2 =
+            store.ingest_record(&rec2, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        assert_eq!(out2.id, out1.id);
+        assert!(!out2.was_newly_created);
+
+        let item_after_b = store.get_item(out1.id)?;
+        let meta_b: Value = serde_json::from_str(&item_after_b.summary.meta_json)?;
+        assert_eq!(meta_b[META_KEY_SOURCE_WINDOW_TITLE], "Page B");
+        assert_eq!(meta_b["chars"], 14);
+        assert_eq!(meta_b["lines"], 1);
+
+        // Re-copying from an environment without window title (e.g. Wayland) keeps Page B intact.
+        let mut rec3 = make_plain_rec("shared snippet", Some("Chrome"), 9_000);
+        rec3.meta_json = json!({ "chars": 14, "lines": 1 }).to_string();
+        let out3 =
+            store.ingest_record(&rec3, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        assert_eq!(out3.id, out1.id);
+        let item_after_c = store.get_item(out1.id)?;
+        let meta_c: Value = serde_json::from_str(&item_after_c.summary.meta_json)?;
+        assert_eq!(meta_c[META_KEY_SOURCE_WINDOW_TITLE], "Page B");
         Ok(())
     }
 }

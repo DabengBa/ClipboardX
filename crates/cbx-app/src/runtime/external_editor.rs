@@ -643,6 +643,7 @@ mod tests {
             native_formats: Vec::new(),
             source_app_name: Some("Browser".to_owned()),
             source_app_id: None,
+            source_window_title: None,
             captured_at_ms: 1_700_000_100_000,
         });
         let Ok(Some(item_id)) = ingested else {

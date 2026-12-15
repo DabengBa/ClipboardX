@@ -152,6 +152,7 @@ pub struct PreparedPreview {
     pub base64_decoded_full: Option<String>,
     pub base64_decoded_truncated: String,
     pub base64_raw_truncated: String,
+    pub source_window_title: Option<String>,
     pub semantic: SemanticInsights,
 }
 
@@ -162,6 +163,10 @@ impl PreparedPreview {
         let image_dims = (
             meta["width"].as_u64().unwrap_or(0),
             meta["height"].as_u64().unwrap_or(0),
+        );
+        let source_window_title = cbx_engine::extract_source_window_title_from_meta(
+            &item.summary.meta_json,
+            item.summary.source_app_name.as_deref(),
         );
         let (char_count, line_count) =
             if matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
@@ -203,6 +208,7 @@ impl PreparedPreview {
             base64_decoded_full: None,
             base64_decoded_truncated: String::new(),
             base64_raw_truncated: String::new(),
+            source_window_title,
             semantic: if matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) {
                 analyze_semantics(&item.full_text)
             } else {

@@ -851,11 +851,25 @@ impl NativeChangeProcessor {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
+        let safe_window_title = win_info.window_title.filter(|title| {
+            let private_by_name = win_info
+                .app_name
+                .as_deref()
+                .is_some_and(|name| is_private_browser_window_title(name, Some(title)));
+            let private_by_id = win_info
+                .app_id
+                .as_deref()
+                .is_some_and(|id| is_private_browser_window_title(id, Some(title)));
+            let private_generic = is_private_browser_window_title("", Some(title));
+            !(private_by_name || private_by_id || private_generic)
+        });
+
         (self.on_event)(CapturedClipboardEvent {
             payload,
             native_formats,
             source_app_name: win_info.app_name,
             source_app_id: win_info.app_id,
+            source_window_title: safe_window_title,
             captured_at_ms: now_ms,
         });
     }
@@ -1277,6 +1291,116 @@ mod tests {
             assert!(
                 fps.contains(&files_fp),
                 "missing URI-roundtripped Files fingerprint for staged path {sample_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn counterexample_native_change_processor_forwards_safe_window_title_and_strips_private_browsing_title()
+     {
+        use std::sync::Mutex;
+
+        use cbx_model::AppConfig;
+
+        struct NoopClip;
+        impl ClipboardBackend for NoopClip {
+            fn sequence_number(&self) -> Option<u64> {
+                Some(100)
+            }
+            fn has_confidential_marker(&self) -> bool {
+                false
+            }
+            fn native_png_format_name(&self) -> &'static str {
+                "PNG"
+            }
+            fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+                Ok(None)
+            }
+            fn write_payload(
+                &self,
+                _payload: &ClipboardPayload,
+                _suppressor: &SelfWriteSuppressor,
+            ) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+                Ok(())
+            }
+            fn start_watcher(
+                &self,
+                _gate: CaptureGate,
+                _suppressor: SelfWriteSuppressor,
+                _foreground_probe: ForegroundWindowProbe,
+                _on_event: ClipboardEventHandler,
+            ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+                Err(PlatformError::Unsupported("mock".to_owned()))
+            }
+        }
+
+        for (app, raw_title, expected_forwarded) in [
+            (
+                "chrome.exe",
+                "Issue #12 · ClipboardX - Google Chrome",
+                Some("Issue #12 · ClipboardX - Google Chrome"),
+            ),
+            (
+                "msedge.exe",
+                "Bank Portal - InPrivate - Microsoft Edge",
+                None,
+            ),
+            (
+                "chrome.exe",
+                "Private Search - Incognito - Google Chrome",
+                None,
+            ),
+            (
+                "firefox.exe",
+                "Account Page - 隐私浏览 - Mozilla Firefox",
+                None,
+            ),
+        ] {
+            let backend = Arc::new(NoopClip);
+            let events: Arc<Mutex<Vec<CapturedClipboardEvent>>> = Arc::new(Mutex::new(Vec::new()));
+            let events_sink = Arc::clone(&events);
+            let cfg = AppConfig {
+                ignore_private_browsing: false,
+                ..AppConfig::default()
+            };
+            let app_owned = app.to_owned();
+            let title_owned = raw_title.to_owned();
+            let processor = NativeChangeProcessor::new(
+                backend,
+                CaptureGate::from_config(&cfg),
+                SelfWriteSuppressor::new(),
+                Arc::new(move || ActiveWindowInfo {
+                    app_name: Some(app_owned.clone()),
+                    app_id: None,
+                    window_title: Some(title_owned.clone()),
+                }),
+                Box::new(move |ev| {
+                    if let Ok(mut guard) = events_sink.lock() {
+                        guard.push(ev);
+                    }
+                }),
+            );
+            processor.process_change(0, |_, _, _| {
+                let payload = ClipboardPayload::Text {
+                    plain: "ordinary text".to_owned(),
+                };
+                let hash = payload_hash(&payload);
+                NativeClipboardProbe::Ready {
+                    formats: vec!["CF_UNICODETEXT".to_owned()],
+                    native_formats: Vec::new(),
+                    os_confidential: false,
+                    outcome: ClipboardReadOutcome::Captured(payload, hash),
+                }
+            });
+            let captured = events.lock().map(|g| g.clone()).unwrap_or_default();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0].source_window_title.as_deref(),
+                expected_forwarded,
+                "unexpected forwarded window title for app={app} raw={raw_title}"
             );
         }
     }

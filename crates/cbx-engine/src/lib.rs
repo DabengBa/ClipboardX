@@ -101,8 +101,9 @@ pub use storage_migration::{
     stage_pending_storage_switch, storage_location_pointer_path, take_last_migration_notice,
 };
 pub use text_hygiene::{
-    format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
-    merge_plain_texts_in_order, sanitize_preview_text, validate_ignore_regex,
+    extract_source_window_title_from_meta, format_bytes, is_high_confidence_secret_text,
+    matches_any_ignore_regex, merge_plain_texts_in_order, sanitize_captured_source_window_title,
+    sanitize_preview_text, validate_ignore_regex,
 };
 pub use text_transforms::{
     apply_text_transform, deduplicate_and_sort_lines, escape_string_quotes,

@@ -6,8 +6,9 @@ use std::rc::Rc;
 use cbx_engine::format_bytes;
 use cbx_model::{BadgeTone, ClipItem, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
-    ActionDockTier, AppIcon, KitIcon, ThemePalette, action_dock_icon_btn, action_dock_primary_btn,
-    action_dock_secondary_btn, app_icon, kit_icon, spx, was_blind_drag_consumed,
+    ActionDockTier, AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, KitIcon, ThemePalette,
+    action_dock_icon_btn, action_dock_primary_btn, action_dock_secondary_btn, app_icon,
+    build_compact_tooltip, kit_icon, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, SharedString, div, px};
@@ -447,7 +448,7 @@ pub(super) fn render_clean_top_meta(
         (None, None) => None,
     };
 
-    div()
+    let top_row = div()
         .w_full()
         .h(px(spx(ui_scale, 20.0)))
         .flex_shrink_0()
@@ -534,7 +535,73 @@ pub(super) fn render_clean_top_meta(
                         .child(meta_summary),
                 ),
         )
-        .when_some(right_chips, |el, chips| el.child(chips))
+        .when_some(right_chips, |el, chips| el.child(chips));
+
+    let is_masked_sensitive = props.mask_sensitive
+        && !props.reveal_sensitive
+        && prep.semantic.sensitive.is_some()
+        && summary.subtype != SmartSubtype::Jwt;
+    let Some(source_title) = (!is_masked_sensitive)
+        .then_some(prep.source_window_title.as_deref())
+        .flatten()
+    else {
+        return top_row.into_any_element();
+    };
+
+    let tooltip_label: SharedString = source_title.to_owned().into();
+    let tooltip_palette = palette.clone();
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 4.0)))
+        .child(top_row)
+        .child(
+            div()
+                .id("preview-source-window-title")
+                .debug_selector(|| "preview-source-window-title".to_owned())
+                .w_full()
+                .h(px(spx(ui_scale, 16.0)))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 5.0)))
+                .min_w_0()
+                .tooltip_show_delay(COMPACT_TOOLTIP_SHOW_DELAY)
+                .tooltip(move |_, cx| {
+                    build_compact_tooltip(
+                        tooltip_label.clone(),
+                        None,
+                        ui_scale,
+                        tooltip_palette.clone(),
+                        cx,
+                    )
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(spx(ui_scale, 5.0)))
+                        .py(px(spx(ui_scale, 1.0)))
+                        .rounded(px(spx(ui_scale, 4.0)))
+                        .bg(palette.bg_control_secondary)
+                        .text_size(px(spx(ui_scale, 9.0)))
+                        .line_height(px(spx(ui_scale, 12.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(crate::t!("preview.source_window").to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 14.0)))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(source_title.to_owned()),
+                ),
+        )
         .into_any_element()
 }
 

@@ -183,6 +183,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         native_formats: Vec::new(),
         source_app_name: Some("SmokeTest".to_owned()),
         source_app_id: None,
+        source_window_title: None,
         captured_at_ms: 1_700_000_000_000,
     };
     if let Err(err) = runtime.engine.ingest_event(smoke_event) {
