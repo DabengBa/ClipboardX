@@ -354,6 +354,7 @@ impl HistoryPanel {
         slim_visual: bool,
         ui_scale: f32,
         palette: &ThemePalette,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
@@ -364,14 +365,18 @@ impl HistoryPanel {
         }
 
         let cfg = self.runtime.snapshot_config();
-        let win_w = if slim_visual {
+        let shadow_margin = window_shadow_margin();
+        let vp_w = f32::from(window.viewport_size().width) - shadow_margin * 2.0;
+        let vp_h = f32::from(window.viewport_size().height) - shadow_margin * 2.0;
+        let fallback_w = if slim_visual {
             cfg.effective_slim_width()
         } else {
             cfg.effective_dual_width()
         };
-        let win_h = cfg.effective_window_height();
+        let fallback_h = cfg.effective_window_height();
+        let win_w = if vp_w >= 160.0 { vp_w } else { fallback_w };
+        let win_h = if vp_h >= 160.0 { vp_h } else { fallback_h };
 
-        let shadow_margin = window_shadow_margin();
         let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
         let layout = compute_context_menu_layout(&built, ui_scale, raw_x, raw_y, win_w, win_h);
@@ -676,8 +681,10 @@ fn render_ctx_menu_row(
         })
     };
 
+    let item_id = item.id;
     div()
-        .id(item.id)
+        .id(item_id)
+        .debug_selector(move || item_id.to_owned())
         .cursor_pointer()
         .w_full()
         .h(px(spx(ui_scale, CONTEXT_MENU_ITEM_H)))
@@ -1163,5 +1170,63 @@ mod tests {
         assert!(!upper.flipped_upward);
         assert_eq!(upper.top, 24.0);
         assert_eq!(upper.left, 80.0);
+    }
+
+    #[test]
+    fn property_context_menu_layout_stays_within_panel_bounds_across_clicks_and_scales() {
+        let rows = [
+            RowEntry::Clip(sample_clip_summary(ClipKind::Text, "", false)),
+            RowEntry::Clip(sample_clip_summary(ClipKind::Image, "ocr", true)),
+            RowEntry::Vault(sample_vault_row()),
+        ];
+
+        for row in &rows {
+            let menu = build_context_menu(row);
+            for ui_scale in [0.9_f32, 1.0, 1.15] {
+                let margin = spx(ui_scale, CONTEXT_MENU_MARGIN);
+                for (win_w, win_h) in [(768.0_f32, 480.0_f32), (960.0, 640.0), (540.0, 420.0)] {
+                    for raw_x in [
+                        -20.0_f32,
+                        0.0,
+                        120.0,
+                        win_w * 0.5,
+                        win_w - 8.0,
+                        win_w + 40.0,
+                    ] {
+                        for raw_y in [-20.0_f32, 16.0, win_h * 0.5, win_h - 12.0, win_h + 40.0] {
+                            let layout = compute_context_menu_layout(
+                                &menu, ui_scale, raw_x, raw_y, win_w, win_h,
+                            );
+                            assert!(
+                                layout.left >= margin - 0.01,
+                                "left {} below margin {margin} for {win_w}x{win_h}",
+                                layout.left
+                            );
+                            assert!(
+                                layout.left + layout.width <= win_w - margin + 0.01,
+                                "right overflow ({} + {} > {})",
+                                layout.left,
+                                layout.width,
+                                win_w - margin
+                            );
+                            assert!(
+                                layout.top >= margin - 0.01,
+                                "top {} below margin {margin}",
+                                layout.top
+                            );
+                            if layout.height + margin * 2.0 <= win_h {
+                                assert!(
+                                    layout.top + layout.height <= win_h - margin + 0.01,
+                                    "bottom overflow ({} + {} > {})",
+                                    layout.top,
+                                    layout.height,
+                                    win_h - margin
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

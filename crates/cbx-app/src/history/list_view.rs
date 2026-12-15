@@ -36,7 +36,8 @@ use crate::vault::{
 
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
-    HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState, next_hover_state,
+    ContextMenuState, HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState,
+    next_hover_state,
 };
 
 type RowIndexCb = Rc<dyn Fn(usize, &mut App)>;
@@ -173,21 +174,30 @@ fn build_shared_row_hover_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowHoverCb
 
 fn build_shared_row_context_menu_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowContextMenuCb {
     let weak_ctx = list_weak.clone();
-    Rc::new(move |idx, _pos, cx: &mut App| {
+    Rc::new(move |idx, pos, cx: &mut App| {
         let _ = weak_ctx.update(cx, |panel, cx| {
-            if !panel.is_slim {
-                return;
-            }
             (panel.on_request)(PanelRequest::HoverPreview(None));
+            panel.group_popover_open = false;
+            panel.confirm_clear_open = false;
             panel.select_index(idx, cx);
             panel.pointer_hovered_index = None;
-            panel.context_menu = None;
-            panel.external_context_anchor_row = Some(idx);
-            let row_top_y = panel.row_visual_top_y(idx);
-            (panel.on_request)(PanelRequest::OpenExternalContextMenu {
-                row_index: idx,
-                row_top_logical_y: row_top_y,
-            });
+
+            if panel.is_slim {
+                panel.context_menu = None;
+                panel.external_context_anchor_row = Some(idx);
+                let row_top_y = panel.row_visual_top_y(idx);
+                (panel.on_request)(PanelRequest::OpenExternalContextMenu {
+                    row_index: idx,
+                    row_top_logical_y: row_top_y,
+                });
+            } else {
+                (panel.on_request)(PanelRequest::CloseExternalContextMenu);
+                panel.external_context_anchor_row = None;
+                panel.context_menu = Some(ContextMenuState {
+                    row_index: idx,
+                    position: pos,
+                });
+            }
             cx.notify();
         });
     })
@@ -786,6 +796,7 @@ fn wrap_clip_row_shell(
 
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
+        .debug_selector(move || format!("clip-row-ix-{ix}"))
         .w_full()
         .h(px(props.row_height + props.row_gap))
         .pb(px(props.row_gap))

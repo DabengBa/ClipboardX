@@ -142,6 +142,7 @@ pub fn render_vault_list_row_v2(
 
     div()
         .id(SharedString::from(format!("vault-row-{}", entry.id.0)))
+        .debug_selector(move || format!("vault-row-ix-{ix}"))
         .w_full()
         .h(px(scaled_height + scaled_gap))
         .pb(px(scaled_gap))

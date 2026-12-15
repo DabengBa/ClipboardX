@@ -777,6 +777,11 @@ impl HistoryPanel {
                 false
             }
             ShortcutAction::HideOrClearSearch => {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                    cx.notify();
+                    return true;
+                }
                 if self.is_dual_batch_mode() {
                     self.exit_batch_manage_mode(cx);
                 } else if self.multi_selection.clear() {

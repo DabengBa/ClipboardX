@@ -12,6 +12,8 @@ pub mod daemon;
 pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
+mod headless_context_menu_tests;
+#[cfg(test)]
 mod headless_focus_tests;
 #[cfg(test)]
 mod headless_sync_tests;
