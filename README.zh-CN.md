@@ -80,12 +80,24 @@
 | :--- | :--- |
 | **Windows (x86_64)** | `clipboardx-windows-x86_64-setup.exe`（安装器） · `clipboardx-windows-x86_64-portable.zip`（便携版） |
 | **macOS (Apple Silicon)** | `clipboardx-macos-aarch64.dmg` · `clipboardx-macos-aarch64.zip` |
+| **macOS (Intel)** | `clipboardx-macos-x86_64.dmg` · `clipboardx-macos-x86_64.zip` |
 | **Linux (x86_64)** | `clipboardx-linux-x86_64.AppImage` · `clipboardx-linux-x86_64.tar.gz` |
 
-> **macOS 首次打开说明**：开源发布包采用 ad-hoc 签名（无付费 Apple 公证）。若从浏览器下载后 Gatekeeper 提示「无法打开 / 已损坏」，将 `ClipboardX.app` 拖入 `/Applications` 后在终端执行一次：
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/ClipboardX.app
-> ```
+> **macOS 首次打开**：发布包采用 ad-hoc 签名，未经 Apple 公证。手动安装和 Homebrew 安装都可能被 Gatekeeper 拦截。请先核实下载来源，再参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。
+
+### Homebrew（macOS 13 及以上，Apple Silicon / Intel）
+
+本仓库同时提供 [Homebrew Cask](Casks/clipboardx.rb)，无需手动选择架构。首次安装：
+
+```bash
+brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
+brew install --cask gxszone/clipboardx/clipboardx
+```
+
+- **升级**：可使用应用内更新，或运行 `brew upgrade --cask --greedy clipboardx`。
+- **普通卸载**：`brew uninstall --cask clipboardx` 保留本地数据和设置。若已开启登录自启，请先在应用内关闭。
+- **卸载并清理**：改用 `brew uninstall --cask --zap clipboardx`。**请先备份**：此命令会移除登录自启项，并将 `~/Library/Application Support/ClipboardX`（含默认存储的剪贴板历史、保险箱和设置）、缓存及偏好移至废纸篓。自定义或便携数据目录不会被清理，但指向自定义目录的配置会被移除。
+- **移除安装源**：卸载后可运行 `brew untap gxszone/clipboardx`。
 
 ---
 
