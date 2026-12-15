@@ -826,8 +826,6 @@ mod hook_engine {
 
 #[cfg(target_os = "windows")]
 mod win_hotkey {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender};
 
@@ -843,51 +841,35 @@ mod win_hotkey {
 
     use super::hook_engine::{CaptureDecisionEngine, HookDecisionEngine};
     use crate::ffi::kbd_hook::{
-        LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook, PowerAwareMessagePump,
-        PowerResumePumpState, RawKeyInput,
+        LockFreePassiveKeyRing, LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook,
+        PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, set_passive_wake_callback,
+        signal_passive_wake_lock_free,
     };
     use crate::ffi::win32_hwnd::is_registered_main_hwnd_visible;
 
     static DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
     static PASSIVE_OVERLAY_KEYS_ARMED: AtomicBool = AtomicBool::new(false);
-    static PASSIVE_OVERLAY_KEY_QUEUE: Mutex<VecDeque<PassivePanelKeyEvent>> =
-        Mutex::new(VecDeque::new());
-    static PASSIVE_OVERLAY_WAKEUP: Mutex<Option<PassiveOverlayWakeupCallback>> = Mutex::new(None);
+    static PASSIVE_OVERLAY_KEY_RING: LockFreePassiveKeyRing = LockFreePassiveKeyRing::new();
 
     pub(super) fn set_passive_overlay_wakeup(wakeup: Option<PassiveOverlayWakeupCallback>) {
-        if let Ok(mut slot) = PASSIVE_OVERLAY_WAKEUP.lock() {
-            *slot = wakeup;
-        }
+        set_passive_wake_callback(wakeup);
     }
 
     pub(super) fn set_passive_overlay_key_capture(enabled: bool) {
         PASSIVE_OVERLAY_KEYS_ARMED.store(enabled, Ordering::Release);
-        if !enabled && let Ok(mut q) = PASSIVE_OVERLAY_KEY_QUEUE.lock() {
-            q.clear();
+        if !enabled {
+            PASSIVE_OVERLAY_KEY_RING.clear();
         }
     }
 
     pub(super) fn poll_passive_overlay_key() -> Option<PassivePanelKeyEvent> {
-        PASSIVE_OVERLAY_KEY_QUEUE
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
+        PASSIVE_OVERLAY_KEY_RING.pop()
     }
 
     fn push_passive_overlay_key(ev: PassivePanelKeyEvent) {
-        if let Ok(mut q) = PASSIVE_OVERLAY_KEY_QUEUE.lock() {
-            if q.len() >= 64 {
-                let _ = q.pop_front();
-            }
-            q.push_back(ev);
-        }
-        let cb = PASSIVE_OVERLAY_WAKEUP
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
-        if let Some(wake) = cb {
-            wake();
-        }
+        // Lock-free, zero-allocation push + kernel event signal safe inside `WH_KEYBOARD_LL`.
+        PASSIVE_OVERLAY_KEY_RING.push(ev);
+        signal_passive_wake_lock_free();
     }
 
     struct HotkeyPumpThreadState {
@@ -978,7 +960,7 @@ mod win_hotkey {
     }
 
     struct WinHotkeyHook {
-        _hook: LowLevelKeyboardHook,
+        hook: LowLevelKeyboardHook,
         rx: Receiver<HotkeyEventKind>,
     }
 
@@ -990,7 +972,11 @@ mod win_hotkey {
                 tx,
             });
             let hook = LowLevelKeyboardHook::start("clipboardx-hotkey-hook", true, handler)?;
-            Ok(Self { _hook: hook, rx })
+            Ok(Self { hook, rx })
+        }
+
+        fn is_installed(&self) -> bool {
+            self.hook.is_installed()
         }
 
         fn try_recv(&self) -> Option<HotkeyEventKind> {
@@ -1045,6 +1031,7 @@ mod win_hotkey {
         compact_id: u32,
         pause_id: u32,
         queue_id: Option<u32>,
+        has_hook_bindings: bool,
         hook: Option<WinHotkeyHook>,
         owns_dispatch: AtomicBool,
     }
@@ -1088,7 +1075,7 @@ mod win_hotkey {
         }
 
         fn is_system_hook_active(&self) -> bool {
-            self.hook.is_some()
+            self.has_hook_bindings && self.hook.as_ref().is_some_and(WinHotkeyHook::is_installed)
         }
     }
 
@@ -1155,12 +1142,14 @@ mod win_hotkey {
             Ok((state, meta))
         })?;
 
+        let has_hook_bindings = !meta.hook_bindings.is_empty();
         let sub = WinHotkeySubscription {
             _pump: pump,
             toggle_id: meta.toggle_id,
             compact_id: meta.compact_id,
             pause_id: meta.pause_id,
             queue_id: meta.queue_id,
+            has_hook_bindings,
             hook: Some(WinHotkeyHook::start(meta.hook_bindings)?),
             owns_dispatch: AtomicBool::new(false),
         };

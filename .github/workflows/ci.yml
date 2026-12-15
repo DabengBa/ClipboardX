@@ -83,6 +83,10 @@ jobs:
             ./target/linux-compat/ci/clipboardx \
             ./target/linux-compat/ci/clipboardx-daemon
 
+      - name: Verify Windows PE import table (zero dynamic MSVC CRT DLLs)
+        if: runner.os == 'Windows'
+        run: python ./tools/windows-build/verify-pe-imports.py ./target/ci/clipboardx.exe
+
       - name: Native startup smoke test (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 3

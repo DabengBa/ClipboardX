@@ -100,6 +100,18 @@ fn is_cf_html_ascii_prefix(raw_bytes: &[u8]) -> bool {
         || (saw_start_html && saw_other_cf_header)
 }
 
+/// Returns `true` when `cp` (matching the low 16 bits of a Windows `CF_LOCALE` LCID) falls in a
+/// non-everyday / Samaritan / unassigned Unicode block that is overwhelmingly an artifact of
+/// misreading a 4-byte `CF_LOCALE` `DWORD` as UTF-16LE rather than a literal single-character copy
+/// (e.g. `0x0804` Samaritan letter `ࠄ` for `zh-CN`), while explicitly protecting valid everyday
+/// script blocks such as Cyrillic (`U+0400..=U+04FF`, e.g. `'Й'` `0x0419` under `ru-RU` LCID).
+const fn is_unrecoverable_locale_artifact_codepoint(cp: u32) -> bool {
+    // 0x0800..=0x083F is Samaritan (includes zh-CN 0x0804, en-GB 0x0809, fr-BE 0x080C, etc.).
+    // Everyday scripts such as Cyrillic (0x0400..=0x04FF, e.g. 'Й' = 0x0419) are protected unless
+    // accompanying HTML explicitly contradicts the single character.
+    matches!(cp, 0x0800..=0x083F)
+}
+
 /// Detects corrupted Windows plain-text strings originating from `CF_HTML` or `CF_LOCALE` bytes.
 pub fn detect_corrupted_windows_plain_text(
     plain: &str,
@@ -132,20 +144,27 @@ pub fn detect_corrupted_windows_plain_text(
     if let (Some(ch), None) = (chars.next(), chars.next()) {
         let cp = ch as u32;
         let is_cjk = (0x4E00..=0x9FFF).contains(&cp);
-        if cp >= 0x0400
+        // Verify exact 2-byte UTF-16LE payload matching the low 16 bits of `CF_LOCALE`.
+        let exact_lcid_bytes = raw_utf16_le
+            .is_none_or(|raw| raw.len() == 2 && u16::from_le_bytes([raw[0], raw[1]]) as u32 == cp);
+        if exact_lcid_bytes
+            && cp >= 0x0400
             && !is_cjk
             && let Some(lcid) = locale_lcid
             && (lcid & 0xFFFF) == cp
         {
             let html_contradicts = html.is_some_and(|h| {
                 extract_visible_text_from_html(h).is_some_and(|text| text != plain)
-                    || (cp == 0x0804 && !h.trim().is_empty())
+                    || (is_unrecoverable_locale_artifact_codepoint(cp) && !h.trim().is_empty())
             });
-            let unrecoverable_locale_artifact = html_contradicts || cp == 0x0804;
-            return Some(WindowsPlainTextCorruption::LocaleLcidMisread {
-                lcid,
-                html_contradicts: unrecoverable_locale_artifact,
-            });
+            let unrecoverable_locale_artifact =
+                html_contradicts || is_unrecoverable_locale_artifact_codepoint(cp);
+            if unrecoverable_locale_artifact {
+                return Some(WindowsPlainTextCorruption::LocaleLcidMisread {
+                    lcid,
+                    html_contradicts: unrecoverable_locale_artifact,
+                });
+            }
         }
     }
 
@@ -405,5 +424,58 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn counterexample_cyrillic_single_char_0419_is_never_falsely_dropped_under_russian_lcid() {
+        // Russian LCID is 0x0419, which coincides with the valid Cyrillic uppercase letter 'Й' (U+0419).
+        // Copying a literal "Й" with no contradicting HTML must be preserved without retries or drops.
+        let literal_cyrillic = AtomicClipboardTextSnapshot {
+            sequence: Some(77),
+            plain_utf16_le_bytes: Some(vec![0x19, 0x04]),
+            plain_text: Some("Й".to_owned()),
+            html_raw: None,
+            rtf_raw: None,
+            locale_lcid: Some(0x0419),
+        };
+        let mut retry_calls = 0usize;
+        let out = resolve_atomic_text_snapshot(
+            literal_cyrillic,
+            || {
+                retry_calls += 1;
+                None
+            },
+            |_| {},
+        );
+        assert_eq!(retry_calls, 0);
+        assert_eq!(
+            out,
+            AtomicTextResolution::Ready {
+                plain: Some("Й".to_owned()),
+                html: None,
+                rtf: None,
+            }
+        );
+
+        // When accompanying HTML explicitly holds a different text, however, 0x0419 IS healed from HTML.
+        let corrupted_with_html = AtomicClipboardTextSnapshot {
+            sequence: Some(78),
+            plain_utf16_le_bytes: Some(vec![0x19, 0x04]),
+            plain_text: Some("Й".to_owned()),
+            html_raw: Some(
+                "<html><body><!--StartFragment-->Привет мир<!--EndFragment--></body></html>"
+                    .to_owned(),
+            ),
+            rtf_raw: None,
+            locale_lcid: Some(0x0419),
+        };
+        let healed = resolve_atomic_text_snapshot(corrupted_with_html, || None, |_| {});
+        assert!(matches!(
+            healed,
+            AtomicTextResolution::Ready {
+                plain: Some(ref text),
+                ..
+            } if text == "Привет мир"
+        ));
     }
 }

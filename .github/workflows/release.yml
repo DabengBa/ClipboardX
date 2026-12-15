@@ -119,10 +119,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $peAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("target/release/${{ matrix.bin }}"))
-          if ($peAscii -match "VCRUNTIME140") {
-            throw "Windows release binary still dynamically imports VCRUNTIME140*.dll; verify +crt-static in .cargo/config.toml"
-          }
+          python ./tools/windows-build/verify-pe-imports.py "target/release/${{ matrix.bin }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/${{ matrix.bin }} dist/ClipboardX.exe
           Compress-Archive -Path dist/ClipboardX.exe -DestinationPath dist/clipboardx-windows-x86_64-portable.zip
           Remove-Item dist/ClipboardX.exe
@@ -188,6 +186,28 @@ jobs:
 
             DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX"
             DeleteRegKey HKCU "Software\ClipboardX"
+
+            ; Restore native Win+V by removing only 'V' from Explorer's DisabledHotkeys value.
+            ReadRegStr `$0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys"
+            StrCmp `$0 "" done_winv_cleanup
+            StrCpy `$1 ""
+            StrCpy `$2 0
+            loop_winv_cleanup:
+              StrCpy `$3 `$0 1 `$2
+              StrCmp `$3 "" end_winv_cleanup
+              StrCmp `$3 "V" skip_winv_char
+              StrCpy `$1 "`$1`$3"
+            skip_winv_char:
+              IntOp `$2 `$2 + 1
+              Goto loop_winv_cleanup
+            end_winv_cleanup:
+              StrCmp `$1 `$0 done_winv_cleanup
+              StrCmp `$1 "" delete_winv_value
+              WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys" `$1
+              Goto done_winv_cleanup
+            delete_winv_value:
+              DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys"
+            done_winv_cleanup:
           SectionEnd
           "@
           Set-Content -Path installer.nsi -Value $nsi -Encoding utf8BOM

@@ -69,9 +69,49 @@ pub(crate) fn decode_win32_nul_terminated_utf8(raw: &[u8]) -> String {
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
-/// Filters `CF_HDROP` paths so ephemeral screenshot temp files already deleted by tools like PixPin
-/// are dropped (falling through to in-memory PNG/DIB image capture), while remote UNC shares skip
-/// synchronous `exists()` probes so unreachable NAS hosts never block the clipboard listener.
+/// Extracts a Windows drive root (`"C:\\"`) from an absolute drive-letter path (stripping any
+/// `\\?\` verbatim prefix) for `GetDriveTypeW` classification.
+pub(crate) fn extract_windows_drive_root(path: &str) -> Option<[u16; 4]> {
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase();
+        Some([u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0])
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn should_probe_hdrop_path_existence(path: &str) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+
+    if is_network_unc_path(path) {
+        return false;
+    }
+    let Some(root) = extract_windows_drive_root(path) else {
+        return true;
+    };
+    // SAFETY: `root` is a NUL-terminated 4-element UTF-16 drive root (`"X:\\\0"`).
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(drive_type, DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn should_probe_hdrop_path_existence(path: &str) -> bool {
+    !is_network_unc_path(path)
+}
+
+/// Filters `CF_HDROP` paths outside the `OpenClipboard` lock so ephemeral screenshot temp files
+/// already deleted by tools like PixPin are dropped (falling through to in-memory PNG/DIB image
+/// capture), while remote UNC shares and mapped network/removable drives skip synchronous
+/// `exists()` probes so unreachable hosts never stall the clipboard listener.
 pub fn filter_valid_hdrop_paths(paths: Vec<String>) -> Vec<String> {
     paths
         .into_iter()
@@ -80,7 +120,7 @@ pub fn filter_valid_hdrop_paths(paths: Vec<String>) -> Vec<String> {
             if trimmed.is_empty() {
                 return false;
             }
-            is_network_unc_path(trimmed) || Path::new(trimmed).exists()
+            !should_probe_hdrop_path_existence(trimmed) || Path::new(trimmed).exists()
         })
         .collect()
 }
@@ -175,7 +215,8 @@ mod win_native {
         )
     }
 
-    /// Reads `CF_HDROP` file paths inside an already-opened Win32 clipboard session.
+    /// Reads raw `CF_HDROP` file paths inside an already-opened Win32 clipboard session without
+    /// performing any blocking disk I/O (existence filtering runs strictly after `CloseClipboard`).
     ///
     /// # Safety
     /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
@@ -210,7 +251,7 @@ mod win_native {
                 }
             }
         }
-        filter_valid_hdrop_paths(paths)
+        paths
     }
 
     /// Reads an atomic text/HTML/RTF/locale snapshot from an already-opened Win32 clipboard.
@@ -407,6 +448,9 @@ mod win_native {
             return NativeClipboardProbe::Busy("clipboard sequence drifted mid-read".to_owned());
         }
 
+        // Perform local-drive `exists()` filtering strictly AFTER releasing the Win32 clipboard lock.
+        let files = filter_valid_hdrop_paths(files);
+
         let has_image = native_png.is_some() || raw_dib.is_some();
         let mut raw = RawClipboardData {
             formats: formats.clone(),
@@ -419,24 +463,31 @@ mod win_native {
             ..RawClipboardData::default()
         };
         let captured_native_formats = std::mem::take(&mut raw.native_formats);
+        let reread_triggered = std::cell::Cell::new(false);
 
         let outcome = classify_raw_clipboard_data(
             raw,
             source_app_name,
             source_app_id,
-            || match read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES) {
-                AtomicTextSnapshotResult::Snapshot(next) => Some(next),
-                AtomicTextSnapshotResult::RetryableFailure
-                | AtomicTextSnapshotResult::Unsupported => None,
+            || {
+                reread_triggered.set(true);
+                match read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES) {
+                    AtomicTextSnapshotResult::Snapshot(next) => Some(next),
+                    AtomicTextSnapshotResult::RetryableFailure
+                    | AtomicTextSnapshotResult::Unsupported => None,
+                }
             },
             move || raw_dib.as_deref().and_then(decode_win32_dib_to_png),
         );
 
-        let ready_native_formats = if matches!(outcome, ClipboardReadOutcome::Captured(..)) {
-            captured_native_formats
-        } else {
-            Vec::new()
-        };
+        // Drop stale native formats captured before a corruption-triggered clipboard re-read so
+        // mismatched custom formats from an earlier sequence never attach to recovered text.
+        let ready_native_formats =
+            if matches!(outcome, ClipboardReadOutcome::Captured(..)) && !reread_triggered.get() {
+                captured_native_formats
+            } else {
+                Vec::new()
+            };
 
         NativeClipboardProbe::Ready {
             formats,
@@ -1052,5 +1103,22 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn counterexample_extract_windows_drive_root_handles_verbatim_and_unc() {
+        assert_eq!(
+            extract_windows_drive_root(r"c:\Users\demo\report.pdf"),
+            Some([u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0])
+        );
+        assert_eq!(
+            extract_windows_drive_root(r"\\?\d:\Mounted\clip.png"),
+            Some([u16::from(b'D'), u16::from(b':'), u16::from(b'\\'), 0])
+        );
+        assert_eq!(
+            extract_windows_drive_root(r"\\fileserver\share\archive.zip"),
+            None
+        );
+        assert_eq!(extract_windows_drive_root("relative/path.txt"), None);
     }
 }

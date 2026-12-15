@@ -4,28 +4,194 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use cbx_model::{PlatformError, SimulatedKey};
-use cbx_platform_shared::{HotkeyModifiers, PasteShortcut};
+use cbx_model::{PassivePanelKeyEvent, PlatformError, SimulatedKey};
+use cbx_platform_shared::{HotkeyModifiers, PassiveOverlayWakeupCallback, PasteShortcut};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
-use crate::ffi::win32_hwnd::is_vk_down;
+use crate::ffi::win32_hwnd::{OwnedHandle, is_vk_down};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+fn current_tick_ms() -> u64 {
+    // SAFETY: `GetTickCount64` is a thread-safe kernel monotonic millisecond counter.
+    unsafe { GetTickCount64() }
+}
+
+const WATCHDOG_TIMER_ID: usize = 0xCB01;
+const WATCHDOG_TIMER_INTERVAL_MS: u32 = 15_000;
+const SILENT_UNHOOK_STALE_THRESHOLD_MS: u64 = 2_000;
+const SILENT_UNHOOK_REINSTALL_COOLDOWN_MS: u64 = 10_000;
+
+/// Pure watchdog decision determining whether `WH_KEYBOARD_LL` was silently unhooked by Windows
+/// after a `LowLevelHooksTimeout` (300ms) stall.
+pub(crate) const fn should_reinstall_silently_unhooked(
+    keyboard_physically_active: bool,
+    now_tick_ms: u64,
+    last_hook_tick_ms: u64,
+    last_reinstall_tick_ms: u64,
+) -> bool {
+    if !keyboard_physically_active {
+        return false;
+    }
+    let since_last_hook = now_tick_ms.saturating_sub(last_hook_tick_ms);
+    let since_last_reinstall = now_tick_ms.saturating_sub(last_reinstall_tick_ms);
+    since_last_hook >= SILENT_UNHOOK_STALE_THRESHOLD_MS
+        && since_last_reinstall >= SILENT_UNHOOK_REINSTALL_COOLDOWN_MS
+}
+
+const PASSIVE_RING_CAPACITY: usize = 64;
+
+/// Fixed-capacity lock-free atomic ring buffer for passive-overlay keystrokes captured inside
+/// `WH_KEYBOARD_LL`, guaranteeing zero mutex contention and zero heap allocation in the hook proc.
+pub(crate) struct LockFreePassiveKeyRing {
+    slots: [AtomicU64; PASSIVE_RING_CAPACITY],
+    write_idx: AtomicUsize,
+    read_idx: AtomicUsize,
+}
+
+impl LockFreePassiveKeyRing {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU64::new(0) }; PASSIVE_RING_CAPACITY],
+            write_idx: AtomicUsize::new(0),
+            read_idx: AtomicUsize::new(0),
+        }
+    }
+
+    /// Lock-free producer push callable safely inside `WH_KEYBOARD_LL` with zero allocation.
+    pub(crate) fn push(&self, ev: PassivePanelKeyEvent) {
+        let encoded = ev.to_non_zero_u64();
+        let w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.read_idx.load(Ordering::Acquire);
+        if w.wrapping_sub(r) >= PASSIVE_RING_CAPACITY {
+            // Drop oldest unread event without blocking the low-level keyboard hook.
+            let _ = self.read_idx.compare_exchange(
+                r,
+                r.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        self.slots[w % PASSIVE_RING_CAPACITY].store(encoded, Ordering::Release);
+        self.write_idx.store(w.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lock-free consumer pop returning the oldest queued event, if any.
+    pub(crate) fn pop(&self) -> Option<PassivePanelKeyEvent> {
+        loop {
+            let r = self.read_idx.load(Ordering::Acquire);
+            let w = self.write_idx.load(Ordering::Acquire);
+            if r == w {
+                return None;
+            }
+            let encoded = self.slots[r % PASSIVE_RING_CAPACITY].load(Ordering::Acquire);
+            if self
+                .read_idx
+                .compare_exchange(r, r.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+                && let Some(ev) = PassivePanelKeyEvent::from_non_zero_u64(encoded)
+            {
+                return Some(ev);
+            }
+        }
+    }
+
+    /// Advances the consumer cursor to discard all buffered events without locking.
+    pub(crate) fn clear(&self) {
+        let w = self.write_idx.load(Ordering::Acquire);
+        self.read_idx.store(w, Ordering::Release);
+    }
+}
+
+static PASSIVE_WAKE_CALLBACK: Mutex<Option<PassiveOverlayWakeupCallback>> = Mutex::new(None);
+static PASSIVE_WAKE_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
+static PASSIVE_WAKE_THREAD_INIT: OnceLock<()> = OnceLock::new();
+
+/// Ensures the background passive-overlay wakeup relay thread and its Win32 auto-reset event
+/// exist before any `WH_KEYBOARD_LL` callback runs, so the hook proc never acquires locks or spawns.
+pub(crate) fn ensure_passive_wake_relay() {
+    PASSIVE_WAKE_THREAD_INIT.get_or_init(|| {
+        // SAFETY: Creates an unnamed auto-reset Win32 event kept alive by the relay thread.
+        let Ok(raw_event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return;
+        };
+        let raw_addr = raw_event.0 as usize;
+        if raw_addr == 0 {
+            return;
+        }
+        PASSIVE_WAKE_EVENT_RAW.store(raw_addr, Ordering::Release);
+        let spawned = thread::Builder::new()
+            .name("clipboardx-passive-wake".to_owned())
+            .spawn(move || {
+                let raw_handle =
+                    windows::Win32::Foundation::HANDLE(raw_addr as *mut std::ffi::c_void);
+                let Some(owned) = OwnedHandle::from_raw(raw_handle) else {
+                    return;
+                };
+                loop {
+                    // SAFETY: Blocks at 0% CPU until `signal_passive_wake_lock_free` calls `SetEvent`.
+                    let wait = unsafe { WaitForSingleObject(owned.as_raw(), INFINITE) };
+                    if wait.0 != 0 {
+                        break;
+                    }
+                    let cb = PASSIVE_WAKE_CALLBACK
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    if let Some(wake) = cb {
+                        wake();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            PASSIVE_WAKE_EVENT_RAW.store(0, Ordering::Release);
+            let _ = OwnedHandle::from_raw(raw_event);
+        }
+    });
+}
+
+pub(crate) fn set_passive_wake_callback(cb: Option<PassiveOverlayWakeupCallback>) {
+    ensure_passive_wake_relay();
+    if let Ok(mut slot) = PASSIVE_WAKE_CALLBACK.lock() {
+        *slot = cb;
+    }
+}
+
+/// Signals the passive-overlay wakeup relay from `WH_KEYBOARD_LL` with zero locks or allocations.
+pub(crate) fn signal_passive_wake_lock_free() {
+    let raw = PASSIVE_WAKE_EVENT_RAW.load(Ordering::Acquire);
+    if raw != 0 {
+        let handle = windows::Win32::Foundation::HANDLE(raw as *mut std::ffi::c_void);
+        // SAFETY: `handle` is the process-lifetime auto-reset event created by `ensure_passive_wake_relay`.
+        unsafe {
+            let _ = SetEvent(handle);
+        }
+    }
+}
 
 /// Tag placed in `KEYBDINPUT::dwExtraInfo` so our hook callback ignores our own mask keyup.
 const CLIPBOARDX_MASK_EXTRA_INFO: usize = 0x4342_584D;
@@ -91,6 +257,9 @@ pub(crate) trait LowLevelKeyHandler: Send + 'static {
 struct HookThreadState {
     handler: Box<dyn LowLevelKeyHandler>,
     hhook: Option<HHOOK>,
+    installed_flag: Arc<AtomicBool>,
+    last_hook_tick_ms: u64,
+    last_reinstall_tick_ms: u64,
 }
 
 thread_local! {
@@ -100,31 +269,47 @@ thread_local! {
 /// Dedicated Win32 `WH_KEYBOARD_LL` thread that unhooks cleanly via `WM_QUIT` on drop.
 pub(crate) struct LowLevelKeyboardHook {
     thread_id: u32,
+    installed_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl LowLevelKeyboardHook {
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed_flag.load(Ordering::Acquire)
+    }
+
     pub(crate) fn start(
         thread_name: &str,
         watch_power_resume: bool,
         handler: Box<dyn LowLevelKeyHandler>,
     ) -> Result<Self, PlatformError> {
+        // Pre-spawn auxiliary workers before entering `WH_KEYBOARD_LL` so callbacks never spawn.
+        ensure_win_menu_mask_worker();
+        ensure_passive_wake_relay();
+
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
         let label = thread_name.to_owned();
+        let installed_flag = Arc::new(AtomicBool::new(false));
+        let worker_installed = Arc::clone(&installed_flag);
 
         let handle = thread::Builder::new()
             .name(label.clone())
             .spawn(move || {
                 ensure_message_queue();
+                let now_ms = current_tick_ms();
                 THREAD_HOOK_STATE.with(|cell| {
                     *cell.borrow_mut() = Some(HookThreadState {
                         handler,
                         hhook: None,
+                        installed_flag: Arc::clone(&worker_installed),
+                        last_hook_tick_ms: now_ms,
+                        last_reinstall_tick_ms: now_ms,
                     });
                 });
 
                 match install_keyboard_hook(ll_keyboard_hook_proc) {
                     Ok(h) => {
+                        worker_installed.store(true, Ordering::Release);
                         THREAD_HOOK_STATE.with(|cell| {
                             if let Some(state) = cell.borrow_mut().as_mut() {
                                 state.hhook = Some(h);
@@ -135,6 +320,18 @@ impl LowLevelKeyboardHook {
                         } else {
                             None
                         };
+                        if let Some(hwnd) = power_hwnd {
+                            // SAFETY: Schedules a 15-second low-frequency silent-unhook watchdog
+                            // timer on `hwnd` owned by this thread.
+                            unsafe {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    WATCHDOG_TIMER_ID,
+                                    WATCHDOG_TIMER_INTERVAL_MS,
+                                    None,
+                                );
+                            }
+                        }
                         // SAFETY: `GetCurrentThreadId` has no preconditions.
                         let tid = unsafe { GetCurrentThreadId() };
                         let _ = ready_tx.send(Ok(tid));
@@ -144,9 +341,11 @@ impl LowLevelKeyboardHook {
                         if let Some(hwnd) = power_hwnd {
                             // SAFETY: `hwnd` was created on this thread by `create_power_watcher_window`.
                             unsafe {
+                                let _ = KillTimer(Some(hwnd), WATCHDOG_TIMER_ID);
                                 let _ = DestroyWindow(hwnd);
                             }
                         }
+                        worker_installed.store(false, Ordering::Release);
                         let active_hook = THREAD_HOOK_STATE.with(|cell| {
                             cell.borrow_mut()
                                 .take()
@@ -157,6 +356,7 @@ impl LowLevelKeyboardHook {
                         }
                     }
                     Err(err) => {
+                        worker_installed.store(false, Ordering::Release);
                         THREAD_HOOK_STATE.with(|cell| {
                             *cell.borrow_mut() = None;
                         });
@@ -173,6 +373,7 @@ impl LowLevelKeyboardHook {
 
         Ok(Self {
             thread_id,
+            installed_flag,
             join_handle: Some(handle),
         })
     }
@@ -256,6 +457,7 @@ fn reinstall_hook_on_power_resume() {
         let Some(state) = borrow.as_mut() else {
             return;
         };
+        let now_ms = current_tick_ms();
         state.handler.on_power_resume();
         if let Some(old_hook) = state.hhook.take() {
             uninstall_keyboard_hook(old_hook);
@@ -263,12 +465,85 @@ fn reinstall_hook_on_power_resume() {
         match install_keyboard_hook(ll_keyboard_hook_proc) {
             Ok(new_hook) => {
                 state.hhook = Some(new_hook);
+                state.last_hook_tick_ms = now_ms;
+                state.last_reinstall_tick_ms = now_ms;
+                state.installed_flag.store(true, Ordering::Release);
                 tracing::debug!("reinstalled Windows WH_KEYBOARD_LL hook after power resume");
             }
             Err(err) => {
+                state.installed_flag.store(false, Ordering::Release);
                 tracing::warn!(
                     error = %err,
                     "failed to reinstall Windows WH_KEYBOARD_LL hook after power resume"
+                );
+            }
+        }
+    });
+}
+
+fn is_any_keyboard_key_physically_down() -> bool {
+    let mut lii = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `lii.cbSize` is initialized to `sizeof(LASTINPUTINFO)`.
+    let has_recent_input = unsafe { GetLastInputInfo(&mut lii).as_bool() };
+    if !has_recent_input {
+        return false;
+    }
+    // Check physical state of common modifier and navigation keys so pure mouse movement never
+    // triggers a false silent-unhook reinstall.
+    [
+        VK_CONTROL.0,
+        VK_SHIFT.0,
+        VK_MENU.0,
+        VK_LWIN.0,
+        VK_RWIN.0,
+        VK_RETURN.0,
+        VK_TAB.0,
+        VK_V.0,
+    ]
+    .into_iter()
+    .any(|vk| is_vk_down(i32::from(vk)))
+}
+
+fn check_silent_unhook_watchdog() {
+    let keyboard_active = is_any_keyboard_key_physically_down();
+    let now_ms = current_tick_ms();
+    THREAD_HOOK_STATE.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        if !should_reinstall_silently_unhooked(
+            keyboard_active,
+            now_ms,
+            state.last_hook_tick_ms,
+            state.last_reinstall_tick_ms,
+        ) {
+            return;
+        }
+        state.handler.on_power_resume();
+        if let Some(old_hook) = state.hhook.take() {
+            uninstall_keyboard_hook(old_hook);
+        }
+        match install_keyboard_hook(ll_keyboard_hook_proc) {
+            Ok(new_hook) => {
+                state.hhook = Some(new_hook);
+                state.last_hook_tick_ms = now_ms;
+                state.last_reinstall_tick_ms = now_ms;
+                state.installed_flag.store(true, Ordering::Release);
+                tracing::warn!(
+                    "reinstalled Windows WH_KEYBOARD_LL hook after silent OS unhook detection"
+                );
+            }
+            Err(err) => {
+                state.installed_flag.store(false, Ordering::Release);
+                tracing::warn!(
+                    error = %err,
+                    "failed to reinstall silently unhooked Windows WH_KEYBOARD_LL"
                 );
             }
         }
@@ -283,6 +558,8 @@ unsafe extern "system" fn power_watcher_wndproc(
 ) -> LRESULT {
     if is_power_resume_event(msg, wparam.0) {
         reinstall_hook_on_power_resume();
+    } else if msg == WM_TIMER && wparam.0 == WATCHDOG_TIMER_ID {
+        check_silent_unhook_watchdog();
     }
     // SAFETY: Delegates default message handling to `DefWindowProcW`.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -335,9 +612,10 @@ fn query_physical_modifiers() -> HotkeyModifiers {
     }
 }
 
-fn schedule_win_menu_mask() {
-    static MASK_TX: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
-    let tx = MASK_TX.get_or_init(|| {
+static MASK_TX: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+
+fn ensure_win_menu_mask_worker() -> &'static mpsc::SyncSender<()> {
+    MASK_TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<()>(8);
         let _ = thread::Builder::new()
             .name("clipboardx-win-mask".to_owned())
@@ -347,8 +625,13 @@ fn schedule_win_menu_mask() {
                 }
             });
         tx
-    });
-    let _ = tx.try_send(());
+    })
+}
+
+fn schedule_win_menu_mask() {
+    if let Some(tx) = MASK_TX.get() {
+        let _ = tx.try_send(());
+    }
 }
 
 fn build_win_menu_mask_inputs() -> [INPUT; 2] {
@@ -399,11 +682,13 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
         && let Some(input) = parse_hook_input(wparam, lparam)
         && !input.is_injected_self
     {
+        let now_ms = current_tick_ms();
         let action = THREAD_HOOK_STATE.with(|cell| {
             let Ok(mut borrow) = cell.try_borrow_mut() else {
                 return None;
             };
             let state = borrow.as_mut()?;
+            state.last_hook_tick_ms = now_ms;
             Some(state.handler.on_key(input))
         });
 
@@ -954,5 +1239,52 @@ mod send_input_tests {
                 CLIPBOARDX_MASK_EXTRA_INFO
             );
         }
+    }
+
+    #[test]
+    fn property_lock_free_passive_key_ring_roundtrips_fifo_and_handles_overflow_without_blocking() {
+        let ring = LockFreePassiveKeyRing::new();
+        assert_eq!(ring.pop(), None);
+
+        let sample = [
+            PassivePanelKeyEvent::Action(cbx_model::ShortcutAction::SelectNext),
+            PassivePanelKeyEvent::Action(cbx_model::ShortcutAction::QuickPasteIndex(3)),
+            PassivePanelKeyEvent::TypeToSearch('a'),
+            PassivePanelKeyEvent::TypeToSearch('中'),
+        ];
+        for ev in sample {
+            ring.push(ev);
+        }
+        for expected in sample {
+            assert_eq!(ring.pop(), Some(expected));
+        }
+        assert_eq!(ring.pop(), None);
+
+        // Overfilling past 64 slots drops oldest entries without panicking or losing recent events.
+        for i in 0..80u32 {
+            let ch = char::from_u32(('a' as u32) + (i % 26)).unwrap_or('x');
+            ring.push(PassivePanelKeyEvent::TypeToSearch(ch));
+        }
+        let mut drained = 0usize;
+        while ring.pop().is_some() {
+            drained += 1;
+        }
+        assert!(drained > 0 && drained <= PASSIVE_RING_CAPACITY);
+    }
+
+    #[test]
+    fn counterexample_silent_unhook_watchdog_requires_active_keyboard_stale_hook_and_cooldown() {
+        // Pure mouse activity (`keyboard_physically_active == false`) must never trigger reinstall.
+        assert!(!should_reinstall_silently_unhooked(false, 50_000, 1_000, 0));
+        // Healthy hook updated recently must not reinstall.
+        assert!(!should_reinstall_silently_unhooked(true, 50_000, 49_500, 0));
+        // Cooldown protects against thrashing reinstall loops.
+        assert!(!should_reinstall_silently_unhooked(
+            true, 50_000, 40_000, 45_000
+        ));
+        // Keyboard physically pressed while hook callback stayed silent >2s triggers self-heal.
+        assert!(should_reinstall_silently_unhooked(
+            true, 50_000, 47_000, 30_000
+        ));
     }
 }

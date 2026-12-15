@@ -432,7 +432,10 @@ mod win_audio {
     const WHDR_DONE: u32 = 0x0000_0001;
     const WHDR_PREPARED: u32 = 0x0000_0002;
     const MMSYSERR_NOERROR: u32 = 0;
-    const AUDIO_DEVICE_IDLE_LEASE: Duration = Duration::from_secs(60);
+    const AUDIO_DEVICE_IDLE_LEASE: Duration = Duration::from_secs(15);
+    /// 12 ms silent lead-in (16-bit mono PCM) warming cold Bluetooth/USB DAC endpoints.
+    const AUDIO_LEAD_IN_SILENCE_BYTES: usize =
+        ((AUDIO_CUE_SAMPLE_RATE_HZ as usize) * 12 / 1000) * 2;
 
     #[repr(C, packed)]
     pub(super) struct WaveFormatEx {
@@ -457,8 +460,22 @@ mod win_audio {
         reserved: usize,
     }
 
+    #[repr(C)]
+    struct WaveOutCapsW {
+        w_mid: u16,
+        w_pid: u16,
+        v_driver_version: u32,
+        sz_pname: [u16; 32],
+        dw_formats: u32,
+        w_channels: u16,
+        w_reserved1: u16,
+        dw_support: u32,
+    }
+
     #[link(name = "winmm")]
     unsafe extern "system" {
+        fn waveOutGetNumDevs() -> u32;
+        fn waveOutGetDevCapsW(u_device_id: usize, pwoc: *mut WaveOutCapsW, cbwoc: u32) -> u32;
         fn waveOutOpen(
             phwo: *mut *mut c_void,
             u_device_id: u32,
@@ -474,10 +491,45 @@ mod win_audio {
         fn waveOutClose(hwo: *mut c_void) -> u32;
     }
 
+    fn current_output_device_fingerprint() -> u64 {
+        let mut caps = WaveOutCapsW {
+            w_mid: 0,
+            w_pid: 0,
+            v_driver_version: 0,
+            sz_pname: [0u16; 32],
+            dw_formats: 0,
+            w_channels: 0,
+            w_reserved1: 0,
+            dw_support: 0,
+        };
+        // SAFETY: Read-only WinMM device count and default mapper capability queries.
+        let count = unsafe { waveOutGetNumDevs() };
+        let rc = unsafe {
+            waveOutGetDevCapsW(
+                WAVE_MAPPER as usize,
+                &mut caps,
+                std::mem::size_of::<WaveOutCapsW>() as u32,
+            )
+        };
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(count);
+        if rc == MMSYSERR_NOERROR {
+            for unit in caps.sz_pname {
+                hash ^= u64::from(unit);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+                if unit == 0 {
+                    break;
+                }
+            }
+        }
+        hash
+    }
+
     struct WaveOutLease {
         hwo: *mut c_void,
         done_event: OwnedHandle,
         pcm_scratch: Vec<u8>,
+        device_fingerprint: u64,
+        needs_lead_in: bool,
     }
 
     impl WaveOutLease {
@@ -485,6 +537,7 @@ mod win_audio {
             // SAFETY: Creates an unnamed auto-reset Win32 event closed automatically by `OwnedHandle`.
             let raw_event = unsafe { CreateEventW(None, false, false, None).ok()? };
             let done_event = OwnedHandle::from_raw(raw_event)?;
+            let device_fingerprint = current_output_device_fingerprint();
 
             let sample_rate = AUDIO_CUE_SAMPLE_RATE_HZ;
             let wfx = WaveFormatEx {
@@ -518,6 +571,8 @@ mod win_audio {
                 hwo,
                 done_event,
                 pcm_scratch: Vec::with_capacity(16_384),
+                device_fingerprint,
+                needs_lead_in: true,
             })
         }
 
@@ -530,6 +585,10 @@ mod win_audio {
                 return Ok(None);
             }
             self.pcm_scratch.clear();
+            if self.needs_lead_in {
+                self.pcm_scratch.resize(AUDIO_LEAD_IN_SILENCE_BYTES, 0u8);
+                self.needs_lead_in = false;
+            }
             self.pcm_scratch.extend_from_slice(pcm);
 
             let Ok(buf_len) = u32::try_from(self.pcm_scratch.len()) else {
@@ -629,6 +688,13 @@ mod win_audio {
                 cue = latest;
             }
 
+            let current_fp = current_output_device_fingerprint();
+            if lease
+                .as_ref()
+                .is_some_and(|active| active.device_fingerprint != current_fp)
+            {
+                lease = None;
+            }
             if lease.is_none() {
                 lease = WaveOutLease::open_default();
             }

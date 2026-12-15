@@ -28,9 +28,14 @@ impl WinDesktopBackend {
 
 static GLOBAL_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
 
-/// Formats a sanitized user/SID tag into a session-local Win32 named mutex identifier.
+/// Formats a sanitized user/SID tag and optional custom data-directory path hash into a
+/// session-local Win32 named mutex identifier so portable / custom `--data-dir` instances never
+/// collide with the default user profile instance.
 #[cfg(any(target_os = "windows", test))]
-fn build_single_instance_mutex_name(raw_identity: &str) -> String {
+fn build_single_instance_mutex_name_with_dir(
+    raw_identity: &str,
+    custom_data_dir: Option<&str>,
+) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let trimmed = raw_identity.trim();
     let mut tag = String::with_capacity(48);
@@ -49,7 +54,27 @@ fn build_single_instance_mutex_name(raw_identity: &str) -> String {
     if tag.is_empty() {
         tag.push_str("default");
     }
-    format!("Local\\ClipboardX_SingleInstance_{tag}")
+    if let Some(dir) = custom_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in dir.bytes() {
+            let norm = if b == b'/' {
+                b'\\'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            hash ^= u64::from(norm);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("Local\\ClipboardX_SingleInstance_{tag}_{hash:016x}")
+    } else {
+        format!("Local\\ClipboardX_SingleInstance_{tag}")
+    }
+}
+
+/// Formats a sanitized user/SID tag into a session-local Win32 named mutex identifier.
+#[cfg(test)]
+fn build_single_instance_mutex_name(raw_identity: &str) -> String {
+    build_single_instance_mutex_name_with_dir(raw_identity, None)
 }
 
 /// Parses a binary Windows `SID` slice (`Revision == 1`) into canonical `S-1-...` text.
@@ -121,7 +146,7 @@ mod win_impl {
     use windows::core::PCWSTR;
 
     use super::{
-        GLOBAL_SHUTDOWN_SLOT, build_single_instance_mutex_name, format_binary_sid,
+        GLOBAL_SHUTDOWN_SLOT, build_single_instance_mutex_name_with_dir, format_binary_sid,
         is_windows_startup_approved_bytes, update_explorer_disabled_hotkeys_value,
     };
     use crate::ffi::win32_hwnd::{OwnedHandle, encode_utf16_nul};
@@ -237,12 +262,34 @@ mod win_impl {
         format_binary_sid(&buf[offset..used])
     }
 
-    fn current_user_mutex_name() -> String {
-        if let Some(sid) = query_current_user_sid_string() {
-            return build_single_instance_mutex_name(&sid);
+    fn resolve_custom_data_dir_for_mutex() -> Option<String> {
+        let mut iter = std::env::args().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--data-dir" {
+                if let Some(val) = iter.next().filter(|s| !s.trim().is_empty()) {
+                    return Some(val);
+                }
+            } else if let Some(val) = arg.strip_prefix("--data-dir=")
+                && !val.trim().is_empty()
+            {
+                return Some(val.to_owned());
+            }
         }
-        let fallback_user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
-        build_single_instance_mutex_name(&fallback_user)
+        std::env::var("CLIPBOARDX_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn current_user_mutex_name() -> String {
+        let custom_dir = resolve_custom_data_dir_for_mutex();
+        let normalized_dir = custom_dir.as_deref().map(|raw| {
+            std::fs::canonicalize(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| raw.to_owned())
+        });
+        let identity = query_current_user_sid_string()
+            .unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned()));
+        build_single_instance_mutex_name_with_dir(&identity, normalized_dir.as_deref())
     }
 
     pub(super) fn try_acquire_named_mutex(mutex_name: &str) -> NamedMutexOutcome {
@@ -1015,6 +1062,25 @@ mod tests {
         let non_ascii_a = build_single_instance_mutex_name("用户甲");
         let non_ascii_b = build_single_instance_mutex_name("用户乙");
         assert_ne!(non_ascii_a, non_ascii_b);
+    }
+
+    #[test]
+    fn counterexample_single_instance_mutex_isolates_custom_data_dirs_case_insensitively() {
+        let sid = "S-1-5-21-100-200-1001";
+        let default_name = build_single_instance_mutex_name_with_dir(sid, None);
+        let empty_name = build_single_instance_mutex_name_with_dir(sid, Some("   "));
+        assert_eq!(default_name, empty_name);
+
+        let portable_a =
+            build_single_instance_mutex_name_with_dir(sid, Some(r"D:\Portable\ClipboardX"));
+        let portable_a_alt =
+            build_single_instance_mutex_name_with_dir(sid, Some("d:/portable/clipboardx"));
+        let portable_b =
+            build_single_instance_mutex_name_with_dir(sid, Some(r"E:\Portable\ClipboardX"));
+
+        assert_ne!(default_name, portable_a);
+        assert_eq!(portable_a, portable_a_alt);
+        assert_ne!(portable_a, portable_b);
     }
 
     #[cfg(target_os = "windows")]

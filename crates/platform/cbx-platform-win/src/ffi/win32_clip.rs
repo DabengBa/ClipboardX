@@ -19,15 +19,16 @@ use cbx_platform_shared::{
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, RegisterClassW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -358,9 +359,23 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
         }
     }
 
-    // Second pass: materialize safe custom registered formats only when not a deferred Word link object.
+    // Second pass: materialize safe custom registered formats only when not a deferred Word link
+    // object and the clipboard owner window is responsive (avoiding 5s `WM_RENDERFORMAT` stalls).
     let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
-    if collect_native_raw && !cbx_platform_shared::has_deferred_word_link_formats(&names) {
+    // SAFETY: Read-only Win32 queries testing whether the clipboard owner window is currently hung.
+    let owner_is_hung = unsafe {
+        GetClipboardOwner()
+            .ok()
+            .filter(|owner| !owner.0.is_null())
+            .is_some_and(|owner| IsHungAppWindow(owner).as_bool())
+    };
+    if owner_is_hung {
+        tracing::debug!("skipping custom Win32 clipboard format materialization for hung owner");
+    }
+    if collect_native_raw
+        && !owner_is_hung
+        && !cbx_platform_shared::has_deferred_word_link_formats(&names)
+    {
         for (fmt, name) in custom_candidates {
             if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(&name) {
                 continue;

@@ -206,6 +206,127 @@ pub enum PassivePanelKeyEvent {
     TypeToSearch(char),
 }
 
+impl PassivePanelKeyEvent {
+    const TAG_ACTION: u64 = 1;
+    const TAG_QUICK_PASTE: u64 = 2;
+    const TAG_TYPE_TO_SEARCH: u64 = 3;
+
+    /// Losslessly encodes `self` into a non-zero `u64` for lock-free atomic ring buffers (`0` is
+    /// reserved for empty slots).
+    pub const fn to_non_zero_u64(self) -> u64 {
+        match self {
+            Self::TypeToSearch(ch) => (Self::TAG_TYPE_TO_SEARCH << 32) | (ch as u32 as u64),
+            Self::Action(ShortcutAction::QuickPasteIndex(idx)) => {
+                (Self::TAG_QUICK_PASTE << 32) | (idx as u64)
+            }
+            Self::Action(action) => {
+                let code: u64 = match action {
+                    ShortcutAction::PasteOrAutofill => 1,
+                    ShortcutAction::PastePlainOrPasswordOnly => 2,
+                    ShortcutAction::CopyOnly => 3,
+                    ShortcutAction::CopyOnlyAndDismiss => 4,
+                    ShortcutAction::QuickPasteIndex(_) => 0,
+                    ShortcutAction::PinToScreen => 5,
+                    ShortcutAction::ToggleTopPin => 6,
+                    ShortcutAction::ToggleFavorite => 7,
+                    ShortcutAction::CopyOcrText => 8,
+                    ShortcutAction::PasteVaultUsername => 9,
+                    ShortcutAction::EditContentOrVault => 10,
+                    ShortcutAction::EditAlias => 11,
+                    ShortcutAction::MoveToGroup => 12,
+                    ShortcutAction::ToggleGroupFilter => 13,
+                    ShortcutAction::NewVaultEntry => 14,
+                    ShortcutAction::FocusSearch => 15,
+                    ShortcutAction::ToggleBatchSelectAll => 16,
+                    ShortcutAction::UndoDelete => 17,
+                    ShortcutAction::ToggleCompactMode => 18,
+                    ShortcutAction::ToggleSpacePreview => 19,
+                    ShortcutAction::DeleteItem => 20,
+                    ShortcutAction::BackspaceDelete => 21,
+                    ShortcutAction::ForceDeleteItem => 22,
+                    ShortcutAction::ClearUnpinnedPrompt => 23,
+                    ShortcutAction::HideOrClearSearch => 24,
+                    ShortcutAction::MovePinnedUp => 25,
+                    ShortcutAction::MovePinnedDown => 26,
+                    ShortcutAction::ExtendSelectionUp => 27,
+                    ShortcutAction::ExtendSelectionDown => 28,
+                    ShortcutAction::SelectPrev => 29,
+                    ShortcutAction::SelectNext => 30,
+                    ShortcutAction::SelectPageUp => 31,
+                    ShortcutAction::SelectPageDown => 32,
+                    ShortcutAction::SelectFirst => 33,
+                    ShortcutAction::SelectLast => 34,
+                    ShortcutAction::NextFilterTab => 35,
+                    ShortcutAction::PrevFilterTab => 36,
+                };
+                (Self::TAG_ACTION << 32) | code
+            }
+        }
+    }
+
+    /// Decodes a non-zero `u64` produced by [`Self::to_non_zero_u64`].
+    pub const fn from_non_zero_u64(raw: u64) -> Option<Self> {
+        let tag = raw >> 32;
+        let payload = (raw & 0xFFFF_FFFF) as u32;
+        match tag {
+            Self::TAG_TYPE_TO_SEARCH => match char::from_u32(payload) {
+                Some(ch) => Some(Self::TypeToSearch(ch)),
+                None => None,
+            },
+            Self::TAG_QUICK_PASTE => {
+                if payload <= u8::MAX as u32 {
+                    Some(Self::Action(ShortcutAction::QuickPasteIndex(payload as u8)))
+                } else {
+                    None
+                }
+            }
+            Self::TAG_ACTION => {
+                let action = match payload {
+                    1 => ShortcutAction::PasteOrAutofill,
+                    2 => ShortcutAction::PastePlainOrPasswordOnly,
+                    3 => ShortcutAction::CopyOnly,
+                    4 => ShortcutAction::CopyOnlyAndDismiss,
+                    5 => ShortcutAction::PinToScreen,
+                    6 => ShortcutAction::ToggleTopPin,
+                    7 => ShortcutAction::ToggleFavorite,
+                    8 => ShortcutAction::CopyOcrText,
+                    9 => ShortcutAction::PasteVaultUsername,
+                    10 => ShortcutAction::EditContentOrVault,
+                    11 => ShortcutAction::EditAlias,
+                    12 => ShortcutAction::MoveToGroup,
+                    13 => ShortcutAction::ToggleGroupFilter,
+                    14 => ShortcutAction::NewVaultEntry,
+                    15 => ShortcutAction::FocusSearch,
+                    16 => ShortcutAction::ToggleBatchSelectAll,
+                    17 => ShortcutAction::UndoDelete,
+                    18 => ShortcutAction::ToggleCompactMode,
+                    19 => ShortcutAction::ToggleSpacePreview,
+                    20 => ShortcutAction::DeleteItem,
+                    21 => ShortcutAction::BackspaceDelete,
+                    22 => ShortcutAction::ForceDeleteItem,
+                    23 => ShortcutAction::ClearUnpinnedPrompt,
+                    24 => ShortcutAction::HideOrClearSearch,
+                    25 => ShortcutAction::MovePinnedUp,
+                    26 => ShortcutAction::MovePinnedDown,
+                    27 => ShortcutAction::ExtendSelectionUp,
+                    28 => ShortcutAction::ExtendSelectionDown,
+                    29 => ShortcutAction::SelectPrev,
+                    30 => ShortcutAction::SelectNext,
+                    31 => ShortcutAction::SelectPageUp,
+                    32 => ShortcutAction::SelectPageDown,
+                    33 => ShortcutAction::SelectFirst,
+                    34 => ShortcutAction::SelectLast,
+                    35 => ShortcutAction::NextFilterTab,
+                    36 => ShortcutAction::PrevFilterTab,
+                    _ => return None,
+                };
+                Some(Self::Action(action))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn shifted_us_printable_char(base: char, shift: bool) -> Option<char> {
     if base.is_ascii_alphabetic() {
         return Some(if shift {
@@ -885,5 +1006,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn property_passive_panel_key_event_u64_codec_is_lossless_bijection() {
+        let all_unit_actions = [
+            ShortcutAction::PasteOrAutofill,
+            ShortcutAction::PastePlainOrPasswordOnly,
+            ShortcutAction::CopyOnly,
+            ShortcutAction::CopyOnlyAndDismiss,
+            ShortcutAction::PinToScreen,
+            ShortcutAction::ToggleTopPin,
+            ShortcutAction::ToggleFavorite,
+            ShortcutAction::CopyOcrText,
+            ShortcutAction::PasteVaultUsername,
+            ShortcutAction::EditContentOrVault,
+            ShortcutAction::EditAlias,
+            ShortcutAction::MoveToGroup,
+            ShortcutAction::ToggleGroupFilter,
+            ShortcutAction::NewVaultEntry,
+            ShortcutAction::FocusSearch,
+            ShortcutAction::ToggleBatchSelectAll,
+            ShortcutAction::UndoDelete,
+            ShortcutAction::ToggleCompactMode,
+            ShortcutAction::ToggleSpacePreview,
+            ShortcutAction::DeleteItem,
+            ShortcutAction::BackspaceDelete,
+            ShortcutAction::ForceDeleteItem,
+            ShortcutAction::ClearUnpinnedPrompt,
+            ShortcutAction::HideOrClearSearch,
+            ShortcutAction::MovePinnedUp,
+            ShortcutAction::MovePinnedDown,
+            ShortcutAction::ExtendSelectionUp,
+            ShortcutAction::ExtendSelectionDown,
+            ShortcutAction::SelectPrev,
+            ShortcutAction::SelectNext,
+            ShortcutAction::SelectPageUp,
+            ShortcutAction::SelectPageDown,
+            ShortcutAction::SelectFirst,
+            ShortcutAction::SelectLast,
+            ShortcutAction::NextFilterTab,
+            ShortcutAction::PrevFilterTab,
+        ];
+
+        let mut seen_encoded = std::collections::HashSet::new();
+        for action in all_unit_actions {
+            let ev = PassivePanelKeyEvent::Action(action);
+            let encoded = ev.to_non_zero_u64();
+            assert_ne!(encoded, 0);
+            assert!(seen_encoded.insert(encoded));
+            assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(encoded), Some(ev));
+        }
+
+        for idx in 0..=9u8 {
+            let ev = PassivePanelKeyEvent::Action(ShortcutAction::QuickPasteIndex(idx));
+            let encoded = ev.to_non_zero_u64();
+            assert_ne!(encoded, 0);
+            assert!(seen_encoded.insert(encoded));
+            assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(encoded), Some(ev));
+        }
+
+        for ch in ['a', 'Z', '0', '/', '中', 'Й', '🚀'] {
+            let ev = PassivePanelKeyEvent::TypeToSearch(ch);
+            let encoded = ev.to_non_zero_u64();
+            assert_ne!(encoded, 0);
+            assert!(seen_encoded.insert(encoded));
+            assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(encoded), Some(ev));
+        }
+
+        // Zero and invalid tags/payloads must decode cleanly to None without panicking.
+        assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(0), None);
+        assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(u64::MAX), None);
+        assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(1u64 << 32), None);
+        assert_eq!(
+            PassivePanelKeyEvent::from_non_zero_u64((3u64 << 32) | 0xD800),
+            None
+        );
     }
 }
