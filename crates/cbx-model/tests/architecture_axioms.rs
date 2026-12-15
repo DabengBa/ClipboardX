@@ -1319,8 +1319,11 @@ fn windows_msvc_cargo_config_enforces_static_crt_for_portable_zero_dll_builds() 
 #[test]
 fn linux_appimage_release_workflow_packages_valid_png_diricon() {
     let root = workspace_root();
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap_or_default();
     let release_yml =
         fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap_or_default();
+    let dockerfile =
+        fs::read_to_string(root.join("tools/linux-build/Dockerfile.glibc235")).unwrap_or_default();
     assert!(
         release_yml.contains("AppDir/.DirIcon")
             && release_yml.contains("AppDir/clipboardx.png")
@@ -1331,6 +1334,20 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
         release_yml.contains("prerelease: ${{ contains(github.ref_name, '-') }}")
             && release_yml.contains("make_latest: ${{ contains(github.ref_name, '-')"),
         ".github/workflows/release.yml must mark hyphenated tags as prerelease without overriding Latest"
+    );
+    assert!(
+        dockerfile.contains("FROM ubuntu:22.04")
+            && root
+                .join("tools/linux-build/build-in-container.sh")
+                .is_file()
+            && root
+                .join("tools/linux-build/verify-glibc-ceiling.py")
+                .is_file()
+            && ci_yml.contains("tools/linux-build/build-in-container.sh ci")
+            && ci_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
+            && release_yml.contains("tools/linux-build/build-in-container.sh release")
+            && release_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35"),
+        "Linux CI and Release workflows must build in the ubuntu:22.04 baseline container and enforce GLIBC <= 2.35"
     );
 }
 

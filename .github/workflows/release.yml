@@ -74,33 +74,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux system libraries and mold linker
+      - name: Install Linux sandbox and ELF inspection packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype-dev \
-            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxtst-dev mold \
-            xvfb dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+            binutils xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v2-release-thin-lto
+          prefix-key: v3-linux-glibc235-release
           key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
-      - name: Build Windows or Linux release binary
-        if: runner.os != 'macOS'
-        run: |
-          cargo build --release -p cbx-app --bin clipboardx
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features
-          fi
+      - name: Build Windows release binary
+        if: runner.os == 'Windows'
+        run: cargo build --release -p cbx-app --bin clipboardx
         shell: bash
+
+      - name: Build Linux release binaries in GLIBC 2.35 baseline container
+        if: runner.os == 'Linux'
+        run: |
+          bash ./tools/linux-build/build-in-container.sh release
+          python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
+            ./target/release/${{ matrix.bin }} \
+            ./target/release/clipboardx-daemon
 
       - name: Build macOS release binaries (aarch64 + x86_64 dual-process on single runner)
         if: runner.os == 'macOS'

@@ -47,7 +47,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v2-ci-profile
+          prefix-key: v3-linux-glibc235-ci-profile
           key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
@@ -64,12 +64,24 @@ jobs:
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
         run: cargo test --workspace --profile ci
 
-      - name: Build binary for native startup smoke test
+      - name: Build binary for native startup smoke test (Windows & macOS)
+        if: runner.os != 'Linux'
         run: cargo build -p cbx-app --bin clipboardx --profile ci
 
-      - name: Build zero-GPU thin daemon binary for dual-process standby gate (Linux & macOS)
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+      - name: Build zero-GPU thin daemon binary for dual-process standby gate (macOS)
+        if: runner.os == 'macOS'
         run: cargo build -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci
+
+      - name: Build Linux smoke binaries in GLIBC 2.35 baseline container
+        if: runner.os == 'Linux'
+        run: bash ./tools/linux-build/build-in-container.sh ci
+
+      - name: Verify Linux GLIBC compatibility ceiling (<= 2.35)
+        if: runner.os == 'Linux'
+        run: |
+          python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
+            ./target/linux-compat/ci/clipboardx \
+            ./target/linux-compat/ci/clipboardx-daemon
 
       - name: Native startup smoke test (Windows)
         if: runner.os == 'Windows'
@@ -101,4 +113,4 @@ jobs:
       - name: Native startup smoke test (Linux X11 + Wayland dual-session sandbox)
         if: runner.os == 'Linux'
         timeout-minutes: 5
-        run: bash ./tools/linux-sandbox/verify-linux-sessions.sh ./target/ci/clipboardx
+        run: bash ./tools/linux-sandbox/verify-linux-sessions.sh ./target/linux-compat/ci/clipboardx

@@ -1,0 +1,21 @@
+# Baseline Linux build image targeting GLIBC 2.35 (Ubuntu 22.04 LTS) so release
+# and smoke-tested binaries run across Ubuntu 22.04+, Debian 12+, Deepin 23+,
+# Linux Mint 21+, Fedora, openSUSE, and Arch without linking newer host glibc or
+# desktop shared-library ABIs.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        pkg-config \
+        libfontconfig1-dev \
+        libfreetype-dev \
+        libx11-dev \
+        libxkbcommon-dev \
+        libxkbcommon-x11-dev \
+        libwayland-dev \
+        libxtst-dev \
+    && rm -rf /var/lib/apt/lists/*
