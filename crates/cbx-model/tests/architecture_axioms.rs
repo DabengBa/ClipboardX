@@ -1355,8 +1355,11 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
             && ci_yml.contains("tools/linux-build/build-in-container.sh ci")
             && ci_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
             && release_yml.contains("tools/linux-build/build-in-container.sh release")
-            && release_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35"),
-        "Linux CI and Release workflows must build in the ubuntu:22.04 baseline container and enforce GLIBC <= 2.35"
+            && release_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
+            && release_yml.contains("libxkbcommon-x11-0")
+            && release_yml.contains("libxkbcommon0")
+            && release_yml.contains("libxcb1"),
+        "Linux CI/Release workflows must build in ubuntu:22.04, enforce GLIBC <= 2.35, and install host smoke runtime libs"
     );
     assert!(
         release_yml.contains("NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac"),

@@ -74,12 +74,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux sandbox and ELF inspection packages
+      - name: Install Linux sandbox, runtime shared libraries, and ELF inspection packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri
+            binutils xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-6 libx11-xcb1 libwayland-client0 \
+            libxtst6 libfontconfig1 libfreetype6
 
       - uses: dtolnay/rust-toolchain@stable
 
