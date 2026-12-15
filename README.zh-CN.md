@@ -83,7 +83,10 @@
 | **macOS (Intel)** | `clipboardx-macos-x86_64.dmg` · `clipboardx-macos-x86_64.zip` |
 | **Linux (x86_64)** | `clipboardx-linux-x86_64.AppImage` · `clipboardx-linux-x86_64.tar.gz` |
 
-> **macOS 首次打开**：发布包采用 ad-hoc 签名，未经 Apple 公证。手动安装和 Homebrew 安装都可能被 Gatekeeper 拦截。请先核实下载来源，再参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。
+> **macOS 首次打开**：发布包采用 ad-hoc 签名，未经 Apple 公证。手动安装和 Homebrew 安装都可能被 Gatekeeper 拦截。请先核实下载来源，再参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。若核实来源后系统仍提示「已损坏，无法打开」，可在终端执行一次：
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/ClipboardX.app
+> ```
 
 ### Homebrew（macOS 13 及以上，Apple Silicon / Intel）
 

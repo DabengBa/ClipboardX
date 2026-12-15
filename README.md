@@ -83,7 +83,10 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/GXSZone
 | **macOS (Intel)** | `clipboardx-macos-x86_64.dmg` · `clipboardx-macos-x86_64.zip` |
 | **Linux (x86_64)** | `clipboardx-linux-x86_64.AppImage` · `clipboardx-linux-x86_64.tar.gz` |
 
-> **First launch on macOS**: Releases are ad-hoc signed and not notarized by Apple. Gatekeeper may block both manual and Homebrew installations. Verify the source before following [Apple's security guidance](https://support.apple.com/en-us/102445).
+> **First launch on macOS**: Releases are ad-hoc signed and not notarized by Apple. Gatekeeper may block both manual and Homebrew installations. Verify the source before following [Apple's security guidance](https://support.apple.com/en-us/102445). If macOS still reports the app is damaged and cannot be opened after verifying the download source, run once:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/ClipboardX.app
+> ```
 
 ### Homebrew (macOS 13 or later, Apple Silicon and Intel)
 
