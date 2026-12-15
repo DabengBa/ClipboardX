@@ -9,12 +9,13 @@
 
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,6 +25,15 @@ use crate::qr::{QrMatrix, encode_qr_code};
 
 /// Hard ceiling (`16 MiB`) on a single mobile text or image upload body to prevent OOM abuse.
 pub const MAX_LAN_DROP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard pixel dimension ceiling (`8192x8192`) guarding against PNG/JPEG decompression bombs.
+pub const MAX_LAN_DROP_IMAGE_DIM: u32 = 8_192;
+
+/// Hard decoded bitmap memory allocation ceiling (`128 MiB`) inside the image decoder.
+pub const MAX_LAN_DROP_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum simultaneous in-flight LAN HTTP connections before fast-failing with `503`.
+const MAX_LAN_DROP_CONCURRENT_CONNS: usize = 4;
 
 /// Default pairing session Time-To-Live (`300 seconds`) before automatic socket shutdown.
 pub const DEFAULT_LAN_DROP_TTL_SECS: u64 = 300;
@@ -278,6 +288,63 @@ impl Drop for LanDropServer {
     }
 }
 
+/// Returns `true` strictly for loopback, RFC 1918 private IPv4, link-local, RFC 6598 CGNAT,
+/// and IPv6 loopback / ULA / link-local peers so public internet hosts are always rejected.
+pub fn is_lan_peer_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_lan_peer_allowed(IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Decodes an uploaded image payload under strict pixel-dimension and allocation ceilings,
+/// catching any decoder panic so malformed or adversarial files cannot kill the LAN worker.
+pub(crate) fn decode_bounded_lan_image(raw_bytes: &[u8]) -> Result<DynamicImage, ()> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let mut reader = ImageReader::new(Cursor::new(raw_bytes))
+            .with_guessed_format()
+            .map_err(|_| ())?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_LAN_DROP_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_LAN_DROP_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_LAN_DROP_IMAGE_DECODE_ALLOC_BYTES);
+        reader.limits(limits);
+        reader.decode().map_err(|_| ())
+    }));
+    outcome.unwrap_or(Err(()))
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    while cur < MAX_LAN_DROP_CONCURRENT_CONNS {
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnGuard(Arc::clone(active))),
+            Err(observed) => cur = observed,
+        }
+    }
+    None
+}
+
 fn run_accept_loop(
     listener: TcpListener,
     expected_token: String,
@@ -287,13 +354,49 @@ fn run_accept_loop(
     shared_clip: Arc<Mutex<Option<LanSharedClip>>>,
     callback: Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
 ) {
+    let active_conns = Arc::new(AtomicUsize::new(0));
     while !stop_flag.load(Ordering::Acquire) && Instant::now() < expires_at {
         match listener.accept() {
-            Ok((mut stream, _peer)) => {
+            Ok((mut stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
-                handle_http_connection(&mut stream, &expected_token, &shared_clip, &callback);
+
+                if !is_lan_peer_allowed(peer.ip()) {
+                    let _ = write_http_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        "text/plain; charset=utf-8",
+                        b"LAN peers only",
+                    );
+                    continue;
+                }
+                let Some(slot_guard) = try_acquire_conn_slot(&active_conns) else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        b"Too many concurrent LAN drop connections",
+                    );
+                    continue;
+                };
+
+                let tok = expected_token.clone();
+                let shared = Arc::clone(&shared_clip);
+                let cb = Arc::clone(&callback);
+                let spawn_res = thread::Builder::new()
+                    .name("cbx-lan-conn".to_owned())
+                    .spawn(move || {
+                        let _guard = slot_guard;
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            handle_http_connection(&mut stream, &tok, &shared, &cb);
+                        }));
+                    });
+                if spawn_res.is_err() {
+                    // Thread spawn failure drops `slot_guard` automatically; ignore connection.
+                }
             }
             Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 let now = Instant::now();
@@ -578,13 +681,13 @@ fn handle_http_connection(
                 }
             };
 
-            let Ok(decoded) = image::load_from_memory(&raw_img_bytes) else {
+            let Ok(decoded) = decode_bounded_lan_image(&raw_img_bytes) else {
                 let _ = write_http_response(
                     stream,
                     400,
                     "Bad Request",
                     "application/json",
-                    br#"{"ok":false,"error":"unsupported image format"}"#,
+                    br#"{"ok":false,"error":"unsupported or oversized image payload"}"#,
                 );
                 return;
             };
@@ -1028,5 +1131,56 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_lan_drop_rejects_public_peer_ips_and_oversized_png_bombs() {
+        // Public IPv4/IPv6 peers must never be allowed to connect.
+        assert!(!is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            8, 8, 8, 8
+        ))));
+        assert!(!is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            1, 1, 1, 1
+        ))));
+        assert!(!is_lan_peer_allowed(IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111
+        ))));
+
+        // Loopback, RFC1918, link-local, CGNAT, and IPv6 ULA are allowed.
+        assert!(is_lan_peer_allowed(IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST
+        )));
+        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 168, 1, 42
+        ))));
+        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            10, 0, 0, 9
+        ))));
+        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            172, 20, 10, 2
+        ))));
+        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+            100, 64, 0, 5
+        ))));
+        assert!(is_lan_peer_allowed(IpAddr::V6(
+            std::net::Ipv6Addr::LOCALHOST
+        )));
+        assert!(is_lan_peer_allowed(IpAddr::V6(std::net::Ipv6Addr::new(
+            0xfd12, 0x3456, 0, 0, 0, 0, 0, 1
+        ))));
+
+        // Craft a minimal valid PNG header claiming 20,000 x 20,000 dimensions (decompression bomb)
+        // and verify `decode_bounded_lan_image` rejects it immediately without OOM or panic.
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        fake_png.extend_from_slice(&ihdr);
+        fake_png.extend_from_slice(&0u32.to_be_bytes());
+        assert!(decode_bounded_lan_image(&fake_png).is_err());
     }
 }

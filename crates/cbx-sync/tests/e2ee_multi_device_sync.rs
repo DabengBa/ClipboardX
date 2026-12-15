@@ -214,12 +214,15 @@ fn handle_webdav_request(
 
     let mut content_len = 0usize;
     let mut auth_val = String::new();
+    let mut if_none_match = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
             } else if k.trim().eq_ignore_ascii_case("authorization") {
                 auth_val = v.trim().to_owned();
+            } else if k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == "*" {
+                if_none_match = true;
             }
         }
     }
@@ -257,10 +260,32 @@ fn handle_webdav_request(
             let Ok(mut fmap) = files.lock() else {
                 return;
             };
+            if if_none_match && fmap.contains_key(&clean_path) {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
             fmap.insert(clean_path, body);
             let _ = stream.write_all(
                 b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
+        }
+        "HEAD" => {
+            let Ok(fmap) = files.lock() else {
+                return;
+            };
+            if let Some(bytes) = fmap.get(&clean_path) {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
         }
         "GET" => {
             let Ok(fmap) = files.lock() else {
@@ -664,4 +689,140 @@ fn real_loopback_http_webdav_multi_device_e2ee_sync_and_auth_verification() -> T
             .all_files()
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
     })
+}
+
+#[test]
+fn counterexample_push_dedup_checks_remote_blob_via_exists_without_downloading() -> TestResult {
+    let transport = InMemorySyncTransport::new();
+    let dir_a = TempDirGuard::new("head_dedup_a")?;
+    let dir_b = TempDirGuard::new("head_dedup_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let pass = b"head-dedup-passphrase";
+
+    let png_bytes = generate_test_png(32, 32)?;
+    let (blob_hash, blob_size, _) = store_a.blobs().put_optimized_image(&png_bytes)?;
+    let thumb_hash = store_a.blobs().put_image_thumbnail(&png_bytes)?;
+    let make_img_rec = |ts: i64, alias_tag: &str| NewClipRecord {
+        content_hash: sha256_hex(alias_tag.as_bytes()),
+        kind: ClipKind::Image,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: "Image 32x32".to_owned(),
+        search_text: "image 32x32".to_owned(),
+        pinyin_index: String::new(),
+        payload_inline: None,
+        blob_ref: Some(blob_hash.clone()),
+        thumb_ref: Some(thumb_hash.clone()),
+        meta_json: json!({ "width": 32, "height": 32, "format": "PNG" }).to_string(),
+        source_app_name: None,
+        source_app_id: None,
+        byte_size: blob_size,
+        timestamp_ms: ts,
+        formats: vec![NewFormatRecord::canonical_blob(
+            CANONICAL_MIME_IMAGE_PNG,
+            blob_hash.clone(),
+            blob_size,
+        )],
+    };
+
+    store_a.upsert_item(&make_img_rec(1_000, "img-a"))?;
+    let r1 = E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 1_100)?;
+    assert_eq!(r1.pushed_blobs, 1);
+
+    // Device B inserts the identical CAS blob locally and pushes: existence check MUST use
+    // zero-body `exists` and skip re-uploading or downloading the existing blob.
+    let _ = store_b.blobs().put_optimized_image(&png_bytes)?;
+    store_b.upsert_item(&make_img_rec(2_000, "img-b"))?;
+    transport.reset_call_counts();
+    let r2 = E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 2_100)?;
+    assert_eq!(r2.pushed_blobs, 0);
+    assert!(
+        transport.exists_call_count() >= 1,
+        "blob existence check must use lightweight `exists`"
+    );
+    Ok(())
+}
+
+#[test]
+fn counterexample_concurrent_repo_bootstrap_converges_on_first_writer_salt() -> TestResult {
+    struct RacingBootstrapTransport {
+        inner: InMemorySyncTransport,
+        raced_once: std::sync::atomic::AtomicBool,
+        winner_meta: Vec<u8>,
+        winner_key_check: Vec<u8>,
+    }
+
+    impl SyncTransport for RacingBootstrapTransport {
+        fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
+            self.inner.ensure_dir(rel_dir)
+        }
+
+        fn exists(&self, rel_path: &str) -> Result<bool, SyncError> {
+            self.inner.exists(rel_path)
+        }
+
+        fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError> {
+            // Simulate Device B seeing an empty repo right before Device A finishes writing.
+            if rel_path == "repo_meta.json"
+                && !self
+                    .raced_once
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Ok(None);
+            }
+            self.inner.get_optional(rel_path)
+        }
+
+        fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError> {
+            self.inner.put_bytes(rel_path, bytes)
+        }
+
+        fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+            if rel_path == "repo_meta.json" {
+                // Device A wins the race right before Device B's conditional PUT lands.
+                self.inner.put_bytes("repo_meta.json", &self.winner_meta)?;
+                self.inner
+                    .put_bytes("key_check.cxs", &self.winner_key_check)?;
+                return self.inner.put_bytes_if_absent(rel_path, bytes);
+            }
+            self.inner.put_bytes_if_absent(rel_path, bytes)
+        }
+
+        fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
+            self.inner.list_dir_files(rel_dir)
+        }
+    }
+
+    let pass = b"concurrent-init-passphrase";
+    let dir_a = TempDirGuard::new("race_a")?;
+    let dir_b = TempDirGuard::new("race_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+
+    // Let Device A initialize a reference repo to capture its authoritative salt & verifier.
+    let seed_transport = InMemorySyncTransport::new();
+    let _ = E2eeSyncCoordinator::sync_once(&store_a, &seed_transport, pass, 1_000)?;
+    let winner_meta = seed_transport
+        .raw_file("repo_meta.json")?
+        .ok_or("missing winner repo_meta.json")?;
+    let winner_key_check = seed_transport
+        .raw_file("key_check.cxs")?
+        .ok_or("missing winner key_check.cxs")?;
+
+    let racing = RacingBootstrapTransport {
+        inner: InMemorySyncTransport::new(),
+        raced_once: std::sync::atomic::AtomicBool::new(false),
+        winner_meta: winner_meta.clone(),
+        winner_key_check,
+    };
+
+    // Device B loses the conditional PUT race (412), re-reads winner's salt, and converges cleanly!
+    let _ = E2eeSyncCoordinator::sync_once(&store_b, &racing, pass, 2_000)?;
+    assert_eq!(
+        racing.inner.raw_file("repo_meta.json")?,
+        Some(winner_meta),
+        "loser must preserve first writer's repo_meta.json salt verbatim"
+    );
+    Ok(())
 }

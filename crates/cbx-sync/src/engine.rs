@@ -143,7 +143,7 @@ impl E2eeSyncCoordinator {
                     continue;
                 }
                 let blob_rel = format!("blobs/{blob_hash}.cxb");
-                if transport.get_optional(&blob_rel)?.is_none() {
+                if !transport.exists(&blob_rel)? {
                     let plain_blob = store.blobs().get_bytes(&blob_hash)?;
                     let blob_aad = format!("blob:{blob_hash}");
                     let sealed_blob =
@@ -292,63 +292,79 @@ fn bootstrap_or_verify_repository(
     passphrase: &[u8],
 ) -> Result<(E2eeMasterKey, String), SyncError> {
     if let Some(meta_bytes) = transport.get_optional(REPO_META_PATH)? {
-        let meta: RepoMeta = serde_json::from_slice(&meta_bytes).map_err(|err| {
-            SyncError::InvalidConfig(format!("malformed remote repo_meta.json: {err}"))
+        return verify_existing_repository_meta(transport, passphrase, &meta_bytes);
+    }
+
+    let salt = generate_repo_salt();
+    let salt_hex = hex::encode(salt);
+    let master_key = E2eeMasterKey::derive(passphrase, &salt)?;
+    let meta = RepoMeta {
+        protocol_version: REPO_PROTOCOL_VERSION,
+        repo_salt_hex: salt_hex.clone(),
+    };
+    let meta_json = serde_json::to_vec_pretty(&meta)
+        .map_err(|err| SyncError::Crypto(format!("serialize repo_meta.json: {err}")))?;
+
+    // Claim `repo_meta.json` atomically (`If-None-Match: *`) before writing `key_check.cxs`
+    // so two devices initializing an empty repository simultaneously converge on the winner's salt.
+    if transport.put_bytes_if_absent(REPO_META_PATH, &meta_json)? {
+        write_key_check(transport, &master_key)?;
+        return Ok((master_key, salt_hex));
+    }
+
+    let winner_meta = transport.get_optional(REPO_META_PATH)?.ok_or_else(|| {
+        SyncError::Transport(
+            "repo_meta.json disappeared after conditional bootstrap conflict".to_owned(),
+        )
+    })?;
+    verify_existing_repository_meta(transport, passphrase, &winner_meta)
+}
+
+fn verify_existing_repository_meta(
+    transport: &dyn SyncTransport,
+    passphrase: &[u8],
+    meta_bytes: &[u8],
+) -> Result<(E2eeMasterKey, String), SyncError> {
+    let meta: RepoMeta = serde_json::from_slice(meta_bytes).map_err(|err| {
+        SyncError::InvalidConfig(format!("malformed remote repo_meta.json: {err}"))
+    })?;
+    if meta.protocol_version != REPO_PROTOCOL_VERSION {
+        return Err(SyncError::InvalidConfig(format!(
+            "unsupported remote sync repository version {}",
+            meta.protocol_version
+        )));
+    }
+    let salt_vec = hex::decode(meta.repo_salt_hex.trim()).map_err(|err| {
+        SyncError::InvalidConfig(format!("invalid repo_salt_hex in repo_meta.json: {err}"))
+    })?;
+    if salt_vec.len() != E2EE_REPO_SALT_LEN {
+        return Err(SyncError::InvalidConfig(
+            "repo_salt_hex must decode to 16 bytes".to_owned(),
+        ));
+    }
+    let mut salt = [0u8; E2EE_REPO_SALT_LEN];
+    salt.copy_from_slice(&salt_vec);
+
+    let master_key = E2eeMasterKey::derive(passphrase, &salt)?;
+    if let Some(check_bytes) = transport.get_optional(KEY_CHECK_PATH)? {
+        let plain = open_e2ee_payload(&master_key, AAD_KEY_CHECK, &check_bytes).map_err(|_| {
+            SyncError::InvalidPassphrase(
+                "E2EE passphrase does not match remote repository key_check.cxs".to_owned(),
+            )
         })?;
-        if meta.protocol_version != REPO_PROTOCOL_VERSION {
-            return Err(SyncError::InvalidConfig(format!(
-                "unsupported remote sync repository version {}",
-                meta.protocol_version
-            )));
-        }
-        let salt_vec = hex::decode(meta.repo_salt_hex.trim()).map_err(|err| {
-            SyncError::InvalidConfig(format!("invalid repo_salt_hex in repo_meta.json: {err}"))
+        let parsed: KeyCheckPayload = serde_json::from_slice(&plain).map_err(|_| {
+            SyncError::InvalidPassphrase("corrupt key_check.cxs payload".to_owned())
         })?;
-        if salt_vec.len() != E2EE_REPO_SALT_LEN {
-            return Err(SyncError::InvalidConfig(
-                "repo_salt_hex must decode to 16 bytes".to_owned(),
+        if parsed.magic != KEY_CHECK_MAGIC {
+            return Err(SyncError::InvalidPassphrase(
+                "unexpected key_check.cxs verifier magic".to_owned(),
             ));
         }
-        let mut salt = [0u8; E2EE_REPO_SALT_LEN];
-        salt.copy_from_slice(&salt_vec);
-
-        let master_key = E2eeMasterKey::derive(passphrase, &salt)?;
-        if let Some(check_bytes) = transport.get_optional(KEY_CHECK_PATH)? {
-            let plain =
-                open_e2ee_payload(&master_key, AAD_KEY_CHECK, &check_bytes).map_err(|_| {
-                    SyncError::InvalidPassphrase(
-                        "E2EE passphrase does not match remote repository key_check.cxs".to_owned(),
-                    )
-                })?;
-            let parsed: KeyCheckPayload = serde_json::from_slice(&plain).map_err(|_| {
-                SyncError::InvalidPassphrase("corrupt key_check.cxs payload".to_owned())
-            })?;
-            if parsed.magic != KEY_CHECK_MAGIC {
-                return Err(SyncError::InvalidPassphrase(
-                    "unexpected key_check.cxs verifier magic".to_owned(),
-                ));
-            }
-        } else {
-            write_key_check(transport, &master_key)?;
-        }
-
-        Ok((master_key, hex::encode(salt)))
     } else {
-        let salt = generate_repo_salt();
-        let salt_hex = hex::encode(salt);
-        let master_key = E2eeMasterKey::derive(passphrase, &salt)?;
-
         write_key_check(transport, &master_key)?;
-        let meta = RepoMeta {
-            protocol_version: REPO_PROTOCOL_VERSION,
-            repo_salt_hex: salt_hex.clone(),
-        };
-        let meta_json = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| SyncError::Crypto(format!("serialize repo_meta.json: {err}")))?;
-        transport.put_bytes(REPO_META_PATH, &meta_json)?;
-
-        Ok((master_key, salt_hex))
     }
+
+    Ok((master_key, hex::encode(salt)))
 }
 
 fn write_key_check(

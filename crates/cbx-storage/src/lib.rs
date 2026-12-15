@@ -19,6 +19,8 @@ pub mod history_merge;
 pub mod history_queries;
 pub mod history_repo;
 pub mod history_sync;
+mod history_sync_apply;
+mod history_sync_export;
 pub mod keyring;
 pub mod legacy_decrypt;
 pub mod migrations;

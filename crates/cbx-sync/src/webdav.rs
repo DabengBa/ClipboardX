@@ -3,6 +3,7 @@
 //! WebDAV client ([`WebDavTransport`]) built on `ureq 3.5`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,11 +26,26 @@ pub trait SyncTransport: Send + Sync {
     /// Ensures a relative collection directory exists on the remote endpoint.
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError>;
 
+    /// Checks whether an object exists at `rel_path` without downloading its body (`HTTP HEAD`
+    /// when supported by the transport).
+    fn exists(&self, rel_path: &str) -> Result<bool, SyncError> {
+        Ok(self.get_optional(rel_path)?.is_some())
+    }
+
     /// Fetches an object by relative path, returning `Ok(None)` when the object does not exist (`404`).
     fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError>;
 
     /// Atomically uploads or overwrites an object at `rel_path`.
     fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError>;
+
+    /// Atomically creates `rel_path` only if it does not already exist (`If-None-Match: *`).
+    ///
+    /// Returns `Ok(true)` if created, or `Ok(false)` when the remote server reports a precondition
+    /// conflict (`412 Precondition Failed`) because another device initialized the object first.
+    fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        self.put_bytes(rel_path, bytes)?;
+        Ok(true)
+    }
 
     /// Optionally lists direct child filenames inside `rel_dir` (e.g. via WebDAV `PROPFIND Depth: 1`)
     /// as a secondary discovery channel alongside the encrypted `manifest.cxs` node registry.
@@ -85,11 +101,29 @@ struct InMemoryRepo {
 #[derive(Clone, Default)]
 pub struct InMemorySyncTransport {
     inner: Arc<Mutex<InMemoryRepo>>,
+    get_calls: Arc<AtomicUsize>,
+    exists_calls: Arc<AtomicUsize>,
 }
 
 impl InMemorySyncTransport {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of full `get_optional` object fetches executed against this transport.
+    pub fn get_call_count(&self) -> usize {
+        self.get_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of zero-body `exists` checks executed against this transport.
+    pub fn exists_call_count(&self) -> usize {
+        self.exists_calls.load(Ordering::Acquire)
+    }
+
+    /// Resets call counters for phase-specific bandwidth assertions in tests.
+    pub fn reset_call_counts(&self) {
+        self.get_calls.store(0, Ordering::Release);
+        self.exists_calls.store(0, Ordering::Release);
     }
 
     /// Returns a snapshot of all stored relative paths and raw bytes for zero-plaintext auditing.
@@ -123,7 +157,18 @@ impl SyncTransport for InMemorySyncTransport {
         Ok(())
     }
 
+    fn exists(&self, rel_path: &str) -> Result<bool, SyncError> {
+        self.exists_calls.fetch_add(1, Ordering::AcqRel);
+        let norm = normalize_rel_path(rel_path, false)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
+        Ok(guard.files.contains_key(&norm))
+    }
+
     fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        self.get_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_path, false)?;
         let guard = self
             .inner
@@ -143,6 +188,22 @@ impl SyncTransport for InMemorySyncTransport {
         }
         guard.files.insert(norm, bytes.to_vec());
         Ok(())
+    }
+
+    fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        let norm = normalize_rel_path(rel_path, false)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
+        if guard.files.contains_key(&norm) {
+            return Ok(false);
+        }
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            guard.dirs.insert(parent.to_owned());
+        }
+        guard.files.insert(norm, bytes.to_vec());
+        Ok(true)
     }
 
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
@@ -175,8 +236,7 @@ pub struct WebDavTransport {
     base_endpoint: String,
     remote_root: String,
     auth_header: Zeroizing<String>,
-    primary_agent: Agent,
-    direct_agent: Agent,
+    agent: Agent,
     ensured_dirs: Mutex<BTreeSet<String>>,
 }
 
@@ -208,16 +268,16 @@ impl WebDavTransport {
         let encoded_creds = Zeroizing::new(encode_base64_standard(credentials.as_bytes()));
         let auth_header = Zeroizing::new(format!("Basic {}", encoded_creds.as_str()));
 
+        // Loopback endpoints connect directly; all other endpoints strictly honor configured proxy
+        // policy without silent direct-connection fallback that could leak Basic credentials.
         let is_loopback = is_loopback_endpoint(&lower_url);
-        let primary_agent = build_webdav_agent(!is_loopback);
-        let direct_agent = build_webdav_agent(false);
+        let agent = build_webdav_agent(!is_loopback);
 
         Ok(Self {
             base_endpoint: trimmed_url.to_owned(),
             remote_root,
             auth_header,
-            primary_agent,
-            direct_agent,
+            agent,
             ensured_dirs: Mutex::new(BTreeSet::new()),
         })
     }
@@ -225,7 +285,7 @@ impl WebDavTransport {
     /// Verifies WebDAV reachability, authentication credentials, and collection creation permission.
     pub fn test_connection(&self) -> Result<(), SyncError> {
         self.ensure_dir("")?;
-        let _ = self.get_optional("repo_meta.json")?;
+        let _ = self.exists("repo_meta.json")?;
         Ok(())
     }
 
@@ -253,22 +313,17 @@ impl WebDavTransport {
     }
 
     fn run_mkcol_url(&self, url: &str) -> Result<(), SyncError> {
-        let attempt = |agent: &Agent| -> Result<u16, ureq::Error> {
-            let req = ureq::http::Request::builder()
-                .method("MKCOL")
-                .uri(url)
-                .header("Authorization", self.auth_header.as_str())
-                .body(())
-                .map_err(|err| ureq::Error::Io(std::io::Error::other(err.to_string())))?;
-            let resp = agent.run(req)?;
-            Ok(resp.status().as_u16())
-        };
-
-        let status = match attempt(&self.primary_agent) {
-            Ok(code) => code,
-            Err(_) => attempt(&self.direct_agent)
-                .map_err(|err| SyncError::Transport(format!("WebDAV MKCOL failed: {err}")))?,
-        };
+        let req = ureq::http::Request::builder()
+            .method("MKCOL")
+            .uri(url)
+            .header("Authorization", self.auth_header.as_str())
+            .body(())
+            .map_err(|err| SyncError::Transport(format!("build WebDAV MKCOL failed: {err}")))?;
+        let resp = self
+            .agent
+            .run(req)
+            .map_err(|err| SyncError::Transport(format!("WebDAV MKCOL failed: {err}")))?;
+        let status = resp.status().as_u16();
 
         match status {
             200..=299 | 301 | 302 | 405 => Ok(()),
@@ -308,23 +363,43 @@ impl SyncTransport for WebDavTransport {
         Ok(())
     }
 
+    fn exists(&self, rel_path: &str) -> Result<bool, SyncError> {
+        let norm = normalize_rel_path(rel_path, false)?;
+        let segments = self.combined_rel_segments(&norm)?;
+        let url = self.build_url(&segments, false);
+
+        let resp = self
+            .agent
+            .head(&url)
+            .header("Authorization", self.auth_header.as_str())
+            .call()
+            .map_err(|err| SyncError::Transport(format!("WebDAV HEAD failed: {err}")))?;
+
+        match resp.status().as_u16() {
+            200..=299 => Ok(true),
+            404 => Ok(false),
+            405 | 501 => Ok(self.get_optional(&norm)?.is_some()),
+            401 | 403 => Err(SyncError::Unauthorized(format!(
+                "HEAD HTTP {}",
+                resp.status().as_u16()
+            ))),
+            other => Err(SyncError::Transport(format!(
+                "HEAD unexpected HTTP {other}"
+            ))),
+        }
+    }
+
     fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError> {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
 
-        let attempt = |agent: &Agent| {
-            agent
-                .get(&url)
-                .header("Authorization", self.auth_header.as_str())
-                .call()
-        };
-
-        let resp = match attempt(&self.primary_agent) {
-            Ok(r) => r,
-            Err(_) => attempt(&self.direct_agent)
-                .map_err(|err| SyncError::Transport(format!("WebDAV GET failed: {err}")))?,
-        };
+        let resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", self.auth_header.as_str())
+            .call()
+            .map_err(|err| SyncError::Transport(format!("WebDAV GET failed: {err}")))?;
 
         let status = resp.status().as_u16();
         match status {
@@ -356,19 +431,13 @@ impl SyncTransport for WebDavTransport {
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
 
-        let attempt = |agent: &Agent| {
-            agent
-                .put(&url)
-                .header("Authorization", self.auth_header.as_str())
-                .header("Content-Type", "application/octet-stream")
-                .send(bytes)
-        };
-
-        let resp = match attempt(&self.primary_agent) {
-            Ok(r) => r,
-            Err(_) => attempt(&self.direct_agent)
-                .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?,
-        };
+        let resp = self
+            .agent
+            .put(&url)
+            .header("Authorization", self.auth_header.as_str())
+            .header("Content-Type", "application/octet-stream")
+            .send(bytes)
+            .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?;
 
         let status = resp.status().as_u16();
         match status {
@@ -378,43 +447,65 @@ impl SyncTransport for WebDavTransport {
         }
     }
 
+    fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        let norm = normalize_rel_path(rel_path, false)?;
+        if let Some((parent, _)) = norm.rsplit_once('/') {
+            self.ensure_dir(parent)?;
+        } else {
+            self.ensure_dir("")?;
+        }
+
+        let segments = self.combined_rel_segments(&norm)?;
+        let url = self.build_url(&segments, false);
+
+        let resp = self
+            .agent
+            .put(&url)
+            .header("Authorization", self.auth_header.as_str())
+            .header("Content-Type", "application/octet-stream")
+            .header("If-None-Match", "*")
+            .send(bytes)
+            .map_err(|err| SyncError::Transport(format!("WebDAV conditional PUT failed: {err}")))?;
+
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => Ok(true),
+            412 => Ok(false),
+            401 | 403 => Err(SyncError::Unauthorized(format!(
+                "conditional PUT HTTP {status}"
+            ))),
+            other => Err(SyncError::Transport(format!(
+                "conditional PUT unexpected HTTP {other}"
+            ))),
+        }
+    }
+
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
         let segments = self.combined_rel_segments(rel_dir)?;
         let dir_url = self.build_url(&segments, true);
         let dir_leaf = segments.last().map(String::as_str).unwrap_or("");
 
-        let attempt = |agent: &Agent| -> Result<(u16, Vec<u8>), ureq::Error> {
-            let req = ureq::http::Request::builder()
-                .method("PROPFIND")
-                .uri(&dir_url)
-                .header("Authorization", self.auth_header.as_str())
-                .header("Depth", "1")
-                .header("Content-Type", "application/xml; charset=utf-8")
-                .body(PROPFIND_MINIMAL_XML.as_bytes())
-                .map_err(|err| ureq::Error::Io(std::io::Error::other(err.to_string())))?;
-            let resp = agent.run(req)?;
-            let code = resp.status().as_u16();
-            let body = if matches!(code, 200 | 207) {
-                resp.into_body()
-                    .with_config()
-                    .limit(4 * 1024 * 1024)
-                    .read_to_vec()?
-            } else {
-                Vec::new()
-            };
-            Ok((code, body))
+        let req = ureq::http::Request::builder()
+            .method("PROPFIND")
+            .uri(&dir_url)
+            .header("Authorization", self.auth_header.as_str())
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(PROPFIND_MINIMAL_XML.as_bytes())
+            .map_err(|err| SyncError::Transport(format!("build WebDAV PROPFIND failed: {err}")))?;
+        let Ok(resp) = self.agent.run(req) else {
+            return Ok(Vec::new());
         };
-
-        let (status, xml_bytes) = match attempt(&self.primary_agent) {
-            Ok(res) => res,
-            Err(_) => match attempt(&self.direct_agent) {
-                Ok(res) => res,
-                Err(_) => return Ok(Vec::new()),
-            },
-        };
+        let status = resp.status().as_u16();
 
         match status {
             200 | 207 => {
+                let xml_bytes = resp
+                    .into_body()
+                    .with_config()
+                    .limit(4 * 1024 * 1024)
+                    .read_to_vec()
+                    .unwrap_or_default();
                 let xml = String::from_utf8_lossy(&xml_bytes);
                 Ok(extract_webdav_propfind_filenames(&xml, dir_leaf))
             }
