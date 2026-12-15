@@ -290,6 +290,31 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
         "slim mode right-click must still emit PanelRequest::OpenExternalContextMenu"
     );
 
+    // Pressing Escape while the slim external context menu is anchored must request closing
+    // the external menu first rather than hiding the main panel.
+    requests.borrow_mut().clear();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_external_context_anchor_row()),
+        None
+    );
+    assert!(
+        requests.borrow().iter().any(|req| matches!(
+            req,
+            crate::view_types::PanelRequest::CloseExternalContextMenu
+        )),
+        "Escape while external context menu is open must emit CloseExternalContextMenu"
+    );
+    assert!(
+        !requests
+            .borrow()
+            .iter()
+            .any(|req| matches!(req, crate::view_types::PanelRequest::HideWindow)),
+        "Escape while external context menu is open must not hide the main panel"
+    );
+
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }

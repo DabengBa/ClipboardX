@@ -279,6 +279,7 @@ pub enum ExternalContextHoverAction {
 pub struct ExternalContextHoverTracker {
     anchor_row: Option<usize>,
     candidate_row: Option<(usize, Instant)>,
+    menu_card: Option<HoverCardRect>,
     aim: HoverAimTracker,
 }
 
@@ -297,6 +298,7 @@ impl ExternalContextHoverTracker {
     ) {
         self.anchor_row = Some(anchor_row);
         self.candidate_row = None;
+        self.menu_card = menu_card;
         if let Some(card) = menu_card {
             self.aim.set_target_card(card, cursor, now);
         } else {
@@ -312,6 +314,7 @@ impl ExternalContextHoverTracker {
         now: Instant,
     ) {
         if self.anchor_row.is_some() {
+            self.menu_card = Some(menu_card);
             self.aim.set_target_card(menu_card, cursor, now);
         }
     }
@@ -320,7 +323,38 @@ impl ExternalContextHoverTracker {
     pub fn clear(&mut self) {
         self.anchor_row = None;
         self.candidate_row = None;
+        self.menu_card = None;
         self.aim.clear();
+    }
+
+    /// Geometric fallback hit-test checking whether `cursor_pos` lies inside the tracked menu card.
+    pub fn is_cursor_over_menu_card(&self, cursor_pos: Option<(i32, i32)>) -> Option<bool> {
+        let card = self.menu_card?;
+        let (x, y) = cursor_pos?;
+        let fx = x as f32;
+        let fy = y as f32;
+        Some(fx >= card.left && fx < card.right && fy >= card.top && fy < card.bottom)
+    }
+
+    /// Returns `true` when `cursor_pos` is inside the tracked menu card or crossing the horizontal
+    /// bridge gap facing the main slim panel so hover-expanded capsules never collapse mid-transit.
+    pub fn is_cursor_over_menu_or_bridge(
+        &self,
+        cursor_pos: Option<(i32, i32)>,
+        bridge_gap_px: f32,
+    ) -> bool {
+        let (Some(card), Some((x, y))) = (self.menu_card, cursor_pos) else {
+            return false;
+        };
+        let gap = bridge_gap_px.max(0.0);
+        let fx = x as f32;
+        let fy = y as f32;
+        let (left, right) = if card.opened_on_left {
+            (card.left, card.right + gap)
+        } else {
+            (card.left - gap, card.right)
+        };
+        fx >= left && fx < right && fy >= card.top && fy < card.bottom
     }
 
     /// Returns whether an external context menu session is currently tracked.

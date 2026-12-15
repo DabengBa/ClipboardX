@@ -15,12 +15,12 @@ use cbx_shell_fsm::{
     PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
     PassiveOverlayDismissInput, TransientPopoverPollInput, UnfocusedDismissDecision,
     UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_unfocused_panel_dismiss,
-    next_idle_reclaim_tier, resolve_visible_panel_topmost, should_close_tray_menu,
-    should_dismiss_passive_overlay, should_dismiss_transient_popovers_on_poll,
-    should_promote_hover_expanded_to_focused,
+    merge_panel_cursor_coverage, next_idle_reclaim_tier, resolve_visible_panel_topmost,
+    should_close_tray_menu, should_dismiss_passive_overlay,
+    should_dismiss_transient_popovers_on_poll, should_promote_hover_expanded_to_focused,
     should_release_passive_overlay_key_on_external_activity,
-    should_reset_idle_reclaim_on_history_change, should_run_standby_background_trim,
-    should_teardown_hidden_main_window_on_deep_idle,
+    should_reset_idle_reclaim_on_history_change, should_restore_main_focus_from_hover_preview,
+    should_run_standby_background_trim, should_teardown_hidden_main_window_on_deep_idle,
 };
 use cbx_ui_primitives::{
     is_blind_dragging, is_hotkey_held, reset_window_input_arbiter,
@@ -706,19 +706,29 @@ impl ShellController {
             }
             if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                 let now = Instant::now();
+                let just_opened = self
+                    .context_popup_window
+                    .is_some_and(|(_, opened_at)| opened_at.elapsed() < Duration::from_millis(400));
+                let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
                 let over_preview = self.is_pointer_over_hover_preview(cx);
-                let over_context = self
-                    .runtime
-                    .platform
-                    .window_focus
-                    .is_cursor_over_tray_menu()
-                    .unwrap_or(false);
-                let cursor_over_any = self
-                    .runtime
-                    .platform
-                    .window_focus
-                    .is_cursor_over_main_window()
-                    .map(|over_main| over_main || over_preview || over_context);
+                let over_context = just_opened
+                    || self
+                        .runtime
+                        .platform
+                        .window_focus
+                        .is_cursor_over_tray_menu()
+                        .unwrap_or(false)
+                    || self
+                        .context_hover_tracker
+                        .is_cursor_over_menu_or_bridge(cursor_pos, 24.0);
+                let cursor_over_any = merge_panel_cursor_coverage(
+                    self.runtime
+                        .platform
+                        .window_focus
+                        .is_cursor_over_main_window(),
+                    over_preview,
+                    over_context,
+                );
                 let mut started_collapse = false;
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
@@ -791,13 +801,27 @@ impl ShellController {
         };
 
         let in_capsule = ws_stage == FloatingStage::MiniCapsuleIdle;
+        let context_popup_present =
+            self.context_popup_window.is_some() || self.context_popup_opening;
         let over_preview = self.is_pointer_over_hover_preview(cx);
-        let cursor_over_opt = self
+        let over_context = context_popup_present
+            && (self
+                .runtime
+                .platform
+                .window_focus
+                .is_cursor_over_tray_menu()
+                .unwrap_or(false)
+                || self.context_hover_tracker.is_cursor_over_menu_or_bridge(
+                    self.runtime.platform.display.cursor_screen_pos(),
+                    24.0,
+                ));
+        let cursor_over_main = self
             .runtime
             .platform
             .window_focus
-            .is_cursor_over_main_window()
-            .map(|over_main| over_main || over_preview);
+            .is_cursor_over_main_window();
+        let cursor_over_opt =
+            merge_panel_cursor_coverage(cursor_over_main, over_preview, over_context);
         let hover_state_changed = cursor_over_opt.is_some_and(|over| over != ws_pointer_over);
         let capsule_timer_pending = (in_capsule && ws_pointer_over && ws_hover_entered.is_some())
             || (ws_stage == FloatingStage::FullPanel
@@ -808,7 +832,7 @@ impl ShellController {
 
         let mut left_window = false;
         let has_modal = self.runtime.has_active_modal_dialog();
-        let mut blur_exempt = on_settings || window_pinned || has_modal;
+        let mut blur_exempt = on_settings || window_pinned || has_modal || context_popup_present;
         let desired_topmost = resolve_visible_panel_topmost(on_settings, has_modal, window_pinned);
         if self.last_applied_topmost != Some(desired_topmost) {
             self.last_applied_topmost = Some(desired_topmost);
@@ -831,7 +855,7 @@ impl ShellController {
                 let ok = handle
                     .update(cx, |_, window, cx| {
                         main_active = window.is_window_active();
-                        blur_exempt = view.read(cx).is_blur_exempt(cx);
+                        blur_exempt = view.read(cx).is_blur_exempt(cx) || context_popup_present;
                         if hover_state_changed || capsule_timer_pending {
                             view.update(cx, |ws, cx| {
                                 left_window =
@@ -859,7 +883,13 @@ impl ShellController {
                     preview_active = window.is_window_active();
                 });
             }
-            resolve_panel_focus(os_fg, main_active, preview_active)
+            let mut context_active = self.context_popup_opening;
+            if !context_active && let Some((ctx_handle, _)) = self.context_popup_window {
+                let _ = ctx_handle.update(cx, |_, window, _| {
+                    context_active = window.is_window_active();
+                });
+            }
+            resolve_panel_focus(os_fg, main_active, preview_active || context_active)
         };
 
         if left_window && self.hover_preview_visible && !over_preview {
@@ -878,17 +908,15 @@ impl ShellController {
             sm.mark_interacted();
         }
 
-        if !in_capsule
-            && os_fg
-            && !over_preview
-            && !any_mouse_down
-            && self
-                .runtime
-                .platform
-                .window_focus
-                .is_cursor_over_main_window()
-                == Some(true)
-        {
+        if should_restore_main_focus_from_hover_preview(
+            in_capsule,
+            os_fg,
+            self.hover_preview_visible,
+            over_preview,
+            context_popup_present,
+            any_mouse_down,
+            cursor_over_main,
+        ) {
             schedule_hover_popup_restore_main_focus(&self.hover_op_gen, cx);
         }
 

@@ -184,6 +184,40 @@ pub fn should_close_tray_menu(
     }
 }
 
+/// Combines main-window cursor coverage with companion hover-preview and external context-menu
+/// popup hit-test flags so moving onto a companion popup never registers as leaving the panel.
+pub const fn merge_panel_cursor_coverage(
+    over_main: Option<bool>,
+    over_preview: bool,
+    over_context: bool,
+) -> Option<bool> {
+    match over_main {
+        Some(main) => Some(main || over_preview || over_context),
+        None if over_preview || over_context => Some(true),
+        None => None,
+    }
+}
+
+/// Returns `true` only when keyboard focus should be handed back from an active hover-preview
+/// popup to the main panel while no external context menu is open or opening.
+pub const fn should_restore_main_focus_from_hover_preview(
+    in_capsule: bool,
+    os_fg: bool,
+    hover_preview_visible: bool,
+    over_preview: bool,
+    context_popup_active: bool,
+    any_mouse_down: bool,
+    cursor_over_main: Option<bool>,
+) -> bool {
+    !in_capsule
+        && os_fg
+        && hover_preview_visible
+        && !over_preview
+        && !context_popup_active
+        && !any_mouse_down
+        && matches!(cursor_over_main, Some(true))
+}
+
 /// Evaluates whether a focus-blur event should dismiss or collapse the main floating window.
 pub const fn should_dismiss_on_blur(blur_exempt: bool, on_settings: bool) -> bool {
     !blur_exempt && !on_settings
