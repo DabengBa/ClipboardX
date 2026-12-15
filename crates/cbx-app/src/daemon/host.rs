@@ -642,6 +642,7 @@ pub fn run_thin_daemon(
     let start_instant = Instant::now();
     let mut last_otp_sweep = start_instant;
     let mut last_vault_sweep = start_instant;
+    let mut last_tray_retry = start_instant;
     let mut retention_tracker = RetentionPruneTracker::new(start_instant);
     let mut update_scheduler = DaemonUpdateCheckScheduler::new(start_instant);
     let mut running = true;
@@ -662,7 +663,7 @@ pub fn run_thin_daemon(
         } else {
             let loop_now = Instant::now();
             let cfg_now = shared_config.load();
-            let idle_wait = compute_daemon_idle_wait(DaemonIdleWaitInputs {
+            let mut idle_wait = compute_daemon_idle_wait(DaemonIdleWaitInputs {
                 has_native_wakeup_listener,
                 tray_push_driven,
                 hotkey_push_driven,
@@ -679,6 +680,12 @@ pub fn run_thin_daemon(
                 }),
                 next_scrubber_in: confidential_scrubber.time_until_due(loop_now),
             });
+            if cfg_now.show_tray_icon && tray.is_none() && platform.desktop.has_tray_session_bus() {
+                const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+                let retry_in = TRAY_RETRY_INTERVAL
+                    .saturating_sub(loop_now.saturating_duration_since(last_tray_retry));
+                idle_wait = idle_wait.min(retry_in);
+            }
             match event_rx.recv_timeout(idle_wait) {
                 Ok(ev) => {
                     pending_events.push(ev);
@@ -1071,6 +1078,22 @@ pub fn run_thin_daemon(
                 TrayAction::Quit => {
                     running = false;
                 }
+            }
+        }
+
+        if tray.is_none()
+            && shared_config.load().show_tray_icon
+            && last_tray_retry.elapsed() >= Duration::from_secs(5)
+            && platform.desktop.has_tray_session_bus()
+        {
+            last_tray_retry = Instant::now();
+            let labels = build_daemon_tray_labels(
+                paused.load(Ordering::Acquire),
+                gate.is_ignore_next_once_armed(),
+            );
+            if let Ok(new_tray) = platform.desktop.create_tray(&labels) {
+                tray = Some(new_tray);
+                tray_push_driven = wire_tray_wakeup(&tray, &platform, &event_tx);
             }
         }
 

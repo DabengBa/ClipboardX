@@ -95,6 +95,7 @@ mod imp {
             };
             if visible {
                 conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
+                conn.pre_map_net_wm_state(win, false);
                 conn.map_raised(win);
                 conn.set_window_skip_taskbar_and_pager(win);
             } else {
@@ -109,6 +110,7 @@ mod imp {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.resolve_main_window() {
                 conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
+                conn.pre_map_net_wm_state(win, keep_topmost);
                 conn.map_raised(win);
                 conn.set_window_skip_taskbar_and_pager(win);
                 conn.set_window_above(win, keep_topmost);

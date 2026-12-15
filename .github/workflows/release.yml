@@ -317,11 +317,28 @@ jobs:
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
+          set -euo pipefail
+          mkdir -p dist AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
           tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }} clipboardx-daemon
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
           cp target/release/clipboardx-daemon AppDir/usr/bin/clipboardx-daemon
           chmod +x AppDir/usr/bin/clipboardx AppDir/usr/bin/clipboardx-daemon
+
+          # Bundle non-core XKB/XCB shared libraries into AppDir/usr/lib as fallback runtime dependencies
+          # so minimal distros without preinstalled libxkbcommon/libxcb-xkb still launch cleanly.
+          for bin_path in AppDir/usr/bin/clipboardx AppDir/usr/bin/clipboardx-daemon; do
+            ldd "$bin_path" | awk '/=> \// { print $3 }' | while read -r lib_path; do
+              base_name="$(basename "$lib_path")"
+              case "$base_name" in
+                libxkbcommon*.so*|libxcb*.so*|libXau.so*|libXdmcp.so*)
+                  if [ -f "$lib_path" ] && [ ! -e "AppDir/usr/lib/$base_name" ]; then
+                    cp -L "$lib_path" "AppDir/usr/lib/$base_name"
+                  fi
+                  ;;
+              esac
+            done
+          done
+
           if python3 -c "from PIL import Image; Image.open('assets/brand/app_icon_1024.png').resize((256, 256), Image.Resampling.LANCZOS).save('AppDir/clipboardx.png', 'PNG')" 2>/dev/null; then
             echo "Generated 256x256 AppImage PNG icon via Pillow"
           elif command -v convert >/dev/null 2>&1; then
@@ -333,12 +350,12 @@ jobs:
           cp AppDir/clipboardx.png AppDir/usr/share/icons/hicolor/256x256/apps/clipboardx.png
           cp assets/brand/app_icon.svg AppDir/usr/share/icons/hicolor/scalable/apps/clipboardx.svg
           python3 -c "from pathlib import Path; b = Path('AppDir/.DirIcon').read_bytes(); assert b.startswith(b'\x89PNG\r\n\x1a\n'), 'AppDir/.DirIcon must be a valid PNG'"
-          cat <<'EOF' > AppDir/clipboardx.desktop
+          cat <<'EOF' > AppDir/dev.clipboardx.ClipboardX.desktop
           [Desktop Entry]
           Name=ClipboardX
           Comment=Offline-first clipboard manager
           Exec=clipboardx
-          StartupWMClass=clipboardx
+          StartupWMClass=dev.clipboardx.ClipboardX
           Icon=clipboardx
           Type=Application
           Categories=Utility;
@@ -346,12 +363,24 @@ jobs:
           cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
+          if [ -d "$HERE/usr/lib" ]; then
+            export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}$HERE/usr/lib"
+          fi
           exec "$HERE/usr/bin/clipboardx-daemon" "$@"
           EOF
           chmod +x AppDir/AppRun
-          curl -f -L -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+
+          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+          RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+
+          curl -f -L -o appimagetool "$APPIMAGETOOL_URL"
+          echo "${APPIMAGETOOL_SHA256}  appimagetool" | sha256sum -c -
+          curl -f -L -o runtime-x86_64 "$RUNTIME_URL"
+          echo "${RUNTIME_SHA256}  runtime-x86_64" | sha256sum -c -
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir dist/clipboardx-linux-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run --runtime-file ./runtime-x86_64 AppDir dist/clipboardx-linux-x86_64.AppImage
 
       - uses: actions/upload-artifact@v4
         with:

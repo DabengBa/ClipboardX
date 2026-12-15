@@ -104,7 +104,7 @@ pub fn encode_dbus_file_uri(path: &Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{
     has_live_dbus_session_bus, probe_portal_global_shortcuts, probe_portal_remote_desktop,
-    probe_secret_service_unlocked, try_file_manager_show_item,
+    probe_secret_service_unlocked, probe_status_notifier_watcher, try_file_manager_show_item,
 };
 
 #[cfg(target_os = "linux")]
@@ -207,6 +207,31 @@ mod linux_imp {
             });
             is_portal_remote_desktop_supported(version)
         })
+    }
+
+    pub(crate) fn probe_status_notifier_watcher() -> bool {
+        run_dbus_session_with_timeout(DBUS_PROBE_TIMEOUT, |conn| {
+            let dbus = Proxy::new(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .ok()?;
+            for name in [
+                "org.kde.StatusNotifierWatcher",
+                "org.freedesktop.StatusNotifierWatcher",
+            ] {
+                if dbus
+                    .call::<_, _, bool>("NameHasOwner", &(name,))
+                    .unwrap_or(false)
+                {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn try_file_manager_show_item(target: &Path) -> bool {

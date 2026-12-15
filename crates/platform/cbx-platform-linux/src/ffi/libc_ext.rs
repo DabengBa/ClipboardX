@@ -19,8 +19,25 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(target_os = "linux")]
 use std::thread;
 
-const PAGE_ALIGN_BYTES: usize = 4_096;
+const DEFAULT_PAGE_ALIGN_BYTES: usize = 4_096;
 const MIN_RECLAIM_SPAN_BYTES: usize = 16 * 1_024;
+
+/// Resolves the live Linux kernel page size via `sysconf(_SC_PAGESIZE)` so `madvise(2)` spans
+/// align safely on 4 KiB, 16 KiB, and 64 KiB page kernels (e.g. ARM64 / Asahi / RHEL).
+#[cfg(target_os = "linux")]
+fn runtime_page_size_bytes() -> usize {
+    const LINUX_SC_PAGESIZE: c_int = 30;
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query taking no pointers.
+        let raw = unsafe { sysconf(LINUX_SC_PAGESIZE) };
+        if raw >= 4_096 && (raw as usize).is_power_of_two() {
+            raw as usize
+        } else {
+            DEFAULT_PAGE_ALIGN_BYTES
+        }
+    })
+}
 
 /// Kernel `madvise(2)` action classified for a single `/proc/self/maps` VMA entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +98,9 @@ pub(crate) fn is_reclaimable_private_writable_mapping(
         return false;
     }
     let path = pathname.trim();
+    if path == "[stack]" || path.starts_with("[stack:") {
+        return false;
+    }
     if path.is_empty() || path == "[heap]" || path.starts_with("[anon:") {
         return true;
     }
@@ -140,7 +160,12 @@ fn has_unsafe_smaps_vm_flags(rest: &str) -> bool {
         .any(|flag| matches!(flag, "lo" | "io" | "pf" | "ht"))
 }
 
-fn parse_vma_header_line(line: &str) -> Option<ParsedVmaHeader> {
+fn parse_vma_header_line(line: &str, page_align: usize) -> Option<ParsedVmaHeader> {
+    let align = if page_align >= 4_096 && page_align.is_power_of_two() {
+        page_align
+    } else {
+        DEFAULT_PAGE_ALIGN_BYTES
+    };
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -159,13 +184,13 @@ fn parse_vma_header_line(line: &str) -> Option<ParsedVmaHeader> {
     if raw_end <= raw_start {
         return None;
     }
-    let rem = raw_start % PAGE_ALIGN_BYTES;
+    let rem = raw_start % align;
     let aligned_start = if rem == 0 {
         raw_start
     } else {
-        raw_start.checked_add(PAGE_ALIGN_BYTES - rem)?
+        raw_start.checked_add(align - rem)?
     };
-    let aligned_end = raw_end - (raw_end % PAGE_ALIGN_BYTES);
+    let aligned_end = raw_end - (raw_end % align);
     if aligned_end <= aligned_start {
         return None;
     }
@@ -244,11 +269,26 @@ fn classify_smaps_vma(
     None
 }
 
-/// Streams `/proc/self/smaps` content and classifies page-aligned spans safe for lossless
-/// working-set reclamation.
+/// Streams `/proc/self/smaps` content using a 4 KiB default page alignment and classifies
+/// page-aligned spans safe for lossless working-set reclamation.
+#[cfg(test)]
 pub(crate) fn collect_smaps_reclaim_spans<R: BufRead>(
+    reader: R,
+    excluded_pageout_addrs: &[usize],
+) -> Vec<VmaReclaimSpan> {
+    collect_smaps_reclaim_spans_with_page_size(
+        reader,
+        excluded_pageout_addrs,
+        DEFAULT_PAGE_ALIGN_BYTES,
+    )
+}
+
+/// Streams `/proc/self/smaps` content using an explicit kernel `page_size` and classifies
+/// page-aligned spans safe for lossless working-set reclamation.
+pub(crate) fn collect_smaps_reclaim_spans_with_page_size<R: BufRead>(
     mut reader: R,
     excluded_pageout_addrs: &[usize],
+    page_size: usize,
 ) -> Vec<VmaReclaimSpan> {
     let mut line = String::with_capacity(256);
     let mut spans = Vec::with_capacity(256);
@@ -256,7 +296,7 @@ pub(crate) fn collect_smaps_reclaim_spans<R: BufRead>(
 
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
         let trimmed = line.trim();
-        if let Some(header) = parse_vma_header_line(trimmed) {
+        if let Some(header) = parse_vma_header_line(trimmed, page_size) {
             if let Some((prev_header, prev_counters)) = current.take()
                 && let Some(span) =
                     classify_smaps_vma(&prev_header, &prev_counters, excluded_pageout_addrs)
@@ -342,6 +382,7 @@ unsafe extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    fn sysconf(name: c_int) -> c_long;
 }
 
 #[cfg(target_os = "linux")]
@@ -481,7 +522,8 @@ fn evict_cold_working_set_mappings() {
         return;
     };
     let reader = io::BufReader::new(file);
-    let spans = collect_smaps_reclaim_spans(reader, &[stack_addr]);
+    let page_size = runtime_page_size_bytes();
+    let spans = collect_smaps_reclaim_spans_with_page_size(reader, &[stack_addr], page_size);
 
     let spans_buf_addr = spans.as_ptr() as usize;
     let active_addrs = [stack_addr, spans_buf_addr];
@@ -821,9 +863,9 @@ mod tests {
                 ((seed >> 20) & 0xFFFFF).max(1)
             };
             let pages = ((seed >> 32) & 0x3F) as usize;
-            let start =
-                0x7f00_0000_0000_usize + (((seed >> 40) as usize) & 0x3F) * PAGE_ALIGN_BYTES;
-            let end = start + pages * PAGE_ALIGN_BYTES;
+            let start = 0x7f00_0000_0000_usize
+                + (((seed >> 40) as usize) & 0x3F) * DEFAULT_PAGE_ALIGN_BYTES;
+            let end = start + pages * DEFAULT_PAGE_ALIGN_BYTES;
             let header = if path.is_empty() {
                 format!("{start:x}-{end:x} {perm} 00000000 00:00 {inode}")
             } else {
@@ -866,8 +908,8 @@ mod tests {
             );
             let spans = collect_smaps_reclaim_spans(Cursor::new(doc.as_bytes()), &[active_addr]);
             for span in spans {
-                assert_eq!(span.addr % PAGE_ALIGN_BYTES, 0);
-                assert_eq!(span.len % PAGE_ALIGN_BYTES, 0);
+                assert_eq!(span.addr % DEFAULT_PAGE_ALIGN_BYTES, 0);
+                assert_eq!(span.len % DEFAULT_PAGE_ALIGN_BYTES, 0);
                 assert!(span.len >= MIN_RECLAIM_SPAN_BYTES);
                 assert_ne!(rss_kb, Some(0));
                 assert_eq!(locked_kb.unwrap_or(0), 0);
@@ -894,5 +936,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_smaps_skips_worker_stacks_and_aligns_to_64k_pages() {
+        assert!(!is_reclaimable_private_writable_mapping(
+            "rw-p", 0, "[stack]"
+        ));
+        assert!(!is_reclaimable_private_writable_mapping(
+            "rw-p",
+            0,
+            "[stack:12345]"
+        ));
+
+        // Non-64KiB-aligned VMA boundaries on a 64 KiB ARM64 kernel must align inward cleanly.
+        let unaligned_heap = format_smaps_entry(
+            "7f000001000-7f000031000 rw-p 00000000 00:00 0 [heap]",
+            Some(128),
+            Some(128),
+            Some(128),
+            Some(0),
+            Some("rd wr mr mw"),
+        );
+        let worker_stack = format_smaps_entry(
+            "7f000100000-7f000200000 rw-p 00000000 00:00 0 [stack:7788]",
+            Some(64),
+            Some(64),
+            Some(64),
+            Some(0),
+            Some("rd wr mr mw"),
+        );
+        let combined = format!("{unaligned_heap}{worker_stack}");
+        let spans = collect_smaps_reclaim_spans_with_page_size(
+            Cursor::new(combined.as_bytes()),
+            &[],
+            65_536,
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].addr % 65_536, 0);
+        assert_eq!(spans[0].len % 65_536, 0);
+        assert_eq!(spans[0].advice, VmaReclaimAdvice::PageOut);
     }
 }

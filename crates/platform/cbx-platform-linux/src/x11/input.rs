@@ -128,7 +128,9 @@ impl LinuxX11InputBackend {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
 
     use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
@@ -138,6 +140,7 @@ mod imp {
         parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
         should_use_linux_wayland_backends_from_process, x11_keysym_for_key,
     };
+    use crossbeam_channel::{Receiver, Sender};
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
@@ -150,9 +153,66 @@ mod imp {
         with_x11,
     };
 
+    type X11HotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
+    struct ActiveX11HotkeySink {
+        generation: u64,
+        toggle_id: u32,
+        compact_id: u32,
+        pause_id: u32,
+        queue_id: Option<u32>,
+        tx: Sender<HotkeyEventKind>,
+        wakeup: X11HotkeyWakeupSlot,
+    }
+
     static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
     static ACTIVE_HOTKEY_GEN: AtomicU64 = AtomicU64::new(0);
     static NEXT_HOTKEY_GEN: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_X11_HOTKEY_SINK: Mutex<Option<ActiveX11HotkeySink>> = Mutex::new(None);
+    static X11_HOTKEY_RELAY_INIT: OnceLock<()> = OnceLock::new();
+    static X11_HOTKEY_RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    fn ensure_x11_hotkey_relay_thread() -> bool {
+        X11_HOTKEY_RELAY_INIT.get_or_init(|| {
+            if thread::Builder::new()
+                .name("cbx-x11-hotkey-relay".to_owned())
+                .spawn(|| {
+                    let receiver = GlobalHotKeyEvent::receiver();
+                    while let Ok(ev) = receiver.recv() {
+                        if ev.state != HotKeyState::Pressed {
+                            continue;
+                        }
+                        let wakeup_cb = ACTIVE_X11_HOTKEY_SINK.lock().ok().and_then(|slot| {
+                            let sink = slot.as_ref()?;
+                            if ACTIVE_HOTKEY_GEN.load(Ordering::Acquire) != sink.generation {
+                                return None;
+                            }
+                            let mapped = if ev.id == sink.toggle_id {
+                                Some(HotkeyEventKind::TogglePanelPressed)
+                            } else if ev.id == sink.compact_id {
+                                Some(HotkeyEventKind::ToggleCompactPressed)
+                            } else if ev.id == sink.pause_id {
+                                Some(HotkeyEventKind::TogglePausePressed)
+                            } else if sink.queue_id == Some(ev.id) {
+                                Some(HotkeyEventKind::AdvancePasteQueuePressed)
+                            } else {
+                                None
+                            }?;
+                            let _ = sink.tx.try_send(mapped);
+                            sink.wakeup.lock().ok().and_then(|w| w.clone())
+                        });
+                        if let Some(cb) = wakeup_cb {
+                            cb();
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                X11_HOTKEY_RELAY_ACTIVE.store(true, Ordering::Release);
+            }
+        });
+        X11_HOTKEY_RELAY_ACTIVE.load(Ordering::Acquire)
+    }
 
     pub(super) fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
         let Some(parsed) = parse_hotkey_spec(hotkey_spec) else {
@@ -358,6 +418,9 @@ mod imp {
 
     struct X11HotkeySubscription {
         manager: GlobalHotKeyManager,
+        rx: Receiver<HotkeyEventKind>,
+        wakeup: X11HotkeyWakeupSlot,
+        relay_active: bool,
         toggle_id: u32,
         compact_id: u32,
         pause_id: u32,
@@ -369,6 +432,12 @@ mod imp {
     impl HotkeySubscription for X11HotkeySubscription {
         fn poll_event(&self) -> Option<HotkeyEventKind> {
             if !self.guard.is_current() {
+                return None;
+            }
+            if let Ok(ev) = self.rx.try_recv() {
+                return Some(ev);
+            }
+            if self.relay_active {
                 return None;
             }
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -390,10 +459,27 @@ mod imp {
             }
             None
         }
+
+        fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+            if !self.relay_active {
+                return false;
+            }
+            if let Ok(mut slot) = self.wakeup.lock() {
+                *slot = Some(callback);
+                true
+            } else {
+                false
+            }
+        }
     }
 
     impl Drop for X11HotkeySubscription {
         fn drop(&mut self) {
+            if self.guard.is_current()
+                && let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock()
+            {
+                *slot = None;
+            }
             let _ = self.manager.unregister_all(&self.registered);
         }
     }
@@ -433,9 +519,27 @@ mod imp {
             &NEXT_HOTKEY_GEN,
         );
         while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+        let (tx, rx) = crossbeam_channel::bounded::<HotkeyEventKind>(32);
+        let wakeup: X11HotkeyWakeupSlot = Arc::new(Mutex::new(None));
+        let generation = ACTIVE_HOTKEY_GEN.load(Ordering::Acquire);
+        if let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock() {
+            *slot = Some(ActiveX11HotkeySink {
+                generation,
+                toggle_id: plan.toggle_id,
+                compact_id: plan.compact_id,
+                pause_id: plan.pause_id,
+                queue_id: plan.queue_id,
+                tx,
+                wakeup: Arc::clone(&wakeup),
+            });
+        }
+        let relay_active = ensure_x11_hotkey_relay_thread();
 
         Ok(Box::new(X11HotkeySubscription {
             manager,
+            rx,
+            wakeup,
+            relay_active,
             toggle_id: plan.toggle_id,
             compact_id: plan.compact_id,
             pause_id: plan.pause_id,

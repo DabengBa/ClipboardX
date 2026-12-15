@@ -18,9 +18,9 @@ pub const IDLE_LIGHT_RECLAIM_SECS: u64 = 10;
 /// Quiet standby duration (seconds) before deep GPU/window/SQLite reclamation runs.
 pub const IDLE_DEEP_RECLAIM_SECS: u64 = 60;
 
-/// Desktop-entry identity emitted on native Wayland so compositors match `clipboardx.desktop`
-/// and user window rules before the main panel maps.
-pub const MAIN_PANEL_WAYLAND_APP_ID: &str = "clipboardx";
+/// Reverse-DNS desktop-entry identity emitted on native Wayland so compositors match
+/// `dev.clipboardx.ClipboardX.desktop` and XDG Desktop Portal `app_id` uniformly.
+pub use cbx_model::WAYLAND_DESKTOP_APP_ID as MAIN_PANEL_WAYLAND_APP_ID;
 
 /// Returns whether the hover preview popup uses a fixed maximum-size canvas with transparent
 /// hit-test passthrough outside the card.
@@ -758,7 +758,7 @@ mod tests {
     fn main_panel_app_id_only_targets_native_wayland_compositor() {
         assert_eq!(
             resolve_main_panel_app_id("Wayland"),
-            Some("clipboardx".to_owned())
+            Some(MAIN_PANEL_WAYLAND_APP_ID.to_owned())
         );
         assert_eq!(resolve_main_panel_app_id("X11"), None);
         assert_eq!(resolve_main_panel_app_id("headless"), None);

@@ -8,13 +8,21 @@
 pub(crate) mod child_reaper;
 pub(crate) mod dbus;
 pub(crate) mod eis;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod eis_keymap;
+pub(crate) mod eis_wire;
 pub(crate) mod gpu_affinity;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;
 pub(crate) mod portal_desktop;
+pub(crate) mod portal_remote_desktop;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal_watchdog;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod wayland_data_control;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod wayland_wire;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 #[cfg(target_os = "linux")]

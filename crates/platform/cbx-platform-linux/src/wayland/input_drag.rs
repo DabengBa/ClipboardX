@@ -137,8 +137,9 @@ impl InputBackend for LinuxWaylandInputBackend {
     ) -> Option<Result<(), PlatformError>> {
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
-            let steps = crate::ffi::eis::eis_paste_steps(shortcut);
-            return Some(crate::ffi::portal::send_wayland_portal_eis_steps(&steps));
+            return Some(
+                crate::ffi::portal_remote_desktop::send_wayland_portal_paste_shortcut(shortcut),
+            );
         }
         let _ = shortcut;
         Some(Err(PlatformError::Unsupported(
@@ -150,7 +151,7 @@ impl InputBackend for LinuxWaylandInputBackend {
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
             let steps = crate::ffi::eis::eis_key_tap_steps(key);
-            return Some(crate::ffi::portal::send_wayland_portal_eis_steps(&steps));
+            return Some(crate::ffi::portal_remote_desktop::send_wayland_portal_eis_steps(&steps));
         }
         let _ = key;
         Some(Err(PlatformError::Unsupported(
@@ -549,7 +550,7 @@ mod tests {
         )?);
         let content = std::fs::read_to_string(&user_target)?;
         assert!(content.contains("Name=ClipboardX\n"));
-        assert!(content.contains("StartupWMClass=clipboardx\n"));
+        assert!(content.contains(&format!("StartupWMClass={PORTAL_APP_ID}\n")));
         assert!(content.contains("NoDisplay=true\n"));
         assert!(
             content.contains("Exec=\"/home/alice/My Apps/ClipboardX 100%%/clipboardx\"\n"),
@@ -642,7 +643,7 @@ mod tests {
                 );
                 let rendered = render_portal_desktop_entry(Path::new(&raw)).unwrap_or_default();
                 assert!(rendered.starts_with("[Desktop Entry]\n"));
-                assert!(rendered.contains("\nStartupWMClass=clipboardx\n"));
+                assert!(rendered.contains(&format!("\nStartupWMClass={PORTAL_APP_ID}\n")));
                 assert!(rendered.contains("\nNoDisplay=true\n"));
             }
         }

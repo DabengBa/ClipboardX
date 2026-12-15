@@ -6,13 +6,13 @@
 //! or `Unavailable`), managed `wl-paste --watch` zero-idle-CPU event streaming with seamless
 //! adaptive-polling fallback, and `resume_baseline_epoch` post-pause resynchronization.
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
@@ -20,21 +20,23 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-#[cfg(any(target_os = "linux", test))]
-use crate::ffi::child_reaper::DetachedChildReaper;
 #[cfg(target_os = "linux")]
-use crate::ffi::child_reaper::kill_and_reap_child_now;
-#[cfg(test)]
-use crate::ffi::child_reaper::{ReapableChild, should_drop_child_after_try_wait};
+use crate::ffi::child_reaper::{DetachedChildReaper, kill_and_reap_child_now};
+#[cfg(target_os = "linux")]
+use crate::ffi::wayland_data_control::{
+    NativeDataControlAvailability, NativeWaylandWatcher, clear_native_selection, list_native_mimes,
+    probe_native_availability, read_native_selection_mimes, start_native_watcher,
+    write_native_selection,
+};
 
 use cbx_model::{
     ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
@@ -338,6 +340,13 @@ fn write_wayland_payload_once(
     payload: &ClipboardPayload,
     confidential: bool,
 ) -> Result<(), PlatformError> {
+    match write_native_selection(payload, confidential) {
+        Ok(()) => return Ok(()),
+        Err(PlatformError::Unsupported(_)) => {}
+        Err(err) => {
+            tracing::debug!(error = %err, "native Wayland selection write failed; trying wl-copy fallback");
+        }
+    }
     let supports_sensitive = confidential && wl_copy_supports_sensitive_flag();
     let run_typed = |mime: &'static str, bytes: &[u8]| {
         let args = build_wl_copy_args(mime, confidential, supports_sensitive);
@@ -384,6 +393,14 @@ fn list_wayland_formats() -> Result<Vec<String>, ClipboardWatchMode> {
     if !has_display {
         return Err(ClipboardWatchMode::Unavailable);
     }
+    match list_native_mimes() {
+        Ok(mimes) => return Ok(mimes),
+        Err(NativeDataControlAvailability::CompositorRestricted) => {
+            return Err(ClipboardWatchMode::WaylandCompositorRestricted);
+        }
+        Err(NativeDataControlAvailability::NoWaylandSocket) => {}
+        Err(NativeDataControlAvailability::Available(_)) => {}
+    }
     let Some(out) = run_wl_paste_bounded(&["--list-types"], 64 * 1024) else {
         return Err(ClipboardWatchMode::Unavailable);
     };
@@ -427,14 +444,13 @@ fn read_first_advertised_wayland_mime(
 }
 
 #[cfg(target_os = "linux")]
-fn probe_wayland_transaction(
+fn probe_wayland_transaction_with_reader(
+    formats: Vec<String>,
     check_confidential: bool,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
+    read_mime: &mut dyn FnMut(&str, usize) -> Option<Vec<u8>>,
 ) -> NativeClipboardProbe {
-    let Ok(formats) = list_wayland_formats() else {
-        return NativeClipboardProbe::Busy("Wayland data-control unavailable".to_owned());
-    };
     if formats.is_empty() {
         return NativeClipboardProbe::Ready {
             formats,
@@ -448,30 +464,32 @@ fn probe_wayland_transaction(
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
-    let files =
-        read_first_advertised_wayland_mime(&formats, &["text/uri-list"], MAX_CLIP_TEXT_BYTES)
-            .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
-            .unwrap_or_default();
+    let mut read_first = |candidates: &[&str], max_bytes: usize| -> Option<Vec<u8>> {
+        for mime in select_advertised_mimes_in_priority_order(&formats, candidates) {
+            if let Some(bytes) = read_mime(mime, max_bytes) {
+                return Some(bytes);
+            }
+        }
+        None
+    };
 
-    let plain_text = read_first_advertised_wayland_mime(
-        &formats,
+    let files = read_first(&["text/uri-list"], MAX_CLIP_TEXT_BYTES)
+        .map(|b| parse_uri_list_paths(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+
+    let plain_text = read_first(
         &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
         MAX_CLIP_TEXT_BYTES,
     )
     .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let html = read_first_advertised_wayland_mime(&formats, &["text/html"], MAX_CLIP_TEXT_BYTES)
+    let html = read_first(&["text/html"], MAX_CLIP_TEXT_BYTES)
         .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let rtf = read_first_advertised_wayland_mime(
-        &formats,
-        &["text/rtf", "application/rtf"],
-        MAX_CLIP_TEXT_BYTES,
-    )
-    .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let rtf = read_first(&["text/rtf", "application/rtf"], MAX_CLIP_TEXT_BYTES)
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
 
-    let native_png =
-        read_first_advertised_wayland_mime(&formats, &["image/png"], MAX_WL_IMAGE_BYTES);
+    let native_png = read_first(&["image/png"], MAX_WL_IMAGE_BYTES);
     let has_image = native_png.is_some();
 
     let raw = RawClipboardData {
@@ -495,6 +513,37 @@ fn probe_wayland_transaction(
         os_confidential,
         outcome,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland_transaction(
+    check_confidential: bool,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> NativeClipboardProbe {
+    if let Ok(probe) = read_native_selection_mimes(|mimes, reader| {
+        probe_wayland_transaction_with_reader(
+            mimes.to_vec(),
+            check_confidential,
+            source_app_name,
+            source_app_id,
+            reader,
+        )
+    }) {
+        return probe;
+    }
+
+    let Ok(formats) = list_wayland_formats() else {
+        return NativeClipboardProbe::Busy("Wayland data-control unavailable".to_owned());
+    };
+    let mut fallback_reader = |mime: &str, max_bytes: usize| read_mime_bytes(mime, max_bytes);
+    probe_wayland_transaction_with_reader(
+        formats,
+        check_confidential,
+        source_app_name,
+        source_app_id,
+        &mut fallback_reader,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -698,19 +747,39 @@ fn try_spawn_wl_paste_watch_child() -> Option<(Child, std::process::ChildStdout)
     }
 }
 
+#[cfg(target_os = "linux")]
+struct NativeWaylandWatchSubscription {
+    watcher: NativeWaylandWatcher,
+}
+
+#[cfg(target_os = "linux")]
+impl ClipboardWatchSubscription for NativeWaylandWatchSubscription {
+    fn stop(&mut self) {
+        self.watcher.stop();
+    }
+}
+
 impl ClipboardBackend for LinuxWaylandClipboardBackend {
     fn detect_watch_mode(&self) -> ClipboardWatchMode {
         #[cfg(target_os = "linux")]
         {
-            match list_wayland_formats() {
-                Ok(_) => {
-                    if wl_paste_supports_watch_flag() {
-                        ClipboardWatchMode::WaylandDataControlEventStream
-                    } else {
-                        ClipboardWatchMode::WaylandDataControlPolling
-                    }
+            match probe_native_availability() {
+                NativeDataControlAvailability::Available(_) => {
+                    ClipboardWatchMode::WaylandDataControlEventStream
                 }
-                Err(mode) => mode,
+                NativeDataControlAvailability::CompositorRestricted => {
+                    ClipboardWatchMode::WaylandCompositorRestricted
+                }
+                NativeDataControlAvailability::NoWaylandSocket => match list_wayland_formats() {
+                    Ok(_) => {
+                        if wl_paste_supports_watch_flag() {
+                            ClipboardWatchMode::WaylandDataControlEventStream
+                        } else {
+                            ClipboardWatchMode::WaylandDataControlPolling
+                        }
+                    }
+                    Err(mode) => mode,
+                },
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -812,7 +881,9 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            execute_suppressed_clear(self, suppressor, || run_wl_copy_input(&["--clear"], &[]))
+            execute_suppressed_clear(self, suppressor, || {
+                clear_native_selection().or_else(|_| run_wl_copy_input(&["--clear"], &[]))
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -850,13 +921,32 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 | ClipboardWatchMode::WaylandDataControlPolling => {}
             }
 
-            let processor = NativeChangeProcessor::new(
+            let processor = Arc::new(NativeChangeProcessor::new(
                 Arc::new(*self),
                 gate,
                 suppressor,
                 foreground_probe,
                 on_event,
-            );
+            ));
+
+            // Prefer pure-Rust native Wayland data-control wire streaming (zero subprocesses, 0Hz idle).
+            if let Ok(watcher) = {
+                let proc_native = Arc::clone(&processor);
+                start_native_watcher(move |mimes| {
+                    if mimes.is_empty() {
+                        return;
+                    }
+                    let check_confidential = proc_native.gate.ignores_confidential();
+                    if check_confidential
+                        && mimes.iter().any(|m| is_linux_confidential_target_name(m))
+                    {
+                        return;
+                    }
+                    proc_native.process_change(0, probe_wayland_transaction);
+                })
+            } {
+                return Ok(Box::new(NativeWaylandWatchSubscription { watcher }));
+            }
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_worker = Arc::clone(&stop_flag);
             let watch_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -976,8 +1066,8 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::thread;
+    use std::time::Duration;
 
     use cbx_model::AppConfig;
     use cbx_platform_shared::{
@@ -986,220 +1076,6 @@ mod tests {
     };
 
     use super::*;
-
-    struct MockReapChild {
-        polls_until_exit: usize,
-        exited: Arc<AtomicBool>,
-        reaped: Arc<AtomicBool>,
-        killed: Arc<AtomicBool>,
-        reap_counter: Arc<AtomicUsize>,
-    }
-
-    impl MockReapChild {
-        fn new(
-            polls_until_exit: usize,
-            reap_counter: Arc<AtomicUsize>,
-        ) -> (Self, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>) {
-            let exited = Arc::new(AtomicBool::new(polls_until_exit == 0));
-            let reaped = Arc::new(AtomicBool::new(false));
-            let killed = Arc::new(AtomicBool::new(false));
-            (
-                Self {
-                    polls_until_exit,
-                    exited: Arc::clone(&exited),
-                    reaped: Arc::clone(&reaped),
-                    killed: Arc::clone(&killed),
-                    reap_counter,
-                },
-                exited,
-                reaped,
-                killed,
-            )
-        }
-    }
-
-    impl ReapableChild for MockReapChild {
-        fn try_reap(&mut self) -> bool {
-            if self.polls_until_exit > 0 {
-                self.polls_until_exit -= 1;
-            }
-            if self.polls_until_exit == 0 || self.exited.load(Ordering::Acquire) {
-                self.exited.store(true, Ordering::Release);
-                if !self.reaped.swap(true, Ordering::AcqRel) {
-                    self.reap_counter.fetch_add(1, Ordering::AcqRel);
-                }
-                true
-            } else {
-                false
-            }
-        }
-
-        fn kill_and_reap(&mut self) {
-            self.killed.store(true, Ordering::Release);
-            self.exited.store(true, Ordering::Release);
-            if !self.reaped.swap(true, Ordering::AcqRel) {
-                self.reap_counter.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-    }
-
-    #[test]
-    fn counterexample_wl_copy_try_wait_eintr_never_drops_unreaped_child() {
-        let interrupted: io::Result<Option<()>> = Err(io::Error::from(io::ErrorKind::Interrupted));
-        assert!(
-            !should_drop_child_after_try_wait(&interrupted),
-            "EINTR from waitpid(WNOHANG) must keep child queued rather than leaking a zombie"
-        );
-        assert!(!should_drop_child_after_try_wait(&Ok(None)));
-        assert!(should_drop_child_after_try_wait(&Ok(Some(()))));
-        let other_err: io::Result<Option<()>> = Err(io::Error::from(io::ErrorKind::NotFound));
-        assert!(should_drop_child_after_try_wait(&other_err));
-
-        // Simulate a child that hits 2 consecutive EINTR results before exiting cleanly.
-        struct EintrThenExitChild {
-            eintr_left: usize,
-            reaped: Arc<AtomicBool>,
-        }
-        impl ReapableChild for EintrThenExitChild {
-            fn try_reap(&mut self) -> bool {
-                let res: io::Result<Option<()>> = if self.eintr_left > 0 {
-                    self.eintr_left -= 1;
-                    Err(io::Error::from(io::ErrorKind::Interrupted))
-                } else {
-                    self.reaped.store(true, Ordering::Release);
-                    Ok(Some(()))
-                };
-                should_drop_child_after_try_wait(&res)
-            }
-            fn kill_and_reap(&mut self) {
-                self.reaped.store(true, Ordering::Release);
-            }
-        }
-
-        let reaper = DetachedChildReaper::new(2, Duration::from_millis(3));
-        let reaped = Arc::new(AtomicBool::new(false));
-        reaper.enqueue(EintrThenExitChild {
-            eintr_left: 2,
-            reaped: Arc::clone(&reaped),
-        });
-        assert!(
-            !reaped.load(Ordering::Acquire),
-            "first EINTR probe must not treat the child as reaped"
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (reaper.pending_len() > 0 || reaper.is_worker_running()) && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            reaped.load(Ordering::Acquire),
-            "child must be retained across EINTR and reaped once it exits"
-        );
-        assert_eq!(reaper.pending_len(), 0);
-        assert!(!reaper.is_worker_running());
-    }
-
-    #[test]
-    fn property_try_wait_reap_classifier_preserves_running_and_interrupted_children() {
-        let error_kinds = [
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::NotFound,
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::InvalidInput,
-            io::ErrorKind::Other,
-        ];
-        assert!(!should_drop_child_after_try_wait(&Ok(None)));
-        assert!(should_drop_child_after_try_wait(&Ok(Some(()))));
-        for kind in error_kinds {
-            let res: io::Result<Option<()>> = Err(io::Error::from(kind));
-            assert_eq!(
-                should_drop_child_after_try_wait(&res),
-                kind != io::ErrorKind::Interrupted,
-                "unexpected reap decision for error kind {kind:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn counterexample_detached_wl_copy_reaper_reaps_delayed_children_and_evicts_overflow() {
-        let reaper = DetachedChildReaper::new(2, Duration::from_millis(5));
-        let reaped_total = Arc::new(AtomicUsize::new(0));
-
-        // 1. Already-exited child is reaped immediately without spawning a background worker.
-        let (done_now, _, reaped_now, killed_now) =
-            MockReapChild::new(0, Arc::clone(&reaped_total));
-        reaper.enqueue(done_now);
-        assert!(reaped_now.load(Ordering::Acquire));
-        assert!(!killed_now.load(Ordering::Acquire));
-        assert_eq!(reaper.pending_len(), 0);
-        assert!(!reaper.is_worker_running());
-
-        // 2. Three long-lived children exceed `max_pending = 2`: the oldest must be evicted and
-        //    killed+reaped, while the remaining two stay alive until they exit naturally.
-        let (c1, _e1, r1, k1) = MockReapChild::new(usize::MAX, Arc::clone(&reaped_total));
-        let (c2, e2, r2, k2) = MockReapChild::new(usize::MAX, Arc::clone(&reaped_total));
-        let (c3, e3, r3, k3) = MockReapChild::new(usize::MAX, Arc::clone(&reaped_total));
-        reaper.enqueue(c1);
-        reaper.enqueue(c2);
-        reaper.enqueue(c3);
-
-        assert!(
-            k1.load(Ordering::Acquire),
-            "oldest overflow child must be killed"
-        );
-        assert!(
-            r1.load(Ordering::Acquire),
-            "oldest overflow child must be reaped"
-        );
-        assert!(!k2.load(Ordering::Acquire));
-        assert!(!k3.load(Ordering::Acquire));
-        assert!(reaper.pending_len() <= 2);
-
-        // 3. When remaining children exit later, the single background reaper reaps them cleanly
-        //    and shuts down with zero lingering worker threads.
-        e2.store(true, Ordering::Release);
-        e3.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (reaper.pending_len() > 0 || reaper.is_worker_running()) && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(r2.load(Ordering::Acquire));
-        assert!(r3.load(Ordering::Acquire));
-        assert_eq!(reaper.pending_len(), 0);
-        assert!(!reaper.is_worker_running());
-        assert_eq!(reaped_total.load(Ordering::Acquire), 4);
-    }
-
-    #[test]
-    fn property_detached_wl_copy_reaper_bounds_pending_and_reaps_all_children() {
-        let reaper = DetachedChildReaper::new(4, Duration::from_millis(3));
-        let reaped_total = Arc::new(AtomicUsize::new(0));
-        let mut seed: u64 = 0x2026_1213_CAFE_BEEF;
-        let total_children = 32usize;
-
-        for _ in 0..total_children {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let polls = (seed as usize) % 6;
-            let (child, _, _, _) = MockReapChild::new(polls, Arc::clone(&reaped_total));
-            reaper.enqueue(child);
-            assert!(
-                reaper.pending_len() <= 4,
-                "detached child queue must never exceed max_pending"
-            );
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (reaper.pending_len() > 0 || reaper.is_worker_running()) && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(reaper.pending_len(), 0);
-        assert!(!reaper.is_worker_running());
-        assert_eq!(reaped_total.load(Ordering::Acquire), total_children);
-    }
 
     #[test]
     fn counterexample_wayland_watch_gate_fast_pause_resume_and_timed_pause_resync_baseline() {

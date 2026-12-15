@@ -45,7 +45,7 @@ use cbx_model::{
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
 use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
-    AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowOptions, point, px, size,
 };
 
 use crate::daemon::launch;
@@ -193,7 +193,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                     app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
                     focus: false,
                     show: true,
-                    kind: WindowKind::PopUp,
+                    kind: crate::platform_bridge::main_panel_window_kind(),
                     is_movable: false,
                     is_resizable: false,
                     is_minimizable: false,

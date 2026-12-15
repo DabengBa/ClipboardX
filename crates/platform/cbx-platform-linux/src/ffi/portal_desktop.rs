@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const PORTAL_APP_ID: &str = "dev.clipboardx.ClipboardX";
+pub const PORTAL_APP_ID: &str = cbx_model::WAYLAND_DESKTOP_APP_ID;
 pub const PORTAL_HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 
 const PORTAL_DESKTOP_FILENAME: &str = "dev.clipboardx.ClipboardX.desktop";
@@ -126,7 +126,7 @@ pub fn format_desktop_entry_exec_arg(exec_path: &Path) -> Option<String> {
 pub fn render_portal_desktop_entry(exec_path: &Path) -> Option<String> {
     let exec_arg = format_desktop_entry_exec_arg(exec_path)?;
     Some(format!(
-        "[Desktop Entry]\n{PORTAL_MANAGED_DESKTOP_MARKER}\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass=clipboardx\nNoDisplay=true\nCategories=Utility;\n"
+        "[Desktop Entry]\n{PORTAL_MANAGED_DESKTOP_MARKER}\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass={PORTAL_APP_ID}\nNoDisplay=true\nCategories=Utility;\n"
     ))
 }
 

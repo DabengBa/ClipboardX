@@ -443,10 +443,76 @@ impl X11Conn {
                 1,
                 ulong_to_clong(skip_taskbar),
                 ulong_to_clong(skip_pager),
-                1,
+                2,
                 0,
             ],
         );
+    }
+
+    /// Pre-populates `_NET_WM_STATE` directly via `XChangeProperty` before mapping or remapping
+    /// `win` so EWMH window managers apply `SKIP_TASKBAR`, `SKIP_PAGER`, and optional `ABOVE`
+    /// atomically on first frame without flashing a taskbar entry.
+    pub(crate) fn pre_map_net_wm_state(&mut self, win: c_ulong, above: bool) {
+        let wm_state = self.atom("_NET_WM_STATE");
+        let skip_taskbar = self.atom("_NET_WM_STATE_SKIP_TASKBAR");
+        let skip_pager = self.atom("_NET_WM_STATE_SKIP_PAGER");
+        let state_above = self.atom("_NET_WM_STATE_ABOVE");
+        if wm_state == NONE || skip_taskbar == NONE || skip_pager == NONE {
+            return;
+        }
+        let mut atoms = [0 as c_long; 3];
+        atoms[0] = ulong_to_clong(skip_taskbar);
+        atoms[1] = ulong_to_clong(skip_pager);
+        let count = if above && state_above != NONE {
+            atoms[2] = ulong_to_clong(state_above);
+            3
+        } else {
+            2
+        };
+        // SAFETY: `atoms[..count]` holds valid `c_long` atom identifiers for `format = 32`.
+        unsafe {
+            let _ = (self.api.change_property)(
+                self.dpy,
+                win,
+                wm_state,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                atoms.as_ptr().cast::<c_uchar>(),
+                count,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    /// Writes unlocked `WM_NORMAL_HINTS` (`PMinSize` only, no `PMaxSize`) so window managers allow
+    /// 8-edge `_NET_WM_MOVERESIZE` resizing on borderless `WindowKind::Floating` panels.
+    pub(crate) fn ensure_window_resizable_hints(&mut self, win: c_ulong, min_w: i32, min_h: i32) {
+        // ICCCM `WM_SIZE_HINTS` layout: 18 32-bit fields (flags = PMinSize (1 << 4) at index 0,
+        // min_width at index 5, min_height at index 6).
+        let wm_normal_hints = self.atom("WM_NORMAL_HINTS");
+        let wm_size_hints = self.atom("WM_SIZE_HINTS");
+        if wm_normal_hints == NONE || wm_size_hints == NONE {
+            return;
+        }
+        let mut hints = [0 as c_long; 18];
+        hints[0] = 1 << 4; // PMinSize
+        hints[5] = i64_to_clong(i64::from(min_w.max(120)));
+        hints[6] = i64_to_clong(i64::from(min_h.max(120)));
+        // SAFETY: `hints` holds 18 valid `c_long` words for `format = 32` `XChangeProperty`.
+        unsafe {
+            let _ = (self.api.change_property)(
+                self.dpy,
+                win,
+                wm_normal_hints,
+                wm_size_hints,
+                32,
+                PROP_MODE_REPLACE,
+                hints.as_ptr().cast::<c_uchar>(),
+                18,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
     }
 
     /// Writes `_MOTIF_WM_HINTS` with `MWM_HINTS_DECORATIONS` set and `decorations = 0` so
@@ -503,6 +569,8 @@ impl X11Conn {
     pub(crate) fn apply_borderless_floating_chrome(&mut self, win: c_ulong, motif_hints: [u32; 5]) {
         self.set_window_borderless_motif_hints(win, motif_hints);
         self.set_window_type_utility(win);
+        self.ensure_window_resizable_hints(win, 260, 260);
+        self.pre_map_net_wm_state(win, false);
         self.set_window_skip_taskbar_and_pager(win);
     }
 
@@ -513,7 +581,9 @@ impl X11Conn {
             let _ = (self.api.map_raised)(self.dpy, win);
         }
         let active_atom = self.atom("_NET_ACTIVE_WINDOW");
-        self.send_root_client_msg(win, active_atom, [1, ulong_to_clong(CURRENT_TIME), 0, 0, 0]);
+        // EWMH source indication `2` (pager/utility) bypasses focus-stealing suppression in
+        // Mutter/KWin when restoring focus on explicit user summon or paste-back.
+        self.send_root_client_msg(win, active_atom, [2, ulong_to_clong(CURRENT_TIME), 0, 0, 0]);
         // SAFETY: Raises and requests X11 keyboard input focus for `win`.
         unsafe {
             let _ = (self.api.raise_window)(self.dpy, win);

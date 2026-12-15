@@ -480,7 +480,7 @@ impl PlatformCapabilities {
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
-            native_window_resize: false,
+            native_window_resize: true,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,

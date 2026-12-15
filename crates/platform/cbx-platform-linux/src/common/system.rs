@@ -497,34 +497,64 @@ mod linux_imp {
     pub(super) fn play_sound_cue_on_linux(cue: cbx_model::SoundCue) {
         use std::io::Write;
         use std::process::Stdio;
-        use std::sync::OnceLock;
+        use std::sync::{OnceLock, mpsc};
+        use std::time::{Duration, Instant};
 
-        static PLAYER: OnceLock<Option<LinuxCliAudioPlayer>> = OnceLock::new();
-        let Some(player) = *PLAYER.get_or_init(detect_linux_cli_audio_player) else {
+        const AUDIO_CUE_KILL_TIMEOUT: Duration = Duration::from_millis(800);
+
+        static AUDIO_QUEUE: OnceLock<Option<mpsc::SyncSender<cbx_model::SoundCue>>> =
+            OnceLock::new();
+        let Some(tx) = AUDIO_QUEUE.get_or_init(|| {
+            let player = detect_linux_cli_audio_player()?;
+            let (bin, args) = player.binary_and_args();
+            let (tx, rx) = mpsc::sync_channel::<cbx_model::SoundCue>(1);
+            std::thread::Builder::new()
+                .name("cbx-audio-cue".to_owned())
+                .spawn(move || {
+                    while let Ok(next_cue) = rx.recv() {
+                        let wav_bytes = cbx_platform_shared::sound_cue_wav_bytes(next_cue);
+                        let Ok(mut child) = Command::new(bin)
+                            .args(args)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        else {
+                            continue;
+                        };
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(wav_bytes);
+                        }
+                        let deadline = Instant::now() + AUDIO_CUE_KILL_TIMEOUT;
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(_)) => break,
+                                Ok(None) => {
+                                    if Instant::now() >= deadline {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                                Err(_) => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        }) else {
             return;
         };
         if !cbx_platform_shared::try_acquire_global_audio_cue_slot() {
             return;
         }
-        let wav_bytes = cbx_platform_shared::sound_cue_wav_bytes(cue);
-        let (bin, args) = player.binary_and_args();
-        let _ = std::thread::Builder::new()
-            .name("cbx-audio-cue".to_owned())
-            .spawn(move || {
-                let Ok(mut child) = Command::new(bin)
-                    .args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                else {
-                    return;
-                };
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(wav_bytes);
-                }
-                let _ = child.wait();
-            });
+        let _ = tx.try_send(cue);
     }
 }
 

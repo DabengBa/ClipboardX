@@ -332,6 +332,36 @@ pub fn should_skip_file_list_capture(
         || (!capture_file_manager_files && is_file_manager_app(source_app_name, source_app_id))
 }
 
+/// Returns `true` when `raw` points to an internal ClipboardX dual-channel image staging artifact
+/// (`.../paste_staging/clipboardx-<16-hex>.png`), which must never be recaptured as a user `Files`
+/// history entry even after self-write suppression windows expire.
+pub fn is_internal_paste_staging_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let decoded = if trimmed.starts_with("file://") || trimmed.starts_with("FILE://") {
+        decode_file_uri_path(trimmed).unwrap_or_else(|| trimmed.to_owned())
+    } else {
+        trimmed.to_owned()
+    };
+    let normalized = decoded.replace('\\', "/");
+    let mut parts = normalized.rsplit('/').filter(|seg| !seg.is_empty());
+    let Some(file_name) = parts.next() else {
+        return false;
+    };
+    let Some(parent_dir) = parts.next() else {
+        return false;
+    };
+    if !parent_dir.eq_ignore_ascii_case("paste_staging") {
+        return false;
+    }
+    let Some(stem) = file_name
+        .strip_prefix("clipboardx-")
+        .and_then(|s| s.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Classifies raw native clipboard data into a canonical [`ClipboardReadOutcome`], enforcing
 /// IM single-image file promotion, bounded file-list capture, UTF-16/`CF_HTML`/`CF_LOCALE`
 /// corruption healing, HTML visible-text backfill, and zero-copy PNG passthrough.
@@ -372,6 +402,13 @@ where
     };
 
     if !raw.files.is_empty() {
+        if raw
+            .files
+            .iter()
+            .all(|path| is_internal_paste_staging_path(path))
+        {
+            return ClipboardReadOutcome::Skipped;
+        }
         if raw.files.len() == 1
             && let Some(img_path) = image_io::normalize_local_file_path(&raw.files[0])
             && should_promote_image_file_to_image(source_app_name, source_app_id, &img_path)
@@ -1261,6 +1298,42 @@ mod tests {
                 .is_some_and(|h| suppressor.should_ignore(h)),
             "staged temp PNG file list read back from our own dual-channel X11 write must be suppressed"
         );
+    }
+
+    #[test]
+    fn counterexample_internal_paste_staging_files_are_permanently_immune_from_recapture() {
+        let staging_paths = [
+            "/home/alice/.local/share/clipboardx/paste_staging/clipboardx-0123456789abcdef.png",
+            r"C:\Users\alice\AppData\Roaming\ClipboardX\paste_staging\clipboardx-fedcba9876543210.png",
+            "file:///home/alice/.local/share/clipboardx/paste_staging/clipboardx-0123456789abcdef.png",
+        ];
+        for path in staging_paths {
+            assert!(is_internal_paste_staging_path(path));
+            let raw = RawClipboardData {
+                formats: vec!["image/png".to_owned(), "text/uri-list".to_owned()],
+                files: vec![path.to_owned()],
+                has_image: true,
+                ..RawClipboardData::default()
+            };
+            assert!(matches!(
+                classify_raw_clipboard_data(
+                    raw,
+                    Some("nautilus"),
+                    Some("nautilus"),
+                    || None,
+                    || None
+                ),
+                ClipboardReadOutcome::Skipped
+            ));
+        }
+
+        // Ordinary user PNG files outside `paste_staging/clipboardx-<16-hex>.png` remain capturable.
+        assert!(!is_internal_paste_staging_path(
+            "/home/alice/Pictures/clipboardx-0123456789abcdef.png"
+        ));
+        assert!(!is_internal_paste_staging_path(
+            "/home/alice/paste_staging/vacation.png"
+        ));
     }
 
     #[test]

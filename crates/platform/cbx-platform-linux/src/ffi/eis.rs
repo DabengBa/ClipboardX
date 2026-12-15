@@ -11,12 +11,15 @@ use std::sync::OnceLock;
 #[cfg(not(target_os = "linux"))]
 use std::time::Instant;
 
-use cbx_model::SimulatedKey;
-use cbx_platform_shared::PasteShortcut;
+#[cfg(target_os = "linux")]
+pub use super::eis_wire::eis_paste_steps_with_v_keycode;
+pub use super::eis_wire::{
+    EIS_HEADER_BYTES, EVDEV_KEY_ENTER, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_TAB,
+    EVDEV_KEY_V, EisFrame, EisKeyStep, eis_key_tap_steps, eis_paste_steps, encode_eis_frame,
+    read_eis_frame,
+};
+use super::eis_wire::{EisPayloadBuilder, EisPayloadCursor, MAX_EIS_FRAME_BYTES};
 
-/// Fixed 16-byte EIS wire frame header size (`object_id: u64`, `msglen: u32`, `opcode: u32`).
-pub const EIS_HEADER_BYTES: usize = 16;
-const MAX_EIS_FRAME_BYTES: usize = 64 * 1024;
 const MAX_SETUP_FRAMES: usize = 256;
 
 const EI_HANDSHAKE_ID: u64 = 0;
@@ -57,21 +60,14 @@ const EI_DEVICE_EVT_PAUSED: u32 = 8;
 
 const EI_KEYBOARD_REQ_KEY: u32 = 1;
 const EI_KEYBOARD_EVT_DESTROYED: u32 = 0;
+#[cfg(target_os = "linux")]
+const EI_KEYBOARD_EVT_KEYMAP: u32 = 1;
 const EI_KEYBOARD_EVT_MODIFIERS: u32 = 2;
+#[cfg(target_os = "linux")]
+const EI_KEYMAP_TYPE_XKB: u32 = 1;
 
 const EI_KEY_STATE_RELEASED: u32 = 0;
 const EI_KEY_STATE_PRESSED: u32 = 1;
-
-/// Linux `evdev` keycode for `KEY_TAB` (`15`).
-pub const EVDEV_KEY_TAB: u32 = 15;
-/// Linux `evdev` keycode for `KEY_ENTER` (`28`).
-pub const EVDEV_KEY_ENTER: u32 = 28;
-/// Linux `evdev` keycode for `KEY_LEFTCTRL` (`29`).
-pub const EVDEV_KEY_LEFTCTRL: u32 = 29;
-/// Linux `evdev` keycode for `KEY_LEFTSHIFT` (`42`).
-pub const EVDEV_KEY_LEFTSHIFT: u32 = 42;
-/// Linux `evdev` keycode for `KEY_V` (`47`).
-pub const EVDEV_KEY_V: u32 = 47;
 
 const SUPPORTED_INTERFACES: &[(&str, u32)] = &[
     ("ei_connection", 1),
@@ -81,245 +77,6 @@ const SUPPORTED_INTERFACES: &[(&str, u32)] = &[
     ("ei_device", 1),
     ("ei_keyboard", 1),
 ];
-
-/// Single key transition (`evdev` keycode + press/release state) emitted through `ei_keyboard.key`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EisKeyStep {
-    pub keycode: u32,
-    pub pressed: bool,
-}
-
-impl EisKeyStep {
-    pub const fn press(keycode: u32) -> Self {
-        Self {
-            keycode,
-            pressed: true,
-        }
-    }
-
-    pub const fn release(keycode: u32) -> Self {
-        Self {
-            keycode,
-            pressed: false,
-        }
-    }
-}
-
-/// Builds the paired `evdev` press/release sequence for a Wayland paste chord.
-pub fn eis_paste_steps(shortcut: PasteShortcut) -> Vec<EisKeyStep> {
-    match shortcut {
-        PasteShortcut::PrimaryV => vec![
-            EisKeyStep::press(EVDEV_KEY_LEFTCTRL),
-            EisKeyStep::press(EVDEV_KEY_V),
-            EisKeyStep::release(EVDEV_KEY_V),
-            EisKeyStep::release(EVDEV_KEY_LEFTCTRL),
-        ],
-        PasteShortcut::CtrlShiftV => vec![
-            EisKeyStep::press(EVDEV_KEY_LEFTCTRL),
-            EisKeyStep::press(EVDEV_KEY_LEFTSHIFT),
-            EisKeyStep::press(EVDEV_KEY_V),
-            EisKeyStep::release(EVDEV_KEY_V),
-            EisKeyStep::release(EVDEV_KEY_LEFTSHIFT),
-            EisKeyStep::release(EVDEV_KEY_LEFTCTRL),
-        ],
-    }
-}
-
-/// Builds the paired `evdev` press/release sequence for a single navigation key tap.
-pub fn eis_key_tap_steps(key: SimulatedKey) -> Vec<EisKeyStep> {
-    let code = match key {
-        SimulatedKey::Tab => EVDEV_KEY_TAB,
-        SimulatedKey::Enter => EVDEV_KEY_ENTER,
-    };
-    vec![EisKeyStep::press(code), EisKeyStep::release(code)]
-}
-
-/// Raw decoded 16-byte-headed EIS wire message frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EisFrame {
-    pub object_id: u64,
-    pub opcode: u32,
-    pub payload: Vec<u8>,
-}
-
-/// Encodes an EIS message frame (`object_id`, total `msglen`, `opcode`, and 4-byte-aligned payload).
-pub fn encode_eis_frame(object_id: u64, opcode: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-    if !payload.len().is_multiple_of(4) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "EIS frame payload must be padded to a 4-byte boundary",
-        ));
-    }
-    let total_len = EIS_HEADER_BYTES
-        .checked_add(payload.len())
-        .filter(|&len| len <= MAX_EIS_FRAME_BYTES)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "EIS frame exceeds size limit")
-        })?;
-    let msglen_u32 = u32::try_from(total_len)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "EIS msglen overflow"))?;
-
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&object_id.to_le_bytes());
-    out.extend_from_slice(&msglen_u32.to_le_bytes());
-    out.extend_from_slice(&opcode.to_le_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-/// Reads and validates one complete 16-byte-headed EIS message frame from `reader`.
-pub fn read_eis_frame<R: Read>(reader: &mut R) -> io::Result<EisFrame> {
-    let mut header = [0u8; EIS_HEADER_BYTES];
-    reader.read_exact(&mut header)?;
-
-    let object_id = u64::from_le_bytes([
-        header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
-    ]);
-    let msglen = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let opcode = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
-
-    if !(EIS_HEADER_BYTES..=MAX_EIS_FRAME_BYTES).contains(&msglen) || !msglen.is_multiple_of(4) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid EIS frame length {msglen}"),
-        ));
-    }
-
-    let payload_len = msglen - EIS_HEADER_BYTES;
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        reader.read_exact(&mut payload)?;
-    }
-    Ok(EisFrame {
-        object_id,
-        opcode,
-        payload,
-    })
-}
-
-#[derive(Default)]
-struct EisPayloadBuilder {
-    buf: Vec<u8>,
-}
-
-impl EisPayloadBuilder {
-    fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(32),
-        }
-    }
-
-    fn put_u32(&mut self, val: u32) {
-        self.buf.extend_from_slice(&val.to_le_bytes());
-    }
-
-    fn put_u64(&mut self, val: u64) {
-        self.buf.extend_from_slice(&val.to_le_bytes());
-    }
-
-    fn put_string(&mut self, text: &str) -> io::Result<()> {
-        let clean: Vec<u8> = text.bytes().filter(|&b| b != 0).collect();
-        let with_nul = clean
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "EIS string overflow"))?;
-        let len_u32 = u32::try_from(with_nul)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "EIS string too long"))?;
-        self.put_u32(len_u32);
-        self.buf.extend_from_slice(&clean);
-        self.buf.push(0);
-        let pad = (4 - (with_nul % 4)) % 4;
-        for _ in 0..pad {
-            self.buf.push(0);
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-struct EisPayloadCursor<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> EisPayloadCursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    fn take_u32(&mut self) -> io::Result<u32> {
-        let end = self
-            .offset
-            .checked_add(4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "EIS u32 cursor overflow"))?;
-        if end > self.bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated EIS u32 argument",
-            ));
-        }
-        let val = u32::from_le_bytes([
-            self.bytes[self.offset],
-            self.bytes[self.offset + 1],
-            self.bytes[self.offset + 2],
-            self.bytes[self.offset + 3],
-        ]);
-        self.offset = end;
-        Ok(val)
-    }
-
-    fn take_u64(&mut self) -> io::Result<u64> {
-        let end = self
-            .offset
-            .checked_add(8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "EIS u64 cursor overflow"))?;
-        if end > self.bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated EIS u64 argument",
-            ));
-        }
-        let val = u64::from_le_bytes([
-            self.bytes[self.offset],
-            self.bytes[self.offset + 1],
-            self.bytes[self.offset + 2],
-            self.bytes[self.offset + 3],
-            self.bytes[self.offset + 4],
-            self.bytes[self.offset + 5],
-            self.bytes[self.offset + 6],
-            self.bytes[self.offset + 7],
-        ]);
-        self.offset = end;
-        Ok(val)
-    }
-
-    fn take_string(&mut self) -> io::Result<String> {
-        let raw_len = self.take_u32()? as usize;
-        if raw_len == 0 {
-            return Ok(String::new());
-        }
-        let pad = (4 - (raw_len % 4)) % 4;
-        let padded = raw_len.checked_add(pad).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "EIS string padding overflow")
-        })?;
-        let end = self.offset.checked_add(padded).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "EIS string cursor overflow")
-        })?;
-        if end > self.bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated EIS string argument",
-            ));
-        }
-        let str_slice = &self.bytes[self.offset..self.offset + raw_len];
-        self.offset = end;
-        let trimmed_nul = str_slice.strip_suffix(&[0]).unwrap_or(str_slice);
-        Ok(String::from_utf8_lossy(trimmed_nul).into_owned())
-    }
-}
 
 fn now_monotonic_micros() -> u64 {
     #[cfg(target_os = "linux")]
@@ -345,13 +102,21 @@ pub struct EisKeyboardSession<S: Read + Write> {
     emulate_sequence: u32,
     last_frame_timestamp_us: u64,
     device_resumed: bool,
+    v_keycode: u32,
 }
 
 impl<S: Read + Write> EisKeyboardSession<S> {
     /// Performs the EIS sender handshake over `stream`, binds the seat's `ei_keyboard` capability,
     /// and waits until the compositor marks the virtual keyboard device `resumed`.
-    pub fn connect_and_bind(mut stream: S) -> io::Result<Self> {
-        let first = read_eis_frame(&mut stream)?;
+    pub fn connect_and_bind(stream: S) -> io::Result<Self> {
+        Self::connect_and_bind_with_reader(stream, |s| Ok((read_eis_frame(s)?, None)))
+    }
+
+    fn connect_and_bind_with_reader<F>(mut stream: S, mut read_next: F) -> io::Result<Self>
+    where
+        F: FnMut(&mut S) -> io::Result<(EisFrame, Option<u32>)>,
+    {
+        let (first, _) = read_next(&mut stream)?;
         if first.object_id != EI_HANDSHAKE_ID || first.opcode != EI_HANDSHAKE_EVT_HANDSHAKE_VERSION
         {
             return Err(io::Error::new(
@@ -411,9 +176,13 @@ impl<S: Read + Write> EisKeyboardSession<S> {
         let mut keyboard_id: Option<u64> = None;
         let mut device_done = false;
         let mut device_resumed = false;
+        let mut resolved_v_keycode = EVDEV_KEY_V;
 
         for _ in 0..MAX_SETUP_FRAMES {
-            let frame = read_eis_frame(&mut stream)?;
+            let (frame, maybe_v_keycode) = read_next(&mut stream)?;
+            if let Some(kc) = maybe_v_keycode {
+                resolved_v_keycode = kc;
+            }
             if connection_id.is_none() {
                 if frame.object_id == EI_HANDSHAKE_ID {
                     match frame.opcode {
@@ -570,6 +339,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
                         emulate_sequence: 0,
                         last_frame_timestamp_us: 0,
                         device_resumed: true,
+                        v_keycode: resolved_v_keycode,
                     });
                 }
                 continue;
@@ -843,6 +613,12 @@ impl<S: Read + Write> EisKeyboardSession<S> {
         self.device_resumed
     }
 
+    /// Returns the layout-resolved Linux `evdev` keycode for `'v'` (`EVDEV_KEY_V` by default, or
+    /// the keycode extracted from `ei_keyboard.keymap` when provided by the compositor).
+    pub const fn resolved_v_keycode(&self) -> u32 {
+        self.v_keycode
+    }
+
     pub fn into_inner(self) -> S {
         self.stream
     }
@@ -944,6 +720,27 @@ impl<S: Read + Write> EisKeyboardSession<S> {
 
 #[cfg(unix)]
 impl EisKeyboardSession<std::os::unix::net::UnixStream> {
+    /// Connects over a Linux `UnixStream` while capturing `SCM_RIGHTS` file descriptors on
+    /// `ei_keyboard.keymap` events so non-QWERTY layouts (Dvorak, AZERTY, etc.) resolve `'v'`.
+    #[cfg(target_os = "linux")]
+    pub fn connect_and_bind_unix(stream: std::os::unix::net::UnixStream) -> io::Result<Self> {
+        Self::connect_and_bind_with_reader(stream, |s| {
+            let (frame, fd_opt) = super::eis_wire::read_unix_eis_frame_with_fd(s)?;
+            let mut v_keycode = None;
+            if frame.opcode == EI_KEYBOARD_EVT_KEYMAP
+                && let Some(fd) = fd_opt
+            {
+                let mut cur = EisPayloadCursor::new(&frame.payload);
+                if let (Ok(keymap_type), Ok(size)) = (cur.take_u32(), cur.take_u32())
+                    && keymap_type == EI_KEYMAP_TYPE_XKB
+                {
+                    v_keycode = super::eis_keymap::read_evdev_v_from_keymap_fd(fd, size);
+                }
+            }
+            Ok((frame, v_keycode))
+        })
+    }
+
     /// Temporarily switches the underlying `UnixStream` to non-blocking mode to probe for queued
     /// server events, restoring timeout-bounded blocking mode while completing any partial frame.
     pub fn pump_unix_pending_events(&mut self) -> io::Result<()> {
@@ -956,6 +753,9 @@ impl EisKeyboardSession<std::os::unix::net::UnixStream> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    use cbx_model::SimulatedKey;
+    use cbx_platform_shared::PasteShortcut;
 
     use super::*;
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verifies that Linux ELF binaries stay within the declared GLIBC version ceiling."""
+"""Verifies Linux ELF binaries stay within the GLIBC ceiling and forbidden DT_NEEDED policy."""
 
 from __future__ import annotations
 
@@ -11,6 +11,16 @@ import sys
 GLIBC_SYMBOL_RE = re.compile(r"GLIBC_([0-9]+(?:\.[0-9]+)+)")
 NEEDED_RE = re.compile(r"NEEDED\s+(\S+)")
 
+DEFAULT_FORBIDDEN_NEEDED_PREFIXES = (
+    "libwayland-client",
+    "libgtk-",
+    "libgdk-",
+    "libappindicator",
+    "libayatana-appindicator",
+    "libwebkit",
+    "libfuse.so.2",
+)
+
 
 def parse_version(raw: str) -> tuple[int, ...]:
     return tuple(int(part) for part in raw.strip().split("."))
@@ -20,11 +30,31 @@ def extract_glibc_versions(objdump_output: str) -> list[tuple[int, ...]]:
     return sorted({parse_version(match) for match in GLIBC_SYMBOL_RE.findall(objdump_output)})
 
 
+def extract_needed_libs(objdump_p_output: str) -> list[str]:
+    return NEEDED_RE.findall(objdump_p_output)
+
+
+def find_forbidden_needed(
+    needed: list[str],
+    forbidden_prefixes: tuple[str, ...] = DEFAULT_FORBIDDEN_NEEDED_PREFIXES,
+) -> list[str]:
+    violations: list[str] = []
+    for lib in needed:
+        low = lib.lower()
+        if any(low.startswith(prefix.lower()) for prefix in forbidden_prefixes):
+            violations.append(lib)
+    return violations
+
+
 def format_version(ver: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in ver)
 
 
-def check_binary(bin_path: str, max_version: tuple[int, ...]) -> None:
+def check_binary(
+    bin_path: str,
+    max_version: tuple[int, ...],
+    forbidden_prefixes: tuple[str, ...],
+) -> None:
     sym_out = subprocess.check_output(["objdump", "-T", bin_path], text=True)
     versions = extract_glibc_versions(sym_out)
     if not versions:
@@ -32,7 +62,7 @@ def check_binary(bin_path: str, max_version: tuple[int, ...]) -> None:
 
     highest = versions[-1]
     dyn_out = subprocess.check_output(["objdump", "-p", bin_path], text=True)
-    needed = NEEDED_RE.findall(dyn_out)
+    needed = extract_needed_libs(dyn_out)
     print(
         f"{bin_path}: max GLIBC_{format_version(highest)} "
         f"(ceiling <= {format_version(max_version)}), DT_NEEDED={needed}"
@@ -44,10 +74,32 @@ def check_binary(bin_path: str, max_version: tuple[int, ...]) -> None:
             f"which exceeds ceiling GLIBC_{format_version(max_version)}"
         )
 
+    violations = find_forbidden_needed(needed, forbidden_prefixes)
+    if violations:
+        raise SystemExit(
+            f"ERROR: {bin_path} dynamically links forbidden DT_NEEDED libraries: "
+            f"{', '.join(violations)}"
+        )
+
+
+def run_self_test() -> int:
+    versions = extract_glibc_versions("00000000 DF *UND* 00000000 GLIBC_2.34 pthread\nGLIBC_2.2.5\n")
+    assert versions == [(2, 2, 5), (2, 34)], f"unexpected versions: {versions}"
+    needed = extract_needed_libs(
+        "  NEEDED               libc.so.6\n"
+        "  NEEDED               libxcb.so.1\n"
+        "  NEEDED               libwayland-client.so.0\n"
+    )
+    assert needed == ["libc.so.6", "libxcb.so.1", "libwayland-client.so.0"]
+    assert find_forbidden_needed(needed) == ["libwayland-client.so.0"]
+    assert find_forbidden_needed(["libc.so.6", "libm.so.6", "libxkbcommon.so.0"]) == []
+    print("verify-glibc-ceiling.py self-test OK")
+    return 0
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Enforce maximum GLIBC dynamic symbol version for Linux ELF outputs."
+        description="Enforce maximum GLIBC dynamic symbol version and DT_NEEDED policy."
     )
     parser.add_argument(
         "--max",
@@ -55,12 +107,22 @@ def main() -> int:
         default="2.35",
         help="Maximum allowed GLIBC version (default: 2.35)",
     )
-    parser.add_argument("binaries", nargs="+", help="Paths to Linux ELF binaries to inspect")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in parser and policy self-tests without inspecting ELF files",
+    )
+    parser.add_argument("binaries", nargs="*", help="Paths to Linux ELF binaries to inspect")
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if not args.binaries:
+        parser.error("at least one binary path is required unless --self-test is specified")
 
     ceiling = parse_version(args.max_glibc)
     for binary in args.binaries:
-        check_binary(binary, ceiling)
+        check_binary(binary, ceiling, DEFAULT_FORBIDDEN_NEEDED_PREFIXES)
     return 0
 
 

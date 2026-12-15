@@ -14,9 +14,9 @@ use crate::{
     phys_to_logical_x100,
 };
 
-/// Desktop-entry identity emitted on native Wayland so compositors match `clipboardx.desktop`
-/// (`StartupWMClass=clipboardx`) and user window rules before windows map.
-pub const WAYLAND_DESKTOP_APP_ID: &str = "clipboardx";
+/// Reverse-DNS desktop-entry identity emitted on native Wayland so compositors match
+/// `dev.clipboardx.ClipboardX.desktop` and XDG Desktop Portal `app_id` uniformly.
+pub const WAYLAND_DESKTOP_APP_ID: &str = "dev.clipboardx.ClipboardX";
 
 /// Application-level GPUI window roles used when constructing `WindowOptions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -677,7 +677,7 @@ mod tests {
         ] {
             assert_eq!(
                 wayland_window_app_id("Wayland", role),
-                Some("clipboardx".to_owned())
+                Some(WAYLAND_DESKTOP_APP_ID.to_owned())
             );
             assert_eq!(wayland_window_app_id("X11", role), None);
             assert_eq!(wayland_window_app_id("headless", role), None);

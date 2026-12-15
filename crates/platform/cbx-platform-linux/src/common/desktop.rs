@@ -91,6 +91,34 @@ pub fn decode_brand_tray_icon_argb32() -> Result<(i32, i32, Vec<u8>), PlatformEr
     Ok((width, height, argb))
 }
 
+/// Decodes [`BRAND_TRAY_ICON_PNG`] into a multi-resolution set of ARGB32 icon bitmaps
+/// (`22x22`, `32x32`, and `64x64`) so KDE Plasma, GNOME AppIndicator, and Waybar pick crisp
+/// native DPI assets without blur.
+pub fn decode_brand_tray_icons_argb32() -> Result<Vec<(i32, i32, Vec<u8>)>, PlatformError> {
+    let base = image::load_from_memory(BRAND_TRAY_ICON_PNG)
+        .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?;
+    let mut icons = Vec::with_capacity(3);
+    for side in [22u32, 32u32, 64u32] {
+        let resized = if base.width() == side && base.height() == side {
+            base.to_rgba8()
+        } else {
+            image::imageops::resize(
+                &base.to_rgba8(),
+                side,
+                side,
+                image::imageops::FilterType::Lanczos3,
+            )
+        };
+        let (w, h) = resized.dimensions();
+        let wi = i32::try_from(w)
+            .map_err(|_| PlatformError::Tray("invalid tray icon width".to_owned()))?;
+        let hi = i32::try_from(h)
+            .map_err(|_| PlatformError::Tray("invalid tray icon height".to_owned()))?;
+        icons.push((wi, hi, rgba_to_argb32_network_order(resized.as_raw())));
+    }
+    Ok(icons)
+}
+
 /// Generation-tracked RAII guard over a [`TrayCallbackDispatchSlot`] ensuring that dropping a
 /// superseded tray instance never releases the dispatcher slot or suppresses a newer instance.
 pub struct TrayDispatchGenerationGuard<'a> {
@@ -146,7 +174,7 @@ mod ksni_imp {
 
     use super::{
         TrayDispatchGenerationGuard, TrayMenuEntrySpec, build_tray_menu_specs,
-        decode_brand_tray_icon_argb32,
+        decode_brand_tray_icons_argb32,
     };
 
     type WakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
@@ -164,7 +192,7 @@ mod ksni_imp {
 
     struct KsniClipboardTray {
         labels: NativeTrayLabels,
-        icon: ksni::Icon,
+        icons: Vec<ksni::Icon>,
         tx: Sender<TrayAction>,
         wakeup: WakeupSlot,
     }
@@ -183,13 +211,13 @@ mod ksni_imp {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            vec![self.icon.clone()]
+            self.icons.clone()
         }
 
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip {
                 icon_name: String::new(),
-                icon_pixmap: vec![self.icon.clone()],
+                icon_pixmap: self.icons.clone(),
                 title: TRAY_APP_TITLE.to_owned(),
                 description: String::new(),
             }
@@ -266,22 +294,25 @@ mod ksni_imp {
     pub(super) fn create_ksni_tray(
         initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
-        let (width, height, data) = decode_brand_tray_icon_argb32()?;
-        let icon = ksni::Icon {
-            width,
-            height,
-            data,
-        };
+        let icons: Vec<ksni::Icon> = decode_brand_tray_icons_argb32()?
+            .into_iter()
+            .map(|(width, height, data)| ksni::Icon {
+                width,
+                height,
+                data,
+            })
+            .collect();
+        let watcher_live = crate::ffi::dbus::probe_status_notifier_watcher();
         let (tx, rx) = mpsc::channel();
         let wakeup: WakeupSlot = Arc::new(Mutex::new(None));
         let tray = KsniClipboardTray {
             labels: initial_labels.clone(),
-            icon,
+            icons,
             tx,
             wakeup: Arc::clone(&wakeup),
         };
         let handle = tray
-            .assume_sni_available(true)
+            .assume_sni_available(!watcher_live)
             .spawn()
             .map_err(|err| PlatformError::Tray(format!("spawn ksni tray failed: {err}")))?;
         let guard = TrayDispatchGenerationGuard::claim(
@@ -300,6 +331,16 @@ mod ksni_imp {
 
 /// Computes the per-user Unix domain socket path for sub-millisecond CLI wakeup delivery.
 pub fn wakeup_socket_path_for(base_dir: &Path, user_tag: &str) -> PathBuf {
+    wakeup_socket_path_for_data_dir(base_dir, user_tag, None)
+}
+
+/// Computes the per-user, per-data-directory Unix domain socket path so secondary `--data-dir`
+/// instances never collide with the default profile's wakeup channel.
+pub fn wakeup_socket_path_for_data_dir(
+    base_dir: &Path,
+    user_tag: &str,
+    data_dir: Option<&Path>,
+) -> PathBuf {
     let safe_user: String = user_tag
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -310,6 +351,18 @@ pub fn wakeup_socket_path_for(base_dir: &Path, user_tag: &str) -> PathBuf {
     } else {
         safe_user.as_str()
     };
+    if let Some(dir) = data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let norm = dir.to_string_lossy();
+        let trimmed = norm.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in trimmed.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            return base_dir.join(format!("clipboardx-wakeup-{suffix}-{hash:016x}.sock"));
+        }
+    }
     base_dir.join(format!("clipboardx-wakeup-{suffix}.sock"))
 }
 
@@ -336,7 +389,7 @@ mod unix_wakeup {
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::{self, JoinHandle};
@@ -344,11 +397,11 @@ mod unix_wakeup {
 
     use cbx_model::SingleInstanceWakeup;
 
-    use super::{decode_wakeup_byte, encode_wakeup_byte, wakeup_socket_path_for};
+    use super::{decode_wakeup_byte, encode_wakeup_byte, wakeup_socket_path_for_data_dir};
 
     const STOP_OPCODE: u8 = b'Q';
 
-    fn default_wakeup_socket_path() -> PathBuf {
+    fn wakeup_socket_path_for_instance(data_dir: &Path) -> PathBuf {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -356,11 +409,12 @@ mod unix_wakeup {
         let user_tag = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "user".to_owned());
-        wakeup_socket_path_for(&base, &user_tag)
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        wakeup_socket_path_for_data_dir(&base, &user_tag, Some(&canonical))
     }
 
-    pub(super) fn send_fast(signal: SingleInstanceWakeup) -> bool {
-        let path = default_wakeup_socket_path();
+    pub(super) fn send_fast(data_dir: &Path, signal: SingleInstanceWakeup) -> bool {
+        let path = wakeup_socket_path_for_instance(data_dir);
         let Ok(mut stream) = UnixStream::connect(&path) else {
             return false;
         };
@@ -389,9 +443,10 @@ mod unix_wakeup {
     }
 
     pub(super) fn start_listener(
+        data_dir: &Path,
         on_wakeup: Arc<dyn Fn(SingleInstanceWakeup) + Send + Sync>,
     ) -> Option<Box<dyn Send>> {
-        let path = default_wakeup_socket_path();
+        let path = wakeup_socket_path_for_instance(data_dir);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -438,30 +493,30 @@ impl DesktopBackend for LinuxDesktopBackend {
         FileSingleInstanceLock::try_acquire_default().map(|lock| Box::new(lock) as Box<dyn Send>)
     }
 
-    fn send_wakeup_fast(&self, _data_dir: &Path, signal: SingleInstanceWakeup) -> bool {
+    fn send_wakeup_fast(&self, data_dir: &Path, signal: SingleInstanceWakeup) -> bool {
         #[cfg(target_os = "linux")]
         {
-            unix_wakeup::send_fast(signal)
+            unix_wakeup::send_fast(data_dir, signal)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = signal;
+            let _ = (data_dir, signal);
             false
         }
     }
 
     fn start_wakeup_listener(
         &self,
-        _data_dir: &Path,
+        data_dir: &Path,
         on_wakeup: Arc<dyn Fn(SingleInstanceWakeup) + Send + Sync>,
     ) -> Option<Box<dyn Send>> {
         #[cfg(target_os = "linux")]
         {
-            unix_wakeup::start_listener(on_wakeup)
+            unix_wakeup::start_listener(data_dir, on_wakeup)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = on_wakeup;
+            let _ = (data_dir, on_wakeup);
             None
         }
     }
@@ -663,5 +718,28 @@ mod tests {
             Some(SingleInstanceWakeup::Wake)
         );
         assert_eq!(decode_wakeup_byte(b'Q'), None);
+    }
+
+    #[test]
+    fn counterexample_wakeup_socket_isolates_data_dirs_and_tray_renders_multi_sizes() {
+        let base = Path::new("/run/user/1000");
+        let dir_a = wakeup_socket_path_for_data_dir(base, "alice", Some(Path::new("/tmp/cbx_a")));
+        let dir_a_slash =
+            wakeup_socket_path_for_data_dir(base, "alice", Some(Path::new("/tmp/cbx_a/")));
+        let dir_b = wakeup_socket_path_for_data_dir(base, "alice", Some(Path::new("/tmp/cbx_b")));
+        let default_sock = wakeup_socket_path_for_data_dir(base, "alice", None);
+        assert_eq!(dir_a, dir_a_slash);
+        assert_ne!(dir_a, dir_b);
+        assert_ne!(dir_a, default_sock);
+
+        let icons = decode_brand_tray_icons_argb32();
+        assert!(icons.is_ok());
+        if let Ok(list) = icons {
+            let dims: Vec<(i32, i32)> = list.iter().map(|(w, h, _)| (*w, *h)).collect();
+            assert_eq!(dims, vec![(22, 22), (32, 32), (64, 64)]);
+            for (w, h, data) in list {
+                assert_eq!(data.len(), (w as usize) * (h as usize) * 4);
+            }
+        }
     }
 }
