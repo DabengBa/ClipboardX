@@ -36,6 +36,8 @@ use crate::plugin::{
 
 const MAX_ZIP_ENTRIES: usize = 2048;
 const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const EXECUTABLE_SHA256_FILE: &str = "executable.sha256";
+const RAPIDOCR_EXECUTABLE_CANDIDATES: &[&str] = &["RapidOCR-json.exe", "RapidOCR-json"];
 
 static TEMP_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -122,6 +124,72 @@ pub struct InstalledOcrPlugin {
     pub install_dir: PathBuf,
 }
 
+/// Verifies that an installed OCR plugin's executable stays confined inside `install_dir`,
+/// is non-empty, and matches the SHA-256 baseline recorded at installation time in
+/// `executable.sha256`.
+pub fn verify_installed_plugin_integrity(plugin: &InstalledOcrPlugin) -> Result<String, OcrError> {
+    let exe_path = validate_plugin_executable(&plugin.install_dir, &plugin.manifest.executable)?;
+    let meta = fs::metadata(&exe_path).map_err(|err| {
+        OcrError::PluginInvalid(format!("plugin executable missing or unreadable: {err}"))
+    })?;
+    if meta.len() == 0 {
+        return Err(OcrError::PluginInvalid(
+            "plugin executable is empty".to_owned(),
+        ));
+    }
+    let baseline_path = plugin.install_dir.join(EXECUTABLE_SHA256_FILE);
+    let baseline_raw = fs::read_to_string(&baseline_path).map_err(|err| {
+        OcrError::PluginInvalid(format!(
+            "installed plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) missing or unreadable: {err}"
+        ))
+    })?;
+    let expected = baseline_raw.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OcrError::PluginInvalid(format!(
+            "installed plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) is malformed"
+        )));
+    }
+    verify_file_sha256(&exe_path, expected)?;
+    Ok(expected.to_ascii_lowercase())
+}
+
+fn record_installed_executable_sha256(
+    install_dir: &Path,
+    executable: &str,
+) -> Result<String, OcrError> {
+    let exe_path = validate_plugin_executable(install_dir, executable)?;
+    let meta = fs::metadata(&exe_path).map_err(|err| {
+        OcrError::PluginInvalid(format!("installed plugin executable not found: {err}"))
+    })?;
+    if meta.len() == 0 {
+        return Err(OcrError::PluginInvalid(
+            "installed plugin executable is empty".to_owned(),
+        ));
+    }
+    let digest = crate::catalog::compute_file_sha256_hex(&exe_path)?;
+    fs::write(
+        install_dir.join(EXECUTABLE_SHA256_FILE),
+        format!("{digest}\n"),
+    )
+    .map_err(|err| {
+        OcrError::PluginInvalid(format!(
+            "write plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) failed: {err}"
+        ))
+    })?;
+    Ok(digest)
+}
+
+fn find_rapidocr_executable(root: &Path) -> Option<(PathBuf, String)> {
+    for candidate in RAPIDOCR_EXECUTABLE_CANDIDATES {
+        if let Some(path) = find_file_recursive(root, candidate, 3)
+            && let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+        {
+            return Some((path, file_name));
+        }
+    }
+    None
+}
+
 /// Manages local ZIP/7z import, Ed25519-verified HTTPS plugin downloads,
 /// streaming SHA-256 verification, hot loading, and clean uninstallation.
 #[derive(Clone)]
@@ -192,6 +260,18 @@ impl OcrPluginManager {
         }
         list.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
         Ok(list)
+    }
+
+    /// Verifies an installed plugin's executable confinement and SHA-256 baseline integrity.
+    pub fn verify_installed_plugin_integrity(&self, plugin_id: &str) -> Result<String, OcrError> {
+        let installed = self
+            .list_installed()?
+            .into_iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .ok_or_else(|| {
+                OcrError::Unavailable(format!("OCR plugin not installed: {plugin_id}"))
+            })?;
+        verify_installed_plugin_integrity(&installed)
     }
 
     /// Instantiates a JSON-RPC worker provider for an installed plugin ID.
@@ -340,7 +420,9 @@ impl OcrPluginManager {
             let custom_key = std::env::var("CLIPBOARDX_RAPIDOCR_PUBLIC_KEY")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
-            let require_sig = custom_key.is_some();
+            let verifying_key = custom_key
+                .as_deref()
+                .unwrap_or(DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX);
             let manifest_agent =
                 build_http_agent(Duration::from_secs(10), Duration::from_secs(20), None, true);
             let download_agent = build_http_agent(
@@ -354,8 +436,8 @@ impl OcrPluginManager {
                 &download_agent,
                 trimmed_url,
                 ManifestVerifyPolicy {
-                    verifying_key_hex: custom_key.as_deref(),
-                    require_signature: require_sig,
+                    verifying_key_hex: Some(verifying_key),
+                    require_signature: true,
                     enforce_https_asset: true,
                 },
                 on_progress,
@@ -522,10 +604,9 @@ impl OcrPluginManager {
             self.command_configurator.as_ref(),
         )?;
 
-        let Some(exe_path) = find_file_recursive(staging_root.path(), "RapidOCR-json.exe", 3)
-        else {
+        let Some((exe_path, exe_name)) = find_rapidocr_executable(staging_root.path()) else {
             return Err(OcrError::PluginInvalid(
-                "extracted archive does not contain RapidOCR-json.exe".to_owned(),
+                "extracted archive does not contain RapidOCR-json executable".to_owned(),
             ));
         };
         let Some(package_root) = exe_path.parent().map(Path::to_path_buf) else {
@@ -533,13 +614,18 @@ impl OcrPluginManager {
                 "failed to resolve RapidOCR-json directory".to_owned(),
             ));
         };
+        #[cfg(unix)]
+        if exe_path.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755));
+        }
 
         let manifest = OcrPluginManifest {
             id: RAPIDOCR_PLUGIN_ID.to_owned(),
             name: "RapidOCR ONNX".to_owned(),
             version: RAPIDOCR_RELEASE_VERSION.to_owned(),
             description: "PP-OCRv4 offline recognition via RapidOCR-json".to_owned(),
-            executable: "RapidOCR-json.exe".to_owned(),
+            executable: exe_name,
             args: vec!["--ensureAscii=1".to_owned()],
             languages: vec!["zh".to_owned(), "en".to_owned()],
             protocol: OcrPluginProtocol::RapidOcrJson,
@@ -548,6 +634,7 @@ impl OcrPluginManager {
             .map_err(|err| OcrError::PluginInvalid(format!("serialize plugin.json: {err}")))?;
         fs::write(package_root.join("plugin.json"), manifest_bytes)
             .map_err(|err| OcrError::PluginInvalid(format!("write plugin.json: {err}")))?;
+        record_installed_executable_sha256(&package_root, &manifest.executable)?;
 
         let target_dir = self.plugins_dir.join(RAPIDOCR_PLUGIN_ID);
         if target_dir.exists() {
@@ -699,6 +786,7 @@ impl OcrPluginManager {
         }
         #[cfg(not(unix))]
         let _ = staged_exe;
+        record_installed_executable_sha256(staging_dir.path(), &manifest.executable)?;
 
         if target_dir.exists() {
             fs::remove_dir_all(&target_dir).map_err(|err| {
@@ -1176,5 +1264,55 @@ mod tests {
         if OsKind::from_std_env().is_windows() {
             assert!(supports_automatic_rapidocr_download());
         }
+    }
+
+    #[test]
+    fn counterexample_installed_plugin_integrity_detects_tampering_and_missing_baseline() {
+        let dir = make_test_dir("cbx_plugin_integrity");
+        let mgr = OcrPluginManager::new(dir.join("plugins"));
+        let zip_path = dir.join("integrity.zip");
+        assert!(build_test_plugin_zip(&zip_path, "integrity.ocr", false).is_ok());
+
+        let installed = mgr.install_from_local_zip(&zip_path, None);
+        assert!(installed.is_ok());
+        let Ok(plugin) = installed else {
+            return;
+        };
+
+        // Fresh install records executable.sha256 and passes integrity verification.
+        let verified = mgr.verify_installed_plugin_integrity("integrity.ocr");
+        assert!(verified.is_ok());
+        assert_eq!(
+            verified.ok(),
+            verify_installed_plugin_integrity(&plugin).ok()
+        );
+
+        // Tampering with the executable on disk after installation must fail verification.
+        let exe_path = plugin.install_dir.join(&plugin.manifest.executable);
+        assert!(fs::write(&exe_path, b"tampered-binary-content").is_ok());
+        assert!(verify_installed_plugin_integrity(&plugin).is_err());
+
+        // Restoring content while removing executable.sha256 must fail closed.
+        assert!(fs::write(&exe_path, b"binary-content").is_ok());
+        assert!(fs::remove_file(plugin.install_dir.join(EXECUTABLE_SHA256_FILE)).is_ok());
+        assert!(verify_installed_plugin_integrity(&plugin).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_rapidocr_executable_lookup_supports_unix_and_windows_binaries() {
+        let dir = make_test_dir("cbx_rapidocr_bin_lookup");
+        let linux_sub = dir.join("RapidOCR-json_linux");
+        assert!(fs::create_dir_all(&linux_sub).is_ok());
+        assert!(fs::write(linux_sub.join("RapidOCR-json"), b"elf").is_ok());
+
+        let found = find_rapidocr_executable(&dir);
+        assert_eq!(
+            found.as_ref().map(|(_, name)| name.as_str()),
+            Some("RapidOCR-json")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

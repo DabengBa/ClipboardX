@@ -3,11 +3,10 @@
 //! (`OcrLanguageStrategy`), RapidOCR ONNX offline plugin lifecycle with streaming SHA-256
 //! integrity verification, air-gapped archive import, and cross-platform strategy summary.
 
-use std::fs;
 use std::rc::Rc;
 
 use cbx_model::{AppConfig, LayoutSpec, OcrLanguageStrategy};
-use cbx_ocr::{InstalledOcrPlugin, compute_file_sha256_hex, validate_plugin_executable};
+use cbx_ocr::{InstalledOcrPlugin, verify_installed_plugin_integrity};
 use cbx_ui_primitives::{ThemePalette, inter_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div, px};
@@ -709,16 +708,10 @@ fn ocr_download_bar_ratio(downloaded_bytes: u64, total_bytes: Option<u64>) -> f3
         .unwrap_or(0.18)
 }
 
-/// Validates sandbox confinement of an installed OCR plugin executable and computes its
-/// streaming SHA-256 digest via `cbx_ocr`.
+/// Validates sandbox confinement of an installed OCR plugin executable and verifies its current
+/// SHA-256 digest against the installation baseline recorded in `executable.sha256`.
 fn verify_installed_plugin_sha256(plugin: &InstalledOcrPlugin) -> Result<String, String> {
-    let exe_path = validate_plugin_executable(&plugin.install_dir, &plugin.manifest.executable)
-        .map_err(|err| err.to_string())?;
-    let meta = fs::metadata(&exe_path).map_err(|err| err.to_string())?;
-    if meta.len() == 0 {
-        return Err("plugin executable is empty".to_owned());
-    }
-    compute_file_sha256_hex(&exe_path).map_err(|err| err.to_string())
+    verify_installed_plugin_integrity(plugin).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -741,8 +734,8 @@ mod tests {
     #[test]
     fn file_sha256_matches_rfc6234_test_vectors() {
         let dir = std::env::temp_dir().join(format!("cbx_ocr_sha256_vec_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        assert!(fs::create_dir_all(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
 
         let vectors: &[(&str, &[u8], &str)] = &[
             (
@@ -763,10 +756,13 @@ mod tests {
         ];
         for (name, bytes, expected) in vectors {
             let p = dir.join(name);
-            assert!(fs::write(&p, bytes).is_ok());
-            assert_eq!(compute_file_sha256_hex(&p).ok().as_deref(), Some(*expected));
+            assert!(std::fs::write(&p, bytes).is_ok());
+            assert_eq!(
+                cbx_ocr::compute_file_sha256_hex(&p).ok().as_deref(),
+                Some(*expected)
+            );
         }
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -120,11 +120,32 @@ pub(crate) fn startup_args() -> Option<Vec<String>> {
     None
 }
 
+fn parse_native_ocr_worker_lang_hint(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--lang" {
+            return iter
+                .next()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn run_native_ocr_worker_and_exit() -> ! {
+    let args: Vec<String> = std::env::args().collect();
+    let lang_hint = parse_native_ocr_worker_lang_hint(&args);
     let mut png_bytes = Vec::new();
     let provider = PlatformBundle::detect().system.native_ocr_provider();
     let exit_code = match std::io::stdin().read_to_end(&mut png_bytes) {
-        Ok(_) => match provider.recognize_png(&png_bytes, None) {
+        Ok(_) => match provider.recognize_png(&png_bytes, lang_hint.as_deref()) {
             Ok(output) => {
                 let _ = std::io::stdout().write_all(output.full_text.as_bytes());
                 let _ = std::io::stdout().flush();

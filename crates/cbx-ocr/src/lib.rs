@@ -19,7 +19,8 @@ pub use catalog::compute_file_sha256_hex;
 pub use installer::{
     DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX, InstalledOcrPlugin, OcrPluginManager,
     canonical_ocr_plugin_signing_bytes, supports_automatic_rapidocr_download,
-    supports_automatic_rapidocr_download_for, verify_ocr_manifest_ed25519_hex,
+    supports_automatic_rapidocr_download_for, verify_installed_plugin_integrity,
+    verify_ocr_manifest_ed25519_hex,
 };
 pub use plugin::{
     ChildCommandConfigurator, ChildCommandHook, JsonRpcOcrProvider, OcrPluginManifest,

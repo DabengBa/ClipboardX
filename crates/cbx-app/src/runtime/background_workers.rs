@@ -17,7 +17,7 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, CapturedNativeFormat, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind,
-    SoundCue,
+    OcrProvider, SoundCue,
 };
 use cbx_ocr::{
     ChildCommandConfigurator, resolve_active_provider, resolve_active_provider_with_configurator,
@@ -31,9 +31,8 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use super::config_persister::should_skip_captured_payload;
 use super::{UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
-const NATIVE_OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
-/// Idle duration after which the lazily spawned OCR worker thread exits to release its stack and
-/// thread-local allocator caches until the next OCR request arrives.
+/// Idle duration after which the lazily spawned OCR worker thread exits to release its stack,
+/// warm plugin subprocesses, and thread-local allocator caches until the next OCR request arrives.
 const DEFAULT_OCR_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum payload + native-format byte size on non-image captures that triggers an immediate
 /// calling-thread allocator cache trim on the clipboard watcher thread (`64 KiB`).
@@ -236,28 +235,22 @@ impl Drop for WorkerOwnedHotkeySubscription {
 /// Dispatch strategy for a background OCR request evaluated before loading or decoding image bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OcrDispatchMode {
-    IsolatedWindowsNative,
     DirectProvider,
     Unavailable,
 }
 
-/// Pure routing decision selecting whether an OCR task should use isolated Windows native OCR,
-/// a direct native/plugin provider, or skip with zero disk/image decode overhead.
+/// Pure OS-agnostic routing decision selecting whether an OCR task should invoke the resolved
+/// provider (plugin or OS-native) or skip with zero disk/image decode overhead.
 pub(crate) fn select_ocr_dispatch_mode(
     active_plugin: Option<&str>,
     plugin_available: bool,
     native_available: bool,
-    is_windows: bool,
 ) -> OcrDispatchMode {
     if active_plugin.is_some_and(|s| !s.trim().is_empty()) && plugin_available {
         return OcrDispatchMode::DirectProvider;
     }
     if native_available {
-        if is_windows {
-            OcrDispatchMode::IsolatedWindowsNative
-        } else {
-            OcrDispatchMode::DirectProvider
-        }
+        OcrDispatchMode::DirectProvider
     } else {
         OcrDispatchMode::Unavailable
     }
@@ -278,12 +271,8 @@ pub(crate) fn has_available_ocr_engine_for(
     } else {
         false
     };
-    select_ocr_dispatch_mode(
-        trimmed_plugin,
-        plugin_available,
-        native.is_available(),
-        platform.capabilities().os_kind().is_windows(),
-    ) != OcrDispatchMode::Unavailable
+    select_ocr_dispatch_mode(trimmed_plugin, plugin_available, native.is_available())
+        != OcrDispatchMode::Unavailable
 }
 
 pub(crate) struct ClipboardWatcherDeps {
@@ -490,7 +479,42 @@ pub(crate) struct OcrWorkerDeps {
     pub(crate) ui_wakeup: UiWakeupSlot,
 }
 
-type OcrTaskRunner = Arc<dyn Fn(ClipItemId) + Send + Sync + 'static>;
+/// Thread-local warm OCR provider cache owned by the lazy OCR worker thread.
+///
+/// Reuses the active [`OcrProvider`] instance across back-to-back OCR requests so external
+/// JSON-RPC / RapidOCR plugins keep their warm subprocess alive instead of cold-starting on every
+/// screenshot. Dropping this cache when the worker exits after its idle timeout automatically
+/// terminates and reaps any warm plugin child process.
+#[derive(Default)]
+struct OcrProviderCache {
+    active_key: Option<Option<String>>,
+    provider: Option<Arc<dyn OcrProvider>>,
+}
+
+impl OcrProviderCache {
+    fn resolve_or_reuse(
+        &mut self,
+        active_plugin: Option<&str>,
+        build_provider: impl FnOnce() -> Arc<dyn OcrProvider>,
+    ) -> Arc<dyn OcrProvider> {
+        let normalized_key = active_plugin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.active_key.as_ref() == Some(&normalized_key)
+            && let Some(cached) = self.provider.as_ref()
+            && cached.is_available()
+        {
+            return Arc::clone(cached);
+        }
+        let fresh = build_provider();
+        self.active_key = Some(normalized_key);
+        self.provider = Some(Arc::clone(&fresh));
+        fresh
+    }
+}
+
+type OcrTaskRunner = Arc<dyn Fn(&mut OcrProviderCache, ClipItemId) + Send + Sync + 'static>;
 
 struct LazyOcrQueueState {
     pending: VecDeque<ClipItemId>,
@@ -504,9 +528,9 @@ struct LazyOcrWorkerInner {
     runner: OcrTaskRunner,
 }
 
-/// On-demand single-consumer OCR worker that spawns zero threads during startup or standby and
-/// reclaims its worker thread after an idle timeout while remaining race-free under concurrent
-/// enqueueing.
+/// On-demand single-consumer OCR worker that spawns zero threads during startup or standby,
+/// preserves warm OCR plugin subprocesses across bursts, and reclaims its worker thread and child
+/// processes after an idle timeout while remaining race-free under concurrent enqueueing.
 #[derive(Clone)]
 pub(crate) struct LazyOcrWorker {
     inner: Option<Arc<LazyOcrWorkerInner>>,
@@ -524,8 +548,14 @@ impl LazyOcrWorker {
         let deps = Arc::new(deps);
         Self::with_runner(
             DEFAULT_OCR_WORKER_IDLE_TIMEOUT,
-            Arc::new(move |item_id| {
-                process_ocr_item(&deps, &cmd_hook, &last_logged_unavailable, item_id);
+            Arc::new(move |provider_cache, item_id| {
+                process_ocr_item(
+                    &deps,
+                    &cmd_hook,
+                    provider_cache,
+                    &last_logged_unavailable,
+                    item_id,
+                );
             }),
         )
     }
@@ -609,6 +639,7 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
         inner: &inner,
         armed: true,
     };
+    let mut provider_cache = OcrProviderCache::default();
     loop {
         let next_item = {
             let Ok(mut state) = inner.queue.lock() else {
@@ -645,35 +676,38 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
         let Some(item_id) = next_item else {
             return;
         };
-        (inner.runner)(item_id);
+        (inner.runner)(&mut provider_cache, item_id);
     }
 }
 
 fn process_ocr_item(
     deps: &OcrWorkerDeps,
     cmd_hook: &ChildCommandConfigurator,
+    provider_cache: &mut OcrProviderCache,
     last_logged_unavailable: &Mutex<Option<Option<String>>>,
     item_id: ClipItemId,
 ) {
     let mut touched_payload = false;
     {
         // Gate on engine availability BEFORE loading or decoding any image bytes.
-        let active_plugin = deps.config.load().active_ocr_plugin.clone();
+        let cfg = deps.config.load();
+        let active_plugin = cfg.active_ocr_plugin.clone();
+        let lang_hint = cfg.ocr_language_strategy.ocr_lang_hint();
         let native = deps.platform.system.native_ocr_provider();
-        let is_windows = deps.platform.capabilities().os_kind().is_windows();
-        let resolved_provider = resolve_active_provider_with_configurator(
-            active_plugin.as_deref(),
-            &deps.plugins_dir,
-            Arc::clone(&native),
-            Some(Arc::clone(cmd_hook)),
-        );
+        let resolved_provider = provider_cache.resolve_or_reuse(active_plugin.as_deref(), || {
+            resolve_active_provider_with_configurator(
+                active_plugin.as_deref(),
+                &deps.plugins_dir,
+                Arc::clone(&native),
+                Some(Arc::clone(cmd_hook)),
+            )
+        });
         let plugin_available =
             resolved_provider.is_available() && resolved_provider.id() != native.id();
         let mode = select_ocr_dispatch_mode(
             active_plugin.as_deref(),
             plugin_available,
             native.is_available(),
-            is_windows,
         );
 
         if mode == OcrDispatchMode::Unavailable {
@@ -710,11 +744,8 @@ fn process_ocr_item(
         let recognized = if let Some(png_bytes) = ocr_png_bytes {
             touched_payload = true;
             match mode {
-                OcrDispatchMode::IsolatedWindowsNative => {
-                    run_isolated_native_ocr(&deps.platform, &png_bytes)
-                }
                 OcrDispatchMode::DirectProvider => resolved_provider
-                    .recognize_png(&png_bytes, None)
+                    .recognize_png(&png_bytes, lang_hint)
                     .ok()
                     .map(|out| out.full_text),
                 OcrDispatchMode::Unavailable => None,
@@ -738,132 +769,6 @@ fn process_ocr_item(
     if touched_payload {
         deps.platform.system.trim_allocator_caches();
     }
-}
-
-fn run_child_with_stdin_and_timeout(
-    mut child: std::process::Child,
-    input: Vec<u8>,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    use std::io::{Read, Write};
-
-    let writer = child.stdin.take().map(|mut stdin| {
-        thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-            let _ = stdin.flush();
-        })
-    });
-    let stdout_reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = writer {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stdout_reader {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_reader {
-                        let _ = h.join();
-                    }
-                    return Err(format!(
-                        "isolated native OCR worker timed out after {}s",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("wait for native OCR worker failed: {err}"));
-            }
-        }
-    };
-
-    if let Some(h) = writer {
-        let _ = h.join();
-    }
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-fn run_isolated_native_ocr(platform: &PlatformBundle, png_bytes: &[u8]) -> Option<String> {
-    use std::process::{Command, Stdio};
-
-    let fallback_in_process = |bytes: &[u8]| {
-        platform
-            .system
-            .native_ocr_provider()
-            .recognize_png(bytes, None)
-            .ok()
-            .map(|out| out.full_text.trim().to_owned())
-            .filter(|t| !t.is_empty())
-    };
-
-    let Ok(exe) = std::env::current_exe() else {
-        return fallback_in_process(png_bytes);
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg("--native-ocr-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    platform.system.configure_background_child_command(&mut cmd);
-
-    let Ok(child) = cmd.spawn() else {
-        return fallback_in_process(png_bytes);
-    };
-    let output = match run_child_with_stdin_and_timeout(
-        child,
-        png_bytes.to_vec(),
-        NATIVE_OCR_WORKER_TIMEOUT,
-    ) {
-        Ok(output) => output,
-        Err(err) => {
-            tracing::warn!(error = %err, "isolated native OCR worker aborted");
-            return None;
-        }
-    };
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        tracing::warn!(
-            code = output.status.code(),
-            error = %err_msg,
-            "isolated native OCR worker exited with failure"
-        );
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if text.is_empty() { None } else { Some(text) }
 }
 
 #[cfg(test)]
@@ -1022,19 +927,19 @@ mod tests {
 
     #[test]
     fn counterexample_linux_without_ocr_plugin_skips_image_load_and_stays_unavailable() {
-        // Real Linux default configuration: `active_ocr_plugin = None`, no native OS OCR.
+        // Real Linux default configuration without tesseract or plugin: stays Unavailable.
         assert_eq!(
-            select_ocr_dispatch_mode(None, false, false, false),
+            select_ocr_dispatch_mode(None, false, false),
             OcrDispatchMode::Unavailable
         );
         // Configured plugin ID whose binary is missing/uninstalled also resolves to Unavailable.
         assert_eq!(
-            select_ocr_dispatch_mode(Some("rapidocr.missing"), false, false, false),
+            select_ocr_dispatch_mode(Some("rapidocr.missing"), false, false),
             OcrDispatchMode::Unavailable
         );
-        // Installing a valid plugin enables DirectProvider on Linux immediately.
+        // Installing a valid plugin enables DirectProvider immediately.
         assert_eq!(
-            select_ocr_dispatch_mode(Some("rapidocr.official"), true, false, false),
+            select_ocr_dispatch_mode(Some("rapidocr.official"), true, false),
             OcrDispatchMode::DirectProvider
         );
     }
@@ -1045,32 +950,105 @@ mod tests {
             let has_named_plugin = active_plugin.is_some_and(|s| !s.trim().is_empty());
             for plugin_available in [false, true] {
                 for native_available in [false, true] {
-                    for is_windows in [false, true] {
-                        let got = select_ocr_dispatch_mode(
-                            active_plugin,
-                            plugin_available,
-                            native_available,
-                            is_windows,
-                        );
-                        let expected = if has_named_plugin && plugin_available {
-                            OcrDispatchMode::DirectProvider
-                        } else if native_available {
-                            if is_windows {
-                                OcrDispatchMode::IsolatedWindowsNative
-                            } else {
-                                OcrDispatchMode::DirectProvider
-                            }
-                        } else {
-                            OcrDispatchMode::Unavailable
-                        };
-                        assert_eq!(
-                            got, expected,
-                            "active_plugin={active_plugin:?} plugin_avail={plugin_available} native_avail={native_available} win={is_windows}"
-                        );
-                    }
+                    let got =
+                        select_ocr_dispatch_mode(active_plugin, plugin_available, native_available);
+                    let expected = if (has_named_plugin && plugin_available) || native_available {
+                        OcrDispatchMode::DirectProvider
+                    } else {
+                        OcrDispatchMode::Unavailable
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "active_plugin={active_plugin:?} plugin_avail={plugin_available} native_avail={native_available}"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_ocr_provider_cache_reuses_warm_instance_across_requests_and_drops_on_switch()
+    {
+        struct CountingProvider {
+            id: String,
+            available: bool,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for CountingProvider {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        impl OcrProvider for CountingProvider {
+            fn id(&self) -> &str {
+                &self.id
+            }
+            fn display_name(&self) -> &str {
+                &self.id
+            }
+            fn is_available(&self) -> bool {
+                self.available
+            }
+            fn recognize_png(
+                &self,
+                _png_bytes: &[u8],
+                _lang_hint: Option<&str>,
+            ) -> Result<cbx_model::OcrOutput, cbx_model::OcrError> {
+                Ok(cbx_model::OcrOutput {
+                    full_text: "ok".to_owned(),
+                    provider_id: self.id.clone(),
+                })
+            }
+        }
+
+        let mut cache = OcrProviderCache::default();
+        let build_count = AtomicUsize::new(0);
+        let first_dropped = Arc::new(AtomicBool::new(false));
+        let second_dropped = Arc::new(AtomicBool::new(false));
+
+        let p1 = cache.resolve_or_reuse(Some("rapidocr.onnx"), || {
+            build_count.fetch_add(1, Ordering::AcqRel);
+            Arc::new(CountingProvider {
+                id: "rapidocr.onnx".to_owned(),
+                available: true,
+                dropped: Arc::clone(&first_dropped),
+            })
+        });
+        let p2 = cache.resolve_or_reuse(Some(" rapidocr.onnx "), || {
+            build_count.fetch_add(1, Ordering::AcqRel);
+            Arc::new(CountingProvider {
+                id: "should-not-build".to_owned(),
+                available: true,
+                dropped: Arc::new(AtomicBool::new(false)),
+            })
+        });
+        assert_eq!(
+            build_count.load(Ordering::Acquire),
+            1,
+            "same active plugin must reuse the cached warm provider instance"
+        );
+        assert!(Arc::ptr_eq(&p1, &p2));
+        drop(p1);
+        drop(p2);
+        assert!(!first_dropped.load(Ordering::Acquire));
+
+        // Switching plugin drops the old warm provider and builds the new one.
+        let p3 = cache.resolve_or_reuse(None, || {
+            build_count.fetch_add(1, Ordering::AcqRel);
+            Arc::new(CountingProvider {
+                id: "native".to_owned(),
+                available: true,
+                dropped: Arc::clone(&second_dropped),
+            })
+        });
+        assert_eq!(build_count.load(Ordering::Acquire), 2);
+        assert!(first_dropped.load(Ordering::Acquire));
+        assert_eq!(p3.id(), "native");
+        drop(p3);
+        drop(cache);
+        assert!(second_dropped.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1170,7 +1148,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel::<i64>();
         let worker = LazyOcrWorker::with_runner(
             Duration::from_millis(60),
-            Arc::new(move |id| {
+            Arc::new(move |_cache, id| {
                 if let Ok(mut list) = processed_in_worker.lock() {
                     list.push(id.0);
                 }

@@ -105,6 +105,7 @@ auto-launch = "0.6.0"
 windows = { version = "0.62.2", features = [
     "Foundation",
     "Foundation_Collections",
+    "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",

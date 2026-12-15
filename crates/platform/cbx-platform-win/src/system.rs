@@ -668,17 +668,62 @@ mod win_audio {
     }
 }
 
+/// Maps a canonical OCR language hint into a BCP-47 tag suitable for WinRT
+/// `Language::CreateLanguage`, returning `None` for automatic user-profile detection.
+pub(crate) fn resolve_winrt_language_tag(lang_hint: Option<&str>) -> Option<&'static str> {
+    let hint = lang_hint?.trim();
+    if hint.is_empty() || hint.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let first = hint.split(',').next().map(str::trim).unwrap_or(hint);
+    if first.eq_ignore_ascii_case("zh-hans")
+        || first.eq_ignore_ascii_case("zh-cn")
+        || first.eq_ignore_ascii_case("zh")
+    {
+        Some("zh-Hans-CN")
+    } else if first.eq_ignore_ascii_case("zh-hant") || first.eq_ignore_ascii_case("zh-tw") {
+        Some("zh-Hant-TW")
+    } else if first.eq_ignore_ascii_case("en-us") || first.eq_ignore_ascii_case("en") {
+        Some("en-US")
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_clipboardx_host_binary(exe: &Path) -> bool {
+    exe.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("clipboardx")
+                || stem.eq_ignore_ascii_case("clipboardx-daemon")
+        })
+}
+
 #[cfg(target_os = "windows")]
 mod winrt_ocr {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use cbx_model::{OcrError, OcrOutput};
+    use windows::Globalization::Language;
     use windows::Graphics::Imaging::{
         BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
         BitmapTransform, ColorManagementMode, ExifOrientationMode,
     };
     use windows::Media::Ocr::{OcrEngine, OcrResult};
     use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+    use windows::core::HSTRING;
 
-    use super::{FALLBACK_MAX_OCR_DIMENSION, compute_ocr_scaled_dimensions, join_ocr_words};
+    use super::{
+        FALLBACK_MAX_OCR_DIMENSION, compute_ocr_scaled_dimensions, is_clipboardx_host_binary,
+        join_ocr_words, resolve_winrt_language_tag, win_impl,
+    };
+
+    const ISOLATED_WORKER_ENV: &str = "CLIPBOARDX_NATIVE_OCR_IN_WORKER";
+    const ISOLATED_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub(super) fn is_available() -> bool {
         OcrEngine::TryCreateFromUserProfileLanguages().is_ok()
@@ -687,11 +732,136 @@ mod winrt_ocr {
     pub(super) fn recognize_png(
         provider_id: &str,
         png_bytes: &[u8],
+        lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
             return Err(OcrError::Inference("empty image buffer".to_owned()));
         }
+        if std::env::var_os(ISOLATED_WORKER_ENV).is_none()
+            && let Ok(exe) = std::env::current_exe()
+            && is_clipboardx_host_binary(&exe)
+            && let Some(result) = run_isolated_worker(&exe, provider_id, png_bytes, lang_hint)
+        {
+            return result;
+        }
+        recognize_png_in_process(provider_id, png_bytes, lang_hint)
+    }
 
+    fn run_isolated_worker(
+        exe: &std::path::Path,
+        provider_id: &str,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+    ) -> Option<Result<OcrOutput, OcrError>> {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--native-ocr-worker")
+            .env(ISOLATED_WORKER_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(hint) = lang_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--lang").arg(hint);
+        }
+        win_impl::configure_background_child_command(&mut cmd);
+
+        let mut child = cmd.spawn().ok()?;
+        let input = png_bytes.to_vec();
+        let writer = child.stdin.take().map(|mut stdin| {
+            thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+                let _ = stdin.flush();
+            })
+        });
+        let stdout_reader = child.stdout.take().map(|mut stdout| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut stderr| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if started.elapsed() >= ISOLATED_WORKER_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = writer {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stdout_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_reader {
+                            let _ = h.join();
+                        }
+                        return Some(Err(OcrError::Inference(format!(
+                            "isolated Windows native OCR worker timed out after {}s",
+                            ISOLATED_WORKER_TIMEOUT.as_secs()
+                        ))));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(Err(OcrError::Inference(format!(
+                        "wait for Windows native OCR worker failed: {err}"
+                    ))));
+                }
+            }
+        };
+
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        let stdout = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            let err_msg = String::from_utf8_lossy(&stderr).trim().to_owned();
+            return Some(Err(OcrError::Inference(if err_msg.is_empty() {
+                format!("isolated Windows native OCR worker failed ({status})")
+            } else {
+                err_msg
+            })));
+        }
+        let text = String::from_utf8_lossy(&stdout).trim().to_owned();
+        Some(Ok(OcrOutput {
+            full_text: text,
+            provider_id: provider_id.to_owned(),
+        }))
+    }
+
+    fn create_ocr_engine(lang_hint: Option<&str>) -> Result<OcrEngine, OcrError> {
+        if let Some(tag) = resolve_winrt_language_tag(lang_hint)
+            && let Ok(language) = Language::CreateLanguage(&HSTRING::from(tag))
+            && OcrEngine::IsLanguageSupported(&language).unwrap_or(false)
+            && let Ok(engine) = OcrEngine::TryCreateFromLanguage(&language)
+        {
+            return Ok(engine);
+        }
+        OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|err| OcrError::Unavailable(format!("init WinRT OcrEngine failed: {err}")))
+    }
+
+    fn recognize_png_in_process(
+        provider_id: &str,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+    ) -> Result<OcrOutput, OcrError> {
         let stream = InMemoryRandomAccessStream::new().map_err(|err| {
             OcrError::Inference(format!("create WinRT memory stream failed: {err}"))
         })?;
@@ -738,8 +908,7 @@ mod winrt_ocr {
             .join()
             .map_err(|err| OcrError::Inference(format!("await SoftwareBitmap failed: {err}")))?;
 
-        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|err| OcrError::Unavailable(format!("init WinRT OcrEngine failed: {err}")))?;
+        let engine = create_ocr_engine(lang_hint)?;
 
         let result = engine
             .RecognizeAsync(&bitmap)
@@ -821,15 +990,15 @@ impl OcrProvider for WindowsNativeOcrProvider {
     fn recognize_png(
         &self,
         png_bytes: &[u8],
-        _lang_hint: Option<&str>,
+        lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         #[cfg(target_os = "windows")]
         {
-            winrt_ocr::recognize_png(self.id(), png_bytes)
+            winrt_ocr::recognize_png(self.id(), png_bytes, lang_hint)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = png_bytes;
+            let _ = (png_bytes, lang_hint);
             Err(OcrError::Unavailable(
                 "Windows WinRT OCR is unavailable on non-Windows targets".to_owned(),
             ))
@@ -1223,5 +1392,31 @@ mod tests {
         let backend = WinSystemBackend::new();
         backend.trim_allocator_caches();
         backend.trim_process_working_set();
+    }
+
+    #[test]
+    fn property_winrt_language_hint_and_host_binary_detection_behave_accurately() {
+        assert_eq!(resolve_winrt_language_tag(None), None);
+        assert_eq!(resolve_winrt_language_tag(Some("")), None);
+        assert_eq!(resolve_winrt_language_tag(Some("auto")), None);
+        assert_eq!(
+            resolve_winrt_language_tag(Some("zh,en")),
+            Some("zh-Hans-CN")
+        );
+        assert_eq!(
+            resolve_winrt_language_tag(Some("zh-Hans")),
+            Some("zh-Hans-CN")
+        );
+        assert_eq!(resolve_winrt_language_tag(Some("en-US")), Some("en-US"));
+
+        assert!(is_clipboardx_host_binary(Path::new(
+            r"C:\Program Files\ClipboardX\clipboardx.exe"
+        )));
+        assert!(is_clipboardx_host_binary(Path::new(
+            r"C:\Program Files\ClipboardX\clipboardx-daemon.exe"
+        )));
+        assert!(!is_clipboardx_host_binary(Path::new(
+            r"C:\target\debug\deps\cbx_platform_win-1234.exe"
+        )));
     }
 }

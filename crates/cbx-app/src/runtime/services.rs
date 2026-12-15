@@ -430,7 +430,7 @@ impl AppRuntime {
         supports_automatic_rapidocr_download()
     }
 
-    /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Native`).
+    /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Tesseract` / `Native`).
     pub fn native_ocr_short_name(&self) -> &'static str {
         let provider = self.platform.system.native_ocr_provider();
         let full = provider.display_name();
@@ -438,6 +438,8 @@ impl AppRuntime {
             "WinRT"
         } else if full.contains("Vision") {
             "Vision"
+        } else if full.contains("Tesseract") {
+            "Tesseract"
         } else {
             "Native"
         }

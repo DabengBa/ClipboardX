@@ -9,10 +9,12 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use cbx_model::{
-    ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
+    ClipboardWatchMode, OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError,
+    SecretStorePolicy, SoundCue,
 };
 use cbx_platform_shared::{
     SystemBackend, normalize_unix_shell_path_arg, query_unix_utc_offset_seconds,
@@ -34,6 +36,209 @@ pub use crate::ffi::gpu_affinity::{
     scan_drm_gpus_in, scan_vulkan_icds_in, scan_vulkan_implicit_layers_in,
     vulkan_search_dirs_from_env,
 };
+
+/// Maps a canonical ClipboardX OCR language hint to a Tesseract `-l` language specification.
+pub fn map_lang_hint_to_tesseract_langs(lang_hint: Option<&str>) -> Option<&'static str> {
+    let hint = lang_hint?.trim();
+    if hint.is_empty() || hint.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let lower = hint.to_ascii_lowercase();
+    let has_zh = lower.contains("zh");
+    let has_en = lower.contains("en");
+    match (has_zh, has_en) {
+        (true, true) => Some("chi_sim+eng"),
+        (true, false) => Some("chi_sim"),
+        (false, true) => Some("eng"),
+        (false, false) => None,
+    }
+}
+
+fn find_tesseract_in_path_var(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    std::env::split_paths(path_var)
+        .map(|dir| dir.join("tesseract"))
+        .find(|candidate| candidate.is_file())
+}
+
+static TESSERACT_BINARY_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn resolved_tesseract_path() -> Option<&'static Path> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    TESSERACT_BINARY_PATH
+        .get_or_init(|| find_tesseract_in_path_var(std::env::var_os("PATH").as_deref()))
+        .as_deref()
+}
+
+/// Out-of-the-box Linux native OCR provider delegating to system `tesseract` over stdio pipes
+/// with zero temporary files, bounded timeouts, and graceful degradation when absent.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxTesseractOcrProvider;
+
+impl LinuxTesseractOcrProvider {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn invoke_tesseract_stdin(
+    bin: &Path,
+    png_bytes: &[u8],
+    lang_spec: Option<&str>,
+) -> Result<std::process::Output, OcrError> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TESSERACT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    let mut cmd = Command::new(bin);
+    cmd.args(["stdin", "stdout", "--psm", "6"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(langs) = lang_spec {
+        cmd.arg("-l").arg(langs);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| OcrError::Unavailable(format!("spawn tesseract failed: {err}")))?;
+    let payload = png_bytes.to_vec();
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        })
+    });
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= TESSERACT_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = writer {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(OcrError::Inference(
+                        "Linux Tesseract OCR timed out".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(OcrError::Inference(format!(
+                    "wait for tesseract OCR failed: {err}"
+                )));
+            }
+        }
+    };
+
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+impl OcrProvider for LinuxTesseractOcrProvider {
+    fn id(&self) -> &str {
+        "native.linux.tesseract"
+    }
+
+    fn display_name(&self) -> &str {
+        "Linux Tesseract OCR"
+    }
+
+    fn is_available(&self) -> bool {
+        resolved_tesseract_path().is_some()
+    }
+
+    fn recognize_png(
+        &self,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
+    ) -> Result<OcrOutput, OcrError> {
+        if png_bytes.is_empty() {
+            return Err(OcrError::Inference("empty image buffer".to_owned()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(bin) = resolved_tesseract_path() else {
+                return Err(OcrError::Unavailable(
+                    "tesseract is not installed in PATH; install tesseract-ocr or an OCR plugin"
+                        .to_owned(),
+                ));
+            };
+            let preferred = map_lang_hint_to_tesseract_langs(lang_hint);
+            let mut output = invoke_tesseract_stdin(bin, png_bytes, preferred)?;
+            if !output.status.success() && preferred.is_some() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("Failed loading language")
+                    || stderr.contains("Error opening data file")
+                {
+                    output = invoke_tesseract_stdin(bin, png_bytes, None)?;
+                }
+            }
+            if !output.status.success() {
+                let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                return Err(OcrError::Inference(format!(
+                    "Tesseract OCR exited with error: {err_msg}"
+                )));
+            }
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            Ok(OcrOutput {
+                full_text: text,
+                provider_id: self.id().to_owned(),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = lang_hint;
+            Err(OcrError::Unavailable(
+                "Linux Tesseract OCR is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
+    }
+}
 
 /// Isolated Linux system capability probe, shell integration, and working-set backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -461,6 +666,10 @@ impl SystemBackend for LinuxSystemBackend {
         }
     }
 
+    fn native_ocr_provider(&self) -> Arc<dyn OcrProvider> {
+        Arc::new(LinuxTesseractOcrProvider::new())
+    }
+
     fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
         #[cfg(target_os = "linux")]
         {
@@ -785,5 +994,27 @@ mod tests {
                 "xdg-open arg retained leading dash for {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn property_tesseract_language_hint_mapping_and_unavailable_degradation() {
+        assert_eq!(map_lang_hint_to_tesseract_langs(None), None);
+        assert_eq!(map_lang_hint_to_tesseract_langs(Some("")), None);
+        assert_eq!(map_lang_hint_to_tesseract_langs(Some("auto")), None);
+        assert_eq!(
+            map_lang_hint_to_tesseract_langs(Some("zh,en")),
+            Some("chi_sim+eng")
+        );
+        assert_eq!(
+            map_lang_hint_to_tesseract_langs(Some("zh-Hans")),
+            Some("chi_sim")
+        );
+        assert_eq!(map_lang_hint_to_tesseract_langs(Some("en-US")), Some("eng"));
+
+        assert_eq!(find_tesseract_in_path_var(None), None);
+        let provider = LinuxTesseractOcrProvider::new();
+        assert_eq!(provider.id(), "native.linux.tesseract");
+        assert_eq!(provider.display_name(), "Linux Tesseract OCR");
+        assert!(provider.recognize_png(&[], None).is_err());
     }
 }

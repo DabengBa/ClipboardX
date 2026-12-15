@@ -98,6 +98,7 @@ import AppKit
 
 guard CommandLine.arguments.count > 1 else { exit(2) }
 let path = CommandLine.arguments[1]
+let langArg = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ""
 guard let img = NSImage(contentsOfFile: path),
       let tiff = img.tiffRepresentation,
       let rep = NSBitmapImageRep(data: tiff),
@@ -106,13 +107,45 @@ guard let img = NSImage(contentsOfFile: path),
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.usesLanguageCorrection = true
-request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+if langArg == "auto" {
+    if #available(macOS 13.0, *) {
+        request.automaticallyDetectsLanguage = true
+    } else {
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    }
+} else if !langArg.isEmpty {
+    let langs = langArg.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
+    if !langs.isEmpty {
+        request.recognitionLanguages = langs
+    }
+} else {
+    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+}
 
 let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
 try handler.perform([request])
 let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
 print(lines.joined(separator: "\n"))
 "#;
+
+/// Maps a canonical ClipboardX OCR language hint to the Apple Vision Swift script language argument.
+pub fn build_macos_vision_lang_arg(lang_hint: Option<&str>) -> &'static str {
+    let Some(hint) = lang_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "auto";
+    };
+    let lower = hint.to_ascii_lowercase();
+    if lower == "auto" {
+        return "auto";
+    }
+    let has_zh = lower.contains("zh");
+    let has_en = lower.contains("en");
+    match (has_zh, has_en) {
+        (true, true) => "zh-Hans,zh-Hant,en-US",
+        (true, false) => "zh-Hans,zh-Hant",
+        (false, true) => "en-US",
+        (false, false) => "auto",
+    }
+}
 
 /// Classifies the macOS secret-store policy from the binary's `TeamIdentifier` (fail-closed).
 ///
@@ -368,7 +401,7 @@ impl OcrProvider for MacosNativeOcrProvider {
     fn recognize_png(
         &self,
         png_bytes: &[u8],
-        _lang_hint: Option<&str>,
+        lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
             return Err(OcrError::Inference("empty image buffer".to_owned()));
@@ -381,7 +414,9 @@ impl OcrProvider for MacosNativeOcrProvider {
 
         let temp_png = TempVisionPngGuard::write_bytes(png_bytes)?;
         let mut cmd = Command::new(swift_path);
-        cmd.args(["-e", VISION_SWIFT_SCRIPT]).arg(temp_png.path());
+        cmd.args(["-e", VISION_SWIFT_SCRIPT])
+            .arg(temp_png.path())
+            .arg(build_macos_vision_lang_arg(lang_hint));
 
         let output = run_command_with_timeout(&mut cmd, SWIFT_OCR_TIMEOUT)?;
         if !output.status.success() {
@@ -835,5 +870,21 @@ mod tests {
             assert!(plan.invoke_malloc_zone_pressure_relief_all_zones);
             assert_eq!(plan.pressure_relief_goal_bytes, 0);
         }
+    }
+
+    #[test]
+    fn property_macos_vision_language_arg_maps_all_strategies() {
+        assert_eq!(build_macos_vision_lang_arg(None), "auto");
+        assert_eq!(build_macos_vision_lang_arg(Some("")), "auto");
+        assert_eq!(build_macos_vision_lang_arg(Some("auto")), "auto");
+        assert_eq!(
+            build_macos_vision_lang_arg(Some("zh,en")),
+            "zh-Hans,zh-Hant,en-US"
+        );
+        assert_eq!(
+            build_macos_vision_lang_arg(Some("zh-Hans")),
+            "zh-Hans,zh-Hant"
+        );
+        assert_eq!(build_macos_vision_lang_arg(Some("en-US")), "en-US");
     }
 }

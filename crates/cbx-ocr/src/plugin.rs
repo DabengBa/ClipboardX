@@ -474,11 +474,24 @@ impl OcrProvider for JsonRpcOcrProvider {
         }
 
         let langs: Vec<&str> = match lang_hint {
-            Some(hint) if !hint.trim().is_empty() => vec![hint.trim()],
-            _ if !self.manifest.languages.is_empty() => {
+            Some(hint) => {
+                let parsed: Vec<&str> = hint
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !parsed.is_empty() {
+                    parsed
+                } else if !self.manifest.languages.is_empty() {
+                    self.manifest.languages.iter().map(String::as_str).collect()
+                } else {
+                    vec!["zh", "en"]
+                }
+            }
+            None if !self.manifest.languages.is_empty() => {
                 self.manifest.languages.iter().map(String::as_str).collect()
             }
-            _ => vec!["zh", "en"],
+            None => vec!["zh", "en"],
         };
 
         let mut guard = self

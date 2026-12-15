@@ -149,6 +149,16 @@ impl OcrLanguageStrategy {
             Self::Auto => "settings.ocr.lang_auto",
         }
     }
+
+    /// Maps the user-selected language strategy into a canonical provider language hint string.
+    pub const fn ocr_lang_hint(self) -> Option<&'static str> {
+        match self {
+            Self::MixedZhEn => Some("zh,en"),
+            Self::ZhHans => Some("zh-Hans"),
+            Self::EnUs => Some("en-US"),
+            Self::Auto => None,
+        }
+    }
 }
 
 /// List row visual density mode across slim and dual-pane views.
