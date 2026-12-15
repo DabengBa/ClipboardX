@@ -27,6 +27,8 @@ const CAPSULE_HOVER_OPEN_DELAY_MS: u64 = 140;
 pub(crate) enum CapsuleHostAction {
     /// Summon or show the full floating history panel in an ephemeral UI worker.
     SummonPanel,
+    /// Persist a new capsule resting origin after the user finishes dragging and snapping it.
+    PersistOrigin { x: i32, y: i32 },
 }
 
 /// Resolves whether the native standby capsule should render with its dark optical-glass palette.
@@ -130,6 +132,34 @@ impl NativeCapsuleHost {
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
         };
+        if let Some((rx, ry)) = cfg.remembered_window_origin {
+            let scale = platform
+                .display
+                .monitor_scale_factor_at(rx, ry)
+                .unwrap_or(1.0)
+                .max(0.5);
+            if let Some(work_tuple) = platform.display.monitor_work_area_at(rx, ry) {
+                let work = ScreenRect::from_tuple(work_tuple);
+                let (w, h) = host.placement.capsule_physical_size(scale);
+                let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
+                let restored = compute_capsule_snap_after_drag_with_velocity(
+                    ScreenRect::new(rx, ry, rx.saturating_add(w), ry.saturating_add(h)),
+                    work,
+                    phys_margin,
+                    snap_phys,
+                    scale,
+                    (0.0, 0.0),
+                );
+                host.placement = restored.placement;
+                host.handoff_bounds = Some((
+                    restored.vis_x,
+                    restored.vis_y,
+                    restored.phys_w,
+                    restored.phys_h,
+                ));
+            }
+        }
         host.sync_visuals(platform, cfg, caps);
         host
     }
@@ -230,7 +260,8 @@ impl NativeCapsuleHost {
         platform: &PlatformBundle,
         cfg: &AppConfig,
         caps: &PlatformCapabilities,
-    ) -> Option<CapsuleHostAction> {
+    ) -> Vec<CapsuleHostAction> {
+        let mut actions = Vec::new();
         let now = Instant::now();
 
         // Fullscreen hide/show synchronization while the native capsule is in charge.
@@ -275,11 +306,14 @@ impl NativeCapsuleHost {
                 ),
                 MouseHoldOutcome::SummonAtCursor { .. }
             ) {
-                return Some(CapsuleHostAction::SummonPanel);
+                actions.push(CapsuleHostAction::SummonPanel);
+                return actions;
             }
         }
 
-        let ctrl = self.controller.as_mut()?;
+        let Some(ctrl) = self.controller.as_mut() else {
+            return actions;
+        };
 
         let mut summon = false;
         let mut finished_drag: Option<(i32, i32)> = None;
@@ -307,10 +341,17 @@ impl NativeCapsuleHost {
         }
 
         if let Some((vx, vy)) = finished_drag {
-            self.apply_drag_snap(vx, vy, now, platform, cfg, caps);
+            let (snapped_x, snapped_y) = self.apply_drag_snap(vx, vy, now, platform, cfg, caps);
+            actions.push(CapsuleHostAction::PersistOrigin {
+                x: snapped_x,
+                y: snapped_y,
+            });
         }
 
-        summon.then_some(CapsuleHostAction::SummonPanel)
+        if summon {
+            actions.push(CapsuleHostAction::SummonPanel);
+        }
+        actions
     }
 
     fn apply_drag_snap(
@@ -321,7 +362,7 @@ impl NativeCapsuleHost {
         platform: &PlatformBundle,
         cfg: &AppConfig,
         caps: &PlatformCapabilities,
-    ) {
+    ) -> (i32, i32) {
         let scale = platform
             .display
             .monitor_scale_factor_at(vis_x, vis_y)
@@ -357,6 +398,7 @@ impl NativeCapsuleHost {
         self.placement = outcome.placement;
         self.handoff_bounds = Some((outcome.vis_x, outcome.vis_y, outcome.phys_w, outcome.phys_h));
         self.sync_visuals(platform, cfg, caps);
+        (outcome.vis_x, outcome.vis_y)
     }
 
     fn resolve_bounds(&mut self, platform: &PlatformBundle) -> (i32, i32, i32, i32) {

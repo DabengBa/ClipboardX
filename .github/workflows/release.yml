@@ -236,6 +236,7 @@ jobs:
             local arch_tag="$1"
             local daemon_bin="$2"
             local ui_bin="$3"
+            local plist_version="${GITHUB_REF_NAME#v}"
             rm -rf ClipboardX.app dmg_root
             mkdir -p ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources dmg_root
             cp "$daemon_bin" ClipboardX.app/Contents/MacOS/ClipboardX
@@ -243,7 +244,7 @@ jobs:
             chmod +x ClipboardX.app/Contents/MacOS/ClipboardX ClipboardX.app/Contents/MacOS/ClipboardX-ui
             cp AppIcon.icns ClipboardX.app/Contents/Resources/AppIcon.icns
 
-            cat <<'EOF' > ClipboardX.app/Contents/Info.plist
+            cat <<EOF > ClipboardX.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -255,9 +256,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>dev.clipboardx.app</string>
             <key>CFBundleVersion</key>
-            <string>${{ github.ref_name }}</string>
+            <string>${plist_version}</string>
             <key>CFBundleShortVersionString</key>
-            <string>${{ github.ref_name }}</string>
+            <string>${plist_version}</string>
             <key>CFBundleExecutable</key>
             <string>ClipboardX</string>
             <key>CFBundleIconFile</key>

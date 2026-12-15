@@ -8,7 +8,9 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cbx_model::{CUSTOM_SHADOW_MARGIN_LOGICAL, PlatformError, cocoa_rect_to_top_left};
+use cbx_model::{
+    CUSTOM_SHADOW_MARGIN_LOGICAL, PlatformError, cocoa_rect_to_top_left, sanitize_backing_scale,
+};
 use cbx_platform_shared::{
     BRAND_TRAY_ICON_PNG, NATIVE_CAPSULE_PULSE_DURATION_MS, NativeCapsuleController,
     NativeCapsuleEvent, NativeCapsuleStyle, compute_native_capsule_layout_pts,
@@ -17,13 +19,14 @@ use cbx_platform_shared::{
 };
 
 use crate::ffi::appkit::{
-    ensure_accessory_activation_policy, flush_ca_transaction, snapshot_display_space,
+    ensure_accessory_activation_policy, flush_ca_transaction,
+    set_window_becomes_key_only_if_needed, snapshot_display_space,
 };
 use crate::ffi::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, class_addMethod, cls, msg_ptr0, msg_ptr1_ptr,
-    msg_rect0, msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_point,
-    msg_void1_ptr, msg_void1_size, msg_void1_usize, objc_allocateClassPair, objc_registerClassPair,
-    rust_to_nsstring, sel, slice_to_nsdata,
+    AutoreleasePool, CgPoint, CgRect, CgSize, class_addMethod, cls, msg_f64_0, msg_ptr0,
+    msg_ptr1_ptr, msg_rect0, msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_isize,
+    msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, objc_allocateClassPair,
+    objc_registerClassPair, rust_to_nsstring, sel, slice_to_nsdata,
 };
 
 const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
@@ -487,6 +490,7 @@ impl MacosNativeCapsule {
             msg_void1_bool(panel, sel(c"setMovableByWindowBackground:"), false);
             msg_void1_bool(panel, sel(c"setReleasedWhenClosed:"), false);
             msg_void1_bool(panel, sel(c"setHidesOnDeactivate:"), false);
+            set_window_becomes_key_only_if_needed(panel, true);
 
             let root_bounds = CgRect {
                 origin: CgPoint { x: 0.0, y: 0.0 },
@@ -595,7 +599,9 @@ impl MacosNativeCapsule {
                 msg_void1_ptr(badge_text_layer, sel(c"setForegroundColor:"), white);
                 CGColorRelease(white);
                 msg_void1_f64(badge_text_layer, sel(c"setFontSize:"), 9.0);
-                msg_void1_f64(badge_text_layer, sel(c"setContentsScale:"), 2.0);
+                let init_scale =
+                    sanitize_backing_scale(msg_f64_0(panel, sel(c"backingScaleFactor")));
+                msg_void1_f64(badge_text_layer, sel(c"setContentsScale:"), init_scale);
                 if let Some(center) = rust_to_nsstring("center") {
                     msg_void1_ptr(badge_text_layer, sel(c"setAlignmentMode:"), center);
                 }
@@ -607,9 +613,18 @@ impl MacosNativeCapsule {
             msg_void1_ptr(root_view, sel(c"addSubview:"), glass_view);
             msg_void1_ptr(panel, sel(c"setContentView:"), root_view);
 
+            // Attach the tracking area to the inner visual pill (`glass_view`) with `root_view` as
+            // owner so hovering over the transparent outer shadow margin never triggers expansion.
+            let glass_local_bounds = CgRect {
+                origin: CgPoint { x: 0.0, y: 0.0 },
+                size: CgSize {
+                    width: inner_w,
+                    height: inner_h,
+                },
+            };
             let tracking_area = msg_init_tracking_area(
                 msg_ptr0(cls(c"NSTrackingArea"), sel(c"alloc")),
-                root_bounds,
+                glass_local_bounds,
                 NS_TRACKING_MOUSE_ENTERED_AND_EXITED
                     | NS_TRACKING_ACTIVE_ALWAYS
                     | NS_TRACKING_IN_VISIBLE_RECT,
@@ -617,7 +632,7 @@ impl MacosNativeCapsule {
                 null_mut(),
             );
             if !tracking_area.is_null() {
-                msg_void1_ptr(root_view, sel(c"addTrackingArea:"), tracking_area);
+                msg_void1_ptr(glass_view, sel(c"addTrackingArea:"), tracking_area);
             }
 
             if let Ok(mut shared) = shared_state().lock() {
@@ -768,6 +783,13 @@ impl MacosNativeCapsule {
             );
 
             if !self.badge_layer.is_null() && !self.badge_text_layer.is_null() {
+                let backing_scale =
+                    sanitize_backing_scale(msg_f64_0(self.panel, sel(c"backingScaleFactor")));
+                msg_void1_f64(
+                    self.badge_text_layer,
+                    sel(c"setContentsScale:"),
+                    backing_scale,
+                );
                 let show_badge = self.style.queue_remaining > 0;
                 msg_void1_bool(self.badge_layer, sel(c"setHidden:"), !show_badge);
                 if show_badge {
@@ -993,9 +1015,9 @@ impl Drop for MacosNativeCapsule {
         let _pool = AutoreleasePool::new();
         // SAFETY: Orders out, closes, and releases owned Objective-C objects once on drop.
         unsafe {
-            if !self.root_view.is_null() && !self.tracking_area.is_null() {
+            if !self.glass_view.is_null() && !self.tracking_area.is_null() {
                 msg_void1_ptr(
-                    self.root_view,
+                    self.glass_view,
                     sel(c"removeTrackingArea:"),
                     self.tracking_area,
                 );

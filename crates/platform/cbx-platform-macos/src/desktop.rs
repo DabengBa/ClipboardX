@@ -209,6 +209,9 @@ impl DesktopBackend for MacosDesktopBackend {
             crate::ffi::vision_sec::install_sigterm_flush_watcher(
                 run_registered_macos_shutdown_flush,
             );
+            crate::ffi::daemon_host::set_daemon_terminate_callback(
+                run_registered_macos_shutdown_flush,
+            );
         }
         MACOS_SHUTDOWN_SLOT.register(hook)
     }

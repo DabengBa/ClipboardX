@@ -2,6 +2,8 @@
 //! application enumeration, Accessibility caret geometry, `CGWindowListCopyWindowInfo` fullscreen
 //! detection, and auxiliary popup (`HoverPreview` / `TrayMenu`) coordination.
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
 #[cfg(not(target_os = "macos"))]
 use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
 use cbx_model::{
@@ -72,6 +74,47 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
+static COMPANION_UI_PID: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(any(target_os = "macos", test))]
+fn current_companion_ui_pid() -> Option<i32> {
+    let pid = COMPANION_UI_PID.load(Ordering::Acquire);
+    (pid > 0).then_some(pid)
+}
+
+/// Returns `true` when `pid` matches either this process or its registered companion UI worker PID.
+pub const fn is_clipboardx_family_pid(pid: i32, self_pid: i32, companion_pid: Option<i32>) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    pid == self_pid || matches!(companion_pid, Some(cp) if cp > 0 && pid == cp)
+}
+
+/// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
+/// synthetic `Cmd+V` keystrokes, rejecting both this process and any active companion UI worker.
+pub const fn is_macos_target_ready_for_paste_with_companion(
+    own_holds_key: bool,
+    frontmost_pid: Option<i32>,
+    ax_focused_pid: Option<i32>,
+    self_pid: i32,
+    companion_pid: Option<i32>,
+    target_pid: i32,
+) -> bool {
+    if target_pid <= 0
+        || own_holds_key
+        || is_clipboardx_family_pid(target_pid, self_pid, companion_pid)
+    {
+        return false;
+    }
+    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
+        return false;
+    }
+    if matches!(ax_focused_pid, Some(ap) if is_clipboardx_family_pid(ap, self_pid, companion_pid)) {
+        return false;
+    }
+    true
+}
+
 /// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
 /// synthetic `Cmd+V` keystrokes.
 ///
@@ -85,16 +128,14 @@ pub const fn is_macos_target_ready_for_paste(
     self_pid: i32,
     target_pid: i32,
 ) -> bool {
-    if target_pid <= 0 || own_holds_key {
-        return false;
-    }
-    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
-        return false;
-    }
-    if matches!(ax_focused_pid, Some(ap) if ap == self_pid) {
-        return false;
-    }
-    true
+    is_macos_target_ready_for_paste_with_companion(
+        own_holds_key,
+        frontmost_pid,
+        ax_focused_pid,
+        self_pid,
+        None,
+        target_pid,
+    )
 }
 
 /// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
@@ -153,9 +194,10 @@ mod macos_impl {
     use cbx_platform_shared::WindowFocusBackend;
 
     use super::{
-        MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
-        compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste,
-        is_valid_ax_caret_size, macos_popup_uses_native_window_shadow, popup_collection_behavior,
+        COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
+        compute_hover_popup_outer_frame_phys, current_companion_ui_pid, is_clipboardx_family_pid,
+        is_macos_target_ready_for_paste_with_companion, is_valid_ax_caret_size,
+        macos_popup_uses_native_window_shadow, popup_collection_behavior,
         validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
@@ -166,7 +208,7 @@ mod macos_impl {
         expand_bounds_by_margin, inset_rect_by_margin, main_window_corner_radius_phys_at,
         main_window_resize_hit_slop_phys_at, main_window_visual_rect_phys,
         monitor_work_area_at_phys, order_panel_front_and_make_key, own_panel_holds_key,
-        relinquish_all_own_key_windows, resolve_role_window, set_own_panel_holds_key,
+        relinquish_all_own_key_windows, resolve_role_window, run_on_main_thread_sync,
         set_window_becomes_key_only_if_needed, set_window_frame_phys, shared_application,
         shared_workspace, snapshot_display_space, window_frame_rect_phys,
     };
@@ -473,7 +515,7 @@ mod macos_impl {
         fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
             let self_pid = std::process::id() as i32;
             let pid = frontmost_application_pid()?;
-            if pid == self_pid {
+            if is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid()) {
                 None
             } else {
                 Some(ForegroundWindowToken(pid as isize))
@@ -491,43 +533,40 @@ mod macos_impl {
             if pid <= 0 {
                 return validate_macos_restore_outcome(token, false, false);
             }
-            let _pool = AutoreleasePool::new();
-            // SAFETY: Yields cooperative activation on macOS 14+ when available and activates the
-            // target `NSRunningApplication` by PID so its key window regains keyboard focus immediately.
-            let (app_found, activated) = unsafe {
-                let target_app = msg_ptr1_i32(
-                    cls(c"NSRunningApplication"),
-                    sel(c"runningApplicationWithProcessIdentifier:"),
-                    pid,
-                );
-                if target_app.is_null() {
-                    (false, false)
-                } else {
-                    let ns_app = shared_application();
-                    if !ns_app.is_null() {
-                        let yield_sel = sel(c"yieldActivationToApplication:");
-                        if msg_bool1_ptr(ns_app, sel(c"respondsToSelector:"), yield_sel) {
-                            msg_void1_ptr(ns_app, yield_sel, target_app);
-                        }
-                    }
-                    let ok = msg_bool1_usize(
-                        target_app,
-                        sel(c"activateWithOptions:"),
-                        NS_APPLICATION_ACTIVATE_ALL_WINDOWS
-                            | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+            let (app_found, activated) = run_on_main_thread_sync(move || {
+                // SAFETY: Executes on the AppKit main thread inside an autorelease pool; yields
+                // cooperative activation on macOS 14+ when available and activates `pid`.
+                unsafe {
+                    let target_app = msg_ptr1_i32(
+                        cls(c"NSRunningApplication"),
+                        sel(c"runningApplicationWithProcessIdentifier:"),
+                        pid,
                     );
-                    (true, ok)
+                    if target_app.is_null() {
+                        (false, false)
+                    } else {
+                        let ns_app = shared_application();
+                        if !ns_app.is_null() {
+                            let yield_sel = sel(c"yieldActivationToApplication:");
+                            if msg_bool1_ptr(ns_app, sel(c"respondsToSelector:"), yield_sel) {
+                                msg_void1_ptr(ns_app, yield_sel, target_app);
+                            }
+                        }
+                        let ok = msg_bool1_usize(
+                            target_app,
+                            sel(c"activateWithOptions:"),
+                            NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                                | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                        );
+                        (true, ok)
+                    }
                 }
-            };
+            });
             validate_macos_restore_outcome(token, app_found, activated)
         }
 
         fn relinquish_own_window_focus(&self) {
-            let _pool = AutoreleasePool::new();
-            // SAFETY: Synchronously resigns any ClipboardX `keyWindow` and deactivates `NSApp`.
-            unsafe {
-                relinquish_all_own_key_windows();
-            }
+            relinquish_all_own_key_windows();
         }
 
         fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool {
@@ -535,11 +574,12 @@ mod macos_impl {
                 return false;
             };
             let self_pid = std::process::id() as i32;
-            is_macos_target_ready_for_paste(
+            is_macos_target_ready_for_paste_with_companion(
                 own_panel_holds_key(),
                 frontmost_application_pid(),
                 query_ax_focused_application_pid(),
                 self_pid,
+                current_companion_ui_pid(),
                 target_pid,
             )
         }
@@ -549,7 +589,14 @@ mod macos_impl {
                 return true;
             }
             let self_pid = std::process::id() as i32;
-            frontmost_application_pid() == Some(self_pid)
+            frontmost_application_pid().is_some_and(|pid| {
+                is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid())
+            })
+        }
+
+        fn set_companion_ui_pid(&self, pid: Option<u32>) {
+            let stored = pid.and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+            COMPANION_UI_PID.store(stored, std::sync::atomic::Ordering::Release);
         }
 
         fn list_running_desktop_apps(&self) -> Vec<String> {
@@ -664,7 +711,7 @@ mod macos_impl {
             let Some(pid) = frontmost_application_pid() else {
                 return false;
             };
-            if pid == self_pid {
+            if is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid()) {
                 return false;
             }
             let (_, space) = snapshot_display_space();
@@ -746,8 +793,7 @@ mod macos_impl {
                         phys_shadow_margin,
                     );
                     set_window_frame_phys(win, ox, oy, ow, oh);
-                    msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
-                    set_own_panel_holds_key(true);
+                    order_panel_front_and_make_key(win);
                 }
             }
         }
@@ -867,8 +913,7 @@ mod macos_impl {
                 if let Some(win) = resolve_role_window(WindowRole::HoverPreview)
                     && msg_bool0(win, sel(c"isVisible"))
                 {
-                    msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
-                    set_own_panel_holds_key(true);
+                    order_panel_front_and_make_key(win);
                 }
             }
         }
@@ -958,6 +1003,11 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
 
     fn is_own_process_foreground(&self) -> bool {
         false
+    }
+
+    fn set_companion_ui_pid(&self, pid: Option<u32>) {
+        let stored = pid.and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
+        COMPANION_UI_PID.store(stored, Ordering::Release);
     }
 
     fn list_running_desktop_apps(&self) -> Vec<String> {
@@ -1168,5 +1218,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_companion_ui_worker_pid_is_treated_as_own_process_for_paste_readiness() {
+        let daemon_pid = 1001;
+        let ui_worker_pid = 1002;
+        let editor_pid = 2000;
+
+        let backend = MacosWindowFocusBackend::new();
+        backend.set_companion_ui_pid(Some(ui_worker_pid as u32));
+        assert_eq!(current_companion_ui_pid(), Some(ui_worker_pid));
+        backend.set_companion_ui_pid(None);
+        assert_eq!(current_companion_ui_pid(), None);
+
+        assert!(is_clipboardx_family_pid(
+            ui_worker_pid,
+            daemon_pid,
+            Some(ui_worker_pid)
+        ));
+        assert!(!is_clipboardx_family_pid(
+            editor_pid,
+            daemon_pid,
+            Some(ui_worker_pid)
+        ));
+
+        // Never paste into the spawned ephemeral UI worker or while AX focus stays on it.
+        assert!(!is_macos_target_ready_for_paste_with_companion(
+            false,
+            Some(ui_worker_pid),
+            Some(ui_worker_pid),
+            daemon_pid,
+            Some(ui_worker_pid),
+            ui_worker_pid,
+        ));
+        assert!(!is_macos_target_ready_for_paste_with_companion(
+            false,
+            Some(editor_pid),
+            Some(ui_worker_pid),
+            daemon_pid,
+            Some(ui_worker_pid),
+            editor_pid,
+        ));
+        assert!(is_macos_target_ready_for_paste_with_companion(
+            false,
+            Some(editor_pid),
+            Some(editor_pid),
+            daemon_pid,
+            Some(ui_worker_pid),
+            editor_pid,
+        ));
     }
 }

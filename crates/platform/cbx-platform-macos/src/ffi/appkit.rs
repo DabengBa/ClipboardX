@@ -5,34 +5,26 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{
-    CapturedNativeFormat, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
-    CocoaMultiDisplaySpace, CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES,
-    MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError, ScreenPoint, ScreenRect, SoundCue,
-    WindowRole, cocoa_rect_to_top_left, expand_visual_bounds_by_shadow_margin,
-    global_window_chrome, global_window_roles, inset_visual_rect_by_shadow_margin,
-    sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
+    CocoaMultiDisplaySpace, CocoaScreenMetrics, ScreenPoint, ScreenRect, SoundCue, WindowRole,
+    cocoa_rect_to_top_left, expand_visual_bounds_by_shadow_margin, global_window_chrome,
+    global_window_roles, inset_visual_rect_by_shadow_margin, sanitize_backing_scale,
+    select_work_area_for_point, top_left_to_cocoa_origin,
 };
-use cbx_platform_shared::{
-    MACOS_FILE_URL_PASTEBOARD_TYPES, MACOS_HTML_PASTEBOARD_TYPES,
-    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES, MACOS_PLAIN_TEXT_PASTEBOARD_TYPES,
-    MACOS_PNG_PASTEBOARD_TYPES, MACOS_RTF_PASTEBOARD_TYPES, MACOS_TIFF_PASTEBOARD_TYPES,
-    MacosBoundedReadOutcome, NativeFormatBudgetCollector, decode_macos_utf16_pasteboard_bytes,
-    is_forbidden_native_raw_format, is_macos_utf16_pasteboard_uti, is_pasteboard_change_count_torn,
-    macos_emitted_confidential_markers, macos_utf16_raw_byte_budget,
-    normalize_html_for_clipboard_write, plan_macos_pasteboard_read, read_first_declared_macos_uti,
-    read_png_ihdr_dimensions, select_declared_macos_pasteboard_utis, should_fallback_to_macos_tiff,
-    sound_cue_wav_bytes, try_acquire_global_audio_cue_slot, validate_macos_richtext_write_outcome,
-};
+use cbx_platform_shared::{sound_cue_wav_bytes, try_acquire_global_audio_cue_slot};
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, cls, is_nsarray_instance, is_nsdata_instance,
-    is_nsstring_instance, msg_bool0, msg_bool1_isize, msg_bool1_ptr, msg_bool2_ptr_ptr, msg_f64_0,
-    msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr,
-    msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
-    msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, nsdata_to_vec,
-    nsdata_to_vec_bounded, nsstring_to_rust_bounded, nsstring_to_rust_lossless, rust_to_nsstring,
-    sel, slice_to_nsdata,
+    AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
+    msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0, msg_point0, msg_ptr0,
+    msg_ptr1_ptr, msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
+    msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize,
+    rust_to_nsstring, sel, slice_to_nsdata,
+};
+pub(crate) use super::pasteboard::{
+    MacosPasteboardReadResult, clear_general_pasteboard, convert_tiff_to_png_with_dims,
+    general_pasteboard_change_count, query_general_pasteboard_access_behavior,
+    read_general_pasteboard_types, read_pasteboard_raw, write_pasteboard_batch,
+    write_pasteboard_payload,
 };
 
 #[repr(C)]
@@ -47,6 +39,17 @@ unsafe extern "C" {
         context: *mut c_void,
         work: unsafe extern "C" fn(*mut c_void),
     );
+    fn dispatch_sync_f(
+        queue: *const DispatchQueueOpaque,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+}
+
+/// Returns `true` when the calling thread is AppKit's main thread.
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: `+[NSThread isMainThread]` is thread-safe and callable from any thread.
+    unsafe { msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) }
 }
 
 /// Schedules a non-reentrant callback on the macOS main GCD queue so AppKit modal tracking loops
@@ -56,6 +59,44 @@ pub(crate) fn dispatch_main_async(context: *mut c_void, work: unsafe extern "C" 
     // `dispatch_async_f` invokes `work(context)` asynchronously on the main thread.
     unsafe {
         dispatch_async_f(&raw const _dispatch_main_q, context, work);
+    }
+}
+
+/// Executes `f` synchronously on the macOS main thread.
+///
+/// Calls `f` inline when already executing on the main thread (avoiding `dispatch_sync` deadlock),
+/// otherwise hops onto `_dispatch_main_q` via `dispatch_sync_f` inside a fresh autorelease pool.
+pub(crate) fn run_on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    if is_main_thread() {
+        let _pool = AutoreleasePool::new();
+        return f();
+    }
+    struct SyncEnvelope<F, R> {
+        func: Option<F>,
+        result: std::mem::MaybeUninit<R>,
+    }
+    unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: `ctx` points to the stack-pinned `SyncEnvelope<F, R>` valid for the duration of
+        // `dispatch_sync_f` on the caller stack frame.
+        let envelope = unsafe { &mut *ctx.cast::<SyncEnvelope<F, R>>() };
+        if let Some(func) = envelope.func.take() {
+            envelope.result.write(func());
+        }
+    }
+    let mut envelope = SyncEnvelope {
+        func: Some(f),
+        result: std::mem::MaybeUninit::uninit(),
+    };
+    // SAFETY: `dispatch_sync_f` blocks until `trampoline` runs `func()` to completion and writes
+    // `envelope.result` exactly once before returning on the calling thread.
+    unsafe {
+        dispatch_sync_f(
+            &raw const _dispatch_main_q,
+            (&mut envelope as *mut SyncEnvelope<F, R>).cast::<c_void>(),
+            trampoline::<F, R>,
+        );
+        envelope.result.assume_init()
     }
 }
 
@@ -81,7 +122,7 @@ pub(crate) fn own_panel_holds_key() -> bool {
     let _pool = AutoreleasePool::new();
     // SAFETY: Only query AppKit windows on the main thread. The paste worker reads the cache.
     let observed = unsafe {
-        if msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) {
+        if is_main_thread() {
             let app = shared_application();
             let key = msg_ptr0(app, sel(c"keyWindow"));
             let holds = if key.is_null() {
@@ -90,7 +131,12 @@ pub(crate) fn own_panel_holds_key() -> bool {
                 let is_key = msg_bool0(key, sel(c"isKeyWindow"));
                 let is_vis = msg_bool0(key, sel(c"isVisible"));
                 let style = msg_usize0(key, sel(c"styleMask"));
-                is_own_visible_panel_key(is_key, is_vis, style)
+                let roles = global_window_roles();
+                let key_addr = key as usize;
+                let registered_role = roles.get(WindowRole::Main) == key_addr
+                    || roles.get(WindowRole::HoverPreview) == key_addr
+                    || roles.get(WindowRole::TrayMenu) == key_addr;
+                is_own_visible_panel_key_with_role(is_key, is_vis, style, registered_role)
             };
             Some(holds)
         } else {
@@ -100,8 +146,13 @@ pub(crate) fn own_panel_holds_key() -> bool {
     resolve_panel_key_focus(&OWN_PANEL_HOLDS_KEY, observed)
 }
 
-const fn is_own_visible_panel_key(is_key: bool, is_visible: bool, style: usize) -> bool {
-    is_key && is_visible && is_main_panel_style(style)
+const fn is_own_visible_panel_key_with_role(
+    is_key: bool,
+    is_visible: bool,
+    style: usize,
+    registered_role: bool,
+) -> bool {
+    is_key && is_visible && (registered_role || is_main_panel_style(style))
 }
 
 /// Raises `win` to the front of its assigned window level and grants AppKit `keyWindow` focus
@@ -132,27 +183,6 @@ fn resolve_panel_key_focus(cache: &AtomicBool, observed: Option<bool>) -> bool {
 const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
 pub(crate) const NS_WINDOW_SHARING_NONE: usize = 0;
 pub(crate) const NS_WINDOW_SHARING_READ_ONLY: usize = 1;
-const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
-
-pub(crate) struct MacosRawPasteboard {
-    pub(crate) formats: Vec<String>,
-    pub(crate) os_confidential: bool,
-    pub(crate) deferred_word_link_object: bool,
-    pub(crate) files: Vec<String>,
-    pub(crate) plain_text: Option<String>,
-    pub(crate) html: Option<String>,
-    pub(crate) rtf: Option<String>,
-    pub(crate) native_png: Option<Vec<u8>>,
-    pub(crate) raw_tiff: Option<Vec<u8>>,
-    pub(crate) native_formats: Vec<CapturedNativeFormat>,
-}
-
-pub(crate) enum MacosPasteboardReadResult {
-    Ready(MacosRawPasteboard),
-    ConfidentialBlocked,
-    TornChangeCount,
-    Unavailable,
-}
 
 pub(crate) unsafe fn shared_application() -> *mut c_void {
     // SAFETY: Queries `[NSApplication sharedApplication]`.
@@ -446,29 +476,33 @@ pub(crate) unsafe fn set_window_becomes_key_only_if_needed(win: *mut c_void, ena
 
 /// Synchronously relinquishes AppKit `keyWindow` status across all ClipboardX panels and
 /// deactivates `NSApp` so synthetic `Cmd+V` keystrokes land cleanly in the external paste target.
-pub(crate) unsafe fn relinquish_all_own_key_windows() {
-    // SAFETY: Executes on an AppKit-capable thread inside an active autorelease pool; restores
-    // `becomesKeyOnlyIfNeeded = true` on the main panel, resigns any active `keyWindow`, and
-    // clears `OWN_PANEL_HOLDS_KEY`.
-    unsafe {
-        if let Some(main_win) = resolve_role_window(WindowRole::Main) {
-            set_window_becomes_key_only_if_needed(main_win, true);
-            if msg_bool0(main_win, sel(c"isKeyWindow")) {
-                msg_void0(main_win, sel(c"resignKeyWindow"));
+///
+/// Always marshals onto the AppKit main thread when called from background paste/autofill workers.
+pub(crate) fn relinquish_all_own_key_windows() {
+    run_on_main_thread_sync(|| {
+        // SAFETY: Guaranteed to execute on the macOS main thread inside an autorelease pool;
+        // restores `becomesKeyOnlyIfNeeded = true` on the main panel, resigns any active
+        // `keyWindow`, and deactivates `NSApp`.
+        unsafe {
+            if let Some(main_win) = resolve_role_window(WindowRole::Main) {
+                set_window_becomes_key_only_if_needed(main_win, true);
+                if msg_bool0(main_win, sel(c"isKeyWindow")) {
+                    msg_void0(main_win, sel(c"resignKeyWindow"));
+                }
+            }
+            let app = shared_application();
+            if !app.is_null() {
+                let key = msg_ptr0(app, sel(c"keyWindow"));
+                if !key.is_null() {
+                    msg_void0(key, sel(c"resignKeyWindow"));
+                }
+                if msg_bool0(app, sel(c"isActive")) {
+                    msg_void0(app, sel(c"deactivate"));
+                }
             }
         }
-        let app = shared_application();
-        if !app.is_null() {
-            let key = msg_ptr0(app, sel(c"keyWindow"));
-            if !key.is_null() {
-                msg_void0(key, sel(c"resignKeyWindow"));
-            }
-            if msg_bool0(app, sel(c"isActive")) {
-                msg_void0(app, sel(c"deactivate"));
-            }
-        }
-    }
-    set_own_panel_holds_key(false);
+        set_own_panel_holds_key(false);
+    });
 }
 
 /// Configures an AppKit `NSWindow` for GPUI-rendered custom drop shadows by enforcing zero-alpha
@@ -773,38 +807,6 @@ pub(crate) fn main_window_center_phys(
     Some((l + (r - l) / 2, t + (b - t) / 2))
 }
 
-pub(crate) fn general_pasteboard_change_count() -> Option<u64> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Queries `[[NSPasteboard generalPasteboard] changeCount]` (`NSInteger`).
-    let count = unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return None;
-        }
-        msg_isize0(pb, sel(c"changeCount"))
-    };
-    u64::try_from(count).ok()
-}
-
-/// Queries macOS 15.4+ / Tahoe `[[NSPasteboard generalPasteboard] accessBehavior]`, returning
-/// `None` on earlier macOS releases where the selector is absent.
-pub(crate) fn query_general_pasteboard_access_behavior() -> Option<isize> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Guards `accessBehavior` behind `respondsToSelector:` so older AppKit runtimes never
-    // raise an unrecognized-selector exception.
-    unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return None;
-        }
-        let access_sel = sel(c"accessBehavior");
-        if !msg_bool1_ptr(pb, sel(c"respondsToSelector:"), access_sel) {
-            return None;
-        }
-        Some(msg_isize0(pb, access_sel))
-    }
-}
-
 /// Constructs an autoreleased `NSImage` backed by an AppKit-owned `NSBitmapImageRep` populated
 /// from top-down premultiplied 32-bit RGBA pixels.
 ///
@@ -865,503 +867,9 @@ pub(crate) unsafe fn build_nsimage_from_premultiplied_rgba(
     }
 }
 
-pub(crate) fn read_general_pasteboard_types() -> Vec<String> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Reads `[NSPasteboard generalPasteboard].types` inside an active autorelease pool.
-    unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return Vec::new();
-        }
-        read_types_from_pasteboard_ptr(pb)
-    }
-}
-
-unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
-    // SAFETY: Caller guarantees `pb` is a live `NSPasteboard*` within an autorelease pool.
-    unsafe {
-        let types = msg_ptr0(pb, sel(c"types"));
-        if !is_nsarray_instance(types) {
-            return Vec::new();
-        }
-        let count = msg_usize0(types, sel(c"count"));
-        let obj_at = sel(c"objectAtIndex:");
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let item = msg_ptr1_usize(types, obj_at, i);
-            if let Some(name) = nsstring_to_rust_lossless(item) {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_owned());
-                }
-            }
-        }
-        out
-    }
-}
-
-const MAX_MACOS_FILE_PATH_BYTES: usize = 32_768;
-
-pub(crate) fn read_pasteboard_raw(
-    check_confidential: bool,
-    max_text_bytes: usize,
-    max_image_bytes: usize,
-    collect_native_raw: bool,
-) -> MacosPasteboardReadResult {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Reads `NSPasteboard.generalPasteboard` types, changeCount, items, strings, and data
-    // buffers within a single autorelease pool scope on this thread.
-    unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return MacosPasteboardReadResult::Unavailable;
-        }
-        let change_sel = sel(c"changeCount");
-        let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
-        let formats = read_types_from_pasteboard_ptr(pb);
-        let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
-        if plan.block_confidential {
-            return MacosPasteboardReadResult::ConfidentialBlocked;
-        }
-
-        let mut files = Vec::new();
-        if plan.read_files {
-            if let Some(&file_uti_name) =
-                select_declared_macos_pasteboard_utis(&formats, MACOS_FILE_URL_PASTEBOARD_TYPES)
-                    .first()
-                && let Some(file_uti) = rust_to_nsstring(file_uti_name)
-            {
-                let items = msg_ptr0(pb, sel(c"pasteboardItems"));
-                if is_nsarray_instance(items) {
-                    let item_count = msg_usize0(items, sel(c"count")).min(4_096);
-                    let obj_at = sel(c"objectAtIndex:");
-                    let str_for_type = sel(c"stringForType:");
-                    let url_cls = cls(c"NSURL");
-                    let url_with_str = sel(c"URLWithString:");
-                    let file_path_url_sel = sel(c"filePathURL");
-                    let path_sel = sel(c"path");
-
-                    for i in 0..item_count {
-                        let pb_item = msg_ptr1_usize(items, obj_at, i);
-                        let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
-                        if !is_nsstring_instance(url_ns_str) {
-                            continue;
-                        }
-                        let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
-                        if ns_url.is_null() {
-                            continue;
-                        }
-                        let resolved_url = {
-                            let fp = msg_ptr0(ns_url, file_path_url_sel);
-                            if fp.is_null() { ns_url } else { fp }
-                        };
-                        let path_ns = msg_ptr0(resolved_url, path_sel);
-                        if let Some(p) =
-                            nsstring_to_rust_bounded(path_ns, MAX_MACOS_FILE_PATH_BYTES)
-                                .into_ready()
-                            && !p.trim().is_empty()
-                        {
-                            files.push(p);
-                        }
-                    }
-                }
-            }
-            if files.is_empty()
-                && let Some(&legacy_uti_name) = select_declared_macos_pasteboard_utis(
-                    &formats,
-                    MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
-                )
-                .first()
-                && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
-            {
-                let plist = msg_ptr1_ptr(pb, sel(c"propertyListForType:"), legacy_uti.cast_const());
-                if is_nsarray_instance(plist) {
-                    let count = msg_usize0(plist, sel(c"count")).min(4_096);
-                    let obj_at = sel(c"objectAtIndex:");
-                    for i in 0..count {
-                        let elem = msg_ptr1_usize(plist, obj_at, i);
-                        if let Some(p) =
-                            nsstring_to_rust_bounded(elem, MAX_MACOS_FILE_PATH_BYTES).into_ready()
-                            && !p.trim().is_empty()
-                        {
-                            files.push(p);
-                        }
-                    }
-                }
-            }
-        }
-
-        let str_for_type = sel(c"stringForType:");
-        let data_for_type = sel(c"dataForType:");
-
-        let read_first_string =
-            |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<String> {
-                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
-                    let Some(uti) = rust_to_nsstring(uti_name) else {
-                        return MacosBoundedReadOutcome::EmptyOrInvalid;
-                    };
-                    let str_outcome = nsstring_to_rust_bounded(
-                        msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
-                        limit,
-                    );
-                    if !matches!(str_outcome, MacosBoundedReadOutcome::EmptyOrInvalid)
-                        || !is_macos_utf16_pasteboard_uti(uti_name)
-                    {
-                        return str_outcome;
-                    }
-                    match nsdata_to_vec_bounded(
-                        msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                        macos_utf16_raw_byte_budget(limit),
-                    ) {
-                        MacosBoundedReadOutcome::Ready(raw) => {
-                            decode_macos_utf16_pasteboard_bytes(uti_name, &raw, limit)
-                        }
-                        MacosBoundedReadOutcome::Oversized => MacosBoundedReadOutcome::Oversized,
-                        MacosBoundedReadOutcome::EmptyOrInvalid => {
-                            MacosBoundedReadOutcome::EmptyOrInvalid
-                        }
-                    }
-                })
-            };
-
-        let read_first_data =
-            |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<Vec<u8>> {
-                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
-                    let Some(uti) = rust_to_nsstring(uti_name) else {
-                        return MacosBoundedReadOutcome::EmptyOrInvalid;
-                    };
-                    nsdata_to_vec_bounded(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
-                })
-            };
-
-        let plain_text = if plan.read_plain_text {
-            read_first_string(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes).into_ready()
-        } else {
-            None
-        };
-
-        let html = if plan.read_html {
-            read_first_string(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes).into_ready()
-        } else {
-            None
-        };
-
-        let rtf = if plan.read_rtf {
-            read_first_data(MACOS_RTF_PASTEBOARD_TYPES, max_text_bytes)
-                .into_ready()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-
-        let png_outcome = if plan.read_png {
-            read_first_data(MACOS_PNG_PASTEBOARD_TYPES, max_image_bytes)
-        } else {
-            MacosBoundedReadOutcome::EmptyOrInvalid
-        };
-
-        let raw_tiff = if should_fallback_to_macos_tiff(plan.allow_tiff_fallback, &png_outcome) {
-            read_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes).into_ready()
-        } else {
-            None
-        };
-        let native_png = png_outcome.into_ready();
-
-        let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
-        if plan.collect_native_raw {
-            let length_sel = sel(c"length");
-            for fmt in &formats {
-                let remaining = collector.remaining_budget_bytes();
-                if remaining == 0 || !collector.can_accept_name(fmt) {
-                    continue;
-                }
-                let Some(ns_uti) = rust_to_nsstring(fmt) else {
-                    continue;
-                };
-                let ns_data = msg_ptr1_ptr(pb, data_for_type, ns_uti.cast_const());
-                if !is_nsdata_instance(ns_data) {
-                    continue;
-                }
-                let byte_len = msg_usize0(ns_data, length_sel);
-                if !collector.can_accept_len(byte_len) {
-                    continue;
-                }
-                let limit = remaining.min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
-                if let Some(bytes) = nsdata_to_vec(ns_data, limit) {
-                    let _ = collector.try_push(fmt.clone(), bytes);
-                }
-            }
-        }
-
-        let change_after = u64::try_from(msg_isize0(pb, change_sel)).ok();
-        if is_pasteboard_change_count_torn(change_before, change_after) {
-            return MacosPasteboardReadResult::TornChangeCount;
-        }
-
-        MacosPasteboardReadResult::Ready(MacosRawPasteboard {
-            formats,
-            os_confidential: plan.os_confidential,
-            deferred_word_link_object: plan.deferred_word_link_object,
-            files,
-            plain_text,
-            html,
-            rtf,
-            native_png,
-            raw_tiff,
-            native_formats: collector.finish(),
-        })
-    }
-}
-
-pub(crate) fn convert_tiff_to_png_with_dims(
-    tiff_bytes: &[u8],
-    max_image_bytes: usize,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Converts `NSData` TIFF bytes via AppKit `NSBitmapImageRep` into PNG bytes.
-    let png_bytes = unsafe {
-        let tiff_data = slice_to_nsdata(tiff_bytes)?;
-        let rep = msg_ptr1_ptr(
-            cls(c"NSBitmapImageRep"),
-            sel(c"imageRepWithData:"),
-            tiff_data.cast_const(),
-        );
-        if rep.is_null() {
-            return None;
-        }
-        let empty_dict = msg_ptr0(cls(c"NSDictionary"), sel(c"dictionary"));
-        let png_data = msg_ptr2_usize_ptr(
-            rep,
-            sel(c"representationUsingType:properties:"),
-            NS_BITMAP_IMAGE_FILE_TYPE_PNG,
-            empty_dict,
-        );
-        nsdata_to_vec(png_data, max_image_bytes)?
-    };
-    let (w, h) = read_png_ihdr_dimensions(&png_bytes)?;
-    Some((png_bytes, w, h))
-}
-
-pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Invokes `[[NSPasteboard generalPasteboard] clearContents]`.
-    unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return Err(PlatformError::Clipboard(
-                "NSPasteboard.generalPasteboard unavailable".to_owned(),
-            ));
-        }
-        let _ = msg_isize0(pb, sel(c"clearContents"));
-    }
-    Ok(())
-}
-
-fn write_pasteboard_transaction(
-    payload: &ClipboardPayload,
-    native_formats: &[CapturedNativeFormat],
-    staged_file_paths: &[String],
-    sensitivity: ClipboardSensitivity,
-) -> Result<(), PlatformError> {
-    let _pool = AutoreleasePool::new();
-    // SAFETY: Clears `NSPasteboard.generalPasteboard` once and populates canonical UTI
-    // representations, optional staged file URLs for dual-channel image paste, and validated
-    // macOS-native custom pasteboard types.
-    unsafe {
-        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-        if pb.is_null() {
-            return Err(PlatformError::Clipboard(
-                "NSPasteboard.generalPasteboard unavailable".to_owned(),
-            ));
-        }
-        let _ = msg_isize0(pb, sel(c"clearContents"));
-
-        let set_str = sel(c"setString:forType:");
-        let set_data = sel(c"setData:forType:");
-
-        match payload {
-            ClipboardPayload::Text { plain } => {
-                let ns_str = rust_to_nsstring(plain).ok_or_else(|| {
-                    PlatformError::Clipboard("encode UTF-8 text failed".to_owned())
-                })?;
-                let uti = rust_to_nsstring("public.utf8-plain-text")
-                    .ok_or_else(|| PlatformError::Clipboard("encode UTI failed".to_owned()))?;
-                if !msg_bool2_ptr_ptr(pb, set_str, ns_str, uti) {
-                    return Err(PlatformError::Clipboard(
-                        "NSPasteboard setString:forType: failed".to_owned(),
-                    ));
-                }
-            }
-            ClipboardPayload::RichText { plain, html, rtf } => {
-                let mut wrote_plain = false;
-                let mut wrote_html = false;
-                let mut wrote_rtf = false;
-                if let (Some(ns_str), Some(uti)) = (
-                    rust_to_nsstring(plain),
-                    rust_to_nsstring("public.utf8-plain-text"),
-                ) {
-                    wrote_plain = msg_bool2_ptr_ptr(pb, set_str, ns_str, uti);
-                }
-                if let Some(h) = html {
-                    let clean_html = normalize_html_for_clipboard_write(h);
-                    if !clean_html.is_empty()
-                        && let (Some(ns_html), Some(uti)) = (
-                            rust_to_nsstring(&clean_html),
-                            rust_to_nsstring("public.html"),
-                        )
-                    {
-                        wrote_html = msg_bool2_ptr_ptr(pb, set_str, ns_html, uti);
-                    }
-                }
-                if let Some(r) = rtf
-                    && !r.is_empty()
-                    && let (Some(ns_rtf), Some(uti)) = (
-                        slice_to_nsdata(r.as_bytes()),
-                        rust_to_nsstring("public.rtf"),
-                    )
-                {
-                    wrote_rtf = msg_bool2_ptr_ptr(pb, set_data, ns_rtf, uti);
-                }
-                validate_macos_richtext_write_outcome(wrote_plain, wrote_html, wrote_rtf)?;
-            }
-            ClipboardPayload::Image { png_bytes, .. } => {
-                let ns_png = slice_to_nsdata(png_bytes)
-                    .ok_or_else(|| PlatformError::Clipboard("encode NSData failed".to_owned()))?;
-                let uti = rust_to_nsstring("public.png")
-                    .ok_or_else(|| PlatformError::Clipboard("encode PNG UTI failed".to_owned()))?;
-                if !msg_bool2_ptr_ptr(pb, set_data, ns_png, uti) {
-                    return Err(PlatformError::Clipboard(
-                        "NSPasteboard setData:forType: public.png failed".to_owned(),
-                    ));
-                }
-                if let Some(first_path) = staged_file_paths
-                    .iter()
-                    .map(|p| p.trim())
-                    .find(|p| !p.is_empty())
-                    && let Some(ns_path) = rust_to_nsstring(first_path)
-                {
-                    let ns_url = msg_ptr1_ptr(
-                        cls(c"NSURL"),
-                        sel(c"fileURLWithPath:"),
-                        ns_path.cast_const(),
-                    );
-                    if !ns_url.is_null() {
-                        let abs_url_str = msg_ptr0(ns_url, sel(c"absoluteString"));
-                        if !abs_url_str.is_null()
-                            && let Some(file_uti) = rust_to_nsstring("public.file-url")
-                        {
-                            let _ = msg_bool2_ptr_ptr(pb, set_str, abs_url_str, file_uti);
-                        }
-                    }
-                }
-            }
-            ClipboardPayload::Files { paths } => {
-                let arr = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
-                let add_obj = sel(c"addObject:");
-                let url_cls = cls(c"NSURL");
-                let file_url_sel = sel(c"fileURLWithPath:");
-                for p in paths {
-                    let trimmed = p.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Some(ns_path) = rust_to_nsstring(trimmed) {
-                        let ns_url = msg_ptr1_ptr(url_cls, file_url_sel, ns_path.cast_const());
-                        if !ns_url.is_null() {
-                            msg_void1_ptr(arr, add_obj, ns_url);
-                        }
-                    }
-                }
-                if msg_usize0(arr, sel(c"count")) == 0
-                    || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr)
-                {
-                    return Err(PlatformError::Clipboard(
-                        "NSPasteboard writeObjects: file URLs failed".to_owned(),
-                    ));
-                }
-            }
-        }
-
-        let mut seen_types: Vec<&str> = Vec::new();
-        let mut total_written: usize = 0;
-        for nf in native_formats {
-            if nf.os_kind != OsKind::MacOs {
-                continue;
-            }
-            let trimmed = nf.format_name.trim();
-            if trimmed.is_empty()
-                || nf.bytes.is_empty()
-                || nf.bytes.len() > MAX_SINGLE_NATIVE_FORMAT_BYTES
-                || is_forbidden_native_raw_format(trimmed)
-                || seen_types
-                    .iter()
-                    .any(|prev| prev.eq_ignore_ascii_case(trimmed))
-            {
-                continue;
-            }
-            let Some(next_total) = total_written.checked_add(nf.bytes.len()) else {
-                continue;
-            };
-            if next_total > MAX_TOTAL_NATIVE_BATCH_BYTES {
-                continue;
-            }
-            if let (Some(ns_raw), Some(ns_uti)) =
-                (slice_to_nsdata(&nf.bytes), rust_to_nsstring(trimmed))
-            {
-                let _ = msg_bool2_ptr_ptr(pb, set_data, ns_raw, ns_uti);
-                seen_types.push(trimmed);
-                total_written = next_total;
-            }
-        }
-        if sensitivity.is_confidential() {
-            for marker in macos_emitted_confidential_markers() {
-                let ns_data = slice_to_nsdata(marker.payload).ok_or_else(|| {
-                    PlatformError::Clipboard(format!(
-                        "encode NSData for macOS privacy UTI `{}` failed",
-                        marker.format_name
-                    ))
-                })?;
-                let ns_uti = rust_to_nsstring(marker.format_name).ok_or_else(|| {
-                    PlatformError::Clipboard(format!(
-                        "encode macOS privacy UTI `{}` failed",
-                        marker.format_name
-                    ))
-                })?;
-                if !msg_bool2_ptr_ptr(pb, set_data, ns_data, ns_uti) {
-                    return Err(PlatformError::Clipboard(format!(
-                        "NSPasteboard setData:forType: `{}` failed",
-                        marker.format_name
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
-}
-
-pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(
-        &batch.primary,
-        &batch.native_formats,
-        &batch.staged_file_paths,
-        batch.sensitivity,
-    )
-}
-
-/// Plays a cached in-memory RIFF/WAVE cue asynchronously via AppKit `NSSound` without spawning
-/// external subprocesses or holding open a persistent CoreAudio device stream.
-pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
+fn play_sound_cue_on_main_thread(cue: SoundCue) {
     static COPY_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static PASTE_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-    if !try_acquire_global_audio_cue_slot() {
-        return;
-    }
 
     let _pool = AutoreleasePool::new();
     let slot = match cue {
@@ -1370,8 +878,8 @@ pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
     };
     let sound_addr = *slot.get_or_init(|| {
         let wav = sound_cue_wav_bytes(cue);
-        // SAFETY: Allocates and retains a process-lifetime `NSSound*` initialized from valid
-        // in-memory RIFF/WAVE bytes wrapped in a temporary `NSData*`.
+        // SAFETY: Allocates and retains a process-lifetime `NSSound*` on the main thread from
+        // valid in-memory RIFF/WAVE bytes wrapped in a temporary `NSData*`.
         unsafe {
             let Some(data) = slice_to_nsdata(wav) else {
                 return 0;
@@ -1388,13 +896,38 @@ pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
         return;
     }
     let sound = sound_addr as *mut c_void;
-    // SAFETY: `sound` is a retained `NSSound*` initialized once for the lifetime of the process;
-    // stopping any overlapping playback before `[sound play]` restarts the short cue cleanly.
+    // SAFETY: `sound` is a retained `NSSound*` initialized once on the main thread; stopping any
+    // overlapping playback before `[sound play]` restarts the short cue cleanly.
     unsafe {
         if msg_bool0(sound, sel(c"isPlaying")) {
             msg_void0(sound, sel(c"stop"));
         }
         let _ = msg_bool0(sound, sel(c"play"));
+    }
+}
+
+unsafe extern "C" fn play_sound_cue_trampoline(ctx: *mut c_void) {
+    let cue = match ctx as usize {
+        1 => SoundCue::CopyCaptured,
+        _ => SoundCue::PasteDispatched,
+    };
+    play_sound_cue_on_main_thread(cue);
+}
+
+/// Plays a cached in-memory RIFF/WAVE cue via AppKit `NSSound`, marshalling onto the AppKit main
+/// thread whenever called from background clipboard watcher or paste worker threads.
+pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
+    if !try_acquire_global_audio_cue_slot() {
+        return;
+    }
+    if is_main_thread() {
+        play_sound_cue_on_main_thread(cue);
+    } else {
+        let tag: usize = match cue {
+            SoundCue::CopyCaptured => 1,
+            SoundCue::PasteDispatched => 2,
+        };
+        dispatch_main_async(tag as *mut c_void, play_sound_cue_trampoline);
     }
 }
 
@@ -1404,7 +937,7 @@ mod tests {
 
     use super::{
         AtomicBool, NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL, is_main_panel_style,
-        is_own_visible_panel_key, resolve_panel_key_focus,
+        is_own_visible_panel_key_with_role, resolve_panel_key_focus,
     };
 
     #[test]
@@ -1431,17 +964,21 @@ mod tests {
 
     #[test]
     fn counterexample_hidden_or_status_bar_window_never_counts_as_holding_panel_key() {
-        assert!(!is_own_visible_panel_key(
+        assert!(!is_own_visible_panel_key_with_role(
             true,
             false,
-            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
+            true
         ));
-        assert!(!is_own_visible_panel_key(true, true, 0));
-        assert!(is_own_visible_panel_key(
+        assert!(!is_own_visible_panel_key_with_role(true, true, 0, false));
+        assert!(is_own_visible_panel_key_with_role(
             true,
             true,
-            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL,
+            false
         ));
+        // Registered role windows (e.g. HoverPreview or TrayMenu) count even without nonactivating style.
+        assert!(is_own_visible_panel_key_with_role(true, true, 0, true));
     }
 
     #[test]

@@ -3,9 +3,15 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use cbx_model::PlatformError;
+use cbx_platform_shared::MACOS_VK_ANSI_V;
 
+use super::appkit;
 use super::objc::CgRect;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -13,6 +19,15 @@ const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL: u32 = 0;
 const K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG: u32 = 1;
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+const K_UC_KEY_ACTION_DOWN: u16 = 0;
+const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1 << 0;
+const K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY: isize = 4;
+const KEYCODE_CACHE_UNSET: u16 = u16::MAX;
+const SYNTHETIC_KEY_DOWN_UP_GAP: Duration = Duration::from_millis(3);
+
+static CACHED_PASTE_V_KEYCODE: AtomicU16 = AtomicU16::new(KEYCODE_CACHE_UNSET);
+static INPUT_SOURCE_OBSERVER_INSTALLED: OnceLock<()> = OnceLock::new();
 
 pub(crate) const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
 pub(crate) const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
@@ -91,6 +106,47 @@ unsafe extern "C" {
     ) -> *const c_void;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+    fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+    fn CFNotificationCenterGetDistributedCenter() -> *const c_void;
+    fn CFNotificationCenterAddObserver(
+        center: *const c_void,
+        observer: *const c_void,
+        callback: unsafe extern "C" fn(
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ),
+        name: *const c_void,
+        object: *const c_void,
+        suspension_behavior: isize,
+    );
+}
+
+#[cfg_attr(target_vendor = "apple", link(name = "Carbon", kind = "framework"))]
+unsafe extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    static kTISPropertyInputSourceID: *const c_void;
+    static kTISNotifySelectedKeyboardInputSourceChanged: *const c_void;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(
+        input_source: *const c_void,
+        property_key: *const c_void,
+    ) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
 }
 
 #[cfg_attr(
@@ -107,6 +163,7 @@ unsafe extern "C" {
         rect: *mut CgRect,
     ) -> bool;
     fn CGEventSourceCreate(state_id: i32) -> *const c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *const c_void, seconds: f64);
     fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
         source: *const c_void,
         filter: u32,
@@ -261,18 +318,133 @@ pub(crate) fn is_left_mouse_button_down() -> bool {
     unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) }
 }
 
+unsafe extern "C" fn on_input_source_changed(
+    _center: *const c_void,
+    _observer: *mut c_void,
+    _name: *const c_void,
+    _object: *const c_void,
+    _user_info: *const c_void,
+) {
+    CACHED_PASTE_V_KEYCODE.store(KEYCODE_CACHE_UNSET, Ordering::Release);
+}
+
+fn ensure_input_source_change_observer() {
+    INPUT_SOURCE_OBSERVER_INSTALLED.get_or_init(|| {
+        // SAFETY: Registers a process-lifetime distributed notification observer on
+        // `kTISNotifySelectedKeyboardInputSourceChanged` so layout switches invalidate the cached
+        // `'v'` virtual keycode immediately.
+        unsafe {
+            let center = CFNotificationCenterGetDistributedCenter();
+            let notif_name = kTISNotifySelectedKeyboardInputSourceChanged;
+            if !center.is_null() && !notif_name.is_null() {
+                CFNotificationCenterAddObserver(
+                    center,
+                    null(),
+                    on_input_source_changed,
+                    notif_name,
+                    null(),
+                    K_CF_NOTIFICATION_SUSPENSION_BEHAVIOR_DELIVER_IMMEDIATELY,
+                );
+            }
+        }
+    });
+}
+
+/// Returns `true` when the macOS TIS input-source identifier uses QWERTY positions while the
+/// Command modifier is held (e.g. `com.apple.keylayout.DVORAK-QWERTYCMD`).
+pub(crate) fn is_macos_qwerty_command_layout(input_source_id: &str) -> bool {
+    let lower = input_source_id.to_ascii_lowercase();
+    lower.contains("qwertycmd") || lower.contains("dvorak-qwerty")
+}
+
+fn query_paste_v_keycode_on_main_thread() -> u16 {
+    ensure_input_source_change_observer();
+    // SAFETY: Executes strictly on the macOS main thread as required by Carbon Text Input Services;
+    // `TISCopyCurrentKeyboardLayoutInputSource` returns an owned `TISInputSourceRef` released via
+    // `CfGuard`, and `TISGetInputSourceProperty` follows the Get Rule.
+    unsafe {
+        let source_raw = TISCopyCurrentKeyboardLayoutInputSource();
+        let Some(source) = CfGuard::from_owned(source_raw) else {
+            return MACOS_VK_ANSI_V;
+        };
+
+        let id_key = kTISPropertyInputSourceID;
+        if !id_key.is_null() {
+            let id_cf = TISGetInputSourceProperty(source.as_ptr(), id_key);
+            if let Some(id_str) = cfstring_to_rust(id_cf)
+                && is_macos_qwerty_command_layout(&id_str)
+            {
+                return MACOS_VK_ANSI_V;
+            }
+        }
+
+        let layout_key = kTISPropertyUnicodeKeyLayoutData;
+        if layout_key.is_null() {
+            return MACOS_VK_ANSI_V;
+        }
+        let layout_data = TISGetInputSourceProperty(source.as_ptr(), layout_key);
+        if layout_data.is_null() {
+            return MACOS_VK_ANSI_V;
+        }
+        let layout_ptr = CFDataGetBytePtr(layout_data).cast::<c_void>();
+        if layout_ptr.is_null() {
+            return MACOS_VK_ANSI_V;
+        }
+
+        let kbd_type = u32::from(LMGetKbdType());
+        for vk in 0u16..128u16 {
+            let mut dead_key_state: u32 = 0;
+            let mut actual_len: usize = 0;
+            let mut chars = [0u16; 4];
+            let status = UCKeyTranslate(
+                layout_ptr,
+                vk,
+                K_UC_KEY_ACTION_DOWN,
+                0,
+                kbd_type,
+                K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+                &mut dead_key_state,
+                chars.len(),
+                &mut actual_len,
+                chars.as_mut_ptr(),
+            );
+            if status == 0
+                && actual_len == 1
+                && (chars[0] == u16::from(b'v') || chars[0] == u16::from(b'V'))
+            {
+                return vk;
+            }
+        }
+        MACOS_VK_ANSI_V
+    }
+}
+
+/// Resolves the macOS virtual keycode for `'v'` under the active keyboard layout (supporting
+/// Dvorak, Colemak, AZERTY, and `Dvorak - QWERTY ⌘`), caching the result atomically and
+/// invalidating automatically on input-source changes.
+pub(crate) fn resolve_paste_v_keycode() -> u16 {
+    let cached = CACHED_PASTE_V_KEYCODE.load(Ordering::Acquire);
+    if cached != KEYCODE_CACHE_UNSET {
+        return cached;
+    }
+    let resolved = appkit::run_on_main_thread_sync(query_paste_v_keycode_on_main_thread);
+    CACHED_PASTE_V_KEYCODE.store(resolved, Ordering::Release);
+    resolved
+}
+
 pub(crate) fn post_key_event(
     keycode: u16,
     flags: u64,
     local_filter_mask: u32,
 ) -> Result<(), PlatformError> {
-    // SAFETY: Creates an owned `CGEventSourceRef` (when available) and paired owned `CGEventRef`s
-    // for key-down and key-up; every CoreFoundation reference is wrapped in `CfGuard` so
-    // `CFRelease` runs unconditionally on all exit paths.
+    // SAFETY: Creates a private owned `CGEventSourceRef` with zero suppression interval (avoiding
+    // CoreGraphics's default 250ms hardware-keystroke swallowing window) and paired owned
+    // `CGEventRef`s for key-down and key-up; every reference is released via `CfGuard`.
     unsafe {
-        let source_raw = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION);
+        let source_raw = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
         let source = CfGuard::from_owned(source_raw);
         let source_ptr = if let Some(ref src) = source {
+            CGEventSourceSetLocalEventsSuppressionInterval(src.as_ptr(), 0.0);
             CGEventSourceSetLocalEventsFilterDuringSuppressionState(
                 src.as_ptr(),
                 local_filter_mask,
@@ -302,7 +474,30 @@ pub(crate) fn post_key_event(
         CGEventSetFlags(down.as_ptr().cast_mut(), flags);
         CGEventSetFlags(up.as_ptr().cast_mut(), flags);
         CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr().cast_mut());
+        thread::sleep(SYNTHETIC_KEY_DOWN_UP_GAP);
         CGEventPost(K_CG_HID_EVENT_TAP, up.as_ptr().cast_mut());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_macos_qwerty_command_layout;
+
+    #[test]
+    fn counterexample_dvorak_qwerty_cmd_keeps_ansi_v_while_pure_dvorak_maps_dynamically() {
+        assert!(is_macos_qwerty_command_layout(
+            "com.apple.keylayout.DVORAK-QWERTYCMD"
+        ));
+        assert!(is_macos_qwerty_command_layout(
+            "com.apple.keylayout.Dvorak-Qwerty"
+        ));
+        assert!(!is_macos_qwerty_command_layout(
+            "com.apple.keylayout.Dvorak"
+        ));
+        assert!(!is_macos_qwerty_command_layout(
+            "com.apple.keylayout.Colemak"
+        ));
+        assert!(!is_macos_qwerty_command_layout("com.apple.keylayout.US"));
+    }
 }

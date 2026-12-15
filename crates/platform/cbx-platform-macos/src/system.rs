@@ -39,28 +39,25 @@ pub enum MacosMemoryTrimScope {
     WorkingSet,
 }
 
-/// Pure plan describing the dual-allocator macOS reclamation actions executed by
+/// Pure plan describing the Apple `libsystem_malloc` reclamation actions executed by
 /// [`MacosSystemBackend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacosMemoryTrimPlan {
     pub rtld_default_addr: isize,
-    pub invoke_mimalloc_collect_force: bool,
     pub invoke_malloc_zone_pressure_relief_all_zones: bool,
     pub pressure_relief_goal_bytes: usize,
 }
 
 /// Builds the macOS memory reclamation plan for `scope`.
 ///
-/// Both scopes force-collect `mimalloc` v3 (issuing Darwin `MADV_FREE_REUSABLE` for immediate
-/// XNU `phys_footprint` accounting) and call `malloc_zone_pressure_relief(NULL, 0)` across all
-/// Apple `libsystem_malloc` zones used by AppKit, CoreGraphics, CoreText, ImageIO, Metal, and
-/// SQLite.
+/// Both scopes invoke `malloc_zone_pressure_relief(NULL, 0)` across all Apple `libsystem_malloc`
+/// zones shared by Rust (`std::alloc::System`), AppKit, CoreGraphics, CoreText, ImageIO, Metal,
+/// and SQLite.
 pub const fn plan_macos_memory_trim(scope: MacosMemoryTrimScope) -> MacosMemoryTrimPlan {
     match scope {
         MacosMemoryTrimScope::AllocatorCaches | MacosMemoryTrimScope::WorkingSet => {
             MacosMemoryTrimPlan {
                 rtld_default_addr: DARWIN_RTLD_DEFAULT_ADDR,
-                invoke_mimalloc_collect_force: true,
                 invoke_malloc_zone_pressure_relief_all_zones: true,
                 pressure_relief_goal_bytes: 0,
             }
@@ -848,7 +845,6 @@ mod tests {
 
         let working_set = plan_macos_memory_trim(MacosMemoryTrimScope::WorkingSet);
         assert_eq!(working_set.rtld_default_addr, -2);
-        assert!(working_set.invoke_mimalloc_collect_force);
         assert!(working_set.invoke_malloc_zone_pressure_relief_all_zones);
         assert_eq!(working_set.pressure_relief_goal_bytes, 0);
 
@@ -859,14 +855,13 @@ mod tests {
     }
 
     #[test]
-    fn property_macos_memory_trim_plan_always_reclaims_both_mimalloc_and_apple_malloc_zones() {
+    fn property_macos_memory_trim_plan_always_reclaims_apple_malloc_zones() {
         for scope in [
             MacosMemoryTrimScope::AllocatorCaches,
             MacosMemoryTrimScope::WorkingSet,
         ] {
             let plan = plan_macos_memory_trim(scope);
             assert_eq!(plan.rtld_default_addr, DARWIN_RTLD_DEFAULT_ADDR);
-            assert!(plan.invoke_mimalloc_collect_force);
             assert!(plan.invoke_malloc_zone_pressure_relief_all_zones);
             assert_eq!(plan.pressure_relief_goal_bytes, 0);
         }

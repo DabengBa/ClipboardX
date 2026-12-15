@@ -12,8 +12,7 @@ use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, HotkeySlotSpecsWithQueue,
-    MACOS_VK_ANSI_V, macos_virtual_keycode, parse_hotkey_spec,
-    plan_and_register_hotkey_slots_with_queue,
+    macos_virtual_keycode, parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
 };
 use cbx_platform_shared::{
     HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
@@ -36,6 +35,10 @@ pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 /// CoreGraphics Command modifier mask (`kCGEventFlagMaskCommand` / `NX_COMMANDMASK`).
 pub const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
+/// Device-dependent Left Control modifier bit (`NX_DEVICELCTLKEYMASK`).
+pub const K_CG_EVENT_FLAG_DEVICE_LEFT_CONTROL: u64 = 0x0000_0001;
+/// Device-dependent Left Shift modifier bit (`NX_DEVICELSHIFTKEYMASK`).
+pub const K_CG_EVENT_FLAG_DEVICE_LEFT_SHIFT: u64 = 0x0000_0002;
 /// Device-dependent Left Command modifier bit (`NX_DEVICELCMDKEYMASK`).
 ///
 /// Remote Desktop and VM clients inspect device-level modifier bits alongside
@@ -86,11 +89,17 @@ pub const fn paste_command_event_flags() -> u64 {
     K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_DEVICE_LEFT_COMMAND
 }
 
-/// Maps a [`PasteShortcut`] into the corresponding CoreGraphics modifier flag bitmask.
+/// Maps a [`PasteShortcut`] into the corresponding CoreGraphics modifier flag bitmask,
+/// including device-dependent left-modifier bits required by VM/RDP/terminal clients.
 pub const fn paste_event_flags_for_shortcut(shortcut: PasteShortcut) -> u64 {
     match shortcut {
         PasteShortcut::PrimaryV => paste_command_event_flags(),
-        PasteShortcut::CtrlShiftV => K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT,
+        PasteShortcut::CtrlShiftV => {
+            K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_DEVICE_LEFT_CONTROL
+                | K_CG_EVENT_FLAG_MASK_SHIFT
+                | K_CG_EVENT_FLAG_DEVICE_LEFT_SHIFT
+        }
     }
 }
 
@@ -346,8 +355,9 @@ impl InputBackend for MacosInputBackend {
         if let Err(err) = check_macos_accessibility_for_input(self.is_accessibility_trusted()) {
             return Some(Err(err));
         }
+        let v_keycode = ax_cg::resolve_paste_v_keycode();
         Some(ax_cg::post_key_event(
-            MACOS_VK_ANSI_V,
+            v_keycode,
             paste_event_flags_for_shortcut(shortcut),
             paste_local_events_filter_mask(),
         ))
@@ -497,7 +507,10 @@ mod tests {
         let term_flags = paste_event_flags_for_shortcut(PasteShortcut::CtrlShiftV);
         assert_eq!(
             term_flags,
-            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT
+            K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_DEVICE_LEFT_CONTROL
+                | K_CG_EVENT_FLAG_MASK_SHIFT
+                | K_CG_EVENT_FLAG_DEVICE_LEFT_SHIFT
         );
 
         let filter = paste_local_events_filter_mask();

@@ -169,7 +169,7 @@ fn spawn_next_ui_worker(
     *next_worker_id = next_worker_id.wrapping_add(1);
     let env_overrides =
         resolve_worker_env_overrides(spawn_ctx.platform, spawn_ctx.gpu_affinity_disabled);
-    spawn_ui_worker_process(
+    let spawned = spawn_ui_worker_process(
         wid,
         spawn_ctx.cli_data_dir,
         false,
@@ -177,7 +177,12 @@ fn spawn_next_ui_worker(
         &env_overrides,
         spawn_ctx.event_tx.clone(),
         Arc::clone(&spawn_ctx.platform.desktop),
-    )
+    );
+    spawn_ctx
+        .platform
+        .window_focus
+        .set_companion_ui_pid(spawned.as_ref().map(|w| w.child.id()));
+    spawned
 }
 
 fn dispatch_or_spawn_worker(
@@ -191,6 +196,7 @@ fn dispatch_or_spawn_worker(
         if !worker.send(msg) {
             shutdown_worker_gracefully(worker);
             *active_worker = None;
+            spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
         }
     } else {
         *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
@@ -747,6 +753,7 @@ pub fn run_thin_daemon(
                                 retry_settings_tab,
                             );
                         } else {
+                            platform.window_focus.set_companion_ui_pid(None);
                             let cfg_now = shared_config.load();
                             capsule_host.on_worker_exited(&platform, &cfg_now, &caps);
                             let _ = engine.shrink_memory();
@@ -1093,22 +1100,37 @@ pub fn run_thin_daemon(
 
         {
             let cfg_now = shared_config.load();
-            if let Some(CapsuleHostAction::SummonPanel) =
-                capsule_host.poll_tick(&platform, &cfg_now, &caps)
-            {
-                let spawn_ctx = WorkerSpawnContext {
-                    platform: &platform,
-                    cli_data_dir,
-                    event_tx: &event_tx,
-                    gpu_affinity_disabled,
-                };
-                dispatch_or_spawn_worker(
-                    &mut active_worker,
-                    &mut next_worker_id,
-                    &spawn_ctx,
-                    &DaemonToWorkerMsg::ShowPanel,
-                    None,
-                );
+            for action in capsule_host.poll_tick(&platform, &cfg_now, &caps) {
+                match action {
+                    CapsuleHostAction::SummonPanel => {
+                        let spawn_ctx = WorkerSpawnContext {
+                            platform: &platform,
+                            cli_data_dir,
+                            event_tx: &event_tx,
+                            gpu_affinity_disabled,
+                        };
+                        dispatch_or_spawn_worker(
+                            &mut active_worker,
+                            &mut next_worker_id,
+                            &spawn_ctx,
+                            &DaemonToWorkerMsg::ShowPanel,
+                            None,
+                        );
+                    }
+                    CapsuleHostAction::PersistOrigin { x, y } => {
+                        let mut updated = (**shared_config.load()).clone();
+                        if updated.remembered_window_origin != Some((x, y)) {
+                            updated.remembered_window_origin = Some((x, y));
+                            shared_config.store(Arc::new(updated.clone()));
+                            if let Err(err) = config_store.save(&updated) {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to persist dragged native capsule origin"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 

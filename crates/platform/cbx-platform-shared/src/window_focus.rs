@@ -51,6 +51,11 @@ pub trait WindowFocusBackend: Send + Sync {
     /// Returns `true` when the currently focused OS foreground window belongs to this process.
     fn is_own_process_foreground(&self) -> bool;
 
+    /// Records the PID of a companion dual-process UI worker (or `None` when exited) so the thin
+    /// resident daemon treats its spawned UI worker as part of ClipboardX during foreground focus,
+    /// paste-target readiness, and fullscreen checks.
+    fn set_companion_ui_pid(&self, _pid: Option<u32>) {}
+
     /// Lists deduplicated display/executable names of currently running desktop applications.
     fn list_running_desktop_apps(&self) -> Vec<String>;
 
