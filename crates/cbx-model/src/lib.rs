@@ -9,6 +9,7 @@
 
 pub mod capabilities;
 pub mod clip;
+mod clip_title;
 pub mod display_space;
 pub mod error;
 pub mod events;

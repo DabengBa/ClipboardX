@@ -355,10 +355,7 @@ impl HistoryPanel {
                     return;
                 }
                 let _ = weak_scale.update(cx, |p, cx| {
-                    p.image_actual_size = !p.image_actual_size;
-                    p.image_zoom_factor = 1.0;
-                    p.image_pan = (0.0, 0.0);
-                    p.image_pan_drag = None;
+                    p.image_viewport.toggle_actual_size();
                     p.sync_active_image_resolution();
                     cx.notify();
                 });
@@ -370,10 +367,7 @@ impl HistoryPanel {
                         return;
                     }
                     let _ = weak_fit.update(cx, |p, cx| {
-                        p.image_actual_size = actual;
-                        p.image_zoom_factor = 1.0;
-                        p.image_pan = (0.0, 0.0);
-                        p.image_pan_drag = None;
+                        p.image_viewport.set_actual_size(actual);
                         p.sync_active_image_resolution();
                         cx.notify();
                     });
@@ -393,24 +387,25 @@ impl HistoryPanel {
                             .as_ref()
                             .map_or((0, 0), |prep| prep.image_dims);
                         let (next_actual, next_zoom) = step_preview_image_zoom(
-                            p.image_actual_size,
-                            p.image_zoom_factor,
+                            p.image_viewport.actual_size,
+                            p.image_viewport.zoom_factor,
                             wheel_steps,
                             orig_dims,
                             approx_vp,
                         );
-                        p.image_actual_size = next_actual;
-                        p.image_zoom_factor = next_zoom;
+                        p.image_viewport.actual_size = next_actual;
+                        p.image_viewport.zoom_factor = next_zoom;
                         p.sync_active_image_resolution();
                         if !next_actual {
-                            p.image_pan = (0.0, 0.0);
-                            p.image_pan_drag = None;
+                            p.image_viewport.pan = (0.0, 0.0);
+                            p.image_viewport.pan_drag = None;
                         } else if orig_dims.0 > 0 && orig_dims.1 > 0 {
                             let scaled = (
                                 orig_dims.0 as f32 * next_zoom,
                                 orig_dims.1 as f32 * next_zoom,
                             );
-                            p.image_pan = clamp_preview_image_pan(p.image_pan, scaled, approx_vp);
+                            p.image_viewport.pan =
+                                clamp_preview_image_pan(p.image_viewport.pan, scaled, approx_vp);
                         }
                         cx.notify();
                     });
@@ -420,7 +415,7 @@ impl HistoryPanel {
                 let weak_pan_s = cx.weak_entity();
                 move |pos, cx| {
                     let _ = weak_pan_s.update(cx, |p, cx| {
-                        p.image_pan_drag = Some((pos, p.image_pan));
+                        p.image_viewport.pan_drag = Some((pos, p.image_viewport.pan));
                         cx.notify();
                     });
                 }
@@ -434,7 +429,7 @@ impl HistoryPanel {
                 );
                 move |pos, cx| {
                     let _ = weak_pan_m.update(cx, |p, cx| {
-                        let Some((start_pos, start_pan)) = p.image_pan_drag else {
+                        let Some((start_pos, start_pan)) = p.image_viewport.pan_drag else {
                             return;
                         };
                         let dx = f32::from(pos.x) - f32::from(start_pos.x);
@@ -444,12 +439,12 @@ impl HistoryPanel {
                             .prepared_preview
                             .as_ref()
                             .map_or((0, 0), |prep| prep.image_dims);
-                        p.image_pan = if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                        p.image_viewport.pan = if orig_dims.0 > 0 && orig_dims.1 > 0 {
                             clamp_preview_image_pan(
                                 raw,
                                 (
-                                    orig_dims.0 as f32 * p.image_zoom_factor,
-                                    orig_dims.1 as f32 * p.image_zoom_factor,
+                                    orig_dims.0 as f32 * p.image_viewport.zoom_factor,
+                                    orig_dims.1 as f32 * p.image_viewport.zoom_factor,
                                 ),
                                 approx_vp,
                             )
@@ -464,7 +459,7 @@ impl HistoryPanel {
                 let weak_pan_e = cx.weak_entity();
                 move |cx| {
                     let _ = weak_pan_e.update(cx, |p, cx| {
-                        if p.image_pan_drag.take().is_some() {
+                        if p.image_viewport.pan_drag.take().is_some() {
                             cx.notify();
                         }
                     });
@@ -614,10 +609,10 @@ impl HistoryPanel {
                 prepared: self.prepared_preview.as_ref(),
                 has_items: !self.rows.is_empty(),
                 image_preview: cached_image,
-                image_actual_size: self.image_actual_size,
-                image_zoom_factor: self.image_zoom_factor,
-                image_pan: self.image_pan,
-                image_panning: self.image_pan_drag.is_some(),
+                image_actual_size: self.image_viewport.actual_size,
+                image_zoom_factor: self.image_viewport.zoom_factor,
+                image_pan: self.image_viewport.pan,
+                image_panning: self.image_viewport.is_panning(),
                 group_name,
                 copied_badge,
                 native_ocr_tag: &active_ocr_tag,

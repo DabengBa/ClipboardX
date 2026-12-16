@@ -535,10 +535,9 @@ impl ClipboardPayload {
     }
 }
 
-/// Metadata key storing the cleaned foreground window title inside `ClipSummary.meta_json`.
-pub const META_KEY_SOURCE_WINDOW_TITLE: &str = "source_window_title";
-/// Maximum character length retained for a cleaned foreground window title.
-pub const MAX_SOURCE_WINDOW_TITLE_CHARS: usize = 96;
+pub use crate::clip_title::{
+    MAX_SOURCE_WINDOW_TITLE_CHARS, META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title,
+};
 
 /// Captured clipboard event with source application metadata, optional foreground window title,
 /// timestamp, and optional budget-bounded platform-native raw format streams.
@@ -550,190 +549,6 @@ pub struct CapturedClipboardEvent {
     pub source_app_id: Option<String>,
     pub source_window_title: Option<String>,
     pub captured_at_ms: i64,
-}
-
-fn is_title_invisible_or_bidi(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{FFFC}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{061C}'
-            | '\u{FEFF}'
-            | '\u{2060}'
-            | '\u{00AD}'
-    )
-}
-
-fn collapse_title_whitespace(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(256));
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if is_title_invisible_or_bidi(ch) {
-            continue;
-        }
-        if ch.is_control() || ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn normalize_app_stem(app: &str) -> String {
-    let trimmed = app.trim();
-    let without_ext = trimmed
-        .strip_suffix(".exe")
-        .or_else(|| trimmed.strip_suffix(".EXE"))
-        .or_else(|| trimmed.strip_suffix(".app"))
-        .or_else(|| trimmed.strip_suffix(".APP"))
-        .unwrap_or(trimmed);
-    collapse_title_whitespace(without_ext).to_lowercase()
-}
-
-fn is_redundant_app_or_profile_suffix(segment: &str, app_stem: Option<&str>) -> bool {
-    let norm = segment.trim().to_lowercase();
-    if norm.is_empty() {
-        return true;
-    }
-    if let Some(stem) = app_stem
-        && !stem.is_empty()
-        && norm == stem
-    {
-        return true;
-    }
-    if matches!(
-        norm.as_str(),
-        "visual studio code"
-            | "vs code"
-            | "vscode"
-            | "visual studio code - insiders"
-            | "google chrome"
-            | "microsoft edge"
-            | "mozilla firefox"
-            | "firefox"
-            | "firefox developer edition"
-            | "firefox nightly"
-            | "brave"
-            | "brave browser"
-            | "chromium"
-            | "vivaldi"
-            | "opera"
-            | "arc"
-            | "safari"
-            | "cursor"
-            | "windsurf"
-            | "zed"
-            | "wezterm"
-            | "windows terminal"
-            | "obsidian"
-            | "notion"
-            | "typora"
-            | "slack"
-            | "discord"
-            | "telegram"
-            | "wechat"
-            | "微信"
-            | "feishu"
-            | "lark"
-            | "飞书"
-            | "dingtalk"
-            | "钉钉"
-            | "microsoft word"
-            | "word"
-            | "microsoft excel"
-            | "excel"
-            | "microsoft powerpoint"
-            | "powerpoint"
-            | "wps office"
-            | "个人"
-            | "工作"
-            | "personal"
-            | "work"
-    ) {
-        return true;
-    }
-    if let Some(rest) = norm.strip_prefix("profile ")
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
-    false
-}
-
-fn strip_trailing_app_suffix<'a>(title: &'a str, app_stem: Option<&str>) -> Option<&'a str> {
-    const SEPS: &[&str] = &[" - ", " — ", " – ", " | "];
-    let mut best_cut: Option<usize> = None;
-    for sep in SEPS {
-        if let Some(idx) = title.rfind(sep) {
-            let suffix = &title[idx + sep.len()..];
-            if is_redundant_app_or_profile_suffix(suffix, app_stem) {
-                best_cut = Some(best_cut.map_or(idx, |prev| prev.max(idx)));
-            }
-        }
-    }
-    best_cut.map(|idx| title[..idx].trim())
-}
-
-/// Cleans and denoises a foreground window title for non-intrusive display in preview cards:
-/// - Strips BiDi controls, zero-width invisibles, and control characters, collapsing whitespace.
-/// - Strips up to two trailing redundant application/browser/profile suffixes (e.g.
-///   `" - Visual Studio Code"`, `" - 个人 - Microsoft Edge"`, `" - Google Chrome"`).
-/// - Returns `None` when empty or redundant with `source_app_name`.
-/// - Truncates safely on character boundaries to [`MAX_SOURCE_WINDOW_TITLE_CHARS`].
-pub fn normalize_source_window_title(
-    raw_title: Option<&str>,
-    source_app_name: Option<&str>,
-) -> Option<String> {
-    let raw = raw_title?;
-    let collapsed = collapse_title_whitespace(raw);
-    if collapsed.is_empty() {
-        return None;
-    }
-
-    let app_stem = source_app_name
-        .map(normalize_app_stem)
-        .filter(|s| !s.is_empty());
-
-    let mut current = collapsed.as_str();
-    for _ in 0..2 {
-        let Some(trimmed_prefix) = strip_trailing_app_suffix(current, app_stem.as_deref()) else {
-            break;
-        };
-        current = trimmed_prefix;
-        if current.is_empty() {
-            return None;
-        }
-    }
-
-    if is_redundant_app_or_profile_suffix(current, app_stem.as_deref()) {
-        return None;
-    }
-    if let Some(app_raw) = source_app_name.map(str::trim).filter(|s| !s.is_empty())
-        && current.eq_ignore_ascii_case(app_raw)
-    {
-        return None;
-    }
-
-    let char_count = current.chars().count();
-    if char_count <= MAX_SOURCE_WINDOW_TITLE_CHARS {
-        return Some(current.to_owned());
-    }
-    let prefix: String = current
-        .chars()
-        .take(MAX_SOURCE_WINDOW_TITLE_CHARS.saturating_sub(1))
-        .collect();
-    Some(format!("{}…", prefix.trim_end()))
 }
 
 /// Maximum character count accepted for a custom group name.
@@ -800,6 +615,61 @@ impl ClipSummary {
 
     pub fn type_badge(&self) -> (&'static str, BadgeTone) {
         resolve_clip_badge(self.kind, self.subtype, self.detected_lang.as_deref())
+    }
+
+    /// Returns whether `self` and `other` share identical persisted summary fields while ignoring
+    /// only the transient query-time `match_snippet`.
+    ///
+    /// Uses exhaustive struct destructuring so adding any new field to [`ClipSummary`] fails
+    /// compilation until its cache-invalidation participation is explicitly classified.
+    pub fn same_persisted_state(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            content_hash,
+            kind,
+            subtype,
+            detected_lang,
+            preview_text,
+            alias,
+            ocr_text,
+            thumb_ref,
+            source_app_name,
+            is_pinned,
+            pin_order,
+            group_id,
+            use_count,
+            byte_size,
+            meta_json,
+            created_at_ms,
+            updated_at_ms,
+            sync_uuid,
+            derived_text,
+            has_native_formats,
+            tags,
+            match_snippet: _,
+        } = self;
+        *id == other.id
+            && *content_hash == other.content_hash
+            && *kind == other.kind
+            && *subtype == other.subtype
+            && *detected_lang == other.detected_lang
+            && *preview_text == other.preview_text
+            && *alias == other.alias
+            && *ocr_text == other.ocr_text
+            && *thumb_ref == other.thumb_ref
+            && *source_app_name == other.source_app_name
+            && *is_pinned == other.is_pinned
+            && *pin_order == other.pin_order
+            && *group_id == other.group_id
+            && *use_count == other.use_count
+            && *byte_size == other.byte_size
+            && *meta_json == other.meta_json
+            && *created_at_ms == other.created_at_ms
+            && *updated_at_ms == other.updated_at_ms
+            && *sync_uuid == other.sync_uuid
+            && *derived_text == other.derived_text
+            && *has_native_formats == other.has_native_formats
+            && *tags == other.tags
     }
 }
 
@@ -1466,6 +1336,73 @@ mod tests {
         if let Some(title) = cleaned {
             assert!(title.chars().count() <= MAX_SOURCE_WINDOW_TITLE_CHARS);
             assert!(title.ends_with('…'));
+        }
+    }
+
+    #[test]
+    fn property_clip_summary_same_persisted_state_detects_every_field_mutation_except_match_snippet()
+     {
+        let base = ClipSummary {
+            id: ClipItemId(7),
+            content_hash: "hash-a".to_owned(),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: Some("rust".to_owned()),
+            preview_text: "hello".to_owned(),
+            alias: "note".to_owned(),
+            ocr_text: String::new(),
+            thumb_ref: None,
+            source_app_name: Some("Editor".to_owned()),
+            is_pinned: false,
+            pin_order: None,
+            group_id: None,
+            use_count: 1,
+            byte_size: 5,
+            meta_json: "{}".to_owned(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            sync_uuid: "uuid-1".to_owned(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: vec!["work".to_owned()],
+            match_snippet: None,
+        };
+        let mut snippet_only = base.clone();
+        snippet_only.match_snippet = Some("…hello…".to_owned());
+        assert!(base.same_persisted_state(&snippet_only));
+
+        type FieldMutator = fn(&mut ClipSummary);
+        let mutations: &[(&str, FieldMutator)] = &[
+            ("id", |s| s.id = ClipItemId(8)),
+            ("content_hash", |s| s.content_hash = "hash-b".to_owned()),
+            ("kind", |s| s.kind = ClipKind::Image),
+            ("subtype", |s| s.subtype = SmartSubtype::Code),
+            ("detected_lang", |s| s.detected_lang = None),
+            ("preview_text", |s| s.preview_text = "world".to_owned()),
+            ("alias", |s| s.alias = "renamed".to_owned()),
+            ("ocr_text", |s| s.ocr_text = "ocr".to_owned()),
+            ("thumb_ref", |s| s.thumb_ref = Some("t".to_owned())),
+            ("source_app_name", |s| s.source_app_name = None),
+            ("is_pinned", |s| s.is_pinned = true),
+            ("pin_order", |s| s.pin_order = Some(1)),
+            ("group_id", |s| s.group_id = Some(GroupId(2))),
+            ("use_count", |s| s.use_count = 2),
+            ("byte_size", |s| s.byte_size = 6),
+            ("meta_json", |s| s.meta_json = "{\"k\":1}".to_owned()),
+            ("created_at_ms", |s| s.created_at_ms = 101),
+            ("updated_at_ms", |s| s.updated_at_ms = 101),
+            ("sync_uuid", |s| s.sync_uuid = "uuid-2".to_owned()),
+            ("derived_text", |s| s.derived_text = Some("d".to_owned())),
+            ("has_native_formats", |s| s.has_native_formats = true),
+            ("tags", |s| s.tags.push("pin".to_owned())),
+        ];
+        for &(field, mutate) in mutations {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            assert!(
+                !base.same_persisted_state(&mutated),
+                "mutating persisted field `{field}` must invalidate cached summary"
+            );
         }
     }
 }

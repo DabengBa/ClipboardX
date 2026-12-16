@@ -16,6 +16,10 @@ mod headless_context_menu_tests;
 #[cfg(test)]
 mod headless_focus_tests;
 #[cfg(test)]
+mod headless_preview_and_batch_tests;
+#[cfg(test)]
+mod headless_preview_loader_tests;
+#[cfg(test)]
 mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;

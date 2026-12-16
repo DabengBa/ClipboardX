@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cbx_engine::{parse_data_image_uri, parse_query};
 use cbx_model::{ClipItem, ClipItemId, FilterTab, GroupId, VaultFilterTab, VaultRowMeta};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::{Image, ImageFormat, Pixels, Point};
 
 use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::image_registry::CachedGpuImage;
@@ -26,6 +26,84 @@ const MAX_DATA_URI_IMAGE_CHARS: usize = 16 * 1024 * 1024;
 /// Extra trailing rows loaded beyond a jumped clip so surrounding history context is immediately
 /// scrollable below the focused item.
 const TIMELINE_JUMP_TRAILING_BUFFER: usize = 40;
+
+/// Encapsulates right-pane image inspection zoom, 1:1 mode, and drag-pan state bound to a
+/// specific `(ClipItemId, content_hash)` pair.
+///
+/// Background list refreshes and metadata updates on the same clip preserve active inspection
+/// state, whereas switching clips or replacing the underlying content hash resets cleanly.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImageViewportState {
+    bound_clip: Option<(ClipItemId, String)>,
+    pub(crate) actual_size: bool,
+    pub(crate) zoom_factor: f32,
+    pub(crate) pan: (f32, f32),
+    pub(crate) pan_drag: Option<(Point<Pixels>, (f32, f32))>,
+}
+
+impl Default for ImageViewportState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImageViewportState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bound_clip: None,
+            actual_size: false,
+            zoom_factor: 1.0,
+            pan: (0.0, 0.0),
+            pan_drag: None,
+        }
+    }
+
+    /// Reconciles the viewport binding with `(id, content_hash)`.
+    ///
+    /// Returns `true` when the binding changed and zoom/pan state was reset.
+    pub(crate) fn sync_for_clip(&mut self, id: ClipItemId, content_hash: &str) -> bool {
+        let same_content = self
+            .bound_clip
+            .as_ref()
+            .is_some_and(|(bound_id, bound_hash)| *bound_id == id && bound_hash == content_hash);
+        if same_content {
+            return false;
+        }
+        self.reset_transform();
+        self.bound_clip = Some((id, content_hash.to_owned()));
+        true
+    }
+
+    /// Clears the clip binding and resets zoom, pan, and drag state back to fit-to-pane defaults.
+    pub(crate) fn reset(&mut self) {
+        self.bound_clip = None;
+        self.reset_transform();
+    }
+
+    /// Toggles between fit-to-pane and `1:1` actual-size mode, clearing accumulated zoom/pan.
+    pub(crate) fn toggle_actual_size(&mut self) {
+        self.set_actual_size(!self.actual_size);
+    }
+
+    /// Sets fit-to-pane (`false`) or `1:1` actual-size (`true`) mode, clearing zoom/pan offsets.
+    pub(crate) fn set_actual_size(&mut self, actual: bool) {
+        self.actual_size = actual;
+        self.zoom_factor = 1.0;
+        self.pan = (0.0, 0.0);
+        self.pan_drag = None;
+    }
+
+    pub(crate) const fn is_panning(&self) -> bool {
+        self.pan_drag.is_some()
+    }
+
+    fn reset_transform(&mut self) {
+        self.actual_size = false;
+        self.zoom_factor = 1.0;
+        self.pan = (0.0, 0.0);
+        self.pan_drag = None;
+    }
+}
 
 /// Determines which unfiltered timeline tab a clip item can jump to from the current view.
 ///
@@ -578,5 +656,35 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn image_viewport_state_preserves_same_clip_and_resets_on_clip_or_hash_change() {
+        let mut vp = ImageViewportState::new();
+        assert!(vp.sync_for_clip(ClipItemId(1), "hash-a"));
+        vp.actual_size = true;
+        vp.zoom_factor = 1.75;
+        vp.pan = (24.0, -12.0);
+
+        // Background refresh on the same clip + content hash keeps inspection state intact.
+        assert!(!vp.sync_for_clip(ClipItemId(1), "hash-a"));
+        assert!(vp.actual_size);
+        assert_eq!(vp.zoom_factor, 1.75);
+        assert_eq!(vp.pan, (24.0, -12.0));
+
+        // Same clip ID with mutated content hash resets cleanly.
+        assert!(vp.sync_for_clip(ClipItemId(1), "hash-b"));
+        assert!(!vp.actual_size);
+        assert_eq!(vp.zoom_factor, 1.0);
+        assert_eq!(vp.pan, (0.0, 0.0));
+
+        // Switching to a different clip resets cleanly.
+        vp.actual_size = true;
+        vp.zoom_factor = 2.0;
+        vp.pan = (10.0, 10.0);
+        assert!(vp.sync_for_clip(ClipItemId(2), "hash-b"));
+        assert!(!vp.actual_size);
+        assert_eq!(vp.zoom_factor, 1.0);
+        assert_eq!(vp.pan, (0.0, 0.0));
     }
 }

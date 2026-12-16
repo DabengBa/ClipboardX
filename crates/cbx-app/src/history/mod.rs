@@ -56,7 +56,9 @@ use crate::history::group_popover::GroupPopoverState;
 use crate::history::hover_guard::PointerDeadzoneGuard;
 use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
-use crate::history::preview_cache::{BoundedPreviewCache, search_placeholder_for_tab};
+use crate::history::preview_cache::{
+    BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab,
+};
 use crate::history::right_pane::estimate_preview_image_viewport;
 use crate::history::undo::DeletedClipUndoStack;
 use crate::image_registry::CachedGpuImage;
@@ -256,10 +258,7 @@ pub struct HistoryPanel {
     pub(super) batch_manage_mode: bool,
     pub(super) batch_group_modal_open: bool,
     pub(super) scoped_clear_ids: Option<Vec<ClipItemId>>,
-    pub(super) image_actual_size: bool,
-    pub(super) image_zoom_factor: f32,
-    pub(super) image_pan: (f32, f32),
-    pub(super) image_pan_drag: Option<(Point<Pixels>, (f32, f32))>,
+    pub(super) image_viewport: ImageViewportState,
     pub(super) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
     pub(super) list_state: ListState,
@@ -433,10 +432,7 @@ impl HistoryPanel {
             batch_manage_mode: false,
             batch_group_modal_open: false,
             scoped_clear_ids: None,
-            image_actual_size: false,
-            image_zoom_factor: 1.0,
-            image_pan: (0.0, 0.0),
-            image_pan_drag: None,
+            image_viewport: ImageViewportState::new(),
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub, tag_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))

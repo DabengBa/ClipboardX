@@ -111,29 +111,23 @@ impl ConfigPersister {
         }
     }
 
-    fn existing_worker_tx(&self) -> Option<Sender<ConfigPersistMsg>> {
-        self.tx.lock().ok().and_then(|slot| slot.clone())
-    }
-
     pub(crate) fn flush(&self) {
-        let Some(tx) = self.existing_worker_tx() else {
-            return;
-        };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
-        }
+        self.flush_with_timeout(CONFIG_FLUSH_TIMEOUT);
     }
 
     /// Synchronously flushes any queued dirty `config.toml` snapshot within a bounded `1500ms`
     /// shutdown budget.
     pub(crate) fn flush_now(&self) {
-        let Some(tx) = self.existing_worker_tx() else {
+        self.flush_with_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT);
+    }
+
+    fn flush_with_timeout(&self, timeout: Duration) {
+        let Some(tx) = self.tx.lock().ok().and_then(|slot| slot.clone()) else {
             return;
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT);
+            let _ = ack_rx.recv_timeout(timeout);
         }
     }
 
