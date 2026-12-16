@@ -325,10 +325,15 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                             .as_ref()
                             .map_or(0, |p| p.params.len())
                             .min(4) as f32;
+                        let url_wrapped_lines =
+                            estimate_hover_wrapped_lines(&prepared.url_truncated, 28.0).clamp(1, 8)
+                                as f32;
+                        let extra_url_h = (url_wrapped_lines - 1.0) * 13.5;
                         let h = if param_rows == 0.0 {
-                            152.0 + source_title_extra
+                            (152.0 + extra_url_h + source_title_extra).clamp(152.0, 294.0)
                         } else {
-                            (162.0 + param_rows * 26.0 + source_title_extra).clamp(184.0, 294.0)
+                            (162.0 + extra_url_h.min(68.0) + param_rows * 26.0 + source_title_extra)
+                                .clamp(184.0, 326.0)
                         };
                         HoverCardGeometry::structured(328.0, h)
                     }
@@ -653,5 +658,46 @@ mod tests {
         assert!(g125.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
         assert!((effective_hover_ui_scale(1.25, 0) - 1.25).abs() < 0.001);
         assert!(effective_hover_ui_scale(1.25, 2) > effective_hover_ui_scale(1.0, 2));
+    }
+
+    #[test]
+    fn counterexample_long_unbroken_url_expands_hover_card_height_within_bounds() {
+        let short_item = dummy_clip_item(
+            ClipKind::Text,
+            SmartSubtype::Url,
+            "https://outlook.live.com/mail",
+        );
+        let short_content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&short_item)),
+            item: Rc::new(short_item),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let long_url = format!(
+            "https://outlook.live.com/mail/0/inbox/id/{}",
+            "AAkALgAAAAAAHYQDEapmEc2byACqAC".repeat(8)
+        );
+        let long_item = dummy_clip_item(ClipKind::Text, SmartSubtype::Url, &long_url);
+        let long_content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&long_item)),
+            item: Rc::new(long_item),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let g_short = compute_spec_geometry_with_zoom(&short_content, 0);
+        let g_long = compute_spec_geometry_with_zoom(&long_content, 0);
+        assert_eq!(g_short.card_h, 152.0);
+        assert!(
+            g_long.card_h > g_short.card_h,
+            "wrapped long URL should expand hover card height: short={}, long={}",
+            g_short.card_h,
+            g_long.card_h
+        );
+        assert!(g_long.card_h <= 294.0);
+        for step in HOVER_ZOOM_STEP_MIN..=HOVER_ZOOM_STEP_MAX {
+            let zoomed = compute_spec_geometry_with_zoom(&long_content, step);
+            assert!(zoomed.card_w <= HOVER_POPUP_CANVAS_WIDTH);
+            assert!(zoomed.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
+        }
     }
 }

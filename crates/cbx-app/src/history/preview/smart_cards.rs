@@ -73,6 +73,7 @@ pub(super) fn smart_card_primary_btn(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .cursor_pointer()
         .h(px(spx(ui_scale, 26.0)))
         .px(px(spx(ui_scale, 10.0)))
@@ -110,6 +111,7 @@ pub(super) fn smart_card_secondary_btn(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .cursor_pointer()
         .h(px(spx(ui_scale, 26.0)))
         .px(px(spx(ui_scale, 9.0)))
@@ -389,6 +391,28 @@ pub(super) fn render_color_main(
         .into_any_element()
 }
 
+/// Returns the concise single-line header label for the URL inspector card.
+fn url_card_header_title(host: &str, clean_url: &str) -> String {
+    if host.is_empty() {
+        clean_url.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+/// Computes the bounded scroll height for the wrapped URL body so long links stay readable
+/// without pushing the query parameter list or action buttons off-screen.
+fn url_card_scroll_max_height(has_params: bool, ui_scale: f32) -> f32 {
+    let base = if has_params { 108.0 } else { 232.0 };
+    spx(ui_scale, base)
+}
+
+/// Bounds extremely large URL strings at a safe UTF-8 boundary for preview layout while keeping
+/// full copy and open targets untouched.
+fn format_url_preview_display(clean_url: &str) -> String {
+    super::truncate_preview_block(clean_url, 80, 8_000)
+}
+
 /// Renders the URL component breakdown and tracking-parameter sanitizer card.
 pub(super) fn render_url_card(
     item: &ClipItem,
@@ -412,12 +436,10 @@ pub(super) fn render_url_card(
     };
     let is_https = parsed.scheme.eq_ignore_ascii_case("https");
     let stripped_count = prep.semantic.stripped_tracking_params.len();
-
-    let host_and_path = if parsed.path.is_empty() || parsed.path == "/" {
-        parsed.host.clone()
-    } else {
-        format!("{}{}", parsed.host, parsed.path)
-    };
+    let has_params = !parsed.params.is_empty();
+    let header_title = url_card_header_title(&parsed.host, &clean_url);
+    let display_url = format_url_preview_display(&clean_url);
+    let url_scroll_max_h = url_card_scroll_max_height(has_params, ui_scale);
     let markdown_link = format!(
         "[{}]({})",
         if parsed.host.is_empty() {
@@ -548,6 +570,7 @@ pub(super) fn render_url_card(
 
     bento_subcard(12.0, 14.0, 9.0, 12.0, ui_scale, palette)
         .id("preview-url-card")
+        .debug_selector(|| "preview-url-card".to_owned())
         .h_full()
         .overflow_hidden()
         .child(smart_card_header(
@@ -556,32 +579,52 @@ pub(super) fn render_url_card(
         .child(
             div()
                 .w_full()
-                .flex_shrink_0()
+                .min_w_0()
+                .when(has_params, |el| el.flex_shrink_0())
+                .when(!has_params, |el| el.flex_shrink(1.0).min_h_0())
                 .rounded(px(spx(ui_scale, 9.0)))
                 .bg(palette.bg_control_secondary)
                 .py(px(spx(ui_scale, 8.0)))
                 .px(px(spx(ui_scale, 10.0)))
                 .flex()
                 .flex_col()
-                .gap(px(spx(ui_scale, 3.0)))
+                .gap(px(spx(ui_scale, 4.0)))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .font_family(mono_font_family())
                         .text_size(px(spx(ui_scale, 11.0)))
                         .line_height(px(spx(ui_scale, 15.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.accent_blue)
                         .truncate()
-                        .child(host_and_path),
+                        .child(header_title),
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(clean_url),
+                        .id("preview-url-full-scroll")
+                        .debug_selector(|| "preview-url-full-scroll".to_owned())
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex_shrink(1.0)
+                        .max_h(px(url_scroll_max_h))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .id("preview-url-full-text")
+                                .debug_selector(|| "preview-url-full-text".to_owned())
+                                .w_full()
+                                .min_w_0()
+                                .font_family(mono_font_family())
+                                .text_size(px(spx(ui_scale, 10.0)))
+                                .line_height(px(spx(ui_scale, 14.5)))
+                                .text_color(palette.text_secondary)
+                                .whitespace_normal()
+                                .child(display_url),
+                        ),
                 ),
         )
         .child(
@@ -651,6 +694,7 @@ pub(super) fn render_url_card(
             el.child(
                 div()
                     .id("preview-url-params-scroll")
+                    .debug_selector(|| "preview-url-params-scroll".to_owned())
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -860,4 +904,52 @@ pub(super) fn render_jwt_card(
                 )),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_long_unbroken_outlook_url_preserves_full_text_and_concise_host_header() {
+        let outlook_url = "https://outlook.live.com/mail/0/inbox/id/AAkALgAAAAAAHYQDEapmEc2byACqAC%2FEWg0AoF83v2l1rU6L7Q2e9zP4vQAAQ9x1AA%3D%3D";
+        let parsed = parse_url_parts(outlook_url);
+        assert_eq!(
+            url_card_header_title(&parsed.host, outlook_url),
+            "outlook.live.com"
+        );
+        assert_eq!(format_url_preview_display(outlook_url), outlook_url);
+        assert_eq!(url_card_header_title("", outlook_url), outlook_url);
+    }
+
+    #[test]
+    fn property_url_card_scroll_budget_scales_monotonically_and_reserves_param_room() {
+        let scales = [0.85_f32, 0.9, 1.0, 1.15, 1.25, 1.5];
+        for has_params in [false, true] {
+            let mut prev = 0.0_f32;
+            for scale in scales {
+                let h = url_card_scroll_max_height(has_params, scale);
+                assert!(h > prev, "scroll max height must increase with ui_scale");
+                prev = h;
+            }
+        }
+        for scale in scales {
+            assert!(
+                url_card_scroll_max_height(false, scale) > url_card_scroll_max_height(true, scale),
+                "parameterless URLs should get a larger wrap viewport than parameterized URLs"
+            );
+        }
+    }
+
+    #[test]
+    fn property_url_preview_display_preserves_utf8_boundaries_and_caps_extreme_inputs() {
+        let short_unicode = "https://example.com/文档/🚀测试?name=剪贴板";
+        assert_eq!(format_url_preview_display(short_unicode), short_unicode);
+
+        let huge_unicode = format!("https://example.com/{}", "路径🚀参数".repeat(2500));
+        let displayed = format_url_preview_display(&huge_unicode);
+        assert!(!displayed.is_empty());
+        assert!(displayed.chars().count() <= 8_001);
+        assert!(displayed.ends_with('…'));
+    }
 }

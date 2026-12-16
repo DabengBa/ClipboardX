@@ -383,6 +383,7 @@ impl HoverPreviewPopupView {
 
                 div()
                     .id("hover-url-scroll")
+                    .debug_selector(|| "hover-url-scroll".to_owned())
                     .size_full()
                     .overflow_y_scroll()
                     .flex()
@@ -391,6 +392,7 @@ impl HoverPreviewPopupView {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex_shrink_0()
                             .rounded(px(9.0))
                             .bg(palette.bg_control_secondary)
@@ -401,21 +403,31 @@ impl HoverPreviewPopupView {
                             .gap(px(4.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .font_family(mono_font_family())
                                     .text_size(px(11.0))
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(palette.accent_blue)
                                     .truncate()
-                                    .child(parsed.host),
+                                    .child(if parsed.host.is_empty() {
+                                        prep.url_truncated.clone()
+                                    } else {
+                                        parsed.host
+                                    }),
                             )
                             .child(
                                 div()
+                                    .id("hover-url-full-text")
+                                    .debug_selector(|| "hover-url-full-text".to_owned())
+                                    .w_full()
+                                    .min_w_0()
                                     .font_family(mono_font_family())
                                     .text_size(px(9.5))
                                     .line_height(px(13.5))
-                                    .text_color(palette.text_tertiary)
-                                    .truncate()
+                                    .text_color(palette.text_secondary)
+                                    .whitespace_normal()
                                     .child(prep.url_truncated.clone()),
                             ),
                     )
