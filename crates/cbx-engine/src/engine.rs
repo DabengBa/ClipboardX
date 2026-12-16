@@ -425,12 +425,7 @@ impl CoreEngine {
         alias: &str,
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, ClipboardXError> {
-        let id = self.service.create_text_item_with_options(
-            text,
-            alias,
-            group_id,
-            self.config.mask_sensitive_preview,
-        )?;
+        let id = self.service.create_text_item(text, alias, group_id)?;
         self.borrow_tracker
             .record_direct_active_mutation(id, Some(text), current_unix_ms());
         self.upsert_hot_item_from_storage(id)?;
@@ -449,11 +444,7 @@ impl CoreEngine {
             .hot_index
             .get_summary(id)
             .is_some_and(|s| s.is_top_pinned());
-        let final_id = self.service.update_item_text_with_options(
-            id,
-            new_text,
-            self.config.mask_sensitive_preview,
-        )?;
+        let final_id = self.service.update_item_text(id, new_text)?;
         if final_id != id {
             let _ = self.hot_index.remove(id);
             self.borrow_tracker.forget_item(id);
@@ -1379,7 +1370,7 @@ fn hydrate_hot_index_from_service(
             DEFAULT_HOT_INDEX_MAX_BYTES,
         ));
     }
-    let protected = service.store().load_protected_hot_candidates()?;
+    let protected = service.load_protected_hot_candidates()?;
     Ok(HotIndex::from_prefix_with_byte_budget(
         candidates,
         protected,

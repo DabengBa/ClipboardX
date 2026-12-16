@@ -1,6 +1,8 @@
 //! Read-side projections, hot-index hydration, FTS5 + Unicode `LIKE` search queries,
 //! cold payload loading, and archive export queries for [`HistoryStore`].
 
+use std::collections::HashMap;
+
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, StorageError,
 };
@@ -308,6 +310,46 @@ impl HistoryStore {
             0,
             map_summary_row,
         )
+    }
+
+    /// Loads `search_text` payloads for a batch of active item IDs to restore clean previews
+    /// for legacy rows that persisted masked previews in `clip_items.preview_text`.
+    pub fn search_texts_by_id(
+        &self,
+        ids: &[ClipItemId],
+    ) -> Result<HashMap<ClipItemId, String>, StorageError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql =
+                format!("SELECT id, search_text FROM clip_items WHERE id IN ({placeholders})");
+            let bind_vals: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::Integer(id.0))
+                .collect();
+            let mut stmt = conn.prepare(&sql).map_err(|err| {
+                StorageError::Database(format!("prepare search_texts_by_id failed: {err}"))
+            })?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                    Ok((ClipItemId(row.get(0)?), row.get::<_, String>(1)?))
+                })
+                .map_err(|err| {
+                    StorageError::Database(format!("execute search_texts_by_id failed: {err}"))
+                })?;
+            for row in rows {
+                let (id, text) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                out.insert(id, text);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns the exact 0-based row index of `id` inside the unfiltered timeline ordered by

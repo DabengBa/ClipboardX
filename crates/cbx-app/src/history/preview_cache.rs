@@ -5,11 +5,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cbx_engine::{parse_data_image_uri, parse_query};
-use cbx_model::{ClipItem, ClipItemId, FilterTab, GroupId, VaultFilterTab, VaultRowMeta};
+use cbx_model::{
+    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, GroupId, VaultFilterTab, VaultRowMeta,
+};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
 
-use crate::history::preview::{PreparedPreview, decode_base64_bytes};
+use crate::history::preview::{
+    PreparedPreview, decode_base64_bytes, format_bytes, format_relative_time,
+    slice_utf8_preview_window,
+};
 use crate::image_registry::CachedGpuImage;
 
 use super::{INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, RowEntry};
@@ -103,6 +108,93 @@ impl ImageViewportState {
         self.pan = (0.0, 0.0);
         self.pan_drag = None;
     }
+}
+
+fn clean_summary_text(summary: &ClipRowMeta) -> String {
+    if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
+        let (window, _) = slice_utf8_preview_window(dt, 1024);
+        let sanitized = cbx_engine::sanitize_preview_text(window);
+        if !sanitized.is_empty() {
+            if sanitized.chars().count() > 180 {
+                let mut truncated: String = sanitized.chars().take(180).collect();
+                truncated.push('…');
+                return truncated;
+            }
+            return sanitized;
+        }
+    }
+    summary.preview_text.clone()
+}
+
+/// Resolves the display-time list row title and sensitivity flag for `summary`, applying dynamic
+/// span-level redaction when `mask_sensitive` is active while keeping user aliases readable.
+pub(crate) fn resolve_display_preview(
+    summary: &ClipRowMeta,
+    mask_sensitive: bool,
+) -> (String, bool) {
+    let raw = clean_summary_text(summary);
+    let redaction = if matches!(summary.kind, ClipKind::Text | ClipKind::RichText) {
+        cbx_engine::redact_preview_text(&raw)
+    } else {
+        None
+    };
+    let is_sensitive = redaction.is_some();
+    let alias_trimmed = summary.alias.trim();
+    if !alias_trimmed.is_empty() {
+        return (alias_trimmed.to_owned(), is_sensitive);
+    }
+    if mask_sensitive && let Some(redacted) = redaction {
+        return (redacted.masked_text, true);
+    }
+    (raw, is_sensitive)
+}
+
+/// Builds the two-line row subtitle and reports whether query highlights may safely render over
+/// it without leaking redacted search snippets.
+pub(crate) fn build_two_line_subtitle(
+    summary: &ClipRowMeta,
+    group_label: Option<&str>,
+    mask_sensitive: bool,
+    is_sensitive_row: bool,
+) -> (String, bool) {
+    let source = summary.source_app_name.as_deref().unwrap_or("System");
+    if let Some(snippet) = summary.match_snippet.as_deref() {
+        if !mask_sensitive {
+            return (format!("{source} · {snippet}"), true);
+        }
+        if let Some(redacted) = cbx_engine::redact_preview_text(snippet) {
+            return (format!("{source} · {}", redacted.masked_text), false);
+        }
+        if !is_sensitive_row {
+            return (format!("{source} · {snippet}"), true);
+        }
+    }
+    let rel_time = format_relative_time(summary.updated_at_ms);
+    if summary.kind == ClipKind::Image {
+        let size_str = format_bytes(summary.byte_size);
+        let text = if !summary.ocr_text.trim().is_empty() {
+            format!(
+                "{rel_time} · {size_str} · {}",
+                crate::t!("preview.ocr_done_tag")
+            )
+        } else {
+            format!("{rel_time} · {size_str}")
+        };
+        return (text, false);
+    }
+    if summary.kind == ClipKind::Files {
+        return (
+            format!("{source} · {}", format_bytes(summary.byte_size)),
+            false,
+        );
+    }
+    if let Some(gname) = group_label {
+        return (format!("{rel_time} · {gname} · {source}"), false);
+    }
+    if let Some(lang) = summary.detected_lang.as_deref().filter(|s| !s.is_empty()) {
+        return (format!("{rel_time} · {lang} · {source}"), false);
+    }
+    (format!("{rel_time} · {source}"), false)
 }
 
 /// Determines which unfiltered timeline tab a clip item can jump to from the current view.
@@ -686,5 +778,39 @@ mod tests {
         assert!(!vp.actual_size);
         assert_eq!(vp.zoom_factor, 1.0);
         assert_eq!(vp.pan, (0.0, 0.0));
+    }
+
+    #[test]
+    fn dynamic_redaction_toggles_cleanly_and_protects_search_snippets() {
+        let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+        let mut row = dummy_clip_item(1, 0).summary;
+        row.preview_text = secret.to_owned();
+        row.source_app_name = Some("Terminal".to_owned());
+        row.match_snippet = Some("…IjKlMnOpQrSt…".to_owned());
+
+        let (masked_title, is_sens) = resolve_display_preview(&row, true);
+        assert!(is_sens);
+        assert_eq!(masked_title, "ghp_••••7890");
+        let (masked_sub, allow_hl) = build_two_line_subtitle(&row, None, true, is_sens);
+        assert!(!allow_hl);
+        assert!(!masked_sub.contains("IjKlMnOpQrSt"));
+
+        let (plain_title, _) = resolve_display_preview(&row, false);
+        assert_eq!(plain_title, secret);
+        let (plain_sub, allow_plain_hl) = build_two_line_subtitle(&row, None, false, is_sens);
+        assert!(allow_plain_hl);
+        assert!(plain_sub.contains("IjKlMnOpQrSt"));
+
+        let mut derived_row = dummy_clip_item(2, 0).summary;
+        derived_row.preview_text = "plain note".to_owned();
+        derived_row.derived_text = Some("联系手机 13812345678".to_owned());
+        assert_eq!(
+            resolve_display_preview(&derived_row, true).0,
+            "联系手机 138••••5678"
+        );
+        assert_eq!(
+            resolve_display_preview(&derived_row, false).0,
+            "联系手机 13812345678"
+        );
     }
 }

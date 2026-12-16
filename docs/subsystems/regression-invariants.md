@@ -48,6 +48,14 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 和 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。托盘初始视觉位置和物理位置须一致，插入点屏幕提示失效时使用在线显示器。240 像素工作区容纳 226 像素窗口时，两端各留 7 像素。
 
+[菜单关闭策略](../../crates/cbx-shell-fsm/src/menu_policy.rs) 统一托盘菜单与单栏外置右键菜单的 80ms 外部点击宽限与 220ms 失焦宽限判定；本进程持有前台且无外部点击时绝不误关菜单。
+
+## 预览缓存与展示层动态脱敏
+
+[ClipSummary::same_persisted_state](../../crates/cbx-model/src/clip.rs) 通过穷举字段解构校验全部持久化摘要字段（仅排除查询期瞬态 `match_snippet`），防止新增字段漏判缓存失效；[ImageViewportState](../../crates/cbx-app/src/history/preview_cache.rs) 绑定 `(ClipItemId, content_hash)`，保证列表后台刷新和同条元数据变更不重置大图 1:1 缩放与平移，仅在切换条目或内容哈希变更时归零。
+
+[LayeredPreviewRedactor](../../crates/cbx-engine/src/redaction.rs) 将敏感内容脱敏彻底解耦到展示层：入库与编辑始终在 `clip_items.preview_text` 持久化干净摘要，旧库曾固化的 `masked_preview` 通过 [search_texts_by_id](../../crates/cbx-storage/src/history_queries.rs) 在读取路径按需无损还原而不改写历史库。默认 Layer 1（`DeterministicSpanDetector`）零依赖同步执行 Span 级局部打码（覆盖高置信密钥、PEM 私钥、Bearer Token、密钥赋值、高熵秘密、校验通过的银行卡/身份证/手机号），同步防护列表行标题与搜索片段 `match_snippet`，并预留 `SensitiveDetector`（Layer 2）供未来可选沙箱子进程插件叠加。
+
 ## 不变量与证据范围
 
 | 机制 | 可验证的命题 | 适用前提与限制 |

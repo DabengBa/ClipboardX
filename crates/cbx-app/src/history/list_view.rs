@@ -26,15 +26,14 @@ use gpui_kit::{
 
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::should_activate_pressed_clip;
-use crate::history::preview::{
-    build_query_highlights, format_bytes, format_relative_time, slice_utf8_preview_window,
-};
+use crate::history::preview::{build_query_highlights, format_bytes};
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
 };
 
+use super::preview_cache::{build_two_line_subtitle, resolve_display_preview};
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
     HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState, next_hover_state,
@@ -89,14 +88,6 @@ fn slot_keycap_label(ix: usize, use_command_mod: bool) -> String {
     } else {
         format!("^{slot}")
     }
-}
-
-fn summary_is_sensitive(meta_json: &str) -> bool {
-    !meta_json.is_empty()
-        && serde_json::from_str::<serde_json::Value>(meta_json)
-            .ok()
-            .and_then(|v| v["is_sensitive"].as_bool())
-            .unwrap_or(false)
 }
 
 fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
@@ -638,64 +629,6 @@ impl HistoryPanel {
     }
 }
 
-pub(super) fn display_preview_for_summary(summary: &ClipRowMeta, mask_sensitive: bool) -> String {
-    let alias_trimmed = summary.alias.trim();
-    if !alias_trimmed.is_empty() {
-        return alias_trimmed.to_owned();
-    }
-    if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
-        let (window, _) = slice_utf8_preview_window(dt, 1024);
-        let sanitized = cbx_engine::sanitize_preview_text(window);
-        if !sanitized.is_empty() {
-            if sanitized.chars().count() > 180 {
-                let mut truncated: String = sanitized.chars().take(180).collect();
-                truncated.push('…');
-                return truncated;
-            }
-            return sanitized;
-        }
-    }
-    if mask_sensitive && !summary.meta_json.is_empty() {
-        let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
-        if meta["is_sensitive"].as_bool() == Some(true)
-            && let Some(masked) = meta["masked_preview"].as_str()
-            && !masked.is_empty()
-        {
-            return masked.to_owned();
-        }
-    }
-    summary.preview_text.clone()
-}
-
-fn build_two_line_subtitle(summary: &ClipRowMeta, group_label: Option<&str>) -> String {
-    let source = summary.source_app_name.as_deref().unwrap_or("System");
-    if let Some(snippet) = summary.match_snippet.as_deref() {
-        return format!("{source} · {snippet}");
-    }
-    let rel_time = format_relative_time(summary.updated_at_ms);
-    if summary.kind == ClipKind::Image {
-        let size_str = format_bytes(summary.byte_size);
-        return if !summary.ocr_text.trim().is_empty() {
-            format!(
-                "{rel_time} · {size_str} · {}",
-                crate::t!("preview.ocr_done_tag")
-            )
-        } else {
-            format!("{rel_time} · {size_str}")
-        };
-    }
-    if summary.kind == ClipKind::Files {
-        return format!("{source} · {}", format_bytes(summary.byte_size));
-    }
-    if let Some(gname) = group_label {
-        return format!("{rel_time} · {gname} · {source}");
-    }
-    if let Some(lang) = summary.detected_lang.as_deref().filter(|s| !s.is_empty()) {
-        return format!("{rel_time} · {lang} · {source}");
-    }
-    format!("{rel_time} · {source}")
-}
-
 fn highlighted_styled_text(
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
@@ -900,10 +833,19 @@ fn render_clip_row(
                     | SmartSubtype::Timestamp
             ));
 
-    let display_title = display_preview_for_summary(summary, props.mask_sensitive);
-    let title_highlights = build_query_highlights(&display_title, props.search_query, palette);
-    let subtitle = build_two_line_subtitle(summary, props.group_label);
-    let subtitle_highlights = if summary.match_snippet.is_some() {
+    let (display_title, is_sensitive_row) = resolve_display_preview(summary, props.mask_sensitive);
+    let title_highlights = if props.mask_sensitive && is_sensitive_row {
+        Vec::new()
+    } else {
+        build_query_highlights(&display_title, props.search_query, palette)
+    };
+    let (subtitle, allow_subtitle_highlights) = build_two_line_subtitle(
+        summary,
+        props.group_label,
+        props.mask_sensitive,
+        is_sensitive_row,
+    );
+    let subtitle_highlights = if allow_subtitle_highlights {
         build_query_highlights(&subtitle, props.search_query, palette)
     } else {
         Vec::new()
@@ -1177,7 +1119,7 @@ fn render_clip_row_compact_single(
     let ui_scale = props.ui_scale;
     let is_top_pinned = summary.is_top_pinned();
     let has_alias = !summary.alias.trim().is_empty();
-    let is_sensitive = summary_is_sensitive(&summary.meta_json);
+    let (display_title, is_sensitive) = resolve_display_preview(summary, props.mask_sensitive);
     let is_color = summary.subtype == SmartSubtype::Color;
     let is_mono = !has_alias
         && (is_color
@@ -1283,8 +1225,11 @@ fn render_clip_row_compact_single(
             .into_any_element()
     };
 
-    let display_title = display_preview_for_summary(summary, props.mask_sensitive);
-    let title_highlights = build_query_highlights(&display_title, props.search_query, palette);
+    let title_highlights = if props.mask_sensitive && is_sensitive {
+        Vec::new()
+    } else {
+        build_query_highlights(&display_title, props.search_query, palette)
+    };
     let pill_label = compact_source_pill_text(summary);
 
     wrap_clip_row_shell(

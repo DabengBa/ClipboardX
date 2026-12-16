@@ -181,7 +181,8 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
         ..Default::default()
     };
 
-    // 1. Sensitive token gets masked in preview_text while preserving full_text and metadata.
+    // 1. Sensitive token keeps clean persisted preview_text while dynamic redaction masks display
+    //    text and preserves semantic metadata.
     let secret_token = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
     let Some(secret_id) = svc.ingest_event(
         CapturedClipboardEvent {
@@ -200,11 +201,15 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
         return Err("expected secret item".into());
     };
     let secret_item = svc.get_item(secret_id)?;
-    assert!(secret_item.summary.preview_text.contains("••••"));
-    assert!(!secret_item.summary.preview_text.contains("IjKlMn"));
+    assert_eq!(secret_item.summary.preview_text, secret_token);
     assert_eq!(secret_item.full_text, secret_token);
+    let secret_redaction = cbx_engine::redact_preview_text(&secret_item.summary.preview_text)
+        .ok_or("display-time redactor must mask secret token")?;
+    assert!(secret_redaction.masked_text.contains("••••"));
+    assert!(!secret_redaction.masked_text.contains("IjKlMn"));
     let secret_meta: serde_json::Value = serde_json::from_str(&secret_item.summary.meta_json)?;
     assert_eq!(secret_meta["is_sensitive"].as_bool(), Some(true));
+    assert!(secret_meta.get("masked_preview").is_none());
 
     // 2. Cron and Tracking URL store structured insights in meta_json.
     let Some(cron_id) = svc.ingest_event(

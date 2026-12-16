@@ -101,7 +101,9 @@ impl ClipboardService {
         &self,
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
-        Ok(self.store.load_hot_candidates(limit)?)
+        let mut candidates = self.store.load_hot_candidates(limit)?;
+        restore_legacy_candidate_previews(&mut candidates);
+        Ok(candidates)
     }
 
     pub fn load_hot_candidates_budgeted(
@@ -109,14 +111,24 @@ impl ClipboardService {
         limit: usize,
         max_bytes: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
-        Ok(self.store.load_hot_candidates_budgeted(limit, max_bytes)?)
+        let mut candidates = self.store.load_hot_candidates_budgeted(limit, max_bytes)?;
+        restore_legacy_candidate_previews(&mut candidates);
+        Ok(candidates)
     }
 
     pub fn load_hot_candidate_by_id(
         &self,
         id: ClipItemId,
     ) -> Result<SearchCandidate, ClipboardXError> {
-        Ok(self.store.load_hot_candidate_by_id(id)?)
+        let mut candidate = self.store.load_hot_candidate_by_id(id)?;
+        restore_legacy_preview(&mut candidate.summary, &candidate.search_text);
+        Ok(candidate)
+    }
+
+    pub fn load_protected_hot_candidates(&self) -> Result<Vec<SearchCandidate>, ClipboardXError> {
+        let mut candidates = self.store.load_protected_hot_candidates()?;
+        restore_legacy_candidate_previews(&mut candidates);
+        Ok(candidates)
     }
 
     pub fn total_count(&self) -> Result<u64, ClipboardXError> {
@@ -124,7 +136,32 @@ impl ClipboardService {
     }
 
     pub fn get_item(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
-        Ok(self.store.get_item(id)?)
+        let mut item = self.store.get_item(id)?;
+        restore_legacy_preview(&mut item.summary, &item.full_text);
+        Ok(item)
+    }
+
+    /// Restores clean unmasked previews on read for legacy rows whose `preview_text` was
+    /// persisted with a baked-in `masked_preview` string, without rewriting SQLite history.
+    pub(crate) fn restore_legacy_summary_previews(
+        &self,
+        summaries: &mut [ClipSummary],
+    ) -> Result<(), ClipboardXError> {
+        let legacy_ids: Vec<ClipItemId> = summaries
+            .iter()
+            .filter(|s| has_legacy_masked_preview(s))
+            .map(|s| s.id)
+            .collect();
+        if legacy_ids.is_empty() {
+            return Ok(());
+        }
+        let search_texts = self.store.search_texts_by_id(&legacy_ids)?;
+        for summary in summaries {
+            if let Some(source) = search_texts.get(&summary.id) {
+                restore_legacy_preview(summary, source);
+            }
+        }
+        Ok(())
     }
 
     pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
@@ -225,57 +262,27 @@ impl ClipboardService {
             .set_derived_text(id, derived_text, current_unix_ms())?)
     }
 
-    /// Updates an existing text item's content in place, recomputing subtype, preview
-    /// (with sensitive credential masking enabled by default), pinyin index, and FTS5 content.
+    /// Updates an existing text item's content in place, recomputing subtype, clean preview,
+    /// pinyin index, and FTS5 content.
     pub fn update_item_text(
         &self,
         id: ClipItemId,
         new_text: &str,
     ) -> Result<ClipItemId, ClipboardXError> {
-        self.update_item_text_with_options(id, new_text, true)
-    }
-
-    /// Updates an existing text item's content in place with explicit `mask_sensitive_preview` control.
-    pub fn update_item_text_with_options(
-        &self,
-        id: ClipItemId,
-        new_text: &str,
-        mask_sensitive_preview: bool,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let rec = self.build_text_record(
-            new_text,
-            Some("ClipboardX".to_owned()),
-            current_unix_ms(),
-            mask_sensitive_preview,
-        )?;
+        let rec =
+            self.build_text_record(new_text, Some("ClipboardX".to_owned()), current_unix_ms())?;
         Ok(self.store.update_text_record(id, &rec)?)
     }
 
     /// Inserts a newly edited text entry as a fresh history item, optionally preserving
-    /// an alias and group assignment (with sensitive credential masking enabled by default).
+    /// an alias and group assignment.
     pub fn create_text_item(
         &self,
         text: &str,
         alias: &str,
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, ClipboardXError> {
-        self.create_text_item_with_options(text, alias, group_id, true)
-    }
-
-    /// Inserts a newly edited text entry with explicit `mask_sensitive_preview` control.
-    pub fn create_text_item_with_options(
-        &self,
-        text: &str,
-        alias: &str,
-        group_id: Option<GroupId>,
-        mask_sensitive_preview: bool,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let rec = self.build_text_record(
-            text,
-            Some("ClipboardX".to_owned()),
-            current_unix_ms(),
-            mask_sensitive_preview,
-        )?;
+        let rec = self.build_text_record(text, Some("ClipboardX".to_owned()), current_unix_ms())?;
         let id = self.store.upsert_item(&rec)?;
         if !alias.trim().is_empty() {
             let _ = self.store.update_alias(id, alias.trim());
@@ -291,16 +298,10 @@ impl ClipboardService {
         plain: &str,
         source_app_name: Option<String>,
         timestamp_ms: i64,
-        mask_sensitive_preview: bool,
     ) -> Result<NewClipRecord, ClipboardXError> {
         let hash = sha256_hex(plain.as_bytes());
         let inspected = run_isolated_parser("build_text_inspector", || inspect_text(plain))?;
-        let preview =
-            if mask_sensitive_preview && let Some(sensitive) = &inspected.insights.sensitive {
-                sanitize_preview_text(&sensitive.masked_preview)
-            } else {
-                truncate_preview(plain)
-            };
+        let preview = sanitize_preview_text(&truncate_preview(plain));
         let indexed_text = truncate_utf8_bytes(plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
         let pinyin_idx = build_pinyin_index(indexed_text);
         let byte_size = plain.len() as u64;
@@ -619,6 +620,39 @@ impl ClipboardService {
     }
 }
 
+fn has_legacy_masked_preview(summary: &ClipSummary) -> bool {
+    if !matches!(summary.kind, ClipKind::Text | ClipKind::RichText)
+        || summary.meta_json.is_empty()
+        || !summary.meta_json.contains("masked_preview")
+    {
+        return false;
+    }
+    let Ok(meta) = serde_json::from_str::<Value>(&summary.meta_json) else {
+        return false;
+    };
+    let Some(legacy_masked) = meta["masked_preview"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    summary.preview_text == legacy_masked
+        || summary.preview_text == sanitize_preview_text(legacy_masked)
+}
+
+fn restore_legacy_preview(summary: &mut ClipSummary, source_text: &str) {
+    if source_text.trim().is_empty() || !has_legacy_masked_preview(summary) {
+        return;
+    }
+    let restored = sanitize_preview_text(&truncate_preview(source_text));
+    if !restored.is_empty() {
+        summary.preview_text = restored;
+    }
+}
+
+fn restore_legacy_candidate_previews(candidates: &mut [SearchCandidate]) {
+    for cand in candidates {
+        restore_legacy_preview(&mut cand.summary, &cand.search_text);
+    }
+}
+
 fn current_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -715,33 +749,45 @@ mod tests {
     }
 
     #[test]
-    fn build_text_record_masks_sensitive_preview_consistent_with_ingest() -> TestResult {
-        let (dir, svc) = make_test_service("mask_build_text")?;
+    fn build_text_record_persists_clean_preview_and_restores_legacy_masked_rows() -> TestResult {
+        let (dir, svc) = make_test_service("clean_preview_and_legacy_restore")?;
         let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
 
         let created_id = svc.create_text_item(secret, "", None)?;
         let created = svc.get_item(created_id)?;
-        assert!(created.summary.preview_text.contains("••••"));
-        assert!(!created.summary.preview_text.contains("IjKlMn"));
+        assert_eq!(created.summary.preview_text, secret);
         assert_eq!(created.payload_inline.as_deref(), Some(secret));
+        assert!(
+            !created.summary.meta_json.contains("masked_preview"),
+            "new records must not bake masked_preview into persisted meta_json"
+        );
+        let redacted = crate::redact_preview_text(&created.summary.preview_text)
+            .ok_or("display-time redactor must mask persisted secret summary")?;
+        assert!(redacted.masked_text.contains("••••"));
+        assert!(!redacted.masked_text.contains("IjKlMn"));
 
         let plain_id = svc.create_text_item("ordinary note", "", None)?;
-        let updated_id =
-            svc.update_item_text(plain_id, "sk-ant-api03-AbCdEf1234567890XyZ98765432")?;
+        let updated_secret = "sk-ant-api03-AbCdEf1234567890XyZ98765432";
+        let updated_id = svc.update_item_text(plain_id, updated_secret)?;
         let updated = svc.get_item(updated_id)?;
-        assert!(updated.summary.preview_text.contains("••••"));
-        assert!(!updated.summary.preview_text.contains("1234567890"));
+        assert_eq!(updated.summary.preview_text, updated_secret);
 
-        let unmasked_id = svc.create_text_item_with_options(
-            "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210",
-            "",
-            None,
-            false,
-        )?;
-        let unmasked = svc.get_item(unmasked_id)?;
+        // Counterexample: legacy database row with whitespace-collapsed `masked_preview` baked into
+        // `preview_text` must be transparently restored to clean text on read without mutating DB.
+        let mut legacy = created.summary.clone();
+        let legacy_raw = "export   API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+        let legacy_masked = "export   API_KEY=ghp_••••7890";
+        legacy.preview_text = sanitize_preview_text(legacy_masked);
+        legacy.meta_json = json!({
+            "is_sensitive": true,
+            "masked_preview": legacy_masked,
+        })
+        .to_string();
+        assert!(has_legacy_masked_preview(&legacy));
+        restore_legacy_preview(&mut legacy, legacy_raw);
         assert_eq!(
-            unmasked.summary.preview_text,
-            "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+            legacy.preview_text,
+            sanitize_preview_text(&truncate_preview(legacy_raw))
         );
 
         let _ = fs::remove_dir_all(dir);

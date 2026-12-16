@@ -133,13 +133,7 @@ impl ClipboardService {
                 plain_sha256 = Some(hash.clone());
                 let inspected =
                     run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
-                let preview = if config.mask_sensitive_preview
-                    && let Some(sensitive) = &inspected.insights.sensitive
-                {
-                    sanitize_preview_text(&sensitive.masked_preview)
-                } else {
-                    truncate_preview(&plain)
-                };
+                let preview = truncate_preview(&plain);
                 let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
                 let (payload_inline, blob_ref, canonical_fmt) =
@@ -224,13 +218,7 @@ impl ClipboardService {
                 let hash = sha256_hex(serialized.as_bytes());
                 let inspected =
                     run_isolated_parser("ingest_richtext_inspector", || inspect_text(&plain))?;
-                let preview = if config.mask_sensitive_preview
-                    && let Some(sensitive) = &inspected.insights.sensitive
-                {
-                    sanitize_preview_text(&sensitive.masked_preview)
-                } else {
-                    truncate_preview(&plain)
-                };
+                let preview = truncate_preview(&plain);
                 let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
 
@@ -458,6 +446,5 @@ pub(crate) fn attach_semantic_meta(meta: &mut Map<String, Value>, insights: &Sem
     if let Some(sensitive) = &insights.sensitive {
         meta.insert("is_sensitive".to_owned(), json!(true));
         meta.insert("sensitive_label".to_owned(), json!(sensitive.label));
-        meta.insert("masked_preview".to_owned(), json!(sensitive.masked_preview));
     }
 }

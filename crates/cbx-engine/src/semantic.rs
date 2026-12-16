@@ -288,144 +288,21 @@ pub fn shannon_entropy(s: &str) -> f64 {
 
 /// Produces a partially masked preview string safe for UI list rows (keeps short head and tail).
 pub fn mask_sensitive_text(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
-        let first_line = trimmed
-            .lines()
-            .next()
-            .unwrap_or("-----BEGIN PRIVATE KEY-----");
-        return format!("{first_line} •••• [REDACTED]");
+    if let Some(redacted) = crate::redaction::redact_preview_text(raw) {
+        return redacted.masked_text;
     }
-    if let Some((lhs, rhs)) = split_secret_assignment(trimmed) {
-        return format!("{lhs}={}", mask_token_middle(rhs));
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-    {
-        return format!("Bearer {}", mask_token_middle(rest.trim()));
-    }
-    mask_token_middle(trimmed)
+    crate::redaction::mask_token_middle(raw.trim())
 }
 
-/// Detects sensitive API keys, private keys, bearer tokens, secret assignments, or
-/// high-entropy single-token credentials using deterministic rules and Shannon entropy.
+/// Detects sensitive API keys, private keys, bearer tokens, secret assignments, high-entropy
+/// single-token credentials, or validated structured PII via the default Layer 1 redactor.
 pub fn detect_sensitive_credential(raw: &str) -> Option<SensitiveMatch> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 12 || trimmed.len() > 8192 {
-        return None;
-    }
-
-    // 1. PEM private keys.
-    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
-        return Some(SensitiveMatch {
-            label: "Private Key".to_owned(),
-            masked_preview: mask_sensitive_text(trimmed),
-            entropy: shannon_entropy(trimmed),
-        });
-    }
-
-    // 2. Known high-confidence vendor token prefixes (single line, no whitespace).
-    if !trimmed.contains(char::is_whitespace) {
-        let known_label = if trimmed.starts_with("sk-ant-") && trimmed.len() >= 24 {
-            Some("Anthropic API Key")
-        } else if (trimmed.starts_with("sk-proj-") || trimmed.starts_with("sk-"))
-            && trimmed.len() >= 24
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            Some("API Secret Key")
-        } else if (trimmed.starts_with("ghp_")
-            || trimmed.starts_with("gho_")
-            || trimmed.starts_with("ghu_")
-            || trimmed.starts_with("ghs_")
-            || trimmed.starts_with("github_pat_"))
-            && trimmed.len() >= 24
-        {
-            Some("GitHub Token")
-        } else if trimmed.starts_with("AKIA")
-            && trimmed.len() == 20
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            Some("AWS Access Key")
-        } else if (trimmed.starts_with("xoxb-")
-            || trimmed.starts_with("xoxp-")
-            || trimmed.starts_with("xoxa-"))
-            && trimmed.len() >= 24
-        {
-            Some("Slack Token")
-        } else if (trimmed.starts_with("sk_live_") || trimmed.starts_with("rk_live_"))
-            && trimmed.len() >= 24
-        {
-            Some("Stripe Live Key")
-        } else if trimmed.starts_with("AIza") && trimmed.len() >= 30 {
-            Some("Google API Key")
-        } else {
-            None
-        };
-
-        if let Some(label) = known_label {
-            return Some(SensitiveMatch {
-                label: label.to_owned(),
-                masked_preview: mask_sensitive_text(trimmed),
-                entropy: shannon_entropy(trimmed),
-            });
-        }
-    }
-
-    // 3. Bearer authorization token.
-    if let Some(token) = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-    {
-        let token = token.trim();
-        if token.len() >= 16 && !token.contains(char::is_whitespace) {
-            return Some(SensitiveMatch {
-                label: "Bearer Token".to_owned(),
-                masked_preview: mask_sensitive_text(trimmed),
-                entropy: shannon_entropy(token),
-            });
-        }
-    }
-
-    // 4. Single-line secret key-value assignment (`API_KEY=...`, `password=...`, etc.).
-    if !trimmed.contains('\n')
-        && let Some((_, val)) = split_secret_assignment(trimmed)
-        && val.len() >= 10
-    {
-        return Some(SensitiveMatch {
-            label: "Secret Assignment".to_owned(),
-            masked_preview: mask_sensitive_text(trimmed),
-            entropy: shannon_entropy(val),
-        });
-    }
-
-    // 5. Generic high-entropy standalone secret token (excludes URLs, file paths, pure hex digests, JWTs).
-    if !trimmed.contains(char::is_whitespace)
-        && (24..=256).contains(&trimmed.len())
-        && !is_http_url(trimmed)
-        && !trimmed.contains('/')
-        && !trimmed.contains('\\')
-        && !trimmed.starts_with("eyJ")
-        && !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
-        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
-        let entropy = shannon_entropy(trimmed);
-        if has_upper && has_lower && has_digit && entropy >= 4.2 {
-            return Some(SensitiveMatch {
-                label: "High-Entropy Secret".to_owned(),
-                masked_preview: mask_sensitive_text(trimmed),
-                entropy,
-            });
-        }
-    }
-
-    None
+    let redaction = crate::redaction::redact_preview_text(raw)?;
+    Some(SensitiveMatch {
+        label: redaction.primary_label,
+        masked_preview: redaction.masked_text,
+        entropy: shannon_entropy(raw.trim()),
+    })
 }
 
 /// Detects a 4-to-6 digit verification or OTP code, either standalone or embedded in a short
@@ -490,47 +367,6 @@ fn is_http_url(s: &str) -> bool {
     }
     let lower = s.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://")) && s.len() > 10
-}
-
-fn split_secret_assignment(line: &str) -> Option<(&str, &str)> {
-    let (lhs, rhs) = line.split_once('=')?;
-    let key_raw = lhs.trim();
-    if key_raw.is_empty() || key_raw.len() > 64 {
-        return None;
-    }
-    let key_last = key_raw.split_whitespace().last().unwrap_or(key_raw);
-    let key_lower = key_last.to_ascii_lowercase();
-    let is_secret_key = key_lower.contains("api_key")
-        || key_lower.contains("apikey")
-        || key_lower.contains("secret")
-        || key_lower.contains("password")
-        || key_lower.contains("passwd")
-        || key_lower.contains("access_token")
-        || key_lower.contains("auth_token")
-        || key_lower.contains("private_key");
-    if !is_secret_key {
-        return None;
-    }
-    let val = rhs
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .trim_end_matches(';');
-    if val.is_empty() || val.contains(char::is_whitespace) {
-        return None;
-    }
-    Some((key_raw, val))
-}
-
-fn mask_token_middle(token: &str) -> String {
-    let chars: Vec<char> = token.chars().collect();
-    let len = chars.len();
-    if len <= 8 {
-        return "••••••••".to_owned();
-    }
-    let head: String = chars[..4].iter().collect();
-    let tail: String = chars[len - 4..].iter().collect();
-    format!("{head}••••{tail}")
 }
 
 fn validate_cron_field(field: &str, min: u32, max: u32, names: &[&str]) -> Option<()> {

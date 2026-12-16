@@ -24,6 +24,7 @@ pub mod isolation_bulkhead;
 pub mod parsers;
 pub mod paths;
 pub mod pinyin_index;
+pub mod redaction;
 pub mod search;
 mod search_match;
 pub mod semantic;
@@ -85,6 +86,11 @@ pub use paths::{
     STORAGE_LOCATION_POINTER_FILE, detect_portable_data_dir, extract_cli_data_dir_arg,
 };
 pub use pinyin_index::build_pinyin_index;
+pub use redaction::{
+    DeterministicSpanDetector, LayeredPreviewRedactor, MAX_REDACTION_SCAN_BYTES, RedactionPolicy,
+    SensitiveDetector, build_preview_redaction, is_plausible_payment_card, is_valid_cn_national_id,
+    mask_span_slice, redact_preview_text,
+};
 pub use search::{
     MAX_HIGHLIGHT_RANGES, MAX_REGEX_PATTERN_BYTES, ParsedQuery, SearchContext,
     columns_match_filter_tab, filter_and_rank_candidates, filter_and_rank_candidates_with_context,
