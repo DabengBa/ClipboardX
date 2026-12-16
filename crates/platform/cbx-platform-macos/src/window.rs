@@ -355,7 +355,9 @@ mod macos_impl {
         resolve_role_window, set_main_window_visual_bounds_phys, set_own_panel_holds_key,
         set_window_becomes_key_only_if_needed, shared_application,
     };
-    use crate::ffi::ax_cg::{CGEventSourceButtonState, K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION};
+    use crate::ffi::ax_cg::{
+        K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, cg_event_source_button_state,
+    };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
         msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0,
@@ -413,7 +415,7 @@ mod macos_impl {
         // AppKit/CoreGraphics queries safe on the main thread inside an active autorelease pool.
         let pressed_mask = unsafe { msg_usize0(ns_event_cls, pressed_buttons_sel) };
         let cg_down =
-            unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) };
+            unsafe { cg_event_source_button_state(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) };
         is_primary_mouse_button_held(pressed_mask, cg_down)
     }
 
@@ -617,7 +619,8 @@ mod macos_impl {
                         NS_NORMAL_WINDOW_LEVEL
                     };
                     msg_void1_isize(win, sel(c"setLevel:"), level);
-                    apply_collection_behavior_to_nswindow(win, true);
+                    let visible = msg_bool0(win, sel(c"isVisible"));
+                    apply_collection_behavior_to_nswindow(win, visible);
                     preserve_capture_protection_if_enabled(win);
                 }
             }

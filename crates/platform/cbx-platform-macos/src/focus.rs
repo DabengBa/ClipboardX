@@ -215,12 +215,11 @@ mod macos_impl {
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
         AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
-        AXValueGetValue, CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID,
-        CFBooleanGetValue, CFDictionaryGetValue, CFGetTypeID,
-        CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CfGuard,
-        K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGRECT, K_AX_VALUE_TYPE_CGSIZE,
-        K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, cf_str,
-        cfnumber_to_i32, cfstring_to_rust, is_accessibility_trusted,
+        CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFDictionaryGetValue,
+        CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT,
+        K_AX_VALUE_TYPE_CGRECT, K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_value_get_value, cf_boolean_get_value, cf_str,
+        cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict, is_accessibility_trusted,
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_ptr, msg_bool1_usize,
@@ -328,7 +327,7 @@ mod macos_impl {
                     && let Some(fs_guard) = CfGuard::from_owned(fs_raw.cast())
                     && CFGetTypeID(fs_guard.as_ptr()) == CFBooleanGetTypeID()
                 {
-                    CFBooleanGetValue(fs_guard.as_ptr())
+                    cf_boolean_get_value(fs_guard.as_ptr())
                 } else {
                     false
                 }
@@ -366,11 +365,11 @@ mod macos_impl {
             };
             let mut pos = CgPoint::default();
             let mut size = CgSize::default();
-            if !AXValueGetValue(
+            if !ax_value_get_value(
                 pos_guard.as_ptr(),
                 K_AX_VALUE_TYPE_CGPOINT,
                 (&mut pos as *mut CgPoint).cast(),
-            ) || !AXValueGetValue(
+            ) || !ax_value_get_value(
                 size_guard.as_ptr(),
                 K_AX_VALUE_TYPE_CGSIZE,
                 (&mut size as *mut CgSize).cast(),
@@ -430,7 +429,7 @@ mod macos_impl {
                     continue;
                 }
                 let mut cg_rect = CgRect::default();
-                if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) {
+                if !cg_rect_make_with_dict(bounds_dict, &mut cg_rect) {
                     continue;
                 }
                 let rect_pts = (
@@ -676,7 +675,7 @@ mod macos_impl {
                 let bounds_guard = CfGuard::from_owned(bounds_val.cast())?;
 
                 let mut rect = CgRect::default();
-                if !AXValueGetValue(
+                if !ax_value_get_value(
                     bounds_guard.as_ptr(),
                     K_AX_VALUE_TYPE_CGRECT,
                     (&mut rect as *mut CgRect).cast(),

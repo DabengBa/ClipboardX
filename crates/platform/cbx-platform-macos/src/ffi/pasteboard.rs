@@ -7,6 +7,7 @@
 //! `writeObjects:`.
 
 use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard};
 
 use cbx_model::{
     CapturedNativeFormat, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
@@ -26,11 +27,22 @@ use cbx_platform_shared::{
 
 use super::objc::{
     AutoreleasePool, cls, is_nsarray_instance, is_nsdata_instance, is_nsstring_instance,
-    msg_bool1_ptr, msg_bool2_ptr_ptr, msg_isize0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
-    msg_ptr2_usize_ptr, msg_usize0, msg_usize1_usize, msg_void0, msg_void1_ptr, nsdata_to_vec,
-    nsdata_to_vec_bounded, nsstring_to_rust_bounded, nsstring_to_rust_lossless, rust_to_nsstring,
-    sel, slice_to_nsdata,
+    msg_bool1_ptr, msg_bool2_ptr_ptr, msg_isize0, msg_property_list_from_data, msg_ptr0,
+    msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_usize0, msg_usize1_usize, msg_void0,
+    msg_void1_ptr, nsdata_to_vec, nsdata_to_vec_bounded, nsstring_to_rust_bounded,
+    nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
 };
+
+/// Serializes all process-wide access to `[NSPasteboard generalPasteboard]` so background
+/// clipboard monitoring never races with main-thread or autofill pasteboard writes.
+static GENERAL_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_general_pasteboard() -> MutexGuard<'static, ()> {
+    match GENERAL_PASTEBOARD_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 /// `NSPasteboardContentsOptions`: empty options (allow standard Universal Clipboard sync).
 pub(crate) const NS_PASTEBOARD_CONTENTS_OPTIONS_NONE: usize = 0;
@@ -95,6 +107,7 @@ pub(crate) enum MacosPasteboardReadResult {
 }
 
 pub(crate) fn general_pasteboard_change_count() -> Option<u64> {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     // SAFETY: Queries `[[NSPasteboard generalPasteboard] changeCount]` (`NSInteger`).
     let count = unsafe {
@@ -110,6 +123,7 @@ pub(crate) fn general_pasteboard_change_count() -> Option<u64> {
 /// Queries macOS 15.4+ / Tahoe `[[NSPasteboard generalPasteboard] accessBehavior]`, returning
 /// `None` on earlier macOS releases where the selector is absent.
 pub(crate) fn query_general_pasteboard_access_behavior() -> Option<isize> {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     // SAFETY: Guards `accessBehavior` behind `respondsToSelector:` so older AppKit runtimes never
     // raise an unrecognized-selector exception.
@@ -127,6 +141,7 @@ pub(crate) fn query_general_pasteboard_access_behavior() -> Option<isize> {
 }
 
 pub(crate) fn read_general_pasteboard_types() -> Vec<String> {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     // SAFETY: Reads `[NSPasteboard generalPasteboard].types` inside an active autorelease pool.
     unsafe {
@@ -167,6 +182,7 @@ pub(crate) fn read_pasteboard_raw(
     max_image_bytes: usize,
     collect_native_raw: bool,
 ) -> MacosPasteboardReadResult {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     // SAFETY: Reads `NSPasteboard.generalPasteboard` types, changeCount, items, strings, and data
     // buffers within a single autorelease pool scope on this thread.
@@ -233,7 +249,13 @@ pub(crate) fn read_pasteboard_raw(
                 .first()
                 && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
             {
-                let plist = msg_ptr1_ptr(pb, sel(c"propertyListForType:"), legacy_uti.cast_const());
+                let raw_plist_data =
+                    msg_ptr1_ptr(pb, sel(c"dataForType:"), legacy_uti.cast_const());
+                let plist = if is_nsdata_instance(raw_plist_data) {
+                    msg_property_list_from_data(raw_plist_data)
+                } else {
+                    std::ptr::null_mut()
+                };
                 if is_nsarray_instance(plist) {
                     let count = msg_usize0(plist, sel(c"count")).min(4_096);
                     let obj_at = sel(c"objectAtIndex:");
@@ -403,6 +425,7 @@ pub(crate) fn convert_tiff_to_png_with_dims(
 }
 
 pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     // SAFETY: Invokes `[[NSPasteboard generalPasteboard] clearContents]`.
     unsafe {
@@ -509,6 +532,7 @@ fn write_pasteboard_transaction(
     staged_file_paths: &[String],
     sensitivity: ClipboardSensitivity,
 ) -> Result<(), PlatformError> {
+    let _pb_lock = lock_general_pasteboard();
     let _pool = AutoreleasePool::new();
     let write_plan = plan_macos_pasteboard_write(
         matches!(payload, ClipboardPayload::Files { .. }),
@@ -532,31 +556,67 @@ fn write_pasteboard_transaction(
         let set_data = sel(c"setData:forType:");
 
         if let ClipboardPayload::Files { paths } = payload {
+            // Pack each file URL into an `NSPasteboardItem` (carrying `public.file-url`), and
+            // attach custom native formats + confidential privacy markers directly onto the first
+            // item so a single atomic `writeObjects:` publishes all UTIs without an unprotected
+            // intermediate pasteboard state or undeclared-type `setData:forType:` failure.
             let arr = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
             let add_obj = sel(c"addObject:");
             let url_cls = cls(c"NSURL");
             let file_url_sel = sel(c"fileURLWithPath:");
+            let abs_str_sel = sel(c"absoluteString");
+            let pb_item_cls = cls(c"NSPasteboardItem");
+            let alloc_sel = sel(c"alloc");
+            let init_sel = sel(c"init");
+            let autorelease_sel = sel(c"autorelease");
+            let file_url_uti = rust_to_nsstring("public.file-url")
+                .ok_or_else(|| PlatformError::Clipboard("encode file-url UTI failed".to_owned()))?;
+            let mut first_item: *mut c_void = std::ptr::null_mut();
+
             for p in paths {
                 let trimmed = p.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(ns_path) = rust_to_nsstring(trimmed) {
-                    let ns_url = msg_ptr1_ptr(url_cls, file_url_sel, ns_path.cast_const());
-                    if !ns_url.is_null() {
-                        msg_void1_ptr(arr, add_obj, ns_url);
+                let Some(ns_path) = rust_to_nsstring(trimmed) else {
+                    continue;
+                };
+                let ns_url = msg_ptr1_ptr(url_cls, file_url_sel, ns_path.cast_const());
+                if ns_url.is_null() {
+                    continue;
+                }
+                let abs_str = msg_ptr0(ns_url, abs_str_sel);
+                if abs_str.is_null() {
+                    continue;
+                }
+                let pb_item = msg_ptr0(
+                    msg_ptr0(msg_ptr0(pb_item_cls, alloc_sel), init_sel),
+                    autorelease_sel,
+                );
+                if pb_item.is_null() {
+                    continue;
+                }
+                if msg_bool2_ptr_ptr(pb_item, set_str, abs_str, file_url_uti) {
+                    if first_item.is_null() {
+                        first_item = pb_item;
                     }
+                    msg_void1_ptr(arr, add_obj, pb_item);
                 }
             }
-            if msg_usize0(arr, sel(c"count")) == 0 || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr)
-            {
+
+            if first_item.is_null() || msg_usize0(arr, sel(c"count")) == 0 {
                 return Err(PlatformError::Clipboard(
-                    "NSPasteboard writeObjects: file URLs failed".to_owned(),
+                    "NSPasteboard writeObjects: no valid file URLs to write".to_owned(),
                 ));
             }
-            populate_native_formats_on_target(pb, set_data, native_formats);
+            populate_native_formats_on_target(first_item, set_data, native_formats);
             if write_plan.attach_confidential_markers {
-                populate_confidential_markers_on_target(pb, set_data)?;
+                populate_confidential_markers_on_target(first_item, set_data)?;
+            }
+            if !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
+                return Err(PlatformError::Clipboard(
+                    "NSPasteboard writeObjects: file items failed".to_owned(),
+                ));
             }
             return Ok(());
         }

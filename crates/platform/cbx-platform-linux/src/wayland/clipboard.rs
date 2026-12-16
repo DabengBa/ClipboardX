@@ -1,10 +1,9 @@
 //! Pure-safe Linux Wayland [`ClipboardBackend`] implementation with zero third-party clipboard crate.
 //!
-//! Uses bounded, timeout-guarded `wl-paste` / `wl-copy` data-control I/O (`wlr-data-control` /
-//! `ext-data-control-v1`), real-time compositor capability probing
-//! (`WaylandDataControlEventStream`, `WaylandDataControlPolling`, `WaylandCompositorRestricted`,
-//! or `Unavailable`), managed `wl-paste --watch` zero-idle-CPU event streaming with seamless
-//! adaptive-polling fallback, and `resume_baseline_epoch` post-pause resynchronization.
+//! Prefers the pure-Rust native Wayland data-control Unix socket client (`ext-data-control-v1` /
+//! `zwlr-data-control-v1`) for multi-MIME publishing, event-driven watching, and zero-subprocess
+//! reads, with bounded timeout-guarded `wl-paste` / `wl-copy` fallback when native data-control is
+//! unavailable, plus real-time capability probing and `resume_baseline_epoch` post-pause resync.
 
 #[cfg(target_os = "linux")]
 use std::io;
@@ -35,7 +34,7 @@ use crate::ffi::child_reaper::{DetachedChildReaper, kill_and_reap_child_now};
 use crate::ffi::wayland_data_control::{
     NativeDataControlAvailability, NativeWaylandWatcher, clear_native_selection, list_native_mimes,
     probe_native_availability, read_native_selection_mimes, start_native_watcher,
-    write_native_selection,
+    write_native_selection_batch,
 };
 
 use cbx_model::{
@@ -243,6 +242,12 @@ fn run_wl_cmd_bounded(bin: &str, args: &[&str], max_bytes: usize) -> Option<Boun
     let stderr = err_handle.join().unwrap_or_default();
     if stdout.len() > max_bytes {
         stdout.truncate(max_bytes);
+        if args
+            .iter()
+            .any(|arg| arg.starts_with("text/") || *arg == "UTF8_STRING")
+        {
+            cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut stdout);
+        }
     }
     Some(BoundedOutput {
         success: status.success(),
@@ -336,23 +341,21 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
 }
 
 #[cfg(target_os = "linux")]
-fn write_wayland_payload_once(
-    payload: &ClipboardPayload,
-    confidential: bool,
-) -> Result<(), PlatformError> {
-    match write_native_selection(payload, confidential) {
+fn write_wayland_batch_once(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+    match write_native_selection_batch(batch) {
         Ok(()) => return Ok(()),
         Err(PlatformError::Unsupported(_)) => {}
         Err(err) => {
             tracing::debug!(error = %err, "native Wayland selection write failed; trying wl-copy fallback");
         }
     }
+    let confidential = batch.sensitivity.is_confidential();
     let supports_sensitive = confidential && wl_copy_supports_sensitive_flag();
     let run_typed = |mime: &'static str, bytes: &[u8]| {
         let args = build_wl_copy_args(mime, confidential, supports_sensitive);
         run_wl_copy_input(&args, bytes)
     };
-    match payload {
+    match &batch.primary {
         ClipboardPayload::Text { plain } => run_typed("text/plain;charset=utf-8", plain.as_bytes()),
         ClipboardPayload::RichText { plain, html, rtf } => {
             if let Some(h) = html {
@@ -835,6 +838,41 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         }
     }
 
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            match probe_wayland_transaction(false, None, None) {
+                NativeClipboardProbe::Ready {
+                    formats,
+                    native_formats,
+                    os_confidential,
+                    outcome: ClipboardReadOutcome::Captured(payload, _),
+                } => {
+                    let mut batch =
+                        ClipboardWriteBatch::with_native_formats(payload, native_formats);
+                    let is_confidential = os_confidential
+                        || formats
+                            .iter()
+                            .any(|fmt| cbx_platform_shared::is_linux_confidential_target_name(fmt));
+                    if is_confidential {
+                        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                    }
+                    Ok(Some(batch))
+                }
+                NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
+                    Ok(None)
+                }
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported(
+                "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
+    }
+
     fn write_payload(
         &self,
         payload: &ClipboardPayload,
@@ -842,8 +880,9 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
+            let batch = ClipboardWriteBatch::primary_only(payload.clone());
             execute_suppressed_write(self, payload, suppressor, || {
-                write_wayland_payload_once(payload, false)
+                write_wayland_batch_once(&batch)
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -862,11 +901,11 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            // On `wl-clipboard` 2.3.0+, confidential batches pass `--sensitive` so `wl-copy`
-            // attaches `x-kde-passwordManagerHint` alongside the payload MIME; older builds fall
-            // back to extended self-write suppression and the 30s confidential scrubber.
+            // Native data-control publishes all canonical MIME representations, custom Linux
+            // formats, and `x-kde-passwordManagerHint` atomically; `wl-copy` fallback passes
+            // `--sensitive` on `wl-clipboard` 2.3.0+.
             execute_suppressed_write_batch(self, batch, suppressor, || {
-                write_wayland_payload_once(&batch.primary, batch.sensitivity.is_confidential())
+                write_wayland_batch_once(batch)
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -1188,8 +1227,8 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             LINUX_CONFIDENTIAL_TARGET_NAMES[0].to_owned(),
         ];
-        // Out-of-the-box default configuration performs zero content filtering.
-        assert!(!gate.should_skip_capture_with_os_marker(
+        // Out-of-the-box default configuration blocks confidential password-manager markers.
+        assert!(gate.should_skip_capture_with_os_marker(
             None,
             None,
             None,
@@ -1197,11 +1236,11 @@ mod tests {
             backend.has_confidential_marker(),
         ));
 
-        let opted_in_gate = CaptureGate::from_config(&AppConfig {
-            ignore_confidential_clipboard: true,
+        let opted_out_gate = CaptureGate::from_config(&AppConfig {
+            ignore_confidential_clipboard: false,
             ..AppConfig::default()
         });
-        assert!(opted_in_gate.should_skip_capture_with_os_marker(
+        assert!(!opted_out_gate.should_skip_capture_with_os_marker(
             None,
             None,
             None,

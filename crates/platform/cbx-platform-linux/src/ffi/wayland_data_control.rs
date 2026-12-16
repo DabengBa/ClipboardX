@@ -9,7 +9,7 @@ pub(crate) use super::wayland_wire::NativeDataControlAvailability;
 #[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{
     NativeWaylandWatcher, clear_native_selection, list_native_mimes, probe_native_availability,
-    read_native_selection_mimes, start_native_watcher, write_native_selection,
+    read_native_selection_mimes, start_native_watcher, write_native_selection_batch,
 };
 
 #[cfg(target_os = "linux")]
@@ -24,7 +24,8 @@ mod linux_imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use cbx_model::{ClipboardPayload, PlatformError};
+    use cbx_model::{ClipboardWriteBatch, PlatformError};
+    use cbx_platform_shared::trim_utf8_bytes_to_char_boundary;
 
     use super::super::wayland_wire::{
         DC_DEVICE_EVT_DATA_OFFER, DC_DEVICE_EVT_FINISHED, DC_DEVICE_EVT_PRIMARY_SELECTION,
@@ -34,10 +35,11 @@ mod linux_imp {
         DC_SOURCE_EVT_SEND, DC_SOURCE_REQ_DESTROY, DC_SOURCE_REQ_OFFER, DataControlProtocolKind,
         NativeDataControlAvailability, SelectedDataControlGlobals, WL_CALLBACK_EVT_DONE,
         WL_DISPLAY_EVT_ERROR, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, WL_DISPLAY_REQ_SYNC,
-        WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND, WL_SEAT_IFACE, WlFrame, WlGlobal,
-        WlPayloadBuilder, WlPayloadCursor, build_wayland_source_mime_entries, encode_wl_frame,
-        index_mime_entries, resolve_wayland_socket_path, select_data_control_globals,
-        try_decode_wl_frame,
+        WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND, WL_SEAT_IFACE, WaylandSourceSendDisposition,
+        WlFrame, WlGlobal, WlPayloadBuilder, WlPayloadCursor,
+        build_wayland_source_batch_mime_entries, classify_wayland_source_send, encode_wl_frame,
+        index_mime_entries, next_wayland_client_object_id, resolve_wayland_socket_path,
+        select_data_control_globals, try_decode_wl_frame,
     };
 
     const SOL_SOCKET: c_int = 1;
@@ -340,7 +342,7 @@ mod linux_imp {
 
         fn alloc_id(&mut self) -> u32 {
             let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(2);
+            self.next_id = next_wayland_client_object_id(self.next_id);
             id
         }
 
@@ -516,6 +518,9 @@ mod linux_imp {
                         let keep = n.min(max_bytes - out.len());
                         out.extend_from_slice(&chunk[..keep]);
                         if out.len() >= max_bytes {
+                            if mime.starts_with("text/") || mime == "UTF8_STRING" {
+                                trim_utf8_bytes_to_char_boundary(&mut out);
+                            }
                             break;
                         }
                     }
@@ -709,6 +714,7 @@ mod linux_imp {
         let mut client_opt: Option<WlWireClient> = None;
         let mut active_source_id: u32 = 0;
         let mut active_mimes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut recent_source_ids: VecDeque<u32> = VecDeque::with_capacity(64);
         let mut wake_drain = [0u8; 64];
 
         loop {
@@ -759,6 +765,12 @@ mod linux_imp {
                     if active_source_id != 0 {
                         let _ =
                             client.send_request(active_source_id, DC_SOURCE_REQ_DESTROY, &[], None);
+                        if !recent_source_ids.contains(&active_source_id) {
+                            if recent_source_ids.len() >= 64 {
+                                recent_source_ids.pop_front();
+                            }
+                            recent_source_ids.push_back(active_source_id);
+                        }
                         active_source_id = 0;
                         active_mimes.clear();
                     }
@@ -767,16 +779,15 @@ mod linux_imp {
                         SourceCommand::Clear { reply } => {
                             let mut b = WlPayloadBuilder::new();
                             b.put_u32(0);
-                            let res = client
-                                .send_request(
-                                    client.device_id,
-                                    DC_DEVICE_REQ_SET_SELECTION,
-                                    &b.finish(),
-                                    None,
-                                )
-                                .and_then(|()| client.send_sync().map(|_| ()));
+                            let res = client.send_request(
+                                client.device_id,
+                                DC_DEVICE_REQ_SET_SELECTION,
+                                &b.finish(),
+                                None,
+                            );
                             if res.is_err() {
                                 client_opt = None;
+                                recent_source_ids.clear();
                             }
                             let _ = reply.send(res.map_err(|e| {
                                 PlatformError::Clipboard(format!(
@@ -812,14 +823,12 @@ mod linux_imp {
                             if setup_res.is_ok() {
                                 let mut set_b = WlPayloadBuilder::new();
                                 set_b.put_u32(src_id);
-                                setup_res = client
-                                    .send_request(
-                                        client.device_id,
-                                        DC_DEVICE_REQ_SET_SELECTION,
-                                        &set_b.finish(),
-                                        None,
-                                    )
-                                    .and_then(|()| client.send_sync().map(|_| ()));
+                                setup_res = client.send_request(
+                                    client.device_id,
+                                    DC_DEVICE_REQ_SET_SELECTION,
+                                    &set_b.finish(),
+                                    None,
+                                );
                             }
                             match setup_res {
                                 Ok(()) => {
@@ -829,6 +838,7 @@ mod linux_imp {
                                 }
                                 Err(err) => {
                                     client_opt = None;
+                                    recent_source_ids.clear();
                                     let _ = reply.send(Err(PlatformError::Clipboard(format!(
                                         "native Wayland selection write failed: {err}"
                                     ))));
@@ -848,29 +858,48 @@ mod linux_imp {
                                 try_decode_wl_frame(&client.read_buf)
                             {
                                 client.read_buf.drain(..consumed);
-                                if frame.object_id == active_source_id {
-                                    match frame.opcode {
-                                        DC_SOURCE_EVT_SEND => {
+                                let is_known_source = frame.object_id == active_source_id
+                                    || recent_source_ids.contains(&frame.object_id);
+                                if is_known_source && frame.opcode == DC_SOURCE_EVT_SEND {
+                                    // Always pop the SCM_RIGHTS fd for EVERY `send` event, even
+                                    // for recently destroyed sources, so `received_fds` stays in
+                                    // strict 1:1 sync with wire frames and never leaks a newer
+                                    // clipboard secret into an older peer's pipe.
+                                    let fd_opt = client.take_received_fd();
+                                    match classify_wayland_source_send(
+                                        frame.object_id,
+                                        active_source_id,
+                                        fd_opt.is_some(),
+                                    ) {
+                                        WaylandSourceSendDisposition::WriteActive => {
                                             let mut cur = WlPayloadCursor::new(&frame.payload);
                                             let mime = cur.take_string().unwrap_or_default();
-                                            if let Some(fd) = client.take_received_fd()
-                                                && let Some(bytes) = active_mimes.get(&mime)
+                                            if let (Some(fd), Some(bytes)) =
+                                                (fd_opt, active_mimes.get(&mime))
                                             {
                                                 write_nonblocking_fd(fd, bytes);
                                             }
                                         }
-                                        DC_SOURCE_EVT_CANCELLED => {
-                                            let _ = client.send_request(
-                                                active_source_id,
-                                                DC_SOURCE_REQ_DESTROY,
-                                                &[],
-                                                None,
-                                            );
-                                            active_source_id = 0;
-                                            active_mimes.clear();
+                                        WaylandSourceSendDisposition::DiscardStale
+                                        | WaylandSourceSendDisposition::NoDescriptor => {
+                                            drop(fd_opt);
                                         }
-                                        _ => {}
                                     }
+                                } else if frame.object_id == active_source_id
+                                    && frame.opcode == DC_SOURCE_EVT_CANCELLED
+                                {
+                                    let _ = client.send_request(
+                                        active_source_id,
+                                        DC_SOURCE_REQ_DESTROY,
+                                        &[],
+                                        None,
+                                    );
+                                    recent_source_ids.retain(|&id| id != active_source_id);
+                                    active_source_id = 0;
+                                    active_mimes.clear();
+                                } else if is_known_source && frame.opcode == DC_SOURCE_EVT_CANCELLED
+                                {
+                                    recent_source_ids.retain(|&id| id != frame.object_id);
                                 } else if frame.object_id == client.device_id {
                                     let mut cur = WlPayloadCursor::new(&frame.payload);
                                     if matches!(
@@ -901,6 +930,7 @@ mod linux_imp {
                     client_opt = None;
                     active_source_id = 0;
                     active_mimes.clear();
+                    recent_source_ids.clear();
                 }
             }
         }
@@ -955,16 +985,15 @@ mod linux_imp {
             .as_ref()
     }
 
-    pub(crate) fn write_native_selection(
-        payload: &ClipboardPayload,
-        confidential: bool,
+    pub(crate) fn write_native_selection_batch(
+        batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
         let Some(srv) = global_source_server() else {
             return Err(PlatformError::Unsupported(
                 "Wayland native selection server unavailable".to_owned(),
             ));
         };
-        let entries = build_wayland_source_mime_entries(payload, confidential);
+        let entries = build_wayland_source_batch_mime_entries(batch);
         let (reply_tx, reply_rx) = mpsc::channel();
         srv.tx
             .lock()
@@ -1095,16 +1124,34 @@ mod linux_imp {
                             match frame.opcode {
                                 DC_DEVICE_EVT_DATA_OFFER => {
                                     if let Ok(offer_id) = cur.take_u32() {
+                                        if offers.len() >= 64
+                                            && let Some(&oldest_id) = offers.keys().next()
+                                        {
+                                            offers.remove(&oldest_id);
+                                            client.destroy_offer(oldest_id);
+                                        }
                                         offers.entry(offer_id).or_default();
                                     }
                                 }
                                 DC_DEVICE_EVT_SELECTION => {
                                     if let Ok(offer_id) = cur.take_u32() {
                                         if offer_id == 0 {
+                                            for stale_id in
+                                                offers.keys().copied().collect::<Vec<_>>()
+                                            {
+                                                client.destroy_offer(stale_id);
+                                            }
+                                            offers.clear();
                                             on_selection(Vec::new());
                                         } else {
                                             let mimes =
                                                 offers.remove(&offer_id).unwrap_or_default();
+                                            for stale_id in
+                                                offers.keys().copied().collect::<Vec<_>>()
+                                            {
+                                                client.destroy_offer(stale_id);
+                                            }
+                                            offers.clear();
                                             client.destroy_offer(offer_id);
                                             on_selection(mimes);
                                         }

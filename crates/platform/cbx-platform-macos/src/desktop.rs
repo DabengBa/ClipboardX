@@ -46,60 +46,6 @@ fn decode_tray_template() -> Result<image::RgbaImage, PlatformError> {
         })
 }
 
-/// Resolves the stitched multi-display physical anchor `(x, y)` for a macOS tray right-click.
-///
-/// `tray-icon` scales global AppKit points uniformly by the status item window's backing scale
-/// factor (`LogicalPosition(x, y).to_physical(scale)`), which drifts off-screen on mixed-DPI
-/// multi-monitor setups (e.g. 2x Retina + 1x external display). When a live stitched
-/// `CocoaMultiDisplaySpace` cursor position is available, prefer it and fall back to the rounded
-/// finite event coordinates otherwise.
-pub fn resolve_macos_tray_menu_anchor(
-    live_cursor_phys: Option<(i32, i32)>,
-    event_x: f64,
-    event_y: f64,
-) -> (i32, i32) {
-    if let Some(pos) = live_cursor_phys {
-        return pos;
-    }
-    let x = if event_x.is_finite() {
-        event_x.round() as i32
-    } else {
-        0
-    };
-    let y = if event_y.is_finite() {
-        event_y.round() as i32
-    } else {
-        0
-    };
-    (x, y)
-}
-
-/// Maps a raw macOS status-bar mouse click event into a semantic [`TrayAction`].
-///
-/// macOS uses `uses_native_tray_menu == false`: left button release toggles the floating panel,
-/// while right button release opens the custom borderless GPUI tray menu at the stitched
-/// multi-display physical anchor position.
-pub fn map_macos_tray_click(
-    is_button_up: bool,
-    is_left_button: bool,
-    is_right_button: bool,
-    position_x: f64,
-    position_y: f64,
-    live_cursor_phys: Option<(i32, i32)>,
-) -> Option<TrayAction> {
-    if !is_button_up {
-        return None;
-    }
-    if is_left_button {
-        Some(TrayAction::ShowOrHide)
-    } else if is_right_button {
-        let (x, y) = resolve_macos_tray_menu_anchor(live_cursor_phys, position_x, position_y);
-        Some(TrayAction::OpenMenu { x, y })
-    } else {
-        None
-    }
-}
-
 struct TraySlotGuard<'a> {
     slot: &'a TrayCallbackDispatchSlot,
     active: bool,
@@ -372,135 +318,13 @@ mod tests {
     }
 
     #[test]
-    fn tray_click_mapper_and_single_consumer_dispatch_slot_behave_accurately() {
-        assert_eq!(
-            map_macos_tray_click(true, true, false, 120.4, 22.6, None),
-            Some(TrayAction::ShowOrHide)
-        );
-        assert_eq!(
-            map_macos_tray_click(true, false, true, 412.6, 28.2, None),
-            Some(TrayAction::OpenMenu { x: 413, y: 28 })
-        );
-        assert_eq!(
-            map_macos_tray_click(false, true, false, 100.0, 20.0, None),
-            None
-        );
-        assert_eq!(
-            map_macos_tray_click(true, false, false, 100.0, 20.0, None),
-            None
-        );
-
+    fn single_consumer_tray_dispatch_slot_enforces_mutual_exclusion() {
         let local_slot = TrayCallbackDispatchSlot::new();
         let g1 = TraySlotGuard::acquire(&local_slot);
         assert!(g1.is_ok());
         assert!(TraySlotGuard::acquire(&local_slot).is_err());
         drop(g1);
         assert!(TraySlotGuard::acquire(&local_slot).is_ok());
-    }
-
-    #[test]
-    fn counterexample_mixed_dpi_tray_right_click_uses_stitched_multi_display_anchor() {
-        use cbx_model::{CocoaMultiDisplaySpace, CocoaScreenMetrics};
-
-        // Topology: 2x Retina primary (1440x900 pt -> [0..2880, 0..1800] phys) on the left,
-        // 1x external display (1920x1080 pt -> [2880..4800, 0..1080] phys) on the right.
-        let primary_h = 900.0;
-        let screens = [
-            CocoaScreenMetrics::from_cocoa_frames(
-                primary_h,
-                (0.0, 0.0, 1440.0, 900.0),
-                (0.0, 0.0, 1440.0, 875.0),
-                2.0,
-            ),
-            CocoaScreenMetrics::from_cocoa_frames(
-                primary_h,
-                (1440.0, -180.0, 1920.0, 1080.0),
-                (1440.0, -180.0, 1920.0, 1055.0),
-                1.0,
-            ),
-        ];
-        let space = CocoaMultiDisplaySpace::new(&screens);
-
-        // User right-clicks the menu bar on the right 1x display at (x=3000 pt, y=12 pt).
-        // `tray-icon` reports naive `(3000.0 * 1.0, 12.0 * 1.0) = (3000, 12)` (1,440 px off!),
-        // whereas the stitched space maps it accurately to `(4440, 12)` near the right edge.
-        let stitched = space.point_pts_to_phys(3000.0, 12.0);
-        assert_eq!(stitched, Some((4440, 12)));
-        assert_eq!(
-            map_macos_tray_click(true, false, true, 3000.0, 12.0, stitched),
-            Some(TrayAction::OpenMenu { x: 4440, y: 12 })
-        );
-        // Non-finite fallback coordinates still sanitize safely to 0.
-        assert_eq!(
-            map_macos_tray_click(true, false, true, f64::NAN, f64::INFINITY, None),
-            Some(TrayAction::OpenMenu { x: 0, y: 0 })
-        );
-    }
-
-    #[test]
-    fn property_macos_tray_menu_anchor_stays_inside_clicked_display_across_mixed_dpi_layouts() {
-        use cbx_model::{CocoaMultiDisplaySpace, CocoaScreenMetrics};
-
-        let topologies = [
-            (
-                900.0,
-                vec![
-                    CocoaScreenMetrics::from_cocoa_frames(
-                        900.0,
-                        (0.0, 0.0, 1440.0, 900.0),
-                        (0.0, 0.0, 1440.0, 875.0),
-                        2.0,
-                    ),
-                    CocoaScreenMetrics::from_cocoa_frames(
-                        900.0,
-                        (1440.0, -180.0, 1920.0, 1080.0),
-                        (1440.0, -180.0, 1920.0, 1055.0),
-                        1.0,
-                    ),
-                ],
-                1440.0..3360.0,
-                1.0,
-            ),
-            (
-                1080.0,
-                vec![
-                    CocoaScreenMetrics::from_cocoa_frames(
-                        1080.0,
-                        (0.0, 0.0, 1920.0, 1080.0),
-                        (0.0, 0.0, 1920.0, 1055.0),
-                        1.0,
-                    ),
-                    CocoaScreenMetrics::from_cocoa_frames(
-                        1080.0,
-                        (1920.0, 180.0, 1440.0, 900.0),
-                        (1920.0, 180.0, 1440.0, 875.0),
-                        2.0,
-                    ),
-                ],
-                1920.0..3360.0,
-                2.0,
-            ),
-        ];
-
-        for (_, screens, x_range, scale) in topologies {
-            let space = CocoaMultiDisplaySpace::new(&screens);
-            let mut x_pt = x_range.start + 40.0;
-            while x_pt < x_range.end - 40.0 {
-                let naive_event_x = x_pt * scale;
-                let naive_event_y = 14.0 * scale;
-                let stitched = space.point_pts_to_phys(x_pt, 14.0);
-                let action =
-                    map_macos_tray_click(true, false, true, naive_event_x, naive_event_y, stitched);
-                assert_eq!(action, stitched.map(|(x, y)| TrayAction::OpenMenu { x, y }));
-                if let Some(TrayAction::OpenMenu { x, y }) = action {
-                    assert!(
-                        space.work_area_at_phys(x, y).is_some(),
-                        "resolved anchor ({x}, {y}) fell outside stitched multi-display space for x_pt={x_pt}"
-                    );
-                }
-                x_pt += 180.0;
-            }
-        }
     }
 
     #[test]

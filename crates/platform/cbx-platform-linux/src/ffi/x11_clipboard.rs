@@ -455,13 +455,27 @@ pub(crate) fn probe_x11_transaction(
             false,
         )
     };
-    let plain_text = plain_bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
+    let plain_text = plain_bytes.map(|mut b| {
+        if b.len() >= MAX_CLIP_TEXT_BYTES {
+            cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut b);
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    });
 
-    let html = read_first_advertised(&["text/html"], MAX_CLIP_TEXT_BYTES, true)
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let html = read_first_advertised(&["text/html"], MAX_CLIP_TEXT_BYTES, true).map(|mut b| {
+        if b.len() >= MAX_CLIP_TEXT_BYTES {
+            cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut b);
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    });
 
     let rtf = read_first_advertised(&["text/rtf", "application/rtf"], MAX_CLIP_TEXT_BYTES, true)
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
+        .map(|mut b| {
+            if b.len() >= MAX_CLIP_TEXT_BYTES {
+                cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut b);
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        });
 
     let native_png = read_first_advertised(&["image/png"], MAX_X11_IMAGE_BYTES, true);
     let has_image = native_png.is_some();
@@ -537,13 +551,21 @@ pub(crate) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError>
 pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
     match probe_x11_transaction(false, true, None, None) {
         NativeClipboardProbe::Ready {
+            formats,
             native_formats,
+            os_confidential,
             outcome: ClipboardReadOutcome::Captured(payload, _),
-            ..
-        } => Ok(Some(ClipboardWriteBatch::with_native_formats(
-            payload,
-            native_formats,
-        ))),
+        } => {
+            let mut batch = ClipboardWriteBatch::with_native_formats(payload, native_formats);
+            let is_confidential = os_confidential
+                || formats
+                    .iter()
+                    .any(|fmt| cbx_platform_shared::is_linux_confidential_target_name(fmt));
+            if is_confidential {
+                batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+            }
+            Ok(Some(batch))
+        }
         NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => Ok(None),
         NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
     }

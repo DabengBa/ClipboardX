@@ -42,8 +42,8 @@ pub(crate) const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
 )]
 unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: *const c_void;
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     pub(crate) fn AXUIElementCreateSystemWide() -> *mut c_void;
     pub(crate) fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
     pub(crate) fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
@@ -58,11 +58,7 @@ unsafe extern "C" {
         parameter: *const c_void,
         result: *mut *mut c_void,
     ) -> i32;
-    pub(crate) fn AXValueGetValue(
-        value: *const c_void,
-        value_type: u32,
-        value_ptr: *mut c_void,
-    ) -> bool;
+    fn AXValueGetValue(value: *const c_void, value_type: u32, value_ptr: *mut c_void) -> u8;
 }
 
 #[cfg_attr(
@@ -76,7 +72,7 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
     pub(crate) fn CFGetTypeID(cf: *const c_void) -> usize;
     pub(crate) fn CFBooleanGetTypeID() -> usize;
-    pub(crate) fn CFBooleanGetValue(boolean: *const c_void) -> bool;
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
     fn CFStringGetTypeID() -> usize;
     fn CFStringGetLength(the_string: *const c_void) -> isize;
     fn CFStringGetCString(
@@ -84,7 +80,7 @@ unsafe extern "C" {
         buffer: *mut c_char,
         buffer_size: isize,
         encoding: u32,
-    ) -> bool;
+    ) -> u8;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
@@ -105,7 +101,7 @@ unsafe extern "C" {
         value_callbacks: *const c_void,
     ) -> *const c_void;
     fn CFNumberGetTypeID() -> usize;
-    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+    fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
     fn CFNotificationCenterGetDistributedCenter() -> *const c_void;
     fn CFNotificationCenterAddObserver(
@@ -158,10 +154,7 @@ unsafe extern "C" {
     pub(crate) fn CGDisplayBounds(display: u32) -> CgRect;
     pub(crate) fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32)
     -> *const c_void;
-    pub(crate) fn CGRectMakeWithDictionaryRepresentation(
-        dict: *const c_void,
-        rect: *mut CgRect,
-    ) -> bool;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CgRect) -> u8;
     fn CGEventSourceCreate(state_id: i32) -> *const c_void;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: *const c_void, seconds: f64);
     fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
@@ -170,15 +163,44 @@ unsafe extern "C" {
         state: u32,
     );
     pub(crate) fn CGEventSourceFlagsState(state_id: i32) -> u64;
-    pub(crate) fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
-    pub(crate) fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> u8;
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> u8;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
         virtual_key: u16,
-        key_down: bool,
+        key_down: u8,
     ) -> *mut c_void;
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *mut c_void);
+}
+
+pub(crate) unsafe fn ax_value_get_value(
+    value: *const c_void,
+    value_type: u32,
+    value_ptr: *mut c_void,
+) -> bool {
+    // SAFETY: Caller guarantees `value` is a valid `AXValueRef` and `value_ptr` matches `value_type`.
+    unsafe { AXValueGetValue(value, value_type, value_ptr) != 0 }
+}
+
+pub(crate) unsafe fn cf_boolean_get_value(boolean: *const c_void) -> bool {
+    // SAFETY: Caller guarantees `boolean` is a valid `CFBooleanRef`.
+    unsafe { CFBooleanGetValue(boolean) != 0 }
+}
+
+pub(crate) unsafe fn cg_rect_make_with_dict(dict: *const c_void, rect: *mut CgRect) -> bool {
+    // SAFETY: Caller guarantees `dict` is a valid `CFDictionaryRef` and `rect` is writable.
+    unsafe { CGRectMakeWithDictionaryRepresentation(dict, rect) != 0 }
+}
+
+pub(crate) unsafe fn cg_event_source_key_state(state_id: i32, key: u16) -> bool {
+    // SAFETY: `CGEventSourceKeyState` is a read-only CoreGraphics query returning C `Boolean` (`u8`).
+    unsafe { CGEventSourceKeyState(state_id, key) != 0 }
+}
+
+pub(crate) unsafe fn cg_event_source_button_state(state_id: i32, button: u32) -> bool {
+    // SAFETY: `CGEventSourceButtonState` is a read-only CoreGraphics query returning C `Boolean` (`u8`).
+    unsafe { CGEventSourceButtonState(state_id, button) != 0 }
 }
 
 /// RAII ownership guard for CoreFoundation objects released via `CFRelease`.
@@ -225,22 +247,47 @@ pub(crate) fn cfstring_to_rust(cf: *const c_void) -> Option<String> {
     if cf.is_null() {
         return None;
     }
-    // SAFETY: Verifies `cf` has `CFString` type ID before copying UTF-8 bytes into a stack buffer.
+    // SAFETY: Verifies `cf` has `CFString` type ID before copying UTF-8 bytes into a stack buffer
+    // (or dynamically sized heap buffer up to 64 KiB for long window titles).
     unsafe {
-        if CFGetTypeID(cf) != CFStringGetTypeID() || CFStringGetLength(cf) <= 0 {
+        if CFGetTypeID(cf) != CFStringGetTypeID() {
             return None;
         }
-        const BUF_LEN: usize = 1024;
-        let mut buf = [0u8; BUF_LEN];
-        if !CFStringGetCString(
+        let utf16_len = CFStringGetLength(cf);
+        if utf16_len <= 0 {
+            return None;
+        }
+        const STACK_BUF_LEN: usize = 1024;
+        let mut stack_buf = [0u8; STACK_BUF_LEN];
+        if CFStringGetCString(
             cf,
-            buf.as_mut_ptr().cast::<c_char>(),
-            BUF_LEN as isize,
+            stack_buf.as_mut_ptr().cast::<c_char>(),
+            STACK_BUF_LEN as isize,
             K_CF_STRING_ENCODING_UTF8,
-        ) {
+        ) != 0
+        {
+            let s = CStr::from_ptr(stack_buf.as_ptr().cast::<c_char>())
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            return if s.is_empty() { None } else { Some(s) };
+        }
+        const MAX_HEAP_BUF_LEN: usize = 65_536;
+        let needed = (utf16_len as usize)
+            .saturating_mul(4)
+            .saturating_add(1)
+            .clamp(STACK_BUF_LEN + 1, MAX_HEAP_BUF_LEN);
+        let mut heap_buf = vec![0u8; needed];
+        if CFStringGetCString(
+            cf,
+            heap_buf.as_mut_ptr().cast::<c_char>(),
+            heap_buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) == 0
+        {
             return None;
         }
-        let s = CStr::from_ptr(buf.as_ptr().cast::<c_char>())
+        let s = CStr::from_ptr(heap_buf.as_ptr().cast::<c_char>())
             .to_string_lossy()
             .trim()
             .to_owned();
@@ -262,7 +309,8 @@ pub(crate) fn cfnumber_to_i32(cf: *const c_void) -> Option<i32> {
             cf,
             K_CF_NUMBER_SINT32_TYPE,
             (&mut out as *mut i32).cast::<c_void>(),
-        ) {
+        ) != 0
+        {
             Some(out)
         } else {
             None
@@ -272,7 +320,7 @@ pub(crate) fn cfnumber_to_i32(cf: *const c_void) -> Option<i32> {
 
 pub(crate) fn is_accessibility_trusted() -> bool {
     // SAFETY: `AXIsProcessTrusted` is a thread-safe read-only ApplicationServices query.
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 /// Checks macOS Accessibility trust and asks `ApplicationServices` to display the system
@@ -309,13 +357,13 @@ pub(crate) fn request_accessibility_trust_prompt() -> bool {
         let Some(dict) = CfGuard::from_owned(dict_raw) else {
             return false;
         };
-        AXIsProcessTrustedWithOptions(dict.as_ptr())
+        AXIsProcessTrustedWithOptions(dict.as_ptr()) != 0
     }
 }
 
 pub(crate) fn is_left_mouse_button_down() -> bool {
     // SAFETY: Read-only CoreGraphics primary mouse button query (`0` = left button).
-    unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) }
+    unsafe { cg_event_source_button_state(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) }
 }
 
 unsafe extern "C" fn on_input_source_changed(
@@ -460,9 +508,9 @@ pub(crate) fn post_key_event(
             null()
         };
 
-        let down_raw = CGEventCreateKeyboardEvent(source_ptr, keycode, true);
+        let down_raw = CGEventCreateKeyboardEvent(source_ptr, keycode, 1);
         let down = CfGuard::from_owned(down_raw.cast());
-        let up_raw = CGEventCreateKeyboardEvent(source_ptr, keycode, false);
+        let up_raw = CGEventCreateKeyboardEvent(source_ptr, keycode, 0);
         let up = CfGuard::from_owned(up_raw.cast());
 
         let (Some(down), Some(up)) = (down, up) else {

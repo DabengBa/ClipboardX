@@ -752,6 +752,9 @@ pub(crate) fn monitor_work_area_at_phys(phys_x: i32, phys_y: i32) -> Option<Scre
 }
 
 unsafe fn resolve_live_main_nswindow_readonly() -> Option<*mut c_void> {
+    if !super::objc::is_main_thread() {
+        return None;
+    }
     let roles = global_window_roles();
     let cached = roles.get(WindowRole::Main) as *mut c_void;
     // SAFETY: Verifies cached main `NSWindow*` against `[NSApp windows]`, falling back to

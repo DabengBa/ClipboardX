@@ -276,7 +276,10 @@ impl InputBackend for MacosInputBackend {
         };
         // SAFETY: `CGEventSourceKeyState` is a thread-safe read-only CoreGraphics query.
         unsafe {
-            ax_cg::CGEventSourceKeyState(ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, keycode)
+            ax_cg::cg_event_source_key_state(
+                ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
+                keycode,
+            )
         }
     }
 
@@ -299,12 +302,12 @@ impl InputBackend for MacosInputBackend {
     fn is_any_mouse_button_down(&self) -> bool {
         // SAFETY: Read-only CoreGraphics button queries for left (`0`), right (`1`), and middle (`2`).
         unsafe {
-            ax_cg::CGEventSourceButtonState(ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0)
-                || ax_cg::CGEventSourceButtonState(
+            ax_cg::cg_event_source_button_state(ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0)
+                || ax_cg::cg_event_source_button_state(
                     ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
                     1,
                 )
-                || ax_cg::CGEventSourceButtonState(
+                || ax_cg::cg_event_source_button_state(
                     ax_cg::K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
                     2,
                 )
@@ -318,7 +321,10 @@ impl InputBackend for MacosInputBackend {
         // SAFETY: `CGEventSourceButtonState` is a thread-safe read-only CoreGraphics query against
         // `kCGEventSourceStateHIDSystemState` (`1`).
         unsafe {
-            ax_cg::CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, button_num)
+            ax_cg::cg_event_source_button_state(
+                K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
+                button_num,
+            )
         }
     }
 

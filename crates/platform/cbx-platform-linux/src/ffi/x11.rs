@@ -58,7 +58,39 @@ const Z_PIXMAP: c_int = 2;
 
 type XErrorHandler = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
-unsafe extern "C" fn x11_ignore_error(_dpy: *mut c_void, _err: *mut c_void) -> c_int {
+#[repr(C)]
+struct XErrorEvent {
+    event_type: c_int,
+    display: *mut c_void,
+    resource_id: c_ulong,
+    serial: c_ulong,
+    error_code: u8,
+    request_code: u8,
+    minor_code: u8,
+}
+
+static PREV_X11_ERROR_HANDLER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+const fn is_benign_x11_async_error_code(error_code: u8) -> bool {
+    // BadWindow(3), BadAtom(5), BadMatch(8), BadDrawable(9), BadAccess(10), BadLength(16)
+    matches!(error_code, 3 | 5 | 8 | 9 | 10 | 16)
+}
+
+unsafe extern "C" fn x11_chained_error_handler(dpy: *mut c_void, err: *mut c_void) -> c_int {
+    if !err.is_null() {
+        // SAFETY: Xlib guarantees `err` points to a valid `XErrorEvent` during error dispatch.
+        let code = unsafe { (*(err.cast::<XErrorEvent>())).error_code };
+        if is_benign_x11_async_error_code(code) {
+            return 0;
+        }
+    }
+    let prev = PREV_X11_ERROR_HANDLER.load(std::sync::atomic::Ordering::Acquire);
+    if prev != 0 && prev != (x11_chained_error_handler as *const () as usize) {
+        // SAFETY: `prev` is the non-null `XErrorHandler` previously returned by `XSetErrorHandler`.
+        let prev_fn: XErrorHandler = unsafe { std::mem::transmute(prev) };
+        return unsafe { prev_fn(dpy, err) };
+    }
     0
 }
 
@@ -1015,7 +1047,13 @@ pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
 
                 ensure_x11_threads_initialized(&api);
                 X11_ERR_HANDLER_INIT.call_once(|| {
-                    let _ = (api.set_error_handler)(Some(x11_ignore_error));
+                    if let Some(prev) = (api.set_error_handler)(Some(x11_chained_error_handler)) {
+                        let prev_addr = prev as *const () as usize;
+                        if prev_addr != (x11_chained_error_handler as *const () as usize) {
+                            PREV_X11_ERROR_HANDLER
+                                .store(prev_addr, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                 });
                 Some(api)
             }

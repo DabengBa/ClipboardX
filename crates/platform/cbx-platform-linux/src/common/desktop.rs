@@ -449,6 +449,7 @@ mod unix_wakeup {
         let path = wakeup_socket_path_for_instance(data_dir);
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path).ok()?;
@@ -469,8 +470,13 @@ mod unix_wakeup {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                     let mut buf = [0u8; 1];
                     if stream.read_exact(&mut buf).is_ok() {
-                        if buf[0] == STOP_OPCODE || stop_flag.load(Ordering::Acquire) {
+                        if stop_flag.load(Ordering::Acquire) {
                             break;
+                        }
+                        if buf[0] == STOP_OPCODE {
+                            // Ignore unauthenticated external STOP_OPCODE probes unless our own
+                            // Drop guard armed `stop_flag`.
+                            continue;
                         }
                         if let Some(signal) = decode_wakeup_byte(buf[0]) {
                             on_wakeup(signal);

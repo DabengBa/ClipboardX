@@ -190,7 +190,7 @@ mod tests {
         assert!(!backend.prefer_windows_multi_format_png_write());
 
         let default_gate = CaptureGate::from_config(&AppConfig::default());
-        assert!(!default_gate.should_skip_capture_with_os_marker(
+        assert!(default_gate.should_skip_capture_with_os_marker(
             Some("KeePassXC"),
             Some("keepassxc"),
             None,
@@ -201,10 +201,22 @@ mod tests {
             backend.has_confidential_marker(),
         ));
 
-        let gate = CaptureGate::from_config(&AppConfig {
-            ignore_confidential_clipboard: true,
+        let opted_out_gate = CaptureGate::from_config(&AppConfig {
+            ignore_confidential_clipboard: false,
             ..AppConfig::default()
         });
+        assert!(!opted_out_gate.should_skip_capture_with_os_marker(
+            Some("KeePassXC"),
+            Some("keepassxc"),
+            None,
+            &[
+                "UTF8_STRING".to_owned(),
+                LINUX_CONFIDENTIAL_TARGET_NAMES[0].to_owned(),
+            ],
+            backend.has_confidential_marker(),
+        ));
+
+        let gate = default_gate;
         for &mime in LINUX_CONFIDENTIAL_TARGET_NAMES {
             let formats = vec!["UTF8_STRING".to_owned(), mime.to_owned()];
             assert!(

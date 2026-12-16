@@ -14,6 +14,15 @@ use cbx_platform_shared::{DragBackend, NativeDragData, NativeDragOutcome};
 /// waiting for the target window's `XdndFinished` confirmation.
 pub const XDND_DROP_FINISH_TIMEOUT: Duration = Duration::from_millis(2_500);
 
+/// Safe single-shot X11 property write ceiling for XDND selection replies (below typical X server
+/// `max_request_size` limits so oversized drags fail closed instead of triggering `BadLength`).
+pub const MAX_XDND_SINGLE_PROP_BYTES: usize = 256 * 1024;
+
+/// Returns `true` when `len` fits safely inside a single X11 `XChangeProperty` request and `c_int`.
+pub fn is_xdnd_single_property_len_safe(len: usize) -> bool {
+    len <= MAX_XDND_SINGLE_PROP_BYTES && i32::try_from(len).is_ok()
+}
+
 /// Packs signed root pointer coordinates `(x, y)` into the XDND `XdndPosition` `data.l[2]`
 /// `(x << 16) | y` 32-bit word, clamping each axis to `0..=0xFFFF`.
 pub fn pack_xdnd_position_xy(x: i32, y: i32) -> u32 {
@@ -454,7 +463,8 @@ mod imp {
                 &mut target_accepts,
             );
 
-            let handle_selection_request = |req: XSelectionRequestEvent| {
+            let mut selection_transfer_served = false;
+            let mut handle_selection_request = |req: XSelectionRequestEvent| {
                 let prop = if req.property == NONE {
                     req.target
                 } else {
@@ -464,19 +474,41 @@ mod imp {
                 if req.target == targets_atom {
                     let mut supported = vec![targets_atom];
                     supported.extend_from_slice(&mime_atoms);
-                    let _ = (api.change_property)(
-                        dpy,
-                        req.requestor,
-                        prop,
-                        XA_ATOM,
-                        32,
-                        PROP_MODE_REPLACE,
-                        supported.as_ptr().cast(),
-                        supported.len() as c_int,
-                    );
-                    reply_prop = prop;
+                    if let Ok(len) = c_int::try_from(supported.len()) {
+                        let _ = (api.change_property)(
+                            dpy,
+                            req.requestor,
+                            prop,
+                            XA_ATOM,
+                            32,
+                            PROP_MODE_REPLACE,
+                            supported.as_ptr().cast(),
+                            len,
+                        );
+                        reply_prop = prop;
+                    }
                 } else if req.target == uri_list_atom
                     && let Some(uri_bytes) = uri_list_bytes.as_ref()
+                {
+                    if super::is_xdnd_single_property_len_safe(uri_bytes.len())
+                        && let Ok(len) = c_int::try_from(uri_bytes.len())
+                    {
+                        let _ = (api.change_property)(
+                            dpy,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            8,
+                            PROP_MODE_REPLACE,
+                            uri_bytes.as_ptr(),
+                            len,
+                        );
+                        reply_prop = prop;
+                        selection_transfer_served = true;
+                    }
+                } else if mime_atoms.contains(&req.target)
+                    && super::is_xdnd_single_property_len_safe(payload_bytes.len())
+                    && let Ok(len) = c_int::try_from(payload_bytes.len())
                 {
                     let _ = (api.change_property)(
                         dpy,
@@ -485,22 +517,11 @@ mod imp {
                         req.target,
                         8,
                         PROP_MODE_REPLACE,
-                        uri_bytes.as_ptr(),
-                        uri_bytes.len() as c_int,
-                    );
-                    reply_prop = prop;
-                } else if mime_atoms.contains(&req.target) {
-                    let _ = (api.change_property)(
-                        dpy,
-                        req.requestor,
-                        prop,
-                        req.target,
-                        8,
-                        PROP_MODE_REPLACE,
                         payload_bytes.as_ptr(),
-                        payload_bytes.len() as c_int,
+                        len,
                     );
                     reply_prop = prop;
+                    selection_transfer_served = true;
                 }
                 let mut notify = XEvent {
                     sel_notify: XSelectionEvent {
@@ -526,6 +547,9 @@ mod imp {
                 if let Some(sent_at) = drop_sent_at
                     && sent_at.elapsed() > XDND_DROP_FINISH_TIMEOUT
                 {
+                    if selection_transfer_served {
+                        outcome = NativeDragOutcome::Dropped;
+                    }
                     break;
                 }
 
@@ -639,7 +663,6 @@ mod imp {
                                     [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
                                 );
                                 drop_sent_at = Some(Instant::now());
-                                outcome = NativeDragOutcome::Dropped;
                             } else {
                                 send_client_msg(
                                     api,
@@ -826,5 +849,15 @@ mod tests {
                 assert!(!xdnd_message_matches_target(other, target, proxy));
             }
         }
+    }
+
+    #[test]
+    fn counterexample_xdnd_single_property_limit_rejects_oversized_payloads_before_bad_length() {
+        assert!(is_xdnd_single_property_len_safe(0));
+        assert!(is_xdnd_single_property_len_safe(MAX_XDND_SINGLE_PROP_BYTES));
+        assert!(!is_xdnd_single_property_len_safe(
+            MAX_XDND_SINGLE_PROP_BYTES + 1
+        ));
+        assert!(!is_xdnd_single_property_len_safe(usize::MAX));
     }
 }

@@ -73,6 +73,7 @@ unsafe extern "C" {
     fn signal(sig: c_int, handler: usize) -> usize;
     fn raise(sig: c_int) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -82,7 +83,10 @@ const DARWIN_SIGTERM: c_int = 15;
 const DARWIN_SIG_DFL: usize = 0;
 const DARWIN_SIG_ERR: usize = usize::MAX;
 const DARWIN_F_SETFD: c_int = 2;
+const DARWIN_F_GETFL: c_int = 3;
+const DARWIN_F_SETFL: c_int = 4;
 const DARWIN_FD_CLOEXEC: c_int = 1;
+const DARWIN_O_NONBLOCK: c_int = 0x0004;
 const DARWIN_EINTR: i32 = 4;
 
 static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
@@ -116,10 +120,15 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
         }
         let read_fd = fds[0];
         let write_fd = fds[1];
-        // SAFETY: Marks both pipe descriptors `FD_CLOEXEC` so child processes never inherit them.
+        // SAFETY: Marks both pipe descriptors `FD_CLOEXEC` and makes `write_fd` non-blocking
+        // so `sigterm_signal_handler` can never block inside signal context.
         unsafe {
             let _ = fcntl(read_fd, DARWIN_F_SETFD, DARWIN_FD_CLOEXEC);
             let _ = fcntl(write_fd, DARWIN_F_SETFD, DARWIN_FD_CLOEXEC);
+            let flags = fcntl(write_fd, DARWIN_F_GETFL, 0);
+            if flags >= 0 {
+                let _ = fcntl(write_fd, DARWIN_F_SETFL, flags | DARWIN_O_NONBLOCK);
+            }
         }
         SIGTERM_WAKE_WRITE_FD.store(write_fd, Ordering::Release);
 
@@ -127,10 +136,16 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
         // SAFETY: Registers an async-signal-safe `extern "C"` handler for `SIGTERM`.
         let prev = unsafe { signal(DARWIN_SIGTERM, handler_addr) };
         if prev == DARWIN_SIG_ERR {
+            SIGTERM_WAKE_WRITE_FD.store(-1, Ordering::Release);
+            // SAFETY: Closes both freshly opened pipe descriptors on registration failure.
+            unsafe {
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
             return;
         }
 
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("cbx-macos-sigterm-flush".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; 8];
@@ -156,7 +171,17 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
                         let _ = raise(DARWIN_SIGTERM);
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            SIGTERM_WAKE_WRITE_FD.store(-1, Ordering::Release);
+            // SAFETY: Restores previous `SIGTERM` handler and closes pipe FDs when thread spawn fails.
+            unsafe {
+                let _ = signal(DARWIN_SIGTERM, prev);
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
+        }
     });
 }
 

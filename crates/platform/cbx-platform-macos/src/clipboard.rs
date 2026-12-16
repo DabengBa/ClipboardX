@@ -246,13 +246,22 @@ impl ClipboardBackend for MacosClipboardBackend {
         {
             match probe_macos_pasteboard(false, true, None, None) {
                 NativeClipboardProbe::Ready {
+                    formats,
                     native_formats,
+                    os_confidential,
                     outcome: ClipboardReadOutcome::Captured(payload, _),
-                    ..
-                } => Ok(Some(ClipboardWriteBatch::with_native_formats(
-                    payload,
-                    native_formats,
-                ))),
+                } => {
+                    let mut batch =
+                        ClipboardWriteBatch::with_native_formats(payload, native_formats);
+                    let is_confidential = os_confidential
+                        || formats
+                            .iter()
+                            .any(|fmt| is_macos_confidential_pasteboard_type(fmt));
+                    if is_confidential {
+                        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                    }
+                    Ok(Some(batch))
+                }
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }

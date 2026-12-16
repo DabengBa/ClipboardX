@@ -241,7 +241,7 @@ mod macos_impl {
         }
         let raw = win as usize;
         let roles = global_window_roles();
-        let is_pin_sticker = roles.get(WindowRole::PinSticker) == raw;
+        let is_pin_sticker = roles.role_of(raw) == Some(WindowRole::PinSticker);
         let is_reserved_aux_role =
             roles.is_reserved_for_other_role(raw, WindowRole::Main) && !is_pin_sticker;
         // SAFETY: Caller obtained this live `NSWindow*` from `NSApplication` inside an active

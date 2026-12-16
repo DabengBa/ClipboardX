@@ -119,6 +119,18 @@ mod imp {
         });
     }
 
+    pub(super) fn show_main_window_no_activate(keep_topmost: bool) {
+        let _ = with_x11(|conn| {
+            if let Some(win) = conn.resolve_main_window() {
+                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
+                conn.pre_map_net_wm_state(win, keep_topmost);
+                conn.map_raised(win);
+                conn.set_window_skip_taskbar_and_pager(win);
+                conn.set_window_above(win, keep_topmost);
+            }
+        });
+    }
+
     pub(super) fn configure_pin_sticker_window() {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.find_own_window_for_role(WindowRole::PinSticker) {
@@ -323,6 +335,15 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
     fn bring_main_window_to_front(&self, keep_topmost: bool) {
         #[cfg(target_os = "linux")]
         imp::bring_main_window_to_front(keep_topmost);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = keep_topmost;
+        }
+    }
+
+    fn show_main_window_no_activate(&self, keep_topmost: bool) {
+        #[cfg(target_os = "linux")]
+        imp::show_main_window_no_activate(keep_topmost);
         #[cfg(not(target_os = "linux"))]
         {
             let _ = keep_topmost;

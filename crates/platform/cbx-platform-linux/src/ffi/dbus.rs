@@ -123,6 +123,38 @@ mod linux_imp {
 
     const DBUS_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
     const DBUS_FILE_MANAGER_TIMEOUT: Duration = Duration::from_millis(800);
+    const MAX_INFLIGHT_DBUS_WORKERS: usize = 4;
+
+    static INFLIGHT_DBUS_WORKERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct DbusWorkerSlotGuard;
+
+    impl DbusWorkerSlotGuard {
+        fn try_acquire() -> Option<Self> {
+            let mut cur = INFLIGHT_DBUS_WORKERS.load(std::sync::atomic::Ordering::Acquire);
+            loop {
+                if cur >= MAX_INFLIGHT_DBUS_WORKERS {
+                    return None;
+                }
+                match INFLIGHT_DBUS_WORKERS.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+    }
+
+    impl Drop for DbusWorkerSlotGuard {
+        fn drop(&mut self) {
+            INFLIGHT_DBUS_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 
     pub(crate) fn has_live_dbus_session_bus() -> bool {
         let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
@@ -140,10 +172,12 @@ mod linux_imp {
         if !has_live_dbus_session_bus() {
             return None;
         }
+        let slot = DbusWorkerSlotGuard::try_acquire()?;
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("cbx-dbus-rpc".to_owned())
             .spawn(move || {
+                let _slot = slot;
                 let outcome = Connection::session().ok().and_then(|conn| op(&conn));
                 let _ = tx.send(outcome);
             })

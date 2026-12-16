@@ -377,7 +377,8 @@ unsafe extern "C" {
     fn clock_gettime(clk_id: c_int, tp: *mut LinuxTimespec) -> c_int;
     fn signal(sig: c_int, handler: usize) -> usize;
     fn raise(sig: c_int) -> c_int;
-    fn pipe(fds: *mut c_int) -> c_int;
+    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -392,9 +393,13 @@ const LINUX_SIG_DFL: usize = 0;
 #[cfg(target_os = "linux")]
 const LINUX_SIG_ERR: usize = usize::MAX;
 #[cfg(target_os = "linux")]
-const LINUX_F_SETFD: c_int = 2;
+const LINUX_F_GETFL: c_int = 3;
 #[cfg(target_os = "linux")]
-const LINUX_FD_CLOEXEC: c_int = 1;
+const LINUX_F_SETFL: c_int = 4;
+#[cfg(target_os = "linux")]
+const LINUX_O_CLOEXEC: c_int = 0x8_0000;
+#[cfg(target_os = "linux")]
+const LINUX_O_NONBLOCK: c_int = 0x800;
 #[cfg(target_os = "linux")]
 const LINUX_EINTR: i32 = 4;
 
@@ -452,16 +457,20 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         let mut fds = [-1 as c_int; 2];
-        // SAFETY: `fds` points to a writable 2-element `c_int` array for `pipe(2)`.
-        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        // SAFETY: `pipe2` atomically marks both descriptors `O_CLOEXEC` so no child process
+        // can inherit them even across concurrent `fork`/`exec`.
+        if unsafe { pipe2(fds.as_mut_ptr(), LINUX_O_CLOEXEC) } != 0 {
             return;
         }
         let read_fd = fds[0];
         let write_fd = fds[1];
-        // SAFETY: Marks both pipe descriptors `FD_CLOEXEC` so child processes never inherit them.
+        // SAFETY: Sets `O_NONBLOCK` on `write_fd` so `sigterm_signal_handler` can never block
+        // inside async signal context while keeping `read_fd` blocking at 0% CPU.
         unsafe {
-            let _ = fcntl(read_fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC);
-            let _ = fcntl(write_fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC);
+            let flags = fcntl(write_fd, LINUX_F_GETFL, 0);
+            if flags >= 0 {
+                let _ = fcntl(write_fd, LINUX_F_SETFL, flags | LINUX_O_NONBLOCK);
+            }
         }
         SIGTERM_WAKE_WRITE_FD.store(write_fd, Ordering::Release);
 
@@ -469,10 +478,16 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
         // SAFETY: Registers an async-signal-safe `extern "C"` handler for `SIGTERM`.
         let prev = unsafe { signal(LINUX_SIGTERM, handler_addr) };
         if prev == LINUX_SIG_ERR {
+            SIGTERM_WAKE_WRITE_FD.store(-1, Ordering::Release);
+            // SAFETY: Closes both pipe FDs on signal registration failure.
+            unsafe {
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
             return;
         }
 
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("cbx-linux-sigterm-flush".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; 8];
@@ -498,7 +513,17 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
                         let _ = raise(LINUX_SIGTERM);
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            SIGTERM_WAKE_WRITE_FD.store(-1, Ordering::Release);
+            // SAFETY: Restores previous `SIGTERM` handler and closes pipe FDs when thread spawn fails.
+            unsafe {
+                let _ = signal(LINUX_SIGTERM, prev);
+                let _ = close(read_fd);
+                let _ = close(write_fd);
+            }
+        }
     });
 }
 

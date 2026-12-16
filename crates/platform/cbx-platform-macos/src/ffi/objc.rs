@@ -55,7 +55,7 @@ unsafe extern "C" {
         name: *mut c_void,
         imp: *const c_void,
         types: *const c_char,
-    ) -> bool;
+    ) -> u8;
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
     fn objc_msgSend();
@@ -170,7 +170,7 @@ pub(crate) unsafe fn msg_next_event_matching_mask(
         usize,
         *mut c_void,
         *mut c_void,
-        bool,
+        u8,
     ) -> *mut c_void;
     // SAFETY: Exact non-variadic signature for
     // `-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]`.
@@ -184,7 +184,7 @@ pub(crate) unsafe fn msg_next_event_matching_mask(
             mask,
             until_date,
             in_mode,
-            dequeue,
+            u8::from(dequeue),
         )
     }
 }
@@ -319,6 +319,47 @@ pub(crate) unsafe fn msg_bool0(obj: *mut c_void, s: *mut c_void) -> bool {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` return `BOOL`.
     unsafe { f(obj, s) != 0 }
+}
+
+/// Returns `true` when executing on the AppKit main thread (`[NSThread isMainThread]`).
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: `+[NSThread isMainThread]` is thread-safe and returns ObjC `BOOL`.
+    unsafe { msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) }
+}
+
+/// Safely deserializes a Foundation property-list `NSData*` via `NSPropertyListSerialization`
+/// without raising an uncaught Objective-C `NSException` on malformed pasteboard payloads.
+pub(crate) unsafe fn msg_property_list_from_data(data: *mut c_void) -> *mut c_void {
+    if data.is_null() {
+        return null_mut();
+    }
+    type PlistWithDataFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        *mut usize,
+        *mut *mut c_void,
+    ) -> *mut c_void;
+    // SAFETY: Exact non-variadic signature for
+    // `+[NSPropertyListSerialization propertyListWithData:options:format:error:]`.
+    let f: PlistWithDataFn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: `data` is a valid `NSData*`; passing null `format`/`error` out-pointers returns
+    // `nil` on malformed data without throwing an Objective-C exception.
+    unsafe {
+        let plist_cls = cls(c"NSPropertyListSerialization");
+        if plist_cls.is_null() {
+            return null_mut();
+        }
+        f(
+            plist_cls,
+            sel(c"propertyListWithData:options:format:error:"),
+            data,
+            0,
+            null_mut(),
+            null_mut(),
+        )
+    }
 }
 
 pub(crate) unsafe fn msg_bool1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) -> bool {

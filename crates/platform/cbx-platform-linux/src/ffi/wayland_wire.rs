@@ -5,11 +5,59 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 
-use cbx_model::ClipboardPayload;
+use cbx_model::{
+    ClipboardPayload, ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES,
+    MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
+};
 use cbx_platform_shared::{
     LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET, LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE,
-    encode_uri_list_paths, normalize_html_for_clipboard_write,
+    encode_gnome_copied_files_paths, encode_uri_list_paths, is_forbidden_native_raw_format,
+    normalize_html_for_clipboard_write,
 };
+
+/// Upper inclusive bound for Wayland client-allocated object IDs (`0x0000_0002..=0xFEFF_FFFF`);
+/// IDs `>= 0xFF00_0000` are reserved for server-allocated objects (`zwlr_data_control_offer_v1`).
+pub const WL_MAX_CLIENT_OBJECT_ID: u32 = 0xFEFF_FFFF;
+
+/// Advances a Wayland client object ID strictly within `[2, WL_MAX_CLIENT_OBJECT_ID]` without
+/// wrapping into `0`, `wl_display (1)`, or the server-allocated ID namespace.
+pub const fn next_wayland_client_object_id(current: u32) -> u32 {
+    if current < 2 || current >= WL_MAX_CLIENT_OBJECT_ID {
+        2
+    } else {
+        current + 1
+    }
+}
+
+/// Disposition for an incoming Wayland `data_source.send(mime, fd)` event.
+///
+/// Every `send` event carries an `SCM_RIGHTS` file descriptor in the kernel socket control
+/// stream; stale sources MUST still pop and close their descriptor so subsequent sends for a
+/// newer (potentially confidential) clipboard source never inherit a previous peer's pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandSourceSendDisposition {
+    /// Active source matched: write requested MIME bytes to the popped peer pipe FD.
+    WriteActive,
+    /// Stale or destroyed source: pop and close the peer pipe FD without writing anything.
+    DiscardStale,
+    /// No FD was available in the control queue.
+    NoDescriptor,
+}
+
+/// Classifies how the native Wayland source server must handle a `DC_SOURCE_EVT_SEND` frame.
+pub const fn classify_wayland_source_send(
+    frame_object_id: u32,
+    active_source_id: u32,
+    has_fd: bool,
+) -> WaylandSourceSendDisposition {
+    if !has_fd {
+        WaylandSourceSendDisposition::NoDescriptor
+    } else if active_source_id != 0 && frame_object_id == active_source_id {
+        WaylandSourceSendDisposition::WriteActive
+    } else {
+        WaylandSourceSendDisposition::DiscardStale
+    }
+}
 
 /// Standardized Wayland data-control protocol global name (Wayland 1.24+ / KDE Plasma 6.3+).
 pub const EXT_DATA_CONTROL_MANAGER_IFACE: &str = "ext_data_control_manager_v1";
@@ -346,6 +394,57 @@ pub fn build_wayland_source_mime_entries(
     entries
 }
 
+/// Builds the full ordered MIME -> bytes table for a multi-format [`ClipboardWriteBatch`],
+/// combining canonical payload representations, optional staged image file URIs, safe Linux
+/// native formats within size budgets, and `x-kde-passwordManagerHint` for confidential writes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_wayland_source_batch_mime_entries(
+    batch: &ClipboardWriteBatch,
+) -> Vec<(String, Vec<u8>)> {
+    let mut entries =
+        build_wayland_source_mime_entries(&batch.primary, batch.sensitivity.is_confidential());
+    let mut seen: Vec<String> = entries.iter().map(|(m, _)| m.clone()).collect();
+
+    if !batch.staged_file_paths.is_empty() && !seen.iter().any(|m| m == "text/uri-list") {
+        let uri_list = encode_uri_list_paths(&batch.staged_file_paths);
+        if !uri_list.is_empty() {
+            entries.push(("text/uri-list".to_owned(), uri_list.into_bytes()));
+            seen.push("text/uri-list".to_owned());
+        }
+        let gnome_files = encode_gnome_copied_files_paths(&batch.staged_file_paths);
+        if !gnome_files.is_empty() && !seen.iter().any(|m| m == "x-special/gnome-copied-files") {
+            entries.push(("x-special/gnome-copied-files".to_owned(), gnome_files));
+            seen.push("x-special/gnome-copied-files".to_owned());
+        }
+    }
+
+    let mut total_native_bytes = 0usize;
+    for nf in &batch.native_formats {
+        if nf.os_kind != OsKind::Linux {
+            continue;
+        }
+        let mime = nf.format_name.trim();
+        if mime.is_empty()
+            || nf.bytes.is_empty()
+            || nf.bytes.len() > MAX_SINGLE_NATIVE_FORMAT_BYTES
+            || is_forbidden_native_raw_format(mime)
+            || seen.iter().any(|prev| prev.eq_ignore_ascii_case(mime))
+        {
+            continue;
+        }
+        let Some(next_total) = total_native_bytes.checked_add(nf.bytes.len()) else {
+            continue;
+        };
+        if next_total > MAX_TOTAL_NATIVE_BATCH_BYTES {
+            continue;
+        }
+        total_native_bytes = next_total;
+        seen.push(mime.to_owned());
+        entries.push((mime.to_owned(), nf.bytes.clone()));
+    }
+    entries
+}
+
 /// Converts a list of `(mime, bytes)` pairs into an O(1) lookup map while preserving offer order.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn index_mime_entries(
@@ -503,5 +602,86 @@ mod tests {
             None
         );
         assert_eq!(resolve_wayland_socket_path(Some("wayland-0"), None), None);
+    }
+
+    #[test]
+    fn counterexample_stale_wayland_source_send_pops_and_discards_fd_preventing_cross_client_leak()
+    {
+        assert_eq!(
+            classify_wayland_source_send(42, 43, true),
+            WaylandSourceSendDisposition::DiscardStale
+        );
+        assert_eq!(
+            classify_wayland_source_send(43, 43, true),
+            WaylandSourceSendDisposition::WriteActive
+        );
+        assert_eq!(
+            classify_wayland_source_send(43, 0, true),
+            WaylandSourceSendDisposition::DiscardStale
+        );
+        assert_eq!(
+            classify_wayland_source_send(43, 43, false),
+            WaylandSourceSendDisposition::NoDescriptor
+        );
+    }
+
+    #[test]
+    fn counterexample_wayland_batch_mime_entries_preserve_native_formats_staged_files_and_confidential_hint()
+     {
+        let mut batch = ClipboardWriteBatch::with_native_formats(
+            ClipboardPayload::RichText {
+                plain: "hello".to_owned(),
+                html: Some("<b>hello</b>".to_owned()),
+                rtf: None,
+            },
+            vec![
+                cbx_model::CapturedNativeFormat {
+                    os_kind: OsKind::Linux,
+                    format_name: "application/x-custom-editor".to_owned(),
+                    bytes: b"editor-blob".to_vec(),
+                },
+                cbx_model::CapturedNativeFormat {
+                    os_kind: OsKind::Windows,
+                    format_name: "CF_IGNORED_WIN".to_owned(),
+                    bytes: b"win-only".to_vec(),
+                },
+            ],
+        );
+        batch.staged_file_paths = vec!["/tmp/sample.png".to_owned()];
+        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+
+        let entries = build_wayland_source_batch_mime_entries(&batch);
+        assert!(entries.iter().any(|(m, _)| m == "text/html"));
+        assert!(entries.iter().any(|(m, _)| m == "text/plain;charset=utf-8"));
+        assert!(
+            entries
+                .iter()
+                .any(|(m, _)| m == "application/x-custom-editor")
+        );
+        assert!(!entries.iter().any(|(m, _)| m == "CF_IGNORED_WIN"));
+        assert!(entries.iter().any(|(m, _)| m == "text/uri-list"));
+        assert!(
+            entries
+                .iter()
+                .any(|(m, _)| m == LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET)
+        );
+    }
+
+    #[test]
+    fn property_wayland_client_object_ids_stay_strictly_within_client_namespace() {
+        for seed in [
+            0u32,
+            1,
+            2,
+            3,
+            100,
+            WL_MAX_CLIENT_OBJECT_ID - 1,
+            WL_MAX_CLIENT_OBJECT_ID,
+            WL_MAX_CLIENT_OBJECT_ID + 1,
+            u32::MAX,
+        ] {
+            let next = next_wayland_client_object_id(seed);
+            assert!((2..=WL_MAX_CLIENT_OBJECT_ID).contains(&next));
+        }
     }
 }
