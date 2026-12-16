@@ -122,10 +122,26 @@ mod frame {
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
         global_window_chrome().set_desired_capture_protection(enabled);
-        let Some(hwnd) = resolve_main_hwnd() else {
-            return false;
-        };
-        apply_capture_protection_to_hwnd(hwnd, enabled)
+        let roles = global_window_roles();
+        roles.prune_pin_stickers(is_hwnd_live);
+        let mut handles = roles.all_registered_handles();
+        if let Some(main_hwnd) = resolve_main_hwnd() {
+            let main_raw = main_hwnd.0 as usize;
+            if main_raw != 0 && !handles.contains(&main_raw) {
+                handles.insert(0, main_raw);
+            }
+        }
+        let mut any_applied = false;
+        for raw in handles {
+            if !is_hwnd_live(raw) {
+                continue;
+            }
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            if apply_capture_protection_to_hwnd(hwnd, enabled) {
+                any_applied = true;
+            }
+        }
+        any_applied
     }
 
     pub(super) fn set_main_window_no_activate_click(enabled: bool) {
@@ -316,6 +332,9 @@ mod frame {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+            if global_window_chrome().desired_capture_protection() {
+                let _ = apply_capture_protection_to_hwnd(hwnd, true);
+            }
         }
     }
 

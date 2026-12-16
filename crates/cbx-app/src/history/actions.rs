@@ -450,7 +450,7 @@ impl HistoryPanel {
             return true;
         }
         if self.vault_ui.editor_open {
-            self.vault_ui.editor_open = false;
+            self.vault_ui.clear_sensitive_editor(window, cx);
             self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
             cx.notify();
             return true;

@@ -978,3 +978,88 @@ fn property_locate_clip_timeline_index_matches_complete_and_partial_mirrors() ->
     }
     Ok(())
 }
+
+#[test]
+fn counterexample_update_config_tightening_max_items_and_otp_immediately_prunes_history()
+-> TestResult {
+    let dir = TempDirGuard::new("config_immediate_prune")?;
+    let (service, vault) = open_services(dir.path())?;
+    let mut cfg = AppConfig::default();
+    cfg.retention.max_items = 100;
+    cfg.auto_expire_otp_seconds = 0;
+
+    let mut engine = CoreEngine::with_options(service, vault, cfg.clone(), 64, None)?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    // Insert 8 regular clips plus 1 stale OTP captured 10 minutes ago.
+    let _ = engine.ingest_event(CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: "Your verification code is 849201".to_owned(),
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some("Mail".to_owned()),
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: now_ms.saturating_sub(600_000),
+    })?;
+    for idx in 0..8usize {
+        let _ = engine.ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: format!("retention clip #{idx}"),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Notes".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: now_ms.saturating_sub(10_000) + idx as i64 * 100,
+        })?;
+    }
+    assert_eq!(engine.snapshot_handle().load().total_clip_count, 9);
+
+    // Enabling OTP auto-expiry immediately purges the 10-minute-old OTP.
+    let mut otp_cfg = cfg.clone();
+    otp_cfg.auto_expire_otp_seconds = 60;
+    engine.update_config(otp_cfg.clone())?;
+    assert_eq!(engine.snapshot_handle().load().total_clip_count, 8);
+
+    // Tightening retention.max_items to 3 immediately prunes oldest unpinned clips down to 3.
+    let mut tight_cfg = otp_cfg;
+    tight_cfg.retention.max_items = 3;
+    engine.update_config(tight_cfg)?;
+    assert_eq!(engine.snapshot_handle().load().total_clip_count, 3);
+    Ok(())
+}
+
+#[test]
+fn property_config_change_prune_predicates_fire_iff_limit_is_enabled_or_tightened() {
+    use cbx_engine::{should_prune_retention_on_config_change, should_purge_otp_on_config_change};
+
+    let values = [0_u32, 30, 60, 180, 500];
+    for &prev_items in &values {
+        for &next_items in &values {
+            let mut prev = AppConfig::default();
+            let mut next = AppConfig::default();
+            prev.retention.max_items = prev_items;
+            prev.retention.max_days = 0;
+            next.retention.max_items = next_items;
+            next.retention.max_days = 0;
+            let expected = next_items > 0 && (prev_items == 0 || next_items < prev_items);
+            assert_eq!(
+                should_prune_retention_on_config_change(&prev, &next),
+                expected
+            );
+        }
+    }
+    for &prev_otp in &values {
+        for &next_otp in &values {
+            let mut prev = AppConfig::default();
+            let mut next = AppConfig::default();
+            prev.auto_expire_otp_seconds = prev_otp;
+            next.auto_expire_otp_seconds = next_otp;
+            let expected = next_otp > 0 && (prev_otp == 0 || next_otp < prev_otp);
+            assert_eq!(should_purge_otp_on_config_change(&prev, &next), expected);
+        }
+    }
+}

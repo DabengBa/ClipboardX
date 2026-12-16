@@ -19,8 +19,10 @@ use cbx_platform_shared::{
 };
 
 use crate::ffi::appkit::{
+    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, apply_window_sharing_type,
     ensure_accessory_activation_policy, flush_ca_transaction,
-    set_window_becomes_key_only_if_needed, snapshot_display_space,
+    preserve_capture_protection_if_enabled, set_window_becomes_key_only_if_needed,
+    snapshot_display_space,
 };
 use crate::ffi::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, class_addMethod, cls, msg_f64_0, msg_ptr0,
@@ -76,6 +78,12 @@ static VIEW_CLASS: OnceLock<usize> = OnceLock::new();
 
 fn shared_state() -> &'static Mutex<SharedCapsuleState> {
     SHARED.get_or_init(|| Mutex::new(SharedCapsuleState::default()))
+}
+
+/// Returns the active native standby capsule `NSPanel*` when created and still alive.
+pub(crate) fn active_native_capsule_panel() -> Option<*mut c_void> {
+    let addr = shared_state().lock().ok()?.active_panel_addr;
+    (addr != 0).then_some(addr as *mut c_void)
 }
 
 unsafe fn msg_init_panel(
@@ -491,6 +499,7 @@ impl MacosNativeCapsule {
             msg_void1_bool(panel, sel(c"setReleasedWhenClosed:"), false);
             msg_void1_bool(panel, sel(c"setHidesOnDeactivate:"), false);
             set_window_becomes_key_only_if_needed(panel, true);
+            preserve_capture_protection_if_enabled(panel);
 
             let root_bounds = CgRect {
                 origin: CgPoint { x: 0.0, y: 0.0 },
@@ -871,6 +880,7 @@ impl MacosNativeCapsule {
 impl NativeCapsuleController for MacosNativeCapsule {
     fn sync(&mut self, style: &NativeCapsuleStyle) {
         let prev_visible = self.style.visible;
+        let prev_hide_capture = self.style.hide_from_screen_capture;
         let geom_changed = self.style.visual_x != style.visual_x
             || self.style.visual_y != style.visual_y
             || self.style.visual_w != style.visual_w
@@ -909,6 +919,16 @@ impl NativeCapsuleController for MacosNativeCapsule {
                 }
             }
 
+            if style.hide_from_screen_capture != prev_hide_capture
+                || (style.visible && !prev_visible)
+            {
+                let sharing = if style.hide_from_screen_capture {
+                    NS_WINDOW_SHARING_NONE
+                } else {
+                    NS_WINDOW_SHARING_READ_ONLY
+                };
+                apply_window_sharing_type(self.panel, sharing);
+            }
             if style.visible && !prev_visible {
                 ensure_accessory_activation_policy();
                 msg_void0(self.panel, sel(c"orderFrontRegardless"));

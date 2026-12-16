@@ -167,6 +167,7 @@ pub struct ShellController {
     pub(super) mouse_hold_fsm: MouseHoldTriggerFsm,
     pub(super) mouse_hold_epoch: Instant,
     pub(super) mouse_hold_active: bool,
+    pub(super) last_vault_unlocked: bool,
 }
 
 impl ShellController {
@@ -251,6 +252,7 @@ impl ShellController {
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
             mouse_hold_active: false,
+            last_vault_unlocked: false,
         }));
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
@@ -1430,6 +1432,9 @@ impl ShellController {
                 }
             }
             if history_changed {
+                let vault_unlocked = self.runtime.render_snapshot().vault_unlocked;
+                self.sync_vault_lock_transition(vault_unlocked, cx);
+                self.refresh_pin_stickers_from_storage(cx);
                 self.on_history_changed_for_idle_reclaim(cx);
                 if self.hover_preview_visible
                     && let Some(req) = self.hover_preview_last_req

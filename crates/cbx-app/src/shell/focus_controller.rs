@@ -142,6 +142,7 @@ impl ShellController {
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
         self.close_hover_preview(cx);
+        self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         self.close_external_context_menu(cx);
         if self
             .runtime
@@ -245,6 +246,9 @@ impl ShellController {
             };
         if !can_reclaim {
             return;
+        }
+        if !self.hover_preview_visible {
+            self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         }
         let mut full_images = self.runtime.drain_full_image_cache();
         full_images.extend(self.runtime.take_evicted_gpu_images());

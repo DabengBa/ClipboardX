@@ -245,16 +245,21 @@ impl VaultUiState {
         });
     }
 
-    /// Clears every sensitive credential editor field (including URL and TOTP secret) and resets
-    /// editor/reveal state whenever the vault locks (manual lock, auto-lock timeout, or settings lock).
+    /// Clears every sensitive credential editor field (including unlock passphrase, URL, and TOTP
+    /// secret) and resets editor/reveal state whenever the vault locks or an edit is cancelled.
     pub fn clear_sensitive_editor(&mut self, window: &mut Window, cx: &mut App) {
         self.editor_open = false;
         self.editing_id = None;
         self.editor_category = VaultCategory::Common;
         self.editor_error = None;
         self.reveal_password = false;
+        self.reveal_unlock_passphrase = false;
         self.reveal_editor_password = false;
         self.confirm_delete_id = None;
+        self.passphrase_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_masked(true, window, cx);
+        });
         self.title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.user_input
@@ -317,7 +322,7 @@ pub struct VaultCallbacks {
     pub on_edit_entry: VaultEntryEditCb,
     pub on_delete_entry: VaultEntryActionCb,
     pub on_save_editor: VaultWindowCb,
-    pub on_cancel_editor: Rc<dyn Fn(&mut App)>,
+    pub on_cancel_editor: VaultWindowCb,
     pub on_toggle_editor_submit: Rc<dyn Fn(&mut App)>,
     pub on_toggle_passphrase_mask: VaultWindowCb,
     pub on_toggle_editor_pass_mask: VaultWindowCb,

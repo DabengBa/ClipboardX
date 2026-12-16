@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use cbx_model::{WindowRole, global_window_roles};
+use cbx_model::{WindowRole, global_window_chrome, global_window_roles};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -22,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-use crate::ffi::win32_hwnd::{is_hwnd_live, resolve_main_hwnd, shadow_margin_for_hwnd};
+use crate::ffi::win32_hwnd::{
+    apply_capture_protection_to_hwnd, is_hwnd_live, resolve_main_hwnd, shadow_margin_for_hwnd,
+};
 
 unsafe extern "system" fn freeze_curtain_wndproc(
     hwnd: HWND,
@@ -115,6 +117,9 @@ fn ensure_freeze_curtain_hwnd() -> Option<HWND> {
             return None;
         }
         roles.register(WindowRole::FreezeCurtain, hwnd.0 as usize);
+        if global_window_chrome().desired_capture_protection() {
+            let _ = apply_capture_protection_to_hwnd(hwnd, true);
+        }
         Some(hwnd)
     }
 }

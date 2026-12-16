@@ -64,6 +64,40 @@ pub const fn macos_popup_uses_native_window_shadow() -> bool {
     false
 }
 
+/// Resolves whether a macOS transient popup must set `NSWindowSharingNone`, honoring both
+/// explicit caller exclusion (e.g. color loupe) and the global screen-capture protection switch.
+pub const fn effective_macos_popup_capture_exclusion(
+    explicit_exclude: bool,
+    global_hide_from_capture: bool,
+) -> bool {
+    explicit_exclude || global_hide_from_capture
+}
+
+/// Selects the next pin-sticker handle to register from `(key_window, visible_windows)` while
+/// avoiding clobbering already-registered stickers when multiple desktop stickers coexist.
+pub fn select_next_pin_sticker_handle(
+    key_window: Option<usize>,
+    visible_windows_top_to_bottom: &[usize],
+    existing_stickers: &[usize],
+) -> Option<usize> {
+    if let Some(key) = key_window
+        && key != 0
+        && !existing_stickers.contains(&key)
+    {
+        return Some(key);
+    }
+    if let Some(&fresh) = visible_windows_top_to_bottom
+        .iter()
+        .find(|&&h| h != 0 && !existing_stickers.contains(&h))
+    {
+        return Some(fresh);
+    }
+    visible_windows_top_to_bottom
+        .iter()
+        .copied()
+        .find(|&h| h != 0)
+}
+
 /// Filters degenerate or whole-container Accessibility `AXBoundsForRange` rectangles so only
 /// genuine text insertion carets are accepted.
 pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
@@ -208,9 +242,10 @@ mod macos_impl {
         expand_bounds_by_margin, inset_rect_by_margin, main_window_corner_radius_phys_at,
         main_window_resize_hit_slop_phys_at, main_window_visual_rect_phys,
         monitor_work_area_at_phys, order_panel_front_and_make_key, own_panel_holds_key,
-        relinquish_all_own_key_windows, resolve_role_window, run_on_main_thread_sync,
-        set_window_becomes_key_only_if_needed, set_window_frame_phys, shared_application,
-        shared_workspace, snapshot_display_space, window_frame_rect_phys,
+        preserve_capture_protection_if_enabled, relinquish_all_own_key_windows,
+        resolve_role_window, run_on_main_thread_sync, set_window_becomes_key_only_if_needed,
+        set_window_frame_phys, shared_application, shared_workspace, snapshot_display_space,
+        window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
@@ -784,6 +819,7 @@ mod macos_impl {
                         POPUP_VISIBLE_COLLECTION_BEHAVIOR,
                     );
                     apply_transparent_custom_shadow_chrome(win);
+                    preserve_capture_protection_if_enabled(win);
                     let (ox, oy, ow, oh) = expand_bounds_by_margin(
                         x,
                         y,
@@ -824,7 +860,11 @@ mod macos_impl {
                     POPUP_VISIBLE_COLLECTION_BEHAVIOR,
                 );
                 apply_transparent_custom_shadow_chrome(win);
-                let sharing = if exclude_from_capture {
+                let effective_exclude = super::effective_macos_popup_capture_exclusion(
+                    exclude_from_capture,
+                    global_window_chrome().desired_capture_protection(),
+                );
+                let sharing = if effective_exclude {
                     NS_WINDOW_SHARING_NONE
                 } else {
                     NS_WINDOW_SHARING_READ_ONLY
@@ -877,6 +917,7 @@ mod macos_impl {
                         popup_collection_behavior(true),
                     );
                     apply_transparent_custom_shadow_chrome(win);
+                    preserve_capture_protection_if_enabled(win);
                     set_window_frame_phys(win, ox, oy, ow, oh);
                     msg_void0(win, sel(c"orderFrontRegardless"));
                 }
@@ -1267,5 +1308,34 @@ mod tests {
             Some(ui_worker_pid),
             editor_pid,
         ));
+    }
+
+    #[test]
+    fn counterexample_second_pin_sticker_is_selected_even_when_first_sticker_is_still_key() {
+        let existing = [0x1001];
+        // Older sticker 0x1001 still reports as keyWindow while newly opened 0x2002 is visible.
+        let picked = select_next_pin_sticker_handle(Some(0x1001), &[0x2002, 0x1001], &existing);
+        assert_eq!(picked, Some(0x2002));
+        assert!(effective_macos_popup_capture_exclusion(false, true));
+        assert!(!effective_macos_popup_capture_exclusion(false, false));
+    }
+
+    #[test]
+    fn property_pin_sticker_selection_prefers_unregistered_handles_and_never_returns_zero() {
+        for key in [None, Some(0), Some(0x10), Some(0x20), Some(0x30)] {
+            for existing in [&[][..], &[0x10][..], &[0x10, 0x20][..]] {
+                let visible = [0x30, 0x20, 0x10, 0];
+                let picked = select_next_pin_sticker_handle(key, &visible, existing);
+                assert_ne!(picked, Some(0));
+                if let Some(k) = key
+                    && k != 0
+                    && !existing.contains(&k)
+                {
+                    assert_eq!(picked, Some(k));
+                } else {
+                    assert_eq!(picked, Some(0x30));
+                }
+            }
+        }
     }
 }

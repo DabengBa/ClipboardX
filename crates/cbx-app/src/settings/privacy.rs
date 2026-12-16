@@ -63,6 +63,24 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(super) fn submit_ignored_window_title_rule(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let raw = self.ignore_title_input.read(cx).value().to_string();
+        let trimmed = raw.trim().to_owned();
+        if !trimmed.is_empty() {
+            self.runtime.update_config(|cfg| {
+                push_unique_ignored_window_title(&mut cfg.ignored_window_titles, trimmed);
+            });
+            self.ignore_title_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.ignore_title_adding = false;
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_blacklist_app_picker(&mut self, cx: &mut Context<'_, Self>) {
         self.prompt_single_path(
             true,
@@ -333,6 +351,70 @@ impl SettingsView {
                 })
                 .into_any_element();
 
+        let add_title_pill = sec_pill_btn(
+            "title-toggle-add-btn",
+            &crate::t!("settings.vault_privacy.ignore_titles_add"),
+            palette.bg_selected,
+            palette.accent_blue,
+            Some(bold),
+            s,
+            cx.listener(|this, _, window, cx| {
+                let pending = this.ignore_title_input.read(cx).value().trim().to_owned();
+                if !pending.is_empty() {
+                    this.submit_ignored_window_title_rule(window, cx);
+                } else {
+                    this.ignore_title_adding = true;
+                    focus_text_input(&this.ignore_title_input, None, window, cx);
+                    cx.notify();
+                }
+            }),
+        );
+
+        let title_card =
+            bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
+                .child(recessed_input_slot(
+                    "title-input-shield",
+                    &self.ignore_title_input,
+                    23.0,
+                    9.2,
+                    false,
+                    None,
+                    s,
+                    palette,
+                ))
+                .when(!cfg.ignored_window_titles.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(spx(s, 6.0)))
+                            .children(cfg.ignored_window_titles.iter().enumerate().map(
+                                |(idx, kw)| {
+                                    let kw_cmp = kw.clone();
+                                    let rt_rm = Rc::clone(&self.runtime);
+                                    colored_removable_chip(
+                                        SharedString::from(format!("title-chip-{idx}")),
+                                        format!("{kw}  ×"),
+                                        palette.accent_amber_soft,
+                                        palette.accent_amber_ink,
+                                        false,
+                                        8.8,
+                                        s,
+                                        cx.listener(move |_, _, _, cx| {
+                                            rt_rm.update_config(|c| {
+                                                c.ignored_window_titles
+                                                    .retain(|item| item != &kw_cmp);
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                },
+                            )),
+                    )
+                })
+                .into_any_element();
+
         let rt_preset = Rc::clone(&self.runtime);
         let blacklist_actions = div()
             .flex()
@@ -535,6 +617,14 @@ impl SettingsView {
             ))
             .child(regex_card)
             .child(sec_head(
+                &crate::t!("settings.vault_privacy.ignore_titles_title"),
+                Some(add_title_pill),
+                s,
+                bold,
+                palette,
+            ))
+            .child(title_card)
+            .child(sec_head(
                 &crate::t!("settings.vault_privacy.blacklist_title"),
                 Some(blacklist_actions),
                 s,
@@ -598,6 +688,22 @@ pub(super) fn push_unique_blacklist_app(blacklist: &mut Vec<String>, candidate: 
         return false;
     }
     blacklist.push(trimmed.to_owned());
+    true
+}
+
+pub(super) fn push_unique_ignored_window_title(
+    titles: &mut Vec<String>,
+    candidate: String,
+) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || titles
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    titles.push(trimmed.to_owned());
     true
 }
 
@@ -665,5 +771,27 @@ mod tests {
             Err(IgnoreRegexValidationError::Duplicate)
         );
         assert_eq!(rules, vec!["^SECRET_[0-9]+$".to_owned()]);
+    }
+
+    #[test]
+    fn counterexample_ignored_window_titles_deduplicate_and_ignore_blank_input() {
+        let mut titles = Vec::new();
+        assert!(!push_unique_ignored_window_title(
+            &mut titles,
+            "   ".to_owned()
+        ));
+        assert!(push_unique_ignored_window_title(
+            &mut titles,
+            " Banking Portal ".to_owned()
+        ));
+        assert!(!push_unique_ignored_window_title(
+            &mut titles,
+            "banking portal".to_owned()
+        ));
+        assert!(push_unique_ignored_window_title(
+            &mut titles,
+            "工资单".to_owned()
+        ));
+        assert_eq!(titles, vec!["Banking Portal", "工资单"]);
     }
 }

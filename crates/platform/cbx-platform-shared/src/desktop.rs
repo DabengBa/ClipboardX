@@ -39,6 +39,7 @@ pub struct NativeCapsuleStyle {
     pub queue_remaining: usize,
     pub paused: bool,
     pub ui_scale_percent: u16,
+    pub hide_from_screen_capture: bool,
 }
 
 impl Default for NativeCapsuleStyle {
@@ -55,6 +56,7 @@ impl Default for NativeCapsuleStyle {
             queue_remaining: 0,
             paused: false,
             ui_scale_percent: 100,
+            hide_from_screen_capture: false,
         }
     }
 }

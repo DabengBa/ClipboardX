@@ -249,7 +249,7 @@ pub(super) fn passive_panel_show_action(
     from_hover: bool,
 ) -> MainWindowShowAction {
     if from_hover || static_capabilities().supports_passive_overlay_key_hook() {
-        MainWindowShowAction::ShowNoActivate { keep_topmost: true }
+        MainWindowShowAction::ShowNoActivate { keep_topmost }
     } else {
         MainWindowShowAction::ShowPassiveKey { keep_topmost }
     }
@@ -426,6 +426,7 @@ pub(super) fn handle_worker_ui_events(
             }
             UiEvent::WorkerVaultLocked => {
                 let _ = shell.runtime.engine.lock_vault();
+                shell.on_vault_locked_cleanup(cx);
                 state_changed = true;
             }
             UiEvent::WorkerOpenSettings(tab) => {
@@ -1345,5 +1346,26 @@ mod tests {
             AppWorkspaceView::stage_min_visual_size(false, true),
             (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
         );
+    }
+
+    #[test]
+    fn counterexample_passive_panel_show_action_respects_always_on_top_false() {
+        for from_hover in [false, true] {
+            for keep_topmost in [false, true] {
+                let action = passive_panel_show_action(keep_topmost, from_hover);
+                match action {
+                    MainWindowShowAction::ShowNoActivate {
+                        keep_topmost: actual,
+                    }
+                    | MainWindowShowAction::ShowPassiveKey {
+                        keep_topmost: actual,
+                    } => assert_eq!(
+                        actual, keep_topmost,
+                        "keep_topmost={keep_topmost}, from_hover={from_hover}"
+                    ),
+                    other => panic!("unexpected show action: {other:?}"),
+                }
+            }
+        }
     }
 }

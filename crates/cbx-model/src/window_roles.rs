@@ -195,6 +195,30 @@ impl WindowRoleRegistry {
             .unwrap_or_default()
     }
 
+    /// Returns all currently registered non-zero handles across every role (main panel,
+    /// hover preview, tray/context popup, freeze curtain, and every pin sticker), deduplicated
+    /// in deterministic role order.
+    pub fn all_registered_handles(&self) -> Vec<usize> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(4 + state.pin_stickers.len());
+        for h in [
+            state.main,
+            state.hover_preview,
+            state.tray_menu,
+            state.freeze_curtain,
+        ]
+        .into_iter()
+        .chain(state.pin_stickers.iter().copied())
+        {
+            if h != 0 && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
     pub fn prune_pin_stickers<F>(&self, mut is_live: F)
     where
         F: FnMut(usize) -> bool,
@@ -897,5 +921,70 @@ mod tests {
         chrome.record_main_chrome_logical(0.0, 14.0);
         assert_eq!(chrome.main_resize_hit_slop_phys(96), 0);
         assert_eq!(chrome.main_resize_hit_slop_phys(192), 0);
+    }
+
+    #[test]
+    fn counterexample_all_registered_handles_covers_every_auxiliary_role_and_multi_stickers() {
+        let reg = WindowRoleRegistry::new();
+        reg.register(WindowRole::Main, 0x1001);
+        reg.register(WindowRole::HoverPreview, 0x2002);
+        reg.register(WindowRole::TrayMenu, 0x3003);
+        reg.register(WindowRole::FreezeCurtain, 0x4004);
+        reg.register(WindowRole::PinSticker, 0x5001);
+        reg.register(WindowRole::PinSticker, 0x5002);
+
+        let handles = reg.all_registered_handles();
+        assert_eq!(
+            handles,
+            vec![0x1001, 0x2002, 0x3003, 0x4004, 0x5001, 0x5002]
+        );
+
+        reg.unregister_handle(0x5001);
+        assert_eq!(
+            reg.all_registered_handles(),
+            vec![0x1001, 0x2002, 0x3003, 0x4004, 0x5002]
+        );
+    }
+
+    #[test]
+    fn property_all_registered_handles_are_nonzero_unique_and_match_role_queries() {
+        let roles = [
+            WindowRole::Main,
+            WindowRole::HoverPreview,
+            WindowRole::TrayMenu,
+            WindowRole::FreezeCurtain,
+            WindowRole::PinSticker,
+        ];
+        for seed in 1_usize..=24 {
+            let reg = WindowRoleRegistry::new();
+            for step in 0..16_usize {
+                let role = roles[(seed + step * 3) % roles.len()];
+                let handle = ((seed * 31 + step * 7) % 11) * 16;
+                if step % 5 == 0 {
+                    reg.unregister_handle(handle);
+                } else {
+                    reg.register(role, handle);
+                }
+                let all = reg.all_registered_handles();
+                let mut dedup = BTreeSet::new();
+                for &h in &all {
+                    assert_ne!(h, 0, "zero handle must never appear in registry snapshot");
+                    assert!(dedup.insert(h), "duplicate handle {h:#x} returned");
+                    assert!(
+                        reg.role_of(h).is_some(),
+                        "snapshot handle {h:#x} must map back to an active role"
+                    );
+                }
+                for &r in &roles {
+                    let single = reg.get(r);
+                    if single != 0 {
+                        assert!(all.contains(&single));
+                    }
+                }
+                for sticker in reg.pin_stickers() {
+                    assert!(all.contains(&sticker));
+                }
+            }
+        }
     }
 }

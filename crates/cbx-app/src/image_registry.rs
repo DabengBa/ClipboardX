@@ -179,10 +179,20 @@ pub fn release_gpu_image(
             cx.drop_image(render_img, window);
         }
         CachedGpuImage::Encoded(encoded_img) => {
-            if let Some(win) = window
-                && let Some(render_img) = Arc::clone(&encoded_img).get_render_image(win, cx)
-            {
-                cx.drop_image(render_img, Some(win));
+            if let Some(win) = window {
+                if let Some(render_img) = Arc::clone(&encoded_img).get_render_image(win, cx) {
+                    cx.drop_image(render_img, Some(win));
+                }
+            } else {
+                let open_windows = cx.windows();
+                for handle in open_windows {
+                    let encoded_ref = Arc::clone(&encoded_img);
+                    let _ = handle.update(cx, |_, win, cx| {
+                        if let Some(render_img) = encoded_ref.get_render_image(win, cx) {
+                            cx.drop_image(render_img, Some(win));
+                        }
+                    });
+                }
             }
             encoded_img.remove_asset(cx);
         }

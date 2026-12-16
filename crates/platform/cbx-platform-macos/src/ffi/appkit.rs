@@ -244,9 +244,89 @@ pub(crate) unsafe fn apply_window_sharing_type(win: *mut c_void, sharing_type: u
 
 pub(crate) unsafe fn preserve_capture_protection_if_enabled(win: *mut c_void) {
     if global_window_chrome().desired_capture_protection() {
-        // SAFETY: Caller verified `win` is a live main `NSWindow*`.
+        // SAFETY: Caller verified `win` is a live `NSWindow*`.
         unsafe {
             apply_window_sharing_type(win, NS_WINDOW_SHARING_NONE);
+        }
+    }
+}
+
+/// Applies screen-capture protection (`NSWindowSharingNone` vs `NSWindowSharingReadOnly`) to
+/// every live registered ClipboardX window (main panel, hover preview, tray/context popups,
+/// pin stickers, freeze curtain) plus any active native standby capsule.
+pub(crate) unsafe fn apply_capture_protection_to_all_windows(
+    enabled: bool,
+    sharing_type: usize,
+) -> bool {
+    global_window_chrome().set_desired_capture_protection(enabled);
+    let _pool = AutoreleasePool::new();
+    let roles = global_window_roles();
+    roles.prune_pin_stickers(|h| {
+        // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
+        unsafe { is_nswindow_live(h as *mut c_void) }
+    });
+    let mut targets: Vec<*mut c_void> = roles
+        .all_registered_handles()
+        .into_iter()
+        .map(|h| h as *mut c_void)
+        .collect();
+    // SAFETY: Resolves fallback main window and active native standby capsule inside an active
+    // autorelease pool before updating `sharingType` on every live `NSWindow*`.
+    unsafe {
+        if let Some(main_win) = resolve_role_window(WindowRole::Main)
+            && !targets.contains(&main_win)
+        {
+            targets.insert(0, main_win);
+        }
+        let app = shared_application();
+        if !app.is_null() {
+            let main_win = msg_ptr0(app, sel(c"mainWindow"));
+            if !main_win.is_null()
+                && !roles.is_reserved_for_other_role(main_win as usize, WindowRole::Main)
+                && !targets.contains(&main_win)
+            {
+                targets.push(main_win);
+            }
+        }
+        if let Some(capsule) = super::capsule::active_native_capsule_panel()
+            && !targets.contains(&capsule)
+        {
+            targets.push(capsule);
+        }
+        let mut any_applied = false;
+        for win in targets {
+            if is_nswindow_live(win) {
+                apply_window_sharing_type(win, sharing_type);
+                any_applied = true;
+            }
+        }
+        any_applied
+    }
+}
+
+/// Applies floating transparent chrome, multi-Space visibility, and screen-capture protection
+/// idempotently across every live registered pin-sticker window.
+pub(crate) unsafe fn configure_all_live_pin_stickers(visible_collection_behavior: usize) {
+    let roles = global_window_roles();
+    roles.prune_pin_stickers(|h| {
+        // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
+        unsafe { is_nswindow_live(h as *mut c_void) }
+    });
+    // SAFETY: Iterates only validated live pin-sticker `NSWindow*` handles on the main thread.
+    unsafe {
+        for raw in roles.pin_stickers() {
+            let win = raw as *mut c_void;
+            if !is_nswindow_live(win) {
+                continue;
+            }
+            apply_transparent_custom_shadow_chrome(win);
+            msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL);
+            msg_void1_usize(
+                win,
+                sel(c"setCollectionBehavior:"),
+                visible_collection_behavior,
+            );
+            preserve_capture_protection_if_enabled(win);
         }
     }
 }
@@ -263,12 +343,11 @@ unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
         });
     } else {
         roles.register(role, win as usize);
-        if role == WindowRole::Main {
-            // SAFETY: `win` is a newly registered live main `NSWindow*`.
-            unsafe {
-                preserve_capture_protection_if_enabled(win);
-            }
-        }
+    }
+    // SAFETY: `win` is a newly registered live `NSWindow*`; immediately apply capture exclusion
+    // whenever global screen-capture hiding is active.
+    unsafe {
+        preserve_capture_protection_if_enabled(win);
     }
 }
 
@@ -324,11 +403,21 @@ pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void
 
 pub(crate) fn capture_active_window_for_role(role: WindowRole) {
     let _pool = AutoreleasePool::new();
+    let existing_stickers = if role == WindowRole::PinSticker {
+        global_window_roles().pin_stickers()
+    } else {
+        Vec::new()
+    };
     // SAFETY: Captures the currently key or most recently added visible unreserved `NSWindow`.
+    // For multi-instance `PinSticker`, prefer a newly opened window not already registered in
+    // `pin_stickers` so opening a second sticker never overwrites or misses registration when an
+    // older sticker still holds key status.
     unsafe {
         let app = shared_application();
         let key = msg_ptr0(app, sel(c"keyWindow"));
-        if is_role_window_candidate(key, role) {
+        let key_is_new_sticker =
+            role != WindowRole::PinSticker || !existing_stickers.contains(&(key as usize));
+        if key_is_new_sticker && is_role_window_candidate(key, role) {
             register_role_window(role, key);
             return;
         }
@@ -336,12 +425,21 @@ pub(crate) fn capture_active_window_for_role(role: WindowRole) {
         let count = msg_usize0(windows, sel(c"count"));
         let obj_at = sel(c"objectAtIndex:");
         let is_visible = sel(c"isVisible");
+        let mut fallback: *mut c_void = std::ptr::null_mut();
         for i in (0..count).rev() {
             let win = msg_ptr1_usize(windows, obj_at, i);
             if is_role_window_candidate(win, role) && msg_bool0(win, is_visible) {
-                register_role_window(role, win);
-                return;
+                if role != WindowRole::PinSticker || !existing_stickers.contains(&(win as usize)) {
+                    register_role_window(role, win);
+                    return;
+                }
+                if fallback.is_null() {
+                    fallback = win;
+                }
             }
+        }
+        if !fallback.is_null() {
+            register_role_window(role, fallback);
         }
     }
 }

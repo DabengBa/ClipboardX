@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
-use cbx_model::{ClipItem, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
-use cbx_ui_primitives::{ThemePalette, mono_font_family, selected_textarea_snippet};
+use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
+use cbx_ui_primitives::{
+    ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
+};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -347,6 +349,30 @@ pub fn pin_window_total_size(base_w: f32, base_h: f32) -> (Pixels, Pixels) {
     (px(base_w + pad), px(base_h + pad))
 }
 
+/// Scales a sticker's logical base dimensions by the user's global `UiScale` factor while keeping
+/// compact cards readable and large images bounded cleanly on desktop screens.
+pub fn scale_pin_base_size_for_ui_scale(base_w: f32, base_h: f32, ui_scale: f32) -> (f32, f32) {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+        ui_scale.clamp(0.75, 1.6)
+    } else {
+        1.0
+    };
+    let w = (base_w * scale).round().clamp(140.0, 960.0);
+    let h = (base_h * scale).round().clamp(110.0, 760.0);
+    (w, h)
+}
+
+/// Returns `true` when `latest` carries updated OCR text, body text, preview text, or alias
+/// relative to `current` so an open desktop sticker must re-prepare and re-render.
+pub fn clip_item_needs_sticker_refresh(current: &ClipItem, latest: &ClipItem) -> bool {
+    current.summary.id == latest.summary.id
+        && (current.summary.ocr_text != latest.summary.ocr_text
+            || current.summary.derived_text != latest.summary.derived_text
+            || current.summary.preview_text != latest.summary.preview_text
+            || current.summary.alias != latest.summary.alias
+            || current.full_text != latest.full_text)
+}
+
 /// Decodes an inline `data:image/...;base64,...` text clip into a [`CachedGpuImage`] and dimensions
 /// when pinning a Base64 data-URI image clip onto the desktop.
 pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(CachedGpuImage, u32, u32)> {
@@ -479,6 +505,32 @@ impl PinStickerView {
         let cfg = self.runtime.snapshot_config();
         self.palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         cx.notify();
+    }
+
+    pub fn item_id(&self) -> ClipItemId {
+        self.payload.item.summary.id
+    }
+
+    /// Refreshes this live sticker when background OCR or inline editing updates the underlying
+    /// clip item in storage so image stickers receive newly recognized OCR text immediately.
+    pub fn refresh_from_item(
+        &mut self,
+        latest: ClipItem,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !clip_item_needs_sticker_refresh(&self.payload.item, &latest) {
+            return false;
+        }
+        let prepared = PreparedPreview::from_item(&latest);
+        self.payload.item = Rc::new(latest);
+        self.payload.prepared = Rc::new(prepared);
+        let next_text = initial_pin_note_text(&self.payload);
+        if !next_text.is_empty() {
+            sync_readonly_textarea(&self.note_textarea, &next_text, window, cx);
+        }
+        cx.notify();
+        true
     }
 
     /// Explicitly drops any GPU texture retained by this sticker window upon dismissal.
@@ -874,5 +926,39 @@ mod tests {
             compute_pin_base_size(&color_item, &prepared_color, (0, 0)),
             (PIN_COLOR_BASE_W, PIN_COLOR_BASE_H)
         );
+    }
+
+    #[test]
+    fn counterexample_sticker_refreshes_when_background_ocr_populates_text() {
+        let before = make_text_item("image", SmartSubtype::Plain);
+        let mut after = before.clone();
+        assert!(!clip_item_needs_sticker_refresh(&before, &after));
+
+        after.summary.ocr_text = "Detected invoice #4096".to_owned();
+        assert!(clip_item_needs_sticker_refresh(&before, &after));
+
+        let mut other_item = after.clone();
+        other_item.summary.id = cbx_model::ClipItemId(999);
+        assert!(!clip_item_needs_sticker_refresh(&before, &other_item));
+    }
+
+    #[test]
+    fn property_pin_base_size_scaling_is_monotonic_and_bounded_across_ui_scales() {
+        let scales = [f32::NAN, -1.0_f32, 0.75, 0.9, 1.0, 1.15, 1.35, 1.6, 2.5];
+        for (bw, bh) in [(180.0_f32, 160.0), (320.0, 240.0), (396.0, 358.0)] {
+            let mut prev_w = 0.0_f32;
+            let mut prev_h = 0.0_f32;
+            for &s in &scales {
+                let (w, h) = scale_pin_base_size_for_ui_scale(bw, bh, s);
+                assert!((140.0..=960.0).contains(&w));
+                assert!((110.0..=760.0).contains(&h));
+                if s.is_finite() && (0.75..=1.6).contains(&s) {
+                    assert!(w >= prev_w);
+                    assert!(h >= prev_h);
+                    prev_w = w;
+                    prev_h = h;
+                }
+            }
+        }
     }
 }

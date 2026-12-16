@@ -346,11 +346,12 @@ mod macos_impl {
         select_macos_window_drag_strategy, sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
-        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_cocoa_frame_in_ca_transaction,
-        apply_transparent_custom_shadow_chrome, apply_window_min_content_size_pts,
-        apply_window_sharing_type, capture_active_window_for_role, cursor_screen_pos_phys,
-        dispatch_main_async, ensure_accessory_activation_policy, flush_ca_transaction,
-        is_nswindow_live, main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
+        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_capture_protection_to_all_windows,
+        apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
+        apply_window_min_content_size_pts, capture_active_window_for_role,
+        configure_all_live_pin_stickers, cursor_screen_pos_phys, dispatch_main_async,
+        ensure_accessory_activation_policy, flush_ca_transaction, is_nswindow_live,
+        main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
         order_panel_front_and_make_key, preserve_capture_protection_if_enabled,
         resolve_role_window, set_main_window_visual_bounds_phys, set_own_panel_holds_key,
         set_window_becomes_key_only_if_needed, shared_application,
@@ -652,24 +653,13 @@ mod macos_impl {
         }
 
         fn set_main_window_capture_protection(&self, enabled: bool) -> bool {
-            global_window_chrome().set_desired_capture_protection(enabled);
-            let _pool = AutoreleasePool::new();
-            let roles = global_window_roles();
-            // SAFETY: Applies `NSWindow.setSharingType:` to the registered main window, falling
-            // back to `[NSApp mainWindow]` when unreserved for any auxiliary role.
+            // SAFETY: Updates `sharingType` across the main window, all auxiliary popups/stickers,
+            // and any active native standby capsule on the main thread.
             unsafe {
-                let target = resolve_role_window(WindowRole::Main).or_else(|| {
-                    let app = shared_application();
-                    let main_win = msg_ptr0(app, sel(c"mainWindow"));
-                    (!main_win.is_null()
-                        && !roles.is_reserved_for_other_role(main_win as usize, WindowRole::Main))
-                    .then_some(main_win)
-                });
-                let Some(win) = target else {
-                    return false;
-                };
-                apply_window_sharing_type(win, sharing_type_for_capture_protection(enabled));
-                true
+                apply_capture_protection_to_all_windows(
+                    enabled,
+                    sharing_type_for_capture_protection(enabled),
+                )
             }
         }
 
@@ -786,18 +776,10 @@ mod macos_impl {
         fn configure_pin_sticker_window(&self) {
             let _pool = AutoreleasePool::new();
             capture_active_window_for_role(WindowRole::PinSticker);
-            // SAFETY: Marks the newly active pin-sticker `NSWindow` as floating across all Spaces
-            // with zero-alpha clear background and GPUI-owned custom shadow margin.
+            // SAFETY: Applies floating chrome, multi-Space behavior, and screen-capture exclusion
+            // across every live pin-sticker `NSWindow` without single-slot clobbering.
             unsafe {
-                if let Some(win) = resolve_role_window(WindowRole::PinSticker) {
-                    apply_transparent_custom_shadow_chrome(win);
-                    msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL);
-                    msg_void1_usize(
-                        win,
-                        sel(c"setCollectionBehavior:"),
-                        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
-                    );
-                }
+                configure_all_live_pin_stickers(MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR);
             }
         }
 

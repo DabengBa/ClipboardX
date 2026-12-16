@@ -802,18 +802,24 @@ impl CoreEngine {
     }
 
     pub fn update_config(&mut self, config: AppConfig) -> Result<(), ClipboardXError> {
-        let prev_policy = self.config.vault_unlock_policy;
+        let prev = self.config.clone();
         self.config = config;
         let _ = self.vault.set_lock_config(
             self.config.vault_unlock_policy,
             self.config.vault_timeout_minutes,
         );
         if self.config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
-            && prev_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
+            && prev.vault_unlock_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
         {
             let _ = self
                 .vault
                 .try_unlock_trusted(self.config.vault_unlock_policy);
+        }
+        if should_prune_retention_on_config_change(&prev, &self.config) {
+            let _ = self.prune_retention();
+        }
+        if should_purge_otp_on_config_change(&prev, &self.config) {
+            let _ = self.purge_expired_otp();
         }
         self.publish_snapshot()
     }
@@ -1399,4 +1405,22 @@ fn current_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Returns `true` when updating configuration tightened or newly enabled `retention.max_items`
+/// or `retention.max_days`, requiring an immediate retention prune pass.
+pub fn should_prune_retention_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
+    let items_tightened = next.retention.max_items > 0
+        && (prev.retention.max_items == 0 || next.retention.max_items < prev.retention.max_items);
+    let days_tightened = next.retention.max_days > 0
+        && (prev.retention.max_days == 0 || next.retention.max_days < prev.retention.max_days);
+    items_tightened || days_tightened
+}
+
+/// Returns `true` when updating configuration tightened or newly enabled `auto_expire_otp_seconds`,
+/// requiring an immediate OTP purge pass.
+pub fn should_purge_otp_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
+    next.auto_expire_otp_seconds > 0
+        && (prev.auto_expire_otp_seconds == 0
+            || next.auto_expire_otp_seconds < prev.auto_expire_otp_seconds)
 }

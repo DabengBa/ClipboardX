@@ -62,6 +62,8 @@ pub struct SettingsView {
     pub(super) ignore_regex_input: Entity<InputState>,
     pub(super) ignore_regex_adding: bool,
     pub(super) ignore_regex_error: Option<String>,
+    pub(super) ignore_title_input: Entity<InputState>,
+    pub(super) ignore_title_adding: bool,
     pub(super) running_apps: Vec<String>,
     pub(super) recording_hotkey: Option<HotkeySlot>,
     hotkey_capture_guard: Option<Box<dyn HotkeyCaptureSubscription>>,
@@ -150,6 +152,13 @@ impl SettingsView {
             window,
             cx,
         );
+        let ignore_title_input = make_input(
+            crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+            None,
+            false,
+            window,
+            cx,
+        );
         let cbx_pass_input = make_input(
             crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
             None,
@@ -226,6 +235,10 @@ impl SettingsView {
             subscribe_enter_submit(&ignore_regex_input, window, cx, |this, _, win, cx| {
                 this.submit_ignore_regex_rule(win, cx);
             });
+        let sub_ignore_title =
+            subscribe_enter_submit(&ignore_title_input, window, cx, |this, _, win, cx| {
+                this.submit_ignored_window_title_rule(win, cx);
+            });
         let sub_vault_pw =
             subscribe_enter_submit(&vault_new_pass_input, window, cx, |this, _, win, cx| {
                 this.submit_vault_passphrase_change(win, cx);
@@ -278,6 +291,8 @@ impl SettingsView {
             ignore_regex_input,
             ignore_regex_adding: false,
             ignore_regex_error: None,
+            ignore_title_input,
+            ignore_title_adding: false,
             running_apps,
             recording_hotkey: None,
             hotkey_capture_guard: None,
@@ -316,6 +331,7 @@ impl SettingsView {
             _subscriptions: vec![
                 sub,
                 sub_ignore_regex,
+                sub_ignore_title,
                 sub_vault_pw,
                 sub_surface_hex,
                 sub_accent_hex,
@@ -377,6 +393,7 @@ impl SettingsView {
         self.blacklist_adding = false;
         self.ignore_regex_adding = false;
         self.ignore_regex_error = None;
+        self.ignore_title_adding = false;
         self.stop_hotkey_recording();
         self.hotkey_error = None;
         self.vault_pass_changing = false;
@@ -437,6 +454,10 @@ impl SettingsView {
             (
                 &self.ignore_regex_input,
                 crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+            ),
+            (
+                &self.ignore_title_input,
+                crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
             ),
             (
                 &self.cbx_pass_input,
@@ -688,10 +709,14 @@ impl SettingsView {
         }
 
         if ev.keystroke.key.as_str() == "escape" {
-            let dismissed_inline = if self.blacklist_adding || self.ignore_regex_adding {
+            let dismissed_inline = if self.blacklist_adding
+                || self.ignore_regex_adding
+                || self.ignore_title_adding
+            {
                 self.blacklist_adding = false;
                 self.ignore_regex_adding = false;
                 self.ignore_regex_error = None;
+                self.ignore_title_adding = false;
                 true
             } else if self.vault_pass_changing {
                 self.vault_pass_changing = false;

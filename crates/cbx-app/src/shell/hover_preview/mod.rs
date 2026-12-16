@@ -9,7 +9,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{ClipboardPayload, HoverPopupPlacement};
+use cbx_model::{
+    ClipItem, ClipItemId, ClipKind, ClipRowMeta, ClipboardPayload, HoverPopupPlacement,
+    SmartSubtype,
+};
 use cbx_ui_primitives::{
     MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32,
     reset_blind_drag_click_guard, sync_readonly_textarea,
@@ -23,7 +26,8 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::HoverPreviewContent;
-use crate::image_registry::preview_gpu_bucket_for_physical_extent;
+use crate::history::preview::PreparedPreview;
+use crate::image_registry::{CachedGpuImage, preview_gpu_bucket_for_physical_extent};
 use crate::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
@@ -209,10 +213,37 @@ impl HoverPreviewPopupView {
         is_hover_resize_guard_active(self.resize_pointer_guard, cursor, Instant::now())
     }
 
+    pub fn holds_vault_content(&self) -> bool {
+        matches!(self.spec.content, HoverPreviewContent::Vault(_))
+    }
+
     pub fn clear_pointer_inside(&mut self) {
         self.pointer_inside = false;
         self.zoom_steps = 0;
         self.resize_pointer_guard = None;
+    }
+
+    /// Scrubs all preview text, vault metadata, and GPU image references held by this pooled
+    /// hover preview window when entering standby, locking the vault, or tearing down the popup,
+    /// returning any detached [`CachedGpuImage`] so the caller can evict it from the window atlas.
+    pub fn clear_for_standby_or_lock(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<CachedGpuImage> {
+        self.pointer_inside = false;
+        self.zoom_steps = 0;
+        self.resize_pointer_guard = None;
+        self.copied_feedback = None;
+        self.feedback_clear_task = None;
+        sync_readonly_textarea(&self.selectable_text, "", window, cx);
+        let placeholder = empty_hover_preview_content();
+        let previous = std::mem::replace(&mut self.spec.content, placeholder);
+        cx.notify();
+        match previous {
+            HoverPreviewContent::Clip { image, .. } => image,
+            HoverPreviewContent::Vault(_) => None,
+        }
     }
 
     fn sync_popup_hitbox(&self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -429,9 +460,70 @@ impl Render for HoverPreviewPopupView {
     }
 }
 
+fn empty_hover_preview_content() -> HoverPreviewContent {
+    let item = ClipItem {
+        summary: ClipRowMeta {
+            id: ClipItemId(0),
+            content_hash: String::new(),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: None,
+            preview_text: String::new(),
+            alias: String::new(),
+            ocr_text: String::new(),
+            thumb_ref: None,
+            source_app_name: None,
+            is_pinned: false,
+            pin_order: None,
+            group_id: None,
+            use_count: 0,
+            byte_size: 0,
+            meta_json: "{}".to_owned(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
+            match_snippet: None,
+        },
+        full_text: String::new(),
+        payload_inline: None,
+        blob_ref: None,
+        formats: Vec::new(),
+    };
+    let prepared = PreparedPreview::from_item(&item);
+    HoverPreviewContent::Clip {
+        item: Rc::new(item),
+        prepared: Rc::new(prepared),
+        image: None,
+        image_orig_dims: (0, 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counterexample_empty_hover_preview_content_holds_no_text_or_image() {
+        let content = empty_hover_preview_content();
+        match content {
+            HoverPreviewContent::Clip {
+                item,
+                image,
+                image_orig_dims,
+                ..
+            } => {
+                assert!(item.full_text.is_empty());
+                assert!(item.summary.preview_text.is_empty());
+                assert!(item.summary.ocr_text.is_empty());
+                assert!(image.is_none());
+                assert_eq!(image_orig_dims, (0, 0));
+            }
+            HoverPreviewContent::Vault(_) => panic!("placeholder must not hold vault metadata"),
+        }
+    }
 
     #[test]
     fn counterexample_hover_resize_guard_releases_immediately_on_6px_move_and_protects_stationary()

@@ -75,6 +75,7 @@ fn build_capsule_style_from_state(
         queue_remaining,
         paused,
         ui_scale_percent: cfg.normalized_ui_scale_percent(),
+        hide_from_screen_capture: cfg.hide_from_screen_capture,
     }
 }
 

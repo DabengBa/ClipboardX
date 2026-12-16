@@ -932,7 +932,9 @@ impl AppWorkspaceView {
                         .window_frame
                         .bring_main_window_to_front(keep_topmost);
                 } else if from_hover || use_passive_key_hook {
-                    platform.window_frame.show_main_window_no_activate(true);
+                    platform
+                        .window_frame
+                        .show_main_window_no_activate(keep_topmost);
                 } else {
                     platform
                         .window_frame

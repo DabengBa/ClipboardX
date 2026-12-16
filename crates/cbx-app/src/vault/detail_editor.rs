@@ -989,9 +989,9 @@ pub(super) fn render_editor_card(
                         .line_height(px(spx(s, 15.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
-                                on_cancel(cx);
+                                on_cancel(w, cx);
                             }
                         })
                         .child(crate::t!("vault.cancel_btn").into_owned()),

@@ -1,6 +1,18 @@
 //! Win32 role-bound transient popup and hover-preview HWND registration, positioning,
 //! transparent shadow hit-test subclassing, and cursor hit-test helpers.
 
+/// Resolves whether a transient popup window must be excluded from OS screen capture.
+///
+/// Always honors explicit caller exclusion (such as the color-loupe magnifier) and additionally
+/// inherits the global privacy screen-capture protection switch so context menus and tray popups
+/// never leak secrets during screen sharing.
+pub(crate) const fn effective_popup_capture_exclusion(
+    explicit_exclude: bool,
+    global_hide_from_capture: bool,
+) -> bool {
+    explicit_exclude || global_hide_from_capture
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -190,6 +202,9 @@ mod imp {
         unsafe {
             TRANSIENT_POPUP_NO_ACTIVATE.store(false, Ordering::Release);
             suppress_dwm_frame_and_shadow(hwnd);
+            if global_window_chrome().desired_capture_protection() {
+                let _ = apply_capture_protection_to_hwnd(hwnd, true);
+            }
 
             let shadow_pad = phys_shadow_margin.max(0);
             global_window_chrome().set_tray_shadow_margin_phys(shadow_pad);
@@ -249,7 +264,11 @@ mod imp {
                 let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
                 install_wndproc_subclass(hwnd, wrapper_addr);
             }
-            let excluded = if exclude_from_capture {
+            let effective_exclude = super::effective_popup_capture_exclusion(
+                exclude_from_capture,
+                global_window_chrome().desired_capture_protection(),
+            );
+            let excluded = if effective_exclude {
                 apply_capture_protection_to_hwnd(hwnd, true)
             } else {
                 let _ = apply_capture_protection_to_hwnd(hwnd, false);
@@ -382,6 +401,10 @@ mod imp {
                 install_wndproc_subclass(preview_hwnd, wrapper_addr);
                 CONFIGURED_PREVIEW_HWND.store(preview_raw, Ordering::Release);
             }
+            let _ = apply_capture_protection_to_hwnd(
+                preview_hwnd,
+                global_window_chrome().desired_capture_protection(),
+            );
 
             let pad_y = (canvas_h - card_h).max(0) / 2;
             let (vis_x, vis_y, on_left) = if let Some((wl, wt, wr, wb)) =
@@ -640,6 +663,17 @@ mod imp {
             assert_eq!(global_window_roles().get(WindowRole::HoverPreview), 0);
             assert_eq!(global_window_chrome().hover_card_rect_phys(), None);
             assert_eq!(is_cursor_over_hover_preview(), Some(false));
+        }
+
+        #[test]
+        fn counterexample_global_capture_protection_shields_context_popup_even_without_explicit_flag()
+         {
+            assert!(super::super::effective_popup_capture_exclusion(false, true));
+            assert!(super::super::effective_popup_capture_exclusion(true, false));
+            assert!(super::super::effective_popup_capture_exclusion(true, true));
+            assert!(!super::super::effective_popup_capture_exclusion(
+                false, false
+            ));
         }
     }
 }

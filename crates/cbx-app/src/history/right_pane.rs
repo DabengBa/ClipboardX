@@ -867,12 +867,17 @@ impl HistoryPanel {
                     p.save_vault_editor(window, cx);
                 });
             }),
-            on_cancel_editor: Rc::new(move |cx| {
+            on_cancel_editor: Rc::new(move |window, cx| {
                 if was_blind_drag_consumed() {
                     return;
                 }
                 let _ = weak_cancel.update(cx, |p, cx| {
-                    p.vault_ui.editor_open = false;
+                    p.vault_ui.clear_sensitive_editor(window, cx);
+                    p.focus_for_trigger(
+                        cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 });
             }),

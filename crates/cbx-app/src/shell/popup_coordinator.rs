@@ -25,6 +25,7 @@ use gpui_kit::{
 
 use crate::history::HoverPreviewRequest;
 use crate::history::preview::PreparedPreview;
+use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, hover_popup_canvas_size, hover_popup_shadow_margin,
     resolve_window_role_app_id, restore_borderless_window_decorations, window_shadow_margin,
@@ -41,7 +42,7 @@ use crate::shell::hover_preview::{
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
-    next_cascade_offset, pin_window_total_size,
+    next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
 };
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand, TrayMenuView};
 use crate::shell::{
@@ -337,6 +338,47 @@ impl ShellController {
         }
     }
 
+    /// Scrubs cached preview text, vault metadata, and GPU image textures held by the pooled
+    /// hidden hover preview window without destroying its OS window handle.
+    pub(super) fn scrub_pooled_hover_preview_for_standby_or_lock(&mut self, cx: &mut App) {
+        if let Some((handle, view)) = &self.hover_preview_window {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(img) = view.update(cx, |v, cx| v.clear_for_standby_or_lock(window, cx))
+                {
+                    release_gpu_image(img, Some(window), cx);
+                }
+                self.runtime.flush_evicted_gpu_images(Some(window), cx);
+            });
+        }
+    }
+
+    /// Immediately hides and scrubs all auxiliary popups (hover preview and external context
+    /// menu) whenever the vault locks so no decrypted metadata or preview stays resident.
+    pub(super) fn on_vault_locked_cleanup(&mut self, cx: &mut App) {
+        self.last_vault_unlocked = false;
+        self.close_hover_preview(cx);
+        self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
+        self.close_external_context_menu(cx);
+    }
+
+    /// Triggers vault popup cleanup on unlock->lock edge transitions or whenever a pooled hover
+    /// preview still retains vault metadata while the vault is locked, without disturbing ordinary
+    /// clipboard previews during normal locked-vault browsing.
+    pub(super) fn sync_vault_lock_transition(&mut self, currently_unlocked: bool, cx: &mut App) {
+        let locked_edge = self.last_vault_unlocked && !currently_unlocked;
+        let stale_vault_hover = !currently_unlocked
+            && self
+                .hover_preview_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).holds_vault_content());
+        if locked_edge || stale_vault_hover {
+            self.on_vault_locked_cleanup(cx);
+        } else {
+            self.last_vault_unlocked = currently_unlocked;
+        }
+    }
+
     /// Permanently tears down the cached hover preview popup window on exit or deep standby.
     pub(super) fn destroy_hover_preview(&mut self, cx: &mut App) {
         let _ = bump_effect_gen(&self.hover_op_gen);
@@ -349,8 +391,12 @@ impl ShellController {
         self.hover_preview_keyboard_pinned = false;
         self.hover_preview_visible = false;
         self.hover_aim.clear();
-        if let Some((handle, _)) = self.hover_preview_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
+        if let Some((handle, view)) = self.hover_preview_window.take() {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(img) = view.update(cx, |v, cx| v.clear_for_standby_or_lock(window, cx))
+                {
+                    release_gpu_image(img, Some(window), cx);
+                }
                 window.remove_window();
             });
         }
@@ -982,14 +1028,22 @@ impl ShellController {
             (None, (0, 0))
         };
 
-        let (base_w, base_h) = compute_pin_base_size(&item, &prepared, image_dims);
+        let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
+        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
 
         let sticker_id = self.pin_sticker_seq;
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
         let (dx, dy) = next_cascade_offset(sticker_id);
 
-        let base_bounds = WindowBounds::centered(None, size(total_w, total_h), cx);
+        let active_display_id = self.active_window.as_ref().and_then(|(handle, _)| {
+            handle
+                .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+                .ok()
+                .flatten()
+        });
+        let base_bounds = WindowBounds::centered(active_display_id, size(total_w, total_h), cx);
         let cascaded_bounds = match base_bounds {
             WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
                 point(b.origin.x + px(dx), b.origin.y + px(dy)),
@@ -1084,6 +1138,28 @@ impl ShellController {
             handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.sync_theme(window, cx));
+                })
+                .is_ok()
+        });
+    }
+
+    /// Re-syncs all open desktop pin stickers from storage when history or background OCR updates.
+    pub(super) fn refresh_pin_stickers_from_storage(&mut self, cx: &mut App) {
+        if self.pin_stickers.is_empty() {
+            return;
+        }
+        let runtime = Rc::clone(&self.runtime);
+        self.pin_stickers.retain(|(_, handle, view)| {
+            let item_id = view.read(cx).item_id();
+            let Ok(latest) = runtime.engine.load_cold_clip(item_id) else {
+                return handle.update(cx, |_, _, _| {}).is_ok();
+            };
+            let view = view.clone();
+            handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        let _ = v.refresh_from_item(latest, window, cx);
+                    });
                 })
                 .is_ok()
         });
