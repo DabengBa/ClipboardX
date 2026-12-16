@@ -17,8 +17,8 @@ use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
     msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0, msg_point0, msg_ptr0,
     msg_ptr1_ptr, msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
-    msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize,
-    rust_to_nsstring, sel, slice_to_nsdata,
+    msg_void1_bool, msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_size,
+    msg_void1_usize, rust_to_nsstring, sel, slice_to_nsdata,
 };
 pub(crate) use super::pasteboard::{
     MacosPasteboardReadResult, clear_general_pasteboard, convert_tiff_to_png_with_dims,
