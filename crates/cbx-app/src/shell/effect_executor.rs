@@ -340,7 +340,7 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
         .quiet_idle_since
         .map_or(0, |since| since.elapsed().as_secs());
     let queue_snap = shell.runtime.paste_queue_snapshot();
-    let has_active_paste_queue = queue_snap.total > queue_snap.cursor;
+    let has_active_paste_queue = queue_snap.is_active();
     cbx_shell_fsm::should_exit_ephemeral_ui_worker_on_standby(
         cbx_shell_fsm::EphemeralWorkerStandbyExitInput {
             is_ephemeral_ui_worker: shell.runtime.is_ephemeral_ui_worker(),
@@ -363,6 +363,7 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             has_native_drag: cbx_platform::is_native_drag_active(),
             has_ready_update: shell.runtime.has_ready_update(),
             has_active_paste_queue,
+            has_active_external_editor: shell.runtime.has_active_external_editor(),
         },
     )
 }
@@ -435,11 +436,65 @@ pub(super) fn handle_worker_ui_events(
                 }
             }
             UiEvent::WorkerTogglePanel => {
-                if shell.is_full_panel_visible(cx) {
-                    shell.dismiss_panel_explicitly(360, cx);
-                } else {
-                    shell.show_panel(cx);
+                let cfg = shell.runtime.snapshot_config();
+                let visible = shell.is_full_panel_visible(cx);
+                let outcome = shell
+                    .runtime
+                    .trigger_sm
+                    .lock()
+                    .map(|mut sm| {
+                        crate::runtime::sync_trigger_visibility(&mut sm, visible);
+                        sm.on_hotkey_pressed(cfg.hotkey_trigger_mode, std::time::Instant::now())
+                    })
+                    .unwrap_or(if visible {
+                        cbx_platform::TriggerOutcome::Hide
+                    } else {
+                        cbx_platform::TriggerOutcome::Show
+                    });
+                match outcome {
+                    cbx_platform::TriggerOutcome::Show => shell.show_panel(cx),
+                    cbx_platform::TriggerOutcome::Hide => shell.dismiss_panel_explicitly(360, cx),
+                    cbx_platform::TriggerOutcome::None => {}
                 }
+            }
+            UiEvent::WorkerTogglePanelReleased => {
+                let cfg = shell.runtime.snapshot_config();
+                let outcome = shell
+                    .runtime
+                    .trigger_sm
+                    .lock()
+                    .map(|mut sm| {
+                        sm.on_modifier_tick(
+                            cfg.hotkey_trigger_mode,
+                            false,
+                            cfg.hold_threshold_ms,
+                            std::time::Instant::now(),
+                        )
+                    })
+                    .unwrap_or(cbx_platform::TriggerOutcome::None);
+                if outcome == cbx_platform::TriggerOutcome::Hide {
+                    shell.dismiss_panel_explicitly(360, cx);
+                }
+            }
+            UiEvent::WorkerToggleCompact => {
+                shell.close_hover_preview(cx);
+                if let Some((handle, view)) = shell.active_window.as_ref().cloned() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| ws.toggle_compact_animated(window, cx));
+                    });
+                }
+            }
+            UiEvent::WorkerAdvancePasteQueue => {
+                shell.trigger_advance_paste_queue(cx);
+            }
+            UiEvent::WorkerQueueClipCaptured(id) => {
+                let _ = shell.runtime.engine.reload_from_storage_if_changed();
+                if shell.runtime.enqueue_captured_clip_for_queue(id) {
+                    state_changed = true;
+                }
+            }
+            UiEvent::WorkerHotkeyIssueUpdated => {
+                state_changed = true;
             }
             UiEvent::WorkerShowPanel => shell.show_panel(cx),
             _ => {}

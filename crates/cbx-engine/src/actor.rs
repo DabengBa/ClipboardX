@@ -319,6 +319,10 @@ impl CoreEngineActor {
         self.exec(CoreEngine::purge_expired_otp)
     }
 
+    pub fn has_active_otp_items(&self) -> Result<bool, ClipboardXError> {
+        self.exec(|e| e.has_active_otp_items())
+    }
+
     pub fn prune_retention(&self) -> Result<usize, ClipboardXError> {
         self.exec(CoreEngine::prune_retention)
     }

@@ -89,6 +89,15 @@ pub enum DaemonToWorkerMsg {
     VaultLocked,
     ShowPanel,
     TogglePanel,
+    TogglePanelReleased,
+    ToggleCompact,
+    AdvancePasteQueue,
+    QueueClipCaptured {
+        item_id: i64,
+    },
+    HotkeyIssue {
+        message: Option<String>,
+    },
     OpenSettings {
         tab: Option<SettingsTab>,
     },
@@ -163,6 +172,10 @@ pub enum WorkerToDaemonMsg {
     /// Updates the remaining sequential paste-queue badge displayed on the native standby capsule.
     PasteQueueChanged {
         remaining: usize,
+    },
+    /// Synchronizes continuous copy-capture sequential paste queue recording with the daemon.
+    SetPasteQueueRecording {
+        enabled: bool,
     },
     /// Synchronously asks the resident thin daemon to exit cleanly so an external self-updater
     /// can replace binaries and relaunch without single-instance lock or file-handle contention.
@@ -298,6 +311,30 @@ mod tests {
             decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_queue),
             Some(queue_msg)
         );
+
+        let rec_msg = WorkerToDaemonMsg::SetPasteQueueRecording { enabled: true };
+        let encoded_rec = encode_ipc_frame(&rec_msg).unwrap_or_default();
+        assert_eq!(
+            decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_rec),
+            Some(rec_msg)
+        );
+
+        for daemon_msg in [
+            DaemonToWorkerMsg::ToggleCompact,
+            DaemonToWorkerMsg::TogglePanelReleased,
+            DaemonToWorkerMsg::AdvancePasteQueue,
+            DaemonToWorkerMsg::QueueClipCaptured { item_id: 42 },
+            DaemonToWorkerMsg::HotkeyIssue {
+                message: Some("Alt+V (in use)".to_owned()),
+            },
+            DaemonToWorkerMsg::HotkeyIssue { message: None },
+        ] {
+            let encoded = encode_ipc_frame(&daemon_msg).unwrap_or_default();
+            assert_eq!(
+                decode_ipc_frame::<DaemonToWorkerMsg>(&encoded),
+                Some(daemon_msg)
+            );
+        }
 
         // Stray Vulkan/Mesa driver lines without the magic prefix are safely dropped.
         assert_eq!(

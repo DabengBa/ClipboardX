@@ -25,6 +25,7 @@ use super::storage_worker::SyncCredentialsStore;
 use super::{
     ModalDialogGuard, OcrDownloadStatus, UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup,
 };
+use crate::daemon::worker_bridge::WorkerIpcClient;
 
 const PENDING_UPDATE_CACHE_FILE: &str = "pending_update.json";
 const PENDING_UPDATE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
@@ -364,15 +365,30 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
         .ok();
 }
 
-pub(super) fn spawn_rapidocr_download(
-    manager: OcrPluginManager,
-    status_arc: Arc<Mutex<OcrDownloadStatus>>,
-    config_arc: Arc<ArcSwap<AppConfig>>,
-    engine: CoreEngineActor,
-    config_persister: ConfigPersister,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
+pub(super) struct RapidOcrDownloadDeps {
+    pub(super) manager: OcrPluginManager,
+    pub(super) status_arc: Arc<Mutex<OcrDownloadStatus>>,
+    pub(super) config_arc: Arc<ArcSwap<AppConfig>>,
+    pub(super) config_write_lock: Arc<Mutex<()>>,
+    pub(super) engine: CoreEngineActor,
+    pub(super) config_persister: ConfigPersister,
+    pub(super) worker_ipc: Option<Arc<WorkerIpcClient>>,
+    pub(super) ui_tx: Sender<UiEvent>,
+    pub(super) ui_wakeup: UiWakeupSlot,
+}
+
+pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
+    let RapidOcrDownloadDeps {
+        manager,
+        status_arc,
+        config_arc,
+        config_write_lock,
+        engine,
+        config_persister,
+        worker_ipc,
+        ui_tx,
+        ui_wakeup,
+    } = deps;
     thread::Builder::new()
         .name("clipboardx-rapidocr-download".to_owned())
         .spawn(move || {
@@ -381,11 +397,19 @@ pub(super) fn spawn_rapidocr_download(
             match result {
                 Ok(installed) => {
                     let plugin_id = installed.manifest.id;
-                    let mut updated = (**config_arc.load()).clone();
-                    updated.active_ocr_plugin = Some(plugin_id);
-                    config_arc.store(Arc::new(updated.clone()));
+                    let updated = {
+                        let _guard = config_write_lock.lock();
+                        let mut next = (**config_arc.load()).clone();
+                        next.active_ocr_plugin = Some(plugin_id);
+                        config_arc.store(Arc::new(next.clone()));
+                        next
+                    };
                     let _ = engine.update_config(updated);
                     config_persister.schedule_save(None);
+                    if let Some(ipc) = worker_ipc.as_ref() {
+                        config_persister.flush_now();
+                        ipc.reload_config();
+                    }
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Idle;
                     }
@@ -516,6 +540,31 @@ mod tests {
         assert_eq!(
             next_periodic_update_delay(false, false),
             Duration::from_secs(6 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn update_status_helpers_reflect_actionable_release_states() {
+        assert_eq!(UpdateStatus::Idle.release_info(), None);
+        assert!(!UpdateStatus::Idle.has_actionable_update());
+        assert!(!UpdateStatus::Checking.has_actionable_update());
+        assert!(!UpdateStatus::UpToDate.has_actionable_update());
+        assert!(!UpdateStatus::Error("net".into()).has_actionable_update());
+
+        let sample = UpdateReleaseInfo {
+            version: "0.8.0".into(),
+            published_at: "2026-12-08".into(),
+            release_url: "https://example.com/releases/v0.8.0".into(),
+            notes: "notes".into(),
+            download_url: "https://example.com/a.zip".into(),
+            sha256_hex: "00".repeat(32),
+            signature_hex: "11".repeat(64),
+        };
+        let avail = UpdateStatus::Available(sample);
+        assert!(avail.has_actionable_update());
+        assert_eq!(
+            avail.release_info().map(|i| i.version.as_str()),
+            Some("0.8.0")
         );
     }
 }

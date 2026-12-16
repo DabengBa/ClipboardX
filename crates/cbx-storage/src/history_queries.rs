@@ -400,6 +400,27 @@ impl HistoryStore {
         Ok(Some(before_count.max(0) as usize))
     }
 
+    /// Returns `true` when at least one unprotected active OTP item currently exists, allowing
+    /// background maintenance loops to skip periodic OTP expiration scans during idle periods.
+    pub fn has_active_otp_items(&self) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM clip_items
+                    WHERE lifecycle_state = 'active'
+                      AND is_pinned = 0
+                      AND pin_order IS NULL
+                      AND group_id IS NULL
+                      AND meta_json LIKE '%\"is_otp\":true%'
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| StorageError::Database(format!("has_active_otp_items failed: {err}")))?;
+        Ok(exists != 0)
+    }
+
     /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
     /// using direct SQL FTS5 prefix matching and escaped multi-token `LIKE` recall.
     ///

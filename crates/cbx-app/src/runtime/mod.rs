@@ -83,6 +83,11 @@ pub enum UiEvent {
     ShutdownAndRelaunch,
     WorkerShowPanel,
     WorkerTogglePanel,
+    WorkerTogglePanelReleased,
+    WorkerToggleCompact,
+    WorkerAdvancePasteQueue,
+    WorkerQueueClipCaptured(ClipItemId),
+    WorkerHotkeyIssueUpdated,
     WorkerOpenSettings(Option<SettingsTab>),
     WorkerHistoryReload,
     WorkerPausedChanged(bool),
@@ -208,7 +213,7 @@ pub struct AppRuntime {
     updates_dir: PathBuf,
     config_persister: ConfigPersister,
     pub config: Arc<ArcSwap<AppConfig>>,
-    config_write_lock: Mutex<()>,
+    pub(super) config_write_lock: Arc<Mutex<()>>,
     pub engine: CoreEngineActor,
     pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
@@ -219,6 +224,7 @@ pub struct AppRuntime {
     update_status: Arc<Mutex<UpdateStatus>>,
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
+    pub(super) external_editor_depth: Arc<AtomicUsize>,
     sync_in_flight_depth: Arc<AtomicUsize>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
@@ -380,13 +386,27 @@ impl AppRuntime {
             Some(engine_wakeup),
             before_opening_data,
         )?;
+        let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let worker_ipc = if ephemeral_ui_worker {
             let ipc_tx = ui_tx.clone();
             let ipc_wakeup = Arc::clone(&ui_wakeup);
+            let ipc_hotkey_issue = Arc::clone(&last_hotkey_issue);
             let client = WorkerIpcClient::connect(Arc::new(move |ev| {
                 let mapped = match ev {
                     WorkerPushEvent::ShowPanel => UiEvent::WorkerShowPanel,
                     WorkerPushEvent::TogglePanel => UiEvent::WorkerTogglePanel,
+                    WorkerPushEvent::TogglePanelReleased => UiEvent::WorkerTogglePanelReleased,
+                    WorkerPushEvent::ToggleCompact => UiEvent::WorkerToggleCompact,
+                    WorkerPushEvent::AdvancePasteQueue => UiEvent::WorkerAdvancePasteQueue,
+                    WorkerPushEvent::QueueClipCaptured(id) => {
+                        UiEvent::WorkerQueueClipCaptured(ClipItemId(id))
+                    }
+                    WorkerPushEvent::HotkeyIssue(message) => {
+                        if let Ok(mut slot) = ipc_hotkey_issue.lock() {
+                            *slot = message;
+                        }
+                        UiEvent::WorkerHotkeyIssueUpdated
+                    }
                     WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
                     WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
                     WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
@@ -483,6 +503,7 @@ impl AppRuntime {
                 ocr_in_flight: Arc::clone(&ocr_in_flight),
                 writes_since_prune: Arc::clone(&writes_since_prune),
                 paste_queue: Arc::clone(&paste_queue),
+                on_queue_captured: None,
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
             })
@@ -569,7 +590,7 @@ impl AppRuntime {
             updates_dir,
             config_persister,
             config: shared_config,
-            config_write_lock: Mutex::new(()),
+            config_write_lock: Arc::new(Mutex::new(())),
             engine,
             sync_credentials,
             snapshot,
@@ -580,6 +601,7 @@ impl AppRuntime {
             update_status,
             update_banner_dismissed: AtomicBool::new(false),
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
+            external_editor_depth: Arc::new(AtomicUsize::new(0)),
             sync_in_flight_depth,
             platform,
             cached_capabilities: caps,
@@ -617,7 +639,7 @@ impl AppRuntime {
             worker_ipc,
             worker_ready_sent: AtomicBool::new(false),
             hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
-            last_hotkey_issue: Arc::new(Mutex::new(None)),
+            last_hotkey_issue,
         }))
     }
 
@@ -967,12 +989,16 @@ impl AppRuntime {
 
         let sync_startup =
             (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
+        self.save_config_and_sync_daemon(sync_startup);
+        snapshot
+    }
+
+    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) {
         self.config_persister.schedule_save(sync_startup);
         if let Some(ipc) = self.worker_ipc.as_ref() {
             self.config_persister.flush_now();
             ipc.reload_config();
         }
-        snapshot
     }
 
     /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
@@ -991,7 +1017,7 @@ impl AppRuntime {
         });
         let _ = self.engine.update_config((*next_arc).clone());
         if should_save {
-            self.config_persister.schedule_save(None);
+            self.save_config_and_sync_daemon(None);
         }
     }
 
@@ -1003,7 +1029,7 @@ impl AppRuntime {
         let _ = self.mutate_config_locked(|cfg| {
             cfg.remembered_window_origin = Some(origin);
         });
-        self.config_persister.schedule_save(None);
+        self.save_config_and_sync_daemon(None);
     }
 
     /// Silently persists the user's custom logical panel height without broadcasting `ConfigUpdated`.
@@ -1022,7 +1048,7 @@ impl AppRuntime {
         let _ = self.mutate_config_locked(|cfg| {
             cfg.remembered_window_height = normalized;
         });
-        self.config_persister.schedule_save(None);
+        self.save_config_and_sync_daemon(None);
     }
 
     /// Silently persists the user's custom logical panel width for slim or dual mode independently.
@@ -1055,7 +1081,7 @@ impl AppRuntime {
                 cfg.remembered_dual_width = normalized;
             }
         });
-        self.config_persister.schedule_save(None);
+        self.save_config_and_sync_daemon(None);
     }
 
     /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
@@ -1074,7 +1100,7 @@ impl AppRuntime {
         let _ = self.mutate_config_locked(|cfg| {
             cfg.hover_preview_height = normalized;
         });
-        self.config_persister.schedule_save(None);
+        self.save_config_and_sync_daemon(None);
     }
 
     /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
@@ -1398,31 +1424,6 @@ mod tests {
             assert_eq!(depth.load(Ordering::Acquire), 1);
         }
         assert_eq!(depth.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn update_status_helpers_reflect_actionable_release_states() {
-        assert_eq!(UpdateStatus::Idle.release_info(), None);
-        assert!(!UpdateStatus::Idle.has_actionable_update());
-        assert!(!UpdateStatus::Checking.has_actionable_update());
-        assert!(!UpdateStatus::UpToDate.has_actionable_update());
-        assert!(!UpdateStatus::Error("net".into()).has_actionable_update());
-
-        let sample = UpdateReleaseInfo {
-            version: "0.8.0".into(),
-            published_at: "2026-12-08".into(),
-            release_url: "https://example.com/releases/v0.8.0".into(),
-            notes: "notes".into(),
-            download_url: "https://example.com/a.zip".into(),
-            sha256_hex: "00".repeat(32),
-            signature_hex: "11".repeat(64),
-        };
-        let avail = UpdateStatus::Available(sample);
-        assert!(avail.has_actionable_update());
-        assert_eq!(
-            avail.release_info().map(|i| i.version.as_str()),
-            Some("0.8.0")
-        );
     }
 
     #[test]

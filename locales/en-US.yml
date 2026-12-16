@@ -184,6 +184,8 @@ editor:
   open_external: "External Editor"
   save_in_place: "Save Override"
   external_updated_toast: "External editor changes saved to lossless derived layer"
+  external_launch_failed_toast: "Failed to launch external editor: %{error}"
+  external_async_opened_toast: "Opened in system default app; configure a blocking editor (e.g. code --wait) for auto-sync"
   restored_original_toast: "Restored original multi-format content"
 pin:
   copied: "Copied"

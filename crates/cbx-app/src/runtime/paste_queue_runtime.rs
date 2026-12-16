@@ -50,11 +50,28 @@ impl AppRuntime {
                 q.set_capture_recording(target)
             })
             .unwrap_or(false);
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.set_paste_queue_recording(next);
+        }
         if next {
             self.push_toast(crate::t!("queue.recording_on_toast").into_owned());
         }
         self.notify_ui(UiEvent::HistoryUpdated);
         next
+    }
+
+    /// Appends a clip captured by the resident thin daemon while sequential queue recording is
+    /// active in dual-process mode.
+    pub fn enqueue_captured_clip_for_queue(&self, id: ClipItemId) -> bool {
+        let added = self
+            .paste_queue
+            .lock()
+            .map(|mut q| q.on_captured_clip(id))
+            .unwrap_or(false);
+        if added {
+            self.notify_ui(UiEvent::HistoryUpdated);
+        }
+        added
     }
 
     /// Clears all items and disarms continuous recording on the sequential paste queue.
@@ -68,6 +85,10 @@ impl AppRuntime {
                 active
             })
             .unwrap_or(false);
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.set_paste_queue_recording(false);
+            ipc.notify_paste_queue_changed(0);
+        }
         if was_active {
             self.push_toast(crate::t!("queue.cleared_toast").into_owned());
         }

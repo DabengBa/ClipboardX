@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::storage_worker::SyncCredentialsStore;
 use super::updater_worker::{
-    spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
+    RapidOcrDownloadDeps, spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
 };
 use super::{
     AppRuntime, OcrDownloadStatus, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot,
@@ -516,15 +516,17 @@ impl AppRuntime {
         }
         self.notify_ui(UiEvent::UpdateStateChanged);
 
-        spawn_rapidocr_download(
-            self.ocr_plugins.clone(),
-            Arc::clone(&self.ocr_download_status),
-            Arc::clone(&self.config),
-            self.engine.clone(),
-            self.config_persister.clone(),
-            self.ui_tx.clone(),
-            Arc::clone(&self.ui_wakeup),
-        );
+        spawn_rapidocr_download(RapidOcrDownloadDeps {
+            manager: self.ocr_plugins.clone(),
+            status_arc: Arc::clone(&self.ocr_download_status),
+            config_arc: Arc::clone(&self.config),
+            config_write_lock: Arc::clone(&self.config_write_lock),
+            engine: self.engine.clone(),
+            config_persister: self.config_persister.clone(),
+            worker_ipc: self.worker_ipc.clone(),
+            ui_tx: self.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&self.ui_wakeup),
+        });
     }
 
     /// Probes the live desktop capability matrix for the active OS session.

@@ -72,6 +72,7 @@ pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
     let mut portable = config.clone();
     let defaults = AppConfig::default();
     portable.remembered_window_origin = None;
+    portable.remembered_capsule_origin = None;
     portable.remembered_window_height = None;
     portable.remembered_slim_width = None;
     portable.remembered_dual_width = None;
@@ -104,6 +105,7 @@ pub fn merge_imported_config_for_os(
 ) -> AppConfig {
     let mut merged = sanitize_config_for_archive(&imported);
     merged.remembered_window_origin = local.remembered_window_origin;
+    merged.remembered_capsule_origin = local.remembered_capsule_origin;
     merged.remembered_window_height = local.remembered_window_height;
     merged.remembered_slim_width = local.remembered_slim_width;
     merged.remembered_dual_width = local.remembered_dual_width;

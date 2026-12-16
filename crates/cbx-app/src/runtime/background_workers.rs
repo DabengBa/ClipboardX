@@ -286,6 +286,7 @@ pub(crate) struct ClipboardWatcherDeps {
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     pub(crate) writes_since_prune: Arc<AtomicUsize>,
     pub(crate) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    pub(crate) on_queue_captured: Option<Arc<dyn Fn(ClipItemId) + Send + Sync>>,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
 }
@@ -307,6 +308,7 @@ pub(crate) fn start_background_clipboard_watcher(
         ocr_in_flight,
         writes_since_prune,
         paste_queue,
+        on_queue_captured,
         ui_tx,
         ui_wakeup,
     } = deps;
@@ -347,6 +349,9 @@ pub(crate) fn start_background_clipboard_watcher(
                         .map(|mut q| q.on_captured_clip(id))
                         .unwrap_or(false);
                     if auto_enqueued {
+                        if let Some(cb) = on_queue_captured.as_ref() {
+                            cb(id);
+                        }
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
@@ -453,19 +458,53 @@ pub(crate) fn prune_paste_staging_dir(data_dir: &Path) -> usize {
     )
 }
 
+/// Removes abandoned external-editor scratch files under `data_dir/editor_scratch` older than
+/// `max_age` so crashes or detached OS launchers never leave plaintext clips on disk indefinitely.
+pub(crate) fn prune_stale_editor_scratch_dir(data_dir: &Path, max_age: Duration) -> usize {
+    let scratch_dir = data_dir.join("editor_scratch");
+    let Ok(entries) = std::fs::read_dir(&scratch_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if (max_age.is_zero() || is_stale) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Reclaims stale transient disk caches under `data_dir` and `updates_dir`:
 /// - oversized or expired inactive diagnostic logs (via [`crate::logging::prune_inactive_logs_to_budget`]),
 /// - aged image paste staging files (`paste_staging/`),
+/// - stale external-editor plaintext scratch files older than one hour (`editor_scratch/`),
 /// - stale update installer downloads/staging entries older than one hour (`updates/`).
 ///
 /// Active daily log handles and in-flight downloads are never disturbed. Returns total bytes reclaimed.
 pub(crate) fn prune_transient_disk_caches(data_dir: &Path, updates_dir: &Path) -> u64 {
     let staging_dir = data_dir.join("paste_staging");
-    let before_aux = super::dir_size(&staging_dir).saturating_add(super::dir_size(updates_dir));
+    let scratch_dir = data_dir.join("editor_scratch");
+    let before_aux = super::dir_size(&staging_dir)
+        .saturating_add(super::dir_size(&scratch_dir))
+        .saturating_add(super::dir_size(updates_dir));
     let logs_reclaimed = crate::logging::prune_inactive_logs_to_budget(&data_dir.join("logs"));
     let _ = prune_paste_staging_dir(data_dir);
+    let _ = prune_stale_editor_scratch_dir(data_dir, Duration::from_secs(60 * 60));
     let _ = cbx_updater::prune_stale_updates_dir(updates_dir, Duration::from_secs(60 * 60));
-    let after_aux = super::dir_size(&staging_dir).saturating_add(super::dir_size(updates_dir));
+    let after_aux = super::dir_size(&staging_dir)
+        .saturating_add(super::dir_size(&scratch_dir))
+        .saturating_add(super::dir_size(updates_dir));
     logs_reclaimed.saturating_add(before_aux.saturating_sub(after_aux))
 }
 

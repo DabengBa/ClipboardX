@@ -61,6 +61,7 @@ pub struct EphemeralWorkerStandbyExitInput {
     pub has_native_drag: bool,
     pub has_ready_update: bool,
     pub has_active_paste_queue: bool,
+    pub has_active_external_editor: bool,
 }
 
 /// Evaluates whether an ephemeral `--ui-worker` process can exit back to the resident thin daemon.
@@ -86,6 +87,7 @@ pub const fn should_exit_ephemeral_ui_worker_on_standby(
         || input.has_native_drag
         || input.has_ready_update
         || input.has_active_paste_queue
+        || input.has_active_external_editor
     {
         return false;
     }
@@ -182,6 +184,7 @@ mod tests {
             has_native_drag: false,
             has_ready_update: false,
             has_active_paste_queue: false,
+            has_active_external_editor: false,
         };
 
         // Warm 0..20s window keeps the GPUI worker alive for instant morphing.
@@ -264,6 +267,12 @@ mod tests {
                 ..deep_autohide
             }
         ));
+        assert!(!should_exit_ephemeral_ui_worker_on_standby(
+            EphemeralWorkerStandbyExitInput {
+                has_active_external_editor: true,
+                ..deep_autohide
+            }
+        ));
 
         // Linux (warm_standby_secs == 0) keeps immediate exit upon panel hide.
         let linux_hidden = EphemeralWorkerStandbyExitInput {
@@ -292,7 +301,7 @@ mod tests {
                             for quiet in [false, true] {
                                 for hidden in [false, true] {
                                     for in_capsule in [false, true] {
-                                        for blocker_bit in 0u8..=10 {
+                                        for blocker_bit in 0u8..=11 {
                                             let input = EphemeralWorkerStandbyExitInput {
                                                 is_ephemeral_ui_worker: is_worker,
                                                 warm_standby_secs: warm_secs,
@@ -313,6 +322,7 @@ mod tests {
                                                 has_native_drag: blocker_bit == 8,
                                                 has_ready_update: blocker_bit == 9,
                                                 has_active_paste_queue: blocker_bit == 10,
+                                                has_active_external_editor: blocker_bit == 11,
                                             };
                                             let blocked = blocker_bit != 0;
                                             let warm_elapsed = quiet_secs >= warm_secs

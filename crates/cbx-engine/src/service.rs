@@ -191,6 +191,11 @@ impl ClipboardService {
         self.purge_expired_otp_at(ttl_seconds, current_unix_ms())
     }
 
+    /// Returns whether any unprotected active OTP clip currently exists in storage.
+    pub fn has_active_otp_items(&self) -> Result<bool, ClipboardXError> {
+        Ok(self.store.has_active_otp_items()?)
+    }
+
     /// Deterministic timestamp variant of [`Self::purge_expired_otp`] for unit and integration testing.
     pub fn purge_expired_otp_at(
         &self,

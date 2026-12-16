@@ -153,6 +153,8 @@ jobs:
           !insertmacro MUI_LANGUAGE "English"
 
           Section "ClipboardX" SecMain
+            ; Stop any running ClipboardX instance before overwriting the executable during upgrades.
+            nsExec::ExecToLog 'taskkill /F /IM ClipboardX.exe'
             SetOutPath "`$INSTDIR"
             File "/oname=ClipboardX.exe" "target\release\${{ matrix.bin }}"
             File "assets\brand\clipboardx.ico"
@@ -175,6 +177,7 @@ jobs:
           SectionEnd
 
           Section "Uninstall"
+            nsExec::ExecToLog 'taskkill /F /IM ClipboardX.exe'
             Delete "`$INSTDIR\ClipboardX.exe"
             Delete "`$INSTDIR\clipboardx.ico"
             Delete "`$INSTDIR\Uninstall.exe"
@@ -184,6 +187,7 @@ jobs:
             RMDir "`$SMPROGRAMS\ClipboardX"
             Delete "`$DESKTOP\ClipboardX.lnk"
 
+            DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ClipboardX"
             DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX"
             DeleteRegKey HKCU "Software\ClipboardX"
 

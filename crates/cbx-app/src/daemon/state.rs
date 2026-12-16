@@ -390,6 +390,69 @@ impl AutoWebDavSyncScheduler {
     }
 }
 
+pub(crate) const DAEMON_PUMP_ACTIVE_INTERVAL: Duration = Duration::from_millis(12);
+pub(crate) const DAEMON_PUMP_CAPSULE_IDLE_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const DAEMON_PUMP_DEEP_IDLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Selects the main-thread event-pump timeout on platforms whose resident daemon pumps native
+/// UI events directly (macOS AppKit), balancing responsive dragging/mouse-hold with low idle CPU.
+pub(crate) const fn compute_main_thread_daemon_pump_timeout(
+    fast_poll: bool,
+    native_capsule_visible: bool,
+    worker_active: bool,
+) -> Duration {
+    if fast_poll {
+        DAEMON_PUMP_ACTIVE_INTERVAL
+    } else if native_capsule_visible || worker_active {
+        DAEMON_PUMP_CAPSULE_IDLE_INTERVAL
+    } else {
+        DAEMON_PUMP_DEEP_IDLE_INTERVAL
+    }
+}
+
+/// Lifecycle state of the current ephemeral UI worker slot used to decide message dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerSlotState {
+    Absent,
+    Starting,
+    Ready,
+    ExitingStandbyHandoff,
+}
+
+/// Action the resident thin daemon should take when dispatching a wake/toggle/settings message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerDispatchPlan {
+    /// Forward the message over stdin to the live, ready worker.
+    ForwardToActive,
+    /// Ignore a redundant Show/Toggle pressed while a brand-new worker is still booting so the
+    /// freshly spawned panel is not immediately dismissed right after its first paint.
+    SuppressDuplicateWhileStarting,
+    /// Retire the exiting standby-handoff worker without writing to its closing pipe and spawn a
+    /// fresh worker immediately so the user's wakeup shortcut is never swallowed.
+    RetireExitingAndSpawnNew,
+    /// Spawn a new ephemeral UI worker because none is currently active.
+    SpawnNew,
+}
+
+/// Pure decision function governing ephemeral worker dispatch across cold start and standby handoff.
+pub(crate) const fn decide_worker_dispatch(
+    slot: WorkerSlotState,
+    is_panel_show_or_toggle: bool,
+) -> WorkerDispatchPlan {
+    match slot {
+        WorkerSlotState::Absent => WorkerDispatchPlan::SpawnNew,
+        WorkerSlotState::ExitingStandbyHandoff => WorkerDispatchPlan::RetireExitingAndSpawnNew,
+        WorkerSlotState::Starting => {
+            if is_panel_show_or_toggle {
+                WorkerDispatchPlan::SuppressDuplicateWhileStarting
+            } else {
+                WorkerDispatchPlan::ForwardToActive
+            }
+        }
+        WorkerSlotState::Ready => WorkerDispatchPlan::ForwardToActive,
+    }
+}
+
 /// Parses the `pulled=<N>` marker emitted on stdout by `--sync-webdav-once`.
 pub(crate) fn parse_sync_once_pulled_count(stdout: &str) -> usize {
     stdout
@@ -756,5 +819,57 @@ mod tests {
         assert_eq!(parse_sync_once_pulled_count("pulled=0\n"), 0);
         assert_eq!(parse_sync_once_pulled_count("noise\npulled=17\r\n"), 17);
         assert_eq!(parse_sync_once_pulled_count("pulled=notanumber"), 0);
+    }
+
+    #[test]
+    fn counterexample_worker_dispatch_prevents_handoff_drop_and_cold_start_double_toggle() {
+        // Pressing summon during standby handoff MUST retire the exiting worker and spawn fresh.
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::ExitingStandbyHandoff, true),
+            WorkerDispatchPlan::RetireExitingAndSpawnNew
+        );
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::ExitingStandbyHandoff, false),
+            WorkerDispatchPlan::RetireExitingAndSpawnNew
+        );
+        // Pressing TogglePanel again before the freshly spawned worker signals Ready must be
+        // suppressed so it never toggles the brand-new panel closed on first frame.
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::Starting, true),
+            WorkerDispatchPlan::SuppressDuplicateWhileStarting
+        );
+        // OpenSettings while starting is still forwarded.
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::Starting, false),
+            WorkerDispatchPlan::ForwardToActive
+        );
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::Ready, true),
+            WorkerDispatchPlan::ForwardToActive
+        );
+        assert_eq!(
+            decide_worker_dispatch(WorkerSlotState::Absent, true),
+            WorkerDispatchPlan::SpawnNew
+        );
+    }
+
+    #[test]
+    fn property_main_thread_daemon_pump_timeout_scales_down_when_idle() {
+        assert_eq!(
+            compute_main_thread_daemon_pump_timeout(true, false, false),
+            DAEMON_PUMP_ACTIVE_INTERVAL
+        );
+        assert_eq!(
+            compute_main_thread_daemon_pump_timeout(false, true, false),
+            DAEMON_PUMP_CAPSULE_IDLE_INTERVAL
+        );
+        assert_eq!(
+            compute_main_thread_daemon_pump_timeout(false, false, true),
+            DAEMON_PUMP_CAPSULE_IDLE_INTERVAL
+        );
+        assert_eq!(
+            compute_main_thread_daemon_pump_timeout(false, false, false),
+            DAEMON_PUMP_DEEP_IDLE_INTERVAL
+        );
     }
 }

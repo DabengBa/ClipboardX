@@ -847,6 +847,10 @@ impl CoreEngine {
         Ok(deleted)
     }
 
+    pub fn has_active_otp_items(&self) -> Result<bool, ClipboardXError> {
+        self.service.has_active_otp_items()
+    }
+
     pub fn prune_retention(&mut self) -> Result<usize, ClipboardXError> {
         let outcome = self
             .service

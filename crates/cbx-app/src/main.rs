@@ -544,32 +544,33 @@ fn main() -> ExitCode {
 
     let log_guard = helper_log_guard.or_else(|| logging::init_logging_at(&paths.logs_dir));
 
-    let mut startup_guard = begin_startup_session(&paths.data_dir);
-    if startup_guard.should_abort_startup() {
-        tracing::error!("invalid ClipboardX update startup request");
-        return ExitCode::FAILURE;
-    }
-
     let use_thin_daemon = daemon::should_use_ephemeral_ui_worker(
         &platform.capabilities(),
         std::env::var(daemon::SINGLE_PROCESS_ENV_VAR)
             .ok()
             .as_deref(),
     );
-    if use_thin_daemon {
-        if let Ok(cur_exe) = std::env::current_exe()
-            && let Some(daemon_bin) = daemon::resolve_sibling_daemon_binary(&cur_exe)
-        {
-            drop(startup_guard);
-            drop(log_guard);
-            drop(instance_guard);
-            let mut cmd = std::process::Command::new(daemon_bin);
-            cmd.args(&cli_args[1..]);
-            if cmd.spawn().is_ok() {
-                return ExitCode::SUCCESS;
-            }
-            return ExitCode::FAILURE;
+    if use_thin_daemon
+        && let Ok(cur_exe) = std::env::current_exe()
+        && let Some(daemon_bin) = daemon::resolve_sibling_daemon_binary(&cur_exe)
+    {
+        drop(log_guard);
+        drop(instance_guard);
+        let mut cmd = std::process::Command::new(daemon_bin);
+        cmd.args(&cli_args[1..]);
+        if cmd.spawn().is_ok() {
+            return ExitCode::SUCCESS;
         }
+        return ExitCode::FAILURE;
+    }
+
+    let mut startup_guard = begin_startup_session(&paths.data_dir);
+    if startup_guard.should_abort_startup() {
+        tracing::error!("invalid ClipboardX update startup request");
+        return ExitCode::FAILURE;
+    }
+
+    if use_thin_daemon {
         let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(&cli_args);
         let exit_code = match launch::run_daemon(
             paths.clone(),

@@ -132,7 +132,10 @@ impl NativeCapsuleHost {
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
         };
-        if let Some((rx, ry)) = cfg.remembered_window_origin {
+        if let Some((rx, ry)) = cfg
+            .remembered_capsule_origin
+            .or(cfg.remembered_window_origin)
+        {
             let scale = platform
                 .display
                 .monitor_scale_factor_at(rx, ry)
@@ -141,27 +144,46 @@ impl NativeCapsuleHost {
             if let Some(work_tuple) = platform.display.monitor_work_area_at(rx, ry) {
                 let work = ScreenRect::from_tuple(work_tuple);
                 let (w, h) = host.placement.capsule_physical_size(scale);
-                let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
-                let restored = compute_capsule_snap_after_drag_with_velocity(
-                    ScreenRect::new(rx, ry, rx.saturating_add(w), ry.saturating_add(h)),
-                    work,
-                    phys_margin,
-                    snap_phys,
-                    scale,
-                    (0.0, 0.0),
-                );
-                host.placement = restored.placement;
-                host.handoff_bounds = Some((
-                    restored.vis_x,
-                    restored.vis_y,
-                    restored.phys_w,
-                    restored.phys_h,
-                ));
+                if cfg.auto_edge_snap {
+                    let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                    let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
+                    let restored = compute_capsule_snap_after_drag_with_velocity(
+                        ScreenRect::new(rx, ry, rx.saturating_add(w), ry.saturating_add(h)),
+                        work,
+                        phys_margin,
+                        snap_phys,
+                        scale,
+                        (0.0, 0.0),
+                    );
+                    host.placement = restored.placement;
+                    host.handoff_bounds = Some((
+                        restored.vis_x,
+                        restored.vis_y,
+                        restored.phys_w,
+                        restored.phys_h,
+                    ));
+                } else {
+                    let max_x = work.right.saturating_sub(w).max(work.left);
+                    let max_y = work.bottom.saturating_sub(h).max(work.top);
+                    let clamped_x = rx.clamp(work.left, max_x);
+                    let clamped_y = ry.clamp(work.top, max_y);
+                    host.handoff_bounds = Some((clamped_x, clamped_y, w, h));
+                }
             }
         }
         host.sync_visuals(platform, cfg, caps);
         host
+    }
+
+    /// Returns `true` when the native standby capsule is currently visible on screen.
+    pub(crate) fn is_visible(&self, cfg: &AppConfig, caps: &PlatformCapabilities) -> bool {
+        self.controller.is_some()
+            && should_show_native_standby_capsule(
+                cfg,
+                caps,
+                self.worker_panel_active,
+                self.hidden_for_fullscreen,
+            )
     }
 
     /// Returns `true` when the native capsule is currently being dragged or a mouse-hold gesture
@@ -378,27 +400,39 @@ impl NativeCapsuleHost {
             .handoff_bounds
             .map(|(_, _, w, h)| (w, h))
             .unwrap_or_else(|| self.placement.capsule_physical_size(scale));
-        let cur_rect = ScreenRect::new(
-            vis_x,
-            vis_y,
-            vis_x.saturating_add(cur_w),
-            vis_y.saturating_add(cur_h),
-        );
-        let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
-        let vel = self.drag_velocity.velocity_px_per_sec(now);
-        let outcome = compute_capsule_snap_after_drag_with_velocity(
-            cur_rect,
-            work,
-            phys_margin,
-            snap_phys,
-            scale,
-            vel,
-        );
-        self.placement = outcome.placement;
-        self.handoff_bounds = Some((outcome.vis_x, outcome.vis_y, outcome.phys_w, outcome.phys_h));
+        let (final_x, final_y, final_w, final_h) = if cfg.auto_edge_snap {
+            let cur_rect = ScreenRect::new(
+                vis_x,
+                vis_y,
+                vis_x.saturating_add(cur_w),
+                vis_y.saturating_add(cur_h),
+            );
+            let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+            let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
+            let vel = self.drag_velocity.velocity_px_per_sec(now);
+            let outcome = compute_capsule_snap_after_drag_with_velocity(
+                cur_rect,
+                work,
+                phys_margin,
+                snap_phys,
+                scale,
+                vel,
+            );
+            self.placement = outcome.placement;
+            (outcome.vis_x, outcome.vis_y, outcome.phys_w, outcome.phys_h)
+        } else {
+            let max_x = work.right.saturating_sub(cur_w).max(work.left);
+            let max_y = work.bottom.saturating_sub(cur_h).max(work.top);
+            (
+                vis_x.clamp(work.left, max_x),
+                vis_y.clamp(work.top, max_y),
+                cur_w,
+                cur_h,
+            )
+        };
+        self.handoff_bounds = Some((final_x, final_y, final_w, final_h));
         self.sync_visuals(platform, cfg, caps);
-        (outcome.vis_x, outcome.vis_y)
+        (final_x, final_y)
     }
 
     fn resolve_bounds(&mut self, platform: &PlatformBundle) -> (i32, i32, i32, i32) {

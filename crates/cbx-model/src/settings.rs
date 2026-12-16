@@ -393,6 +393,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub remembered_window_origin: Option<(i32, i32)>,
     #[serde(default)]
+    pub remembered_capsule_origin: Option<(i32, i32)>,
+    #[serde(default)]
     pub remembered_window_height: Option<f32>,
     #[serde(default)]
     pub remembered_slim_width: Option<f32>,
@@ -539,6 +541,7 @@ impl AppConfig {
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
             remembered_window_origin: None,
+            remembered_capsule_origin: None,
             remembered_window_height: None,
             remembered_slim_width: None,
             remembered_dual_width: None,

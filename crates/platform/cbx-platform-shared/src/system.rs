@@ -3,7 +3,8 @@
 //! file reveals, and OS built-in native OCR providers.
 
 use std::ffi::OsString;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -195,23 +196,111 @@ fn editor_requires_auto_wait_flag(program: &str, existing_args: &[String]) -> bo
     )
 }
 
+/// Returns `true` when `program` is a detached desktop launcher (such as `xdg-open`) that exits
+/// immediately after handing the file off to an external GUI application rather than blocking
+/// until the user finishes editing.
+pub fn is_async_launcher_editor(program: &str) -> bool {
+    let exe_name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(exe_name.as_str(), "xdg-open" | "gio")
+}
+
+/// Writes `bytes` to `path` with owner-only permissions (`0o700` parent directory and `0o600`
+/// file mode on Unix) so sensitive temporary editor scratch files are not world-readable.
+pub fn write_private_scratch_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn resolve_unquoted_spaced_executable(
+    raw_cmd: &str,
+    path_exists: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || !(trimmed.contains('/') || trimmed.contains('\\'))
+    {
+        return None;
+    }
+    // Try longest whitespace-delimited prefix first (starting with the entire string) so unquoted
+    // paths containing spaces such as `C:\Program Files\Sublime Text\subl.exe -w` resolve intact.
+    if path_exists(trimmed) {
+        return Some((trimmed.to_owned(), String::new()));
+    }
+    for (idx, ch) in trimmed.char_indices().rev() {
+        if !ch.is_whitespace() {
+            continue;
+        }
+        let prefix = trimmed[..idx].trim_end();
+        if prefix.is_empty() || !(prefix.contains('/') || prefix.contains('\\')) {
+            break;
+        }
+        if path_exists(prefix) {
+            return Some((prefix.to_owned(), trimmed[idx..].trim_start().to_owned()));
+        }
+    }
+    None
+}
+
 /// Builds a blocking `(program, args)` invocation from a user- or env-configured editor command,
-/// auto-injecting `--wait` for known detached GUI editors (`code`, `zed`, `subl`) when omitted
-/// and substituting `{file}` placeholders (or appending `file_str`).
+/// auto-injecting `--wait` for known detached GUI editors (`code`, `zed`, `subl`) when omitted,
+/// preserving unquoted executable paths containing spaces when they exist on disk, and
+/// substituting `{file}` placeholders (or appending `file_str`).
 pub fn build_configured_editor_invocation(
     raw_cmd: &str,
     file_str: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let tokens = parse_editor_command_tokens(raw_cmd);
-    let Some((program_raw, tail)) = tokens.split_first() else {
-        return Err("external editor command contains no executable token".to_owned());
-    };
-    let program = program_raw.trim();
+    build_configured_editor_invocation_with_probe(raw_cmd, file_str, |candidate| {
+        Path::new(candidate).is_file()
+    })
+}
+
+pub(crate) fn build_configured_editor_invocation_with_probe(
+    raw_cmd: &str,
+    file_str: &str,
+    path_exists: impl Fn(&str) -> bool,
+) -> Result<(String, Vec<String>), String> {
+    let (program_owned, raw_args) =
+        if let Some((exe, rest)) = resolve_unquoted_spaced_executable(raw_cmd, path_exists) {
+            (exe, parse_editor_command_tokens(&rest))
+        } else {
+            let tokens = parse_editor_command_tokens(raw_cmd);
+            let Some((program_raw, tail)) = tokens.split_first() else {
+                return Err("external editor command contains no executable token".to_owned());
+            };
+            (program_raw.trim().to_owned(), tail.to_vec())
+        };
+    let program = program_owned.trim();
     if program.is_empty() {
         return Err("external editor executable name is empty".to_owned());
     }
 
-    let raw_args = tail.to_vec();
     let mut final_args = Vec::with_capacity(raw_args.len() + 2);
     if editor_requires_auto_wait_flag(program, &raw_args) {
         final_args.push("--wait".to_owned());
@@ -799,5 +888,41 @@ mod tests {
                 assert_eq!(text, *raw);
             }
         }
+    }
+
+    #[test]
+    fn counterexample_unquoted_spaced_editor_path_and_async_launcher_detection() {
+        let exe = r"C:\Program Files\Sublime Text\subl.exe";
+        let inv = build_configured_editor_invocation_with_probe(
+            r"C:\Program Files\Sublime Text\subl.exe --new-window",
+            r"C:\tmp\clip.rs",
+            |cand| cand == exe,
+        );
+        assert_eq!(
+            inv,
+            Ok((
+                exe.to_owned(),
+                vec![
+                    "--wait".to_owned(),
+                    "--new-window".to_owned(),
+                    r"C:\tmp\clip.rs".to_owned(),
+                ]
+            ))
+        );
+
+        let bare_exe = r"C:\Program Files\Notepad++\notepad++.exe";
+        let inv2 =
+            build_configured_editor_invocation_with_probe(bare_exe, r"C:\tmp\clip.txt", |cand| {
+                cand == bare_exe
+            });
+        assert_eq!(
+            inv2,
+            Ok((bare_exe.to_owned(), vec![r"C:\tmp\clip.txt".to_owned()]))
+        );
+
+        assert!(is_async_launcher_editor("xdg-open"));
+        assert!(is_async_launcher_editor("/usr/bin/xdg-open"));
+        assert!(!is_async_launcher_editor("code"));
+        assert!(!is_async_launcher_editor("notepad.exe"));
     }
 }

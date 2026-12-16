@@ -13,28 +13,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::CoreEngineActor;
 use cbx_model::{ClipItemId, ClipboardPayload, SmartSubtype};
-use cbx_platform::{SystemBackend, build_configured_editor_invocation};
+use cbx_platform::{
+    SystemBackend, build_configured_editor_invocation, is_async_launcher_editor,
+    write_private_scratch_file,
+};
 
 use super::config_persister::push_toast_to_slot;
-use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+use super::{
+    AppRuntime, ModalDialogGuard, PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup,
+};
 
 static SCRATCH_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII guard guaranteeing temporary scratch files are deleted from `editor_scratch/`
-/// regardless of whether launching, waiting, or reading the external editor succeeds or fails.
+/// regardless of whether launching, waiting, or reading the external editor succeeds or fails,
+/// unless explicitly disarmed for detached asynchronous OS launchers (`xdg-open`).
 struct ScratchFileGuard {
     path: PathBuf,
+    armed: bool,
 }
 
 impl ScratchFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for ScratchFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -108,6 +121,7 @@ struct ExternalEditorSessionDeps {
     toast_slot: PendingToastSlot,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
+    _session_guard: ModalDialogGuard,
 }
 
 fn build_unique_scratch_file_path(data_dir: &Path, id: ClipItemId, ext: &str) -> PathBuf {
@@ -133,6 +147,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
         toast_slot,
         ui_tx,
         ui_wakeup,
+        _session_guard,
     } = deps;
 
     let (subtype, detected_lang) = engine
@@ -157,22 +172,22 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
 
     let ext = resolve_scratch_extension(subtype, detected_lang.as_deref());
     let scratch_path = build_unique_scratch_file_path(&data_dir, id, ext);
-    if let Some(parent) = scratch_path.parent()
-        && let Err(err) = fs::create_dir_all(parent)
-    {
-        tracing::warn!(
-            error = %err,
-            "failed to create editor_scratch directory for external editor"
-        );
-        return;
-    }
-
-    let _cleanup_guard = ScratchFileGuard::new(scratch_path.clone());
-    if let Err(err) = fs::write(&scratch_path, initial_text.as_bytes()) {
+    let mut cleanup_guard = ScratchFileGuard::new(scratch_path.clone());
+    if let Err(err) = write_private_scratch_file(&scratch_path, initial_text.as_bytes()) {
         tracing::warn!(
             item_id = id.0,
             error = %err,
             "failed to write temporary scratch file for external editor"
+        );
+        push_toast_to_slot(
+            &toast_slot,
+            &ui_tx,
+            &ui_wakeup,
+            crate::t!(
+                "editor.external_launch_failed_toast",
+                error = err.to_string()
+            )
+            .into_owned(),
         );
         return;
     }
@@ -182,6 +197,12 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
             Ok(inv) => inv,
             Err(err) => {
                 tracing::warn!(error = %err, "invalid external editor command configuration");
+                push_toast_to_slot(
+                    &toast_slot,
+                    &ui_tx,
+                    &ui_wakeup,
+                    crate::t!("editor.external_launch_failed_toast", error = err).into_owned(),
+                );
                 return;
             }
         };
@@ -189,10 +210,23 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
     match Command::new(&program).args(&args).status() {
         Ok(status) => {
             if !status.success() {
+                let code_desc = status
+                    .code()
+                    .map_or_else(|| "terminated".to_owned(), |c| format!("exit {c}"));
                 tracing::warn!(
                     program = %program,
                     code = status.code(),
                     "external editor exited with non-zero status; ignoring scratch changes"
+                );
+                push_toast_to_slot(
+                    &toast_slot,
+                    &ui_tx,
+                    &ui_wakeup,
+                    crate::t!(
+                        "editor.external_launch_failed_toast",
+                        error = format!("{program} ({code_desc})")
+                    )
+                    .into_owned(),
                 );
                 return;
             }
@@ -203,8 +237,32 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
                 error = %err,
                 "failed to spawn external text editor process"
             );
+            push_toast_to_slot(
+                &toast_slot,
+                &ui_tx,
+                &ui_wakeup,
+                crate::t!(
+                    "editor.external_launch_failed_toast",
+                    error = format!("{program}: {err}")
+                )
+                .into_owned(),
+            );
             return;
         }
+    }
+
+    // Detached OS launchers like `xdg-open` return exit status 0 immediately before the GUI
+    // editor opens the file; disarm immediate deletion so the editor can read the scratch file
+    // while periodic transient cache pruning reclaims it once stale.
+    if is_async_launcher_editor(&program) {
+        cleanup_guard.disarm();
+        push_toast_to_slot(
+            &toast_slot,
+            &ui_tx,
+            &ui_wakeup,
+            crate::t!("editor.external_async_opened_toast").into_owned(),
+        );
+        return;
     }
 
     let Ok(modified) = fs::read_to_string(&scratch_path) else {
@@ -239,10 +297,16 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
 }
 
 impl AppRuntime {
+    /// Returns `true` while any external text editor background session is waiting for close.
+    pub fn has_active_external_editor(&self) -> bool {
+        self.external_editor_depth.load(Ordering::Acquire) > 0
+    }
+
     /// Launches an external text editor on a dedicated background worker thread for `id`,
     /// blocking that worker until the editor closes and writing any non-empty changes back
     /// into `derived_text` without touching original `RichText` or `NativeRaw` formats.
     pub fn open_in_external_editor(&self, id: ClipItemId) {
+        let session_guard = ModalDialogGuard::acquire(Arc::clone(&self.external_editor_depth));
         let deps = ExternalEditorSessionDeps {
             engine: self.engine.clone(),
             data_dir: self.data_dir.clone(),
@@ -252,6 +316,7 @@ impl AppRuntime {
             toast_slot: Arc::clone(&self.pending_toast),
             ui_tx: self.ui_tx.clone(),
             ui_wakeup: Arc::clone(&self.ui_wakeup),
+            _session_guard: session_guard,
         };
         let _ = thread::Builder::new()
             .name("clipboardx-external-editor".to_owned())
@@ -511,6 +576,8 @@ mod tests {
             format!("cp \"{}\" {{file}}", fixture_path.display())
         };
 
+        let session_guard = ModalDialogGuard::acquire(Arc::clone(&rt.external_editor_depth));
+        assert!(rt.has_active_external_editor());
         run_external_editor_session(ExternalEditorSessionDeps {
             engine: rt.engine.clone(),
             data_dir: dir.clone(),
@@ -520,7 +587,9 @@ mod tests {
             toast_slot: Arc::clone(&rt.pending_toast),
             ui_tx: rt.ui_tx.clone(),
             ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            _session_guard: session_guard,
         });
+        assert!(!rt.has_active_external_editor());
 
         let detail = rt.engine.load_cold_clip(item_id);
         assert!(detail.is_ok());
@@ -546,6 +615,46 @@ mod tests {
 
         rt.shutdown_gracefully();
         rt.engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_disarmed_scratch_guard_survives_for_async_launcher_and_prunes_when_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_ext_editor_prune_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let scratch = dir.join("editor_scratch").join("clip-1.txt");
+        assert!(write_private_scratch_file(&scratch, b"hello").is_ok());
+        {
+            let mut guard = ScratchFileGuard::new(scratch.clone());
+            guard.disarm();
+        }
+        assert!(
+            scratch.is_file(),
+            "disarmed guard must leave scratch file readable for async OS launchers"
+        );
+        // Fresh files are kept for 1h window, while zero-age purge removes abandoned files.
+        assert_eq!(
+            crate::runtime::background_workers::prune_stale_editor_scratch_dir(
+                &dir,
+                std::time::Duration::from_secs(3600),
+            ),
+            0
+        );
+        assert!(scratch.is_file());
+        assert_eq!(
+            crate::runtime::background_workers::prune_stale_editor_scratch_dir(
+                &dir,
+                std::time::Duration::ZERO,
+            ),
+            1
+        );
+        assert!(!scratch.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

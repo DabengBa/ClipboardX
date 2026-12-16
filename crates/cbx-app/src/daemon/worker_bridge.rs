@@ -31,6 +31,11 @@ const RPC_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
 pub enum WorkerPushEvent {
     ShowPanel,
     TogglePanel,
+    TogglePanelReleased,
+    ToggleCompact,
+    AdvancePasteQueue,
+    QueueClipCaptured(i64),
+    HotkeyIssue(Option<String>),
     OpenSettings(Option<SettingsTab>),
     HistoryUpdated,
     PausedChanged(bool),
@@ -140,6 +145,21 @@ impl WorkerIpcClient {
                                 }
                                 DaemonToWorkerMsg::TogglePanel => {
                                     on_push(WorkerPushEvent::TogglePanel);
+                                }
+                                DaemonToWorkerMsg::TogglePanelReleased => {
+                                    on_push(WorkerPushEvent::TogglePanelReleased);
+                                }
+                                DaemonToWorkerMsg::ToggleCompact => {
+                                    on_push(WorkerPushEvent::ToggleCompact);
+                                }
+                                DaemonToWorkerMsg::AdvancePasteQueue => {
+                                    on_push(WorkerPushEvent::AdvancePasteQueue);
+                                }
+                                DaemonToWorkerMsg::QueueClipCaptured { item_id } => {
+                                    on_push(WorkerPushEvent::QueueClipCaptured(item_id));
+                                }
+                                DaemonToWorkerMsg::HotkeyIssue { message } => {
+                                    on_push(WorkerPushEvent::HotkeyIssue(message));
                                 }
                                 DaemonToWorkerMsg::OpenSettings { tab } => {
                                     on_push(WorkerPushEvent::OpenSettings(tab));
@@ -371,6 +391,11 @@ impl WorkerIpcClient {
     /// Pushes the active sequential paste-queue badge count to the resident daemon's native capsule.
     pub fn notify_paste_queue_changed(&self, remaining: usize) {
         let _ = self.send_msg(&WorkerToDaemonMsg::PasteQueueChanged { remaining });
+    }
+
+    /// Synchronizes continuous sequential paste-queue copy-capture recording with the resident daemon.
+    pub fn set_paste_queue_recording(&self, enabled: bool) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::SetPasteQueueRecording { enabled });
     }
 
     /// Requests the resident thin daemon to exit immediately after flushing state so a staged
