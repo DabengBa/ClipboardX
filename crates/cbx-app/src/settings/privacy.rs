@@ -1,5 +1,5 @@
-//! Privacy & Filter preferences page covering screen-capture protection, optional secret
-//! and private-window filtering (disabled out of the box), sensitive credential masking,
+//! Privacy & Filter preferences page covering screen-capture protection, secret
+//! and private-window filtering (enabled out of the box), sensitive credential masking,
 //! OTP auto-expiration, bounded ignore-regex chips, and application blacklist management.
 
 use std::rc::Rc;

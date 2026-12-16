@@ -53,10 +53,16 @@ impl SettingsView {
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.export_cbx(&path, pass_opt) {
                         Ok(stats) => {
-                            let key = if stats.config_exported {
-                                "settings.storage.cbx_export_with_config_ok"
-                            } else {
-                                "settings.storage.cbx_export_ok"
+                            let key = match (stats.vault_skipped_unencrypted, stats.config_exported)
+                            {
+                                (true, true) => {
+                                    "settings.storage.cbx_export_plain_skipped_vault_with_config_ok"
+                                }
+                                (true, false) => {
+                                    "settings.storage.cbx_export_plain_skipped_vault_ok"
+                                }
+                                (false, true) => "settings.storage.cbx_export_with_config_ok",
+                                (false, false) => "settings.storage.cbx_export_ok",
                             };
                             let msg = crate::t!(
                                 key,
@@ -693,6 +699,13 @@ impl SettingsView {
         )
         .into_any_element();
 
+        let has_passphrase = !self.cbx_pass_input.read(cx).value().is_empty();
+        let export_label = if has_passphrase {
+            crate::t!("settings.storage.cbx_export")
+        } else {
+            crate::t!("settings.storage.cbx_export_plain")
+        };
+
         bento_subcard(
             10.0,
             12.0,
@@ -719,7 +732,7 @@ impl SettingsView {
                 .gap(px(spx(s, 7.0)))
                 .child(card_action_btn(
                     "settings-cbx-export",
-                    &crate::t!("settings.storage.cbx_export"),
+                    &export_label,
                     27.0,
                     12.0,
                     10.0,

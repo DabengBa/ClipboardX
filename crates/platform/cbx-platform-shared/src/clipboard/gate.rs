@@ -516,10 +516,36 @@ mod tests {
     }
 
     #[test]
-    fn default_capture_gate_performs_zero_content_filtering() {
+    fn default_capture_gate_blocks_confidential_and_private_browsing_by_default() {
         let gate = CaptureGate::from_config(&AppConfig::default());
-        assert!(!gate.ignores_confidential());
+        assert!(gate.ignores_confidential());
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("1Password"),
+            Some("1Password.exe"),
+            Some("Sign in - [InPrivate] - Microsoft Edge"),
+            &[
+                "CF_UNICODETEXT".to_owned(),
+                "org.nspasteboard.ConcealedType".to_owned(),
+                "ExcludeClipboardContentFromMonitorProcessing".to_owned(),
+            ],
+            true,
+        ));
         assert!(!gate.should_skip_capture_with_os_marker(
+            Some("Editor"),
+            Some("code.exe"),
+            Some("main.rs"),
+            &["CF_UNICODETEXT".to_owned()],
+            false,
+        ));
+
+        let permissive_cfg = AppConfig {
+            ignore_confidential_clipboard: false,
+            ignore_private_browsing: false,
+            ..Default::default()
+        };
+        let permissive_gate = CaptureGate::from_config(&permissive_cfg);
+        assert!(!permissive_gate.ignores_confidential());
+        assert!(!permissive_gate.should_skip_capture_with_os_marker(
             Some("1Password"),
             Some("1Password.exe"),
             Some("Sign in - [InPrivate] - Microsoft Edge"),

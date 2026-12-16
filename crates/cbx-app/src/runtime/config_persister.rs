@@ -237,6 +237,9 @@ mod tests {
         let secret = ClipboardPayload::Text {
             plain: "ghp_1234567890abcdefghij1234567890abcd".to_owned(),
         };
+        assert!(should_skip_captured_payload(&secret, &cfg));
+
+        cfg.filter_sensitive_secrets = false;
         assert!(!should_skip_captured_payload(&secret, &cfg));
 
         cfg.filter_sensitive_secrets = true;

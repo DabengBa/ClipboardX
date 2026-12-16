@@ -434,13 +434,13 @@ pub struct AppConfig {
     pub window_vibrancy: bool,
     pub vault_unlock_policy: VaultUnlockPolicy,
     pub vault_timeout_minutes: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub ignore_confidential_clipboard: bool,
     #[serde(default)]
     pub hide_from_screen_capture: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub filter_sensitive_secrets: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub ignore_private_browsing: bool,
     #[serde(default)]
     pub ignored_window_titles: Vec<String>,
@@ -565,10 +565,10 @@ impl AppConfig {
             window_vibrancy: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: 10,
-            ignore_confidential_clipboard: false,
+            ignore_confidential_clipboard: true,
             hide_from_screen_capture: false,
-            filter_sensitive_secrets: false,
-            ignore_private_browsing: false,
+            filter_sensitive_secrets: true,
+            ignore_private_browsing: true,
             ignored_window_titles: Vec::new(),
             ignore_regex_rules: Vec::new(),
             restore_clipboard_after_autofill: true,
@@ -889,10 +889,10 @@ mod tests {
         );
         assert_eq!(cfg.retention.max_days, 30);
         assert_eq!(cfg.retention.max_items, 2000);
-        assert!(!cfg.ignore_confidential_clipboard);
+        assert!(cfg.ignore_confidential_clipboard);
         assert!(!cfg.hide_from_screen_capture);
-        assert!(!cfg.filter_sensitive_secrets);
-        assert!(!cfg.ignore_private_browsing);
+        assert!(cfg.filter_sensitive_secrets);
+        assert!(cfg.ignore_private_browsing);
         assert!(cfg.ignored_window_titles.is_empty());
         assert!(cfg.ignore_regex_rules.is_empty());
         assert!(cfg.app_blacklist.is_empty());
@@ -911,11 +911,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_toml_deserializes_with_zero_content_filtering_enabled() {
+    fn empty_toml_deserializes_with_privacy_protections_enabled_by_default() {
         let parsed: AppConfig = toml::from_str("").unwrap_or_default();
-        assert!(!parsed.ignore_confidential_clipboard);
-        assert!(!parsed.filter_sensitive_secrets);
-        assert!(!parsed.ignore_private_browsing);
+        assert!(parsed.ignore_confidential_clipboard);
+        assert!(parsed.filter_sensitive_secrets);
+        assert!(parsed.ignore_private_browsing);
+        assert!(!parsed.hide_from_screen_capture);
         assert!(parsed.ignored_window_titles.is_empty());
         assert!(parsed.ignore_regex_rules.is_empty());
         assert!(parsed.app_blacklist.is_empty());
@@ -924,10 +925,54 @@ mod tests {
         let partial = r#"locale = "en-US""#;
         let parsed_partial: AppConfig = toml::from_str(partial).unwrap_or_default();
         assert_eq!(parsed_partial.locale, Locale::EnUs);
-        assert!(!parsed_partial.ignore_confidential_clipboard);
-        assert!(!parsed_partial.ignore_private_browsing);
-        assert!(!parsed_partial.filter_sensitive_secrets);
+        assert!(parsed_partial.ignore_confidential_clipboard);
+        assert!(parsed_partial.ignore_private_browsing);
+        assert!(parsed_partial.filter_sensitive_secrets);
         assert!(parsed_partial.app_blacklist.is_empty());
+    }
+
+    #[test]
+    fn counterexample_explicit_false_overrides_default_on_privacy_filters() {
+        let raw = r#"
+ignore_confidential_clipboard = false
+filter_sensitive_secrets = false
+ignore_private_browsing = false
+"#;
+        let parsed: Option<AppConfig> = toml::from_str(raw).ok();
+        assert!(parsed.is_some());
+        if let Some(cfg) = parsed {
+            assert!(!cfg.ignore_confidential_clipboard);
+            assert!(!cfg.filter_sensitive_secrets);
+            assert!(!cfg.ignore_private_browsing);
+        }
+    }
+
+    #[test]
+    fn property_privacy_defaults_hold_across_all_platforms_and_explicit_opt_outs() {
+        for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
+            let cfg = AppConfig::default_for_os(os);
+            assert!(cfg.ignore_confidential_clipboard);
+            assert!(cfg.filter_sensitive_secrets);
+            assert!(cfg.ignore_private_browsing);
+            assert!(!cfg.hide_from_screen_capture);
+        }
+
+        for conf in [false, true] {
+            for secrets in [false, true] {
+                for private_browse in [false, true] {
+                    let raw = format!(
+                        "ignore_confidential_clipboard = {conf}\nfilter_sensitive_secrets = {secrets}\nignore_private_browsing = {private_browse}\n"
+                    );
+                    let parsed: Option<AppConfig> = toml::from_str(&raw).ok();
+                    assert!(parsed.is_some());
+                    if let Some(cfg) = parsed {
+                        assert_eq!(cfg.ignore_confidential_clipboard, conf);
+                        assert_eq!(cfg.filter_sensitive_secrets, secrets);
+                        assert_eq!(cfg.ignore_private_browsing, private_browse);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

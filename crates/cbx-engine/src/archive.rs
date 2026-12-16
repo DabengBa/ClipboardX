@@ -29,7 +29,10 @@ use crate::text_hygiene::{
 };
 use crate::vault_service::VaultService;
 
-const ARCHIVE_AAD: &[u8] = b"clipboardx.cbx.archive.v1";
+const ARCHIVE_AAD_V1: &[u8] = b"clipboardx.cbx.archive.v1";
+const ARCHIVE_AAD_V2_PREFIX: &[u8] = b"clipboardx.cbx.archive.v2";
+const ARCHIVE_FORMAT_VERSION_V1: u8 = 1;
+const ARCHIVE_FORMAT_VERSION_V2: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
@@ -44,6 +47,7 @@ pub struct CbxExportStats {
     pub history_exported: usize,
     pub groups_exported: usize,
     pub vault_exported: usize,
+    pub vault_skipped_unencrypted: bool,
     pub blobs_exported: usize,
     pub encrypted: bool,
     pub config_exported: bool,
@@ -61,23 +65,37 @@ pub struct CbxImportStats {
     pub source_os: Option<OsKind>,
 }
 
-/// Strips machine-specific transient window geometry, coordinates, and ignored update version
-/// fields from [`AppConfig`] before bundling portable preferences into a `.cbx` archive (or after
-/// restoring them on another machine).
+/// Strips machine-specific transient window geometry, executable command hooks, security
+/// unlock policies, update state, and remote sync endpoints from [`AppConfig`] before bundling
+/// portable preferences into a `.cbx` archive (or after restoring them on another machine).
 pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
     let mut portable = config.clone();
+    let defaults = AppConfig::default();
     portable.remembered_window_origin = None;
     portable.remembered_window_height = None;
     portable.remembered_slim_width = None;
     portable.remembered_dual_width = None;
     portable.hover_preview_height = None;
     portable.ignored_update_version = None;
+    portable.external_editor_command.clear();
+    portable.vault_unlock_policy = defaults.vault_unlock_policy;
+    portable.vault_timeout_minutes = defaults.vault_timeout_minutes;
+    portable.active_ocr_plugin = None;
+    portable.launch_at_startup = defaults.launch_at_startup;
+    portable.background_auto_update = defaults.background_auto_update;
+    portable.update_channel = defaults.update_channel;
+    portable.webdav_sync_enabled = false;
+    portable.webdav_endpoint_url.clear();
+    portable.webdav_username.clear();
+    portable.webdav_remote_dir = defaults.webdav_remote_dir;
+    portable.sync_device_name.clear();
     portable
 }
 
 /// Merges portable [`AppConfig`] preferences restored from a `.cbx` archive into `local`
-/// while preserving machine-specific window geometry, `ignored_update_version`, and
-/// incompatible cross-OS global hotkeys (`toggle_hotkey`, `compact_hotkey`, `pause_hotkey`).
+/// while preserving machine-specific window geometry, local security/execution policies,
+/// remote sync endpoints, already-enabled privacy protections, and incompatible cross-OS
+/// global hotkeys.
 pub fn merge_imported_config_for_os(
     local: &AppConfig,
     imported: AppConfig,
@@ -91,7 +109,28 @@ pub fn merge_imported_config_for_os(
     merged.remembered_dual_width = local.remembered_dual_width;
     merged.hover_preview_height = local.hover_preview_height;
     merged.ignored_update_version = local.ignored_update_version.clone();
+    merged.external_editor_command = local.external_editor_command.clone();
+    merged.vault_unlock_policy = local.vault_unlock_policy;
+    merged.vault_timeout_minutes = local.vault_timeout_minutes;
+    merged.active_ocr_plugin = local.active_ocr_plugin.clone();
+    merged.launch_at_startup = local.launch_at_startup;
+    merged.background_auto_update = local.background_auto_update;
+    merged.update_channel = local.update_channel;
+    merged.webdav_sync_enabled = local.webdav_sync_enabled;
+    merged.webdav_endpoint_url = local.webdav_endpoint_url.clone();
+    merged.webdav_username = local.webdav_username.clone();
+    merged.webdav_remote_dir = local.webdav_remote_dir.clone();
     merged.sync_device_name = local.sync_device_name.clone();
+
+    // Never allow an imported archive to silently weaken locally enabled privacy guards.
+    merged.ignore_confidential_clipboard =
+        local.ignore_confidential_clipboard || merged.ignore_confidential_clipboard;
+    merged.filter_sensitive_secrets =
+        local.filter_sensitive_secrets || merged.filter_sensitive_secrets;
+    merged.ignore_private_browsing =
+        local.ignore_private_browsing || merged.ignore_private_browsing;
+    merged.hide_from_screen_capture =
+        local.hide_from_screen_capture || merged.hide_from_screen_capture;
 
     let is_cross_os = matches!(archive_source_os, Some(src) if src != local_os);
     if is_cross_os {
@@ -99,7 +138,6 @@ pub fn merge_imported_config_for_os(
         merged.compact_hotkey = local.compact_hotkey.clone();
         merged.pause_hotkey = local.pause_hotkey.clone();
         merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
-        merged.external_editor_command = local.external_editor_command.clone();
         return merged;
     }
 
@@ -247,10 +285,15 @@ impl CbxArchive {
             }
         }
 
-        let vault_entries = if let Some(v) = vault {
-            v.export_all_entries().unwrap_or_default()
+        let (vault_entries, vault_skipped_unencrypted) = if let Some(v) = vault {
+            if passphrase.is_some() {
+                (v.export_all_entries().unwrap_or_default(), false)
+            } else {
+                let has_entries = !v.export_all_entries().unwrap_or_default().is_empty();
+                (Vec::new(), has_entries)
+            }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         let app_config = match config {
@@ -276,6 +319,7 @@ impl CbxArchive {
             history_exported: bundle.history_items.len(),
             groups_exported: bundle.groups.len(),
             vault_exported: bundle.vault_entries.len(),
+            vault_skipped_unencrypted,
             blobs_exported: bundle.blobs_raw.len(),
             encrypted: passphrase.is_some(),
             config_exported,
@@ -302,22 +346,8 @@ impl CbxArchive {
             let mut nonce_bytes = [0u8; NONCE_LEN];
             rand::rng().fill_bytes(&mut nonce_bytes);
 
-            let key = derive_archive_key(pass, &salt)?;
-            let cipher = XChaCha20Poly1305::new((&*key).into());
-            let ciphertext = cipher
-                .encrypt(
-                    &XNonce::from(nonce_bytes),
-                    Payload {
-                        msg: &bundle_json,
-                        aad: ARCHIVE_AAD,
-                    },
-                )
-                .map_err(|err| {
-                    ArchiveError::InvalidFormat(format!("encrypt archive failed: {err}"))
-                })?;
-
             let m = CbxManifest {
-                format_version: 1,
+                format_version: ARCHIVE_FORMAT_VERSION_V2,
                 created_at_ms: now_ms,
                 encrypted: true,
                 history_count: stats.history_exported,
@@ -328,10 +358,25 @@ impl CbxArchive {
                 salt_hex: Some(hex::encode(salt)),
                 nonce_hex: Some(hex::encode(nonce_bytes)),
             };
+            let aad = build_archive_v2_aad(&m);
+            let key = derive_archive_key(pass, &salt)?;
+            let cipher = XChaCha20Poly1305::new((&*key).into());
+            let ciphertext = cipher
+                .encrypt(
+                    &XNonce::from(nonce_bytes),
+                    Payload {
+                        msg: &bundle_json,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|err| {
+                    ArchiveError::InvalidFormat(format!("encrypt archive failed: {err}"))
+                })?;
+
             (m, Some(ciphertext))
         } else {
             let m = CbxManifest {
-                format_version: 1,
+                format_version: ARCHIVE_FORMAT_VERSION_V2,
                 created_at_ms: now_ms,
                 encrypted: false,
                 history_count: stats.history_exported,
@@ -451,6 +496,17 @@ impl CbxArchive {
                 .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt manifest: {err}")))?
         };
 
+        if !matches!(
+            manifest.format_version,
+            ARCHIVE_FORMAT_VERSION_V1 | ARCHIVE_FORMAT_VERSION_V2
+        ) {
+            return Err(ArchiveError::InvalidFormat(format!(
+                "unsupported archive format_version {}",
+                manifest.format_version
+            ))
+            .into());
+        }
+
         let bundle_bytes: Zeroizing<Vec<u8>> = if manifest.encrypted {
             let pass = passphrase.ok_or(ArchiveError::BadPassphrase)?;
             let salt_hex = manifest.salt_hex.as_deref().ok_or_else(|| {
@@ -485,6 +541,13 @@ impl CbxArchive {
                 read_zip_entry_bounded(&mut pf, "payload.enc", max_payload_bytes)?
             };
 
+            let aad_v2;
+            let aad: &[u8] = if manifest.format_version == ARCHIVE_FORMAT_VERSION_V2 {
+                aad_v2 = build_archive_v2_aad(&manifest);
+                &aad_v2
+            } else {
+                ARCHIVE_AAD_V1
+            };
             let key = derive_archive_key(pass, &salt)?;
             let cipher = XChaCha20Poly1305::new((&*key).into());
             Zeroizing::new(
@@ -493,7 +556,7 @@ impl CbxArchive {
                         &XNonce::from(nonce_arr),
                         Payload {
                             msg: &cipher_bytes,
-                            aad: ARCHIVE_AAD,
+                            aad,
                         },
                     )
                     .map_err(|_| ArchiveError::BadPassphrase)?,
@@ -685,6 +748,36 @@ fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
     serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged))
         .ok()
         .map(|cfg| sanitize_config_for_archive(&cfg))
+}
+
+fn build_archive_v2_aad(manifest: &CbxManifest) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(192);
+    aad.extend_from_slice(ARCHIVE_AAD_V2_PREFIX);
+    aad.push(manifest.format_version);
+    aad.push(u8::from(manifest.encrypted));
+    aad.push(u8::from(manifest.includes_config));
+    aad.extend_from_slice(&(manifest.created_at_ms as u64).to_le_bytes());
+    aad.extend_from_slice(&(manifest.history_count as u64).to_le_bytes());
+    aad.extend_from_slice(&(manifest.group_count as u64).to_le_bytes());
+    aad.extend_from_slice(&(manifest.vault_count as u64).to_le_bytes());
+    for opt in [
+        manifest.source_os.as_deref(),
+        manifest.salt_hex.as_deref(),
+        manifest.nonce_hex.as_deref(),
+    ] {
+        match opt {
+            Some(value) => {
+                aad.push(1);
+                let bytes = value.as_bytes();
+                aad.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                aad.extend_from_slice(bytes);
+            }
+            None => {
+                aad.push(0);
+            }
+        }
+    }
+    aad
 }
 
 fn unique_archive_temp_path(output_path: &Path) -> PathBuf {
@@ -926,8 +1019,14 @@ mod tests {
             ))?;
         }
 
-        let export_stats =
-            CbxArchive::export_to_path(&cbx_path, &src_history, Some(&src_vault), None)?;
+        let export_stats = CbxArchive::export_to_path(
+            &cbx_path,
+            &src_history,
+            Some(&src_vault),
+            Some(b"vault-bulk-pass-2026"),
+        )?;
+        assert!(export_stats.encrypted);
+        assert!(!export_stats.vault_skipped_unencrypted);
         assert_eq!(export_stats.vault_exported, TOTAL_VAULT);
 
         for entry in fs::read_dir(&dir)? {
@@ -946,13 +1045,22 @@ mod tests {
         );
         dst_vault.init_with_passphrase(b"pass-2026", false)?;
 
-        let import_stats =
-            CbxArchive::import_from_path(&cbx_path, &dst_history, Some(&dst_vault), None)?;
+        let import_stats = CbxArchive::import_from_path(
+            &cbx_path,
+            &dst_history,
+            Some(&dst_vault),
+            Some(b"vault-bulk-pass-2026"),
+        )?;
         assert_eq!(import_stats.vault_imported, TOTAL_VAULT);
         assert_eq!(dst_vault.export_all_entries()?.len(), TOTAL_VAULT);
 
         // Second import must deduplicate all 2005 entries cleanly.
-        let second = CbxArchive::import_from_path(&cbx_path, &dst_history, Some(&dst_vault), None)?;
+        let second = CbxArchive::import_from_path(
+            &cbx_path,
+            &dst_history,
+            Some(&dst_vault),
+            Some(b"vault-bulk-pass-2026"),
+        )?;
         assert_eq!(second.vault_imported, 0);
 
         let _ = fs::remove_dir_all(dir);
