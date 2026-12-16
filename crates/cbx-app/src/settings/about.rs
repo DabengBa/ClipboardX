@@ -24,7 +24,7 @@ use crate::runtime::UpdateStatus;
 use super::SettingsView;
 use super::release_notes::{parse_release_notes_sections, render_summary_changelog_well};
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bi, card_action_btn, spx, status_banner,
+    SegmentedTrackSpec, bento_horizontal_card, card_action_btn, spx, status_banner,
     title_subtitle_stack, tone_badge,
 };
 
@@ -103,7 +103,7 @@ impl SettingsView {
     fn render_credits_btn(
         &self,
         id: &'static str,
-        locale: Locale,
+        _locale: Locale,
         ui_scale: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
@@ -130,7 +130,7 @@ impl SettingsView {
                     cx.notify();
                 }
             }))
-            .child(bi(locale, "致谢", "Credits"))
+            .child(crate::t!("settings.about.credits_btn").into_owned())
             .into_any_element()
     }
 
@@ -199,7 +199,7 @@ impl SettingsView {
                                         .font_family(inter_font_family()),
                                     )
                                     .child(tone_badge(
-                                        bi(cfg.locale, "MIT 开源", "MIT OSS"),
+                                        crate::t!("settings.about.mit_oss_chip").into_owned(),
                                         palette.bg_surface,
                                         palette.text_muted,
                                         8.8,
@@ -262,11 +262,7 @@ impl SettingsView {
                 palette.accent_green_soft,
                 palette.accent_green_ink,
                 &crate::t!("settings.about.stack_crypto_val"),
-                bi(
-                    cfg.locale,
-                    "极速 FTS5 检索 · 凭证独立加密",
-                    "Fast SQLite FTS5 · Encrypted Vault",
-                ),
+                &crate::t!("settings.about.stack_crypto_sub"),
                 s,
                 bold_weight,
                 palette,
@@ -276,11 +272,7 @@ impl SettingsView {
                 palette.accent_purple_soft,
                 palette.accent_purple,
                 &crate::t!("settings.about.stack_arch_val"),
-                bi(
-                    cfg.locale,
-                    "三端物理隔离 · 零遥测纯离线",
-                    "Strict 14-Crate DAG · Offline",
-                ),
+                &crate::t!("settings.about.stack_arch_sub"),
                 s,
                 bold_weight,
                 palette,
@@ -297,7 +289,7 @@ impl SettingsView {
             UpdateStatus::Error(err) => (
                 palette.accent_red_soft,
                 kit_icon(KitIcon::CircleAlert, spx(s, 13.0), palette.accent_red),
-                bi(cfg.locale, "检测更新未完成", "Update check incomplete").to_owned(),
+                crate::t!("settings.about.check_incomplete").into_owned(),
                 err.clone(),
             ),
             UpdateStatus::AppliedPendingRelaunch(_) => (
@@ -309,7 +301,7 @@ impl SettingsView {
             _ => (
                 palette.accent_green_soft,
                 kit_icon(KitIcon::Check, spx(s, 13.0), palette.accent_green),
-                bi(cfg.locale, "当前已是最新版本", "ClipboardX is up to date").to_owned(),
+                crate::t!("settings.about.up_to_date_short").into_owned(),
                 format!(
                     "v{} · {} · {}",
                     env!("CARGO_PKG_VERSION"),
@@ -437,7 +429,7 @@ impl SettingsView {
                             .child(format!("ClipboardX v{}", env!("CARGO_PKG_VERSION"))),
                     )
                     .child(tone_badge(
-                        bi(cfg.locale, "MIT 开源 · 零遥测", "MIT OSS · Zero Telemetry"),
+                        crate::t!("settings.about.mit_zero_telemetry_badge").into_owned(),
                         palette.bg_surface,
                         palette.text_muted,
                         8.5,
@@ -816,51 +808,31 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
         let system = Arc::clone(&self.runtime.platform.system);
-        let credits: &[(&str, &str, &str)] = &[
+        let credits = [
             (
                 "GPUI & gpui-component",
                 "Apache-2.0 / MIT",
-                bi(
-                    cfg.locale,
-                    "硬件加速跨平台桌面 UI 渲染与基础交互组件",
-                    "Hardware-accelerated cross-platform desktop UI toolkit",
-                ),
+                crate::t!("settings.about.credit_gpui"),
             ),
             (
                 "SQLite 3 & rusqlite",
                 "Public Domain / MIT",
-                bi(
-                    cfg.locale,
-                    "嵌入式明文历史数据库、FTS5 全文索引与多格式持久化",
-                    "Embedded history database and FTS5 full-text search engine",
-                ),
+                crate::t!("settings.about.credit_sqlite"),
             ),
             (
                 "RustCrypto (ChaCha20-Poly1305 / Argon2 / Ed25519)",
                 "Apache-2.0 / MIT",
-                bi(
-                    cfg.locale,
-                    "独立保险箱加密、端到端加密同步信封与更新包签名核验",
-                    "Vault encryption, E2EE sync envelopes, and update signature verification",
-                ),
+                crate::t!("settings.about.credit_rustcrypto"),
             ),
             (
                 "Inter & Fira Code & Noto Sans SC",
                 "SIL OFL 1.1",
-                bi(
-                    cfg.locale,
-                    "跨平台统一开源 UI 排版、徽章键帽与等宽代码字体家族",
-                    "Open-source UI, badge/keycap, and monospace code font families",
-                ),
+                crate::t!("settings.about.credit_fonts"),
             ),
             (
                 "RapidOCR (ONNX Runtime Plugin)",
                 "Apache-2.0",
-                bi(
-                    cfg.locale,
-                    "可选离线高精度中英混合图像文字识别插件引擎",
-                    "Optional offline high-accuracy CJK/Latin OCR plugin engine",
-                ),
+                crate::t!("settings.about.credit_rapidocr"),
             ),
         ];
 
@@ -924,16 +896,14 @@ impl SettingsView {
                                     .line_height(px(spx(s, 17.0)))
                                     .font_weight(bold)
                                     .text_color(palette.text_primary)
-                                    .child(bi(
-                                        cfg.locale,
-                                        "开源组件与社区致谢",
-                                        "Open-Source Credits & Licenses",
-                                    )),
+                                    .child(
+                                        crate::t!("settings.about.credits_heading").into_owned(),
+                                    ),
                             ),
                     )
                     .child(external_pill_btn(
                         "credits-license-external-btn",
-                        bi(cfg.locale, "查看许可证 ↗", "MIT License ↗"),
+                        &crate::t!("settings.about.view_license_btn"),
                         NOTICES_URL,
                         false,
                         system,
@@ -994,7 +964,7 @@ impl SettingsView {
                                     .text_size(px(spx(s, 9.2)))
                                     .line_height(px(spx(s, 13.0)))
                                     .text_color(palette.text_muted)
-                                    .child((*desc).to_owned()),
+                                    .child(desc.as_ref().to_owned()),
                             )
                     })),
             )

@@ -35,13 +35,15 @@ jobs:
             pkg-config libfontconfig1-dev libfreetype-dev \
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxtst-dev \
-            xvfb weston mesa-vulkan-drivers dbus-x11
+            xvfb xauth weston mesa-vulkan-drivers dbus-x11
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build clipboardx binary
-        run: cargo build -p cbx-app --bin clipboardx
+      - name: Build clipboardx and thin daemon binaries
+        run: |
+          cargo build -p cbx-app --bin clipboardx
+          cargo build -p cbx-app --bin clipboardx-daemon --no-default-features
 
       - name: Verify X11 and Wayland startup smoke sessions
         timeout-minutes: 5

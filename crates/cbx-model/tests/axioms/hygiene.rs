@@ -226,11 +226,14 @@ fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
     let mut rs_files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut rs_files);
     let mut missing_in_catalog: Vec<(String, String)> = Vec::new();
+    let mut all_source_corpus = String::new();
     for file in rs_files {
         if is_axioms_test_file(&file) {
             continue;
         }
         let stripped = strip_rust_comments_for_scan(&fs::read_to_string(&file).unwrap_or_default());
+        all_source_corpus.push('\n');
+        all_source_corpus.push_str(&stripped);
         for key in extract_t_macro_keys_from_code(&stripped) {
             if !zh.contains_key(&key) || !en.contains_key(&key) {
                 let rel = file
@@ -245,6 +248,15 @@ fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
     assert!(
         missing_in_catalog.is_empty(),
         "unregistered `t!(...)` locale keys referenced in Rust sources: {missing_in_catalog:?}"
+    );
+
+    let orphan_keys: Vec<&String> = zh
+        .keys()
+        .filter(|key| !all_source_corpus.contains(&format!("\"{key}\"")))
+        .collect();
+    assert!(
+        orphan_keys.is_empty(),
+        "unreferenced orphan locale keys found in locales/*.yml: {orphan_keys:?}"
     );
 }
 

@@ -18,9 +18,8 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bi, card_action_btn,
-    recessed_input_slot, sec_head, spx, status_banner, title_subtitle_stack, tone_badge,
-    two_col_row,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn, recessed_input_slot,
+    sec_head, spx, status_banner, title_subtitle_stack, tone_badge, two_col_row,
 };
 
 const CUSTOM_SURFACE_SWATCHES: &[&str] = &["#EFF2F7", "#F3F1EC", "#F4F6FA", "#14171D"];
@@ -162,14 +161,7 @@ impl SettingsView {
                 .gap(px(spx(s, 8.0)))
                 .child(title_subtitle_stack(
                     crate::t!("settings.appearance.theme_mode").into_owned(),
-                    Some(
-                        bi(
-                            cfg.locale,
-                            "自动跟随系统暗黑 / 浅色外观",
-                            "Automatically follow OS dark or light appearance",
-                        )
-                        .to_owned(),
-                    ),
+                    Some(crate::t!("settings.appearance.mode_follow_os_sub").into_owned()),
                     10.5,
                     9.0,
                     bold,
@@ -185,15 +177,15 @@ impl SettingsView {
                     cfg.theme_mode,
                     [
                         (
-                            bi(cfg.locale, "跟随系统", "System").to_owned(),
+                            crate::t!("settings.appearance.mode_system_short").into_owned(),
                             ThemeMode::System,
                         ),
                         (
-                            bi(cfg.locale, "始终深色", "Always Dark").to_owned(),
+                            crate::t!("settings.appearance.mode_dark_short").into_owned(),
                             ThemeMode::AlwaysDark,
                         ),
                         (
-                            bi(cfg.locale, "始终浅色", "Always Light").to_owned(),
+                            crate::t!("settings.appearance.mode_light_short").into_owned(),
                             ThemeMode::AlwaysLight,
                         ),
                     ],
@@ -205,7 +197,7 @@ impl SettingsView {
         .into_any_element();
 
         let wcag_badge = tone_badge(
-            bi(cfg.locale, "WCAG 保护", "WCAG Guard"),
+            crate::t!("settings.appearance.wcag_guard_badge").into_owned(),
             palette.accent_green_soft,
             palette.accent_green_ink,
             8.5,
@@ -218,12 +210,8 @@ impl SettingsView {
             self.render_custom_color_card(
                 CustomColorCardSpec {
                     key: "surface",
-                    title: bi(cfg.locale, "面板底色 (Surface)", "Panel Surface"),
-                    subtitle: bi(
-                        cfg.locale,
-                        "自动判断深浅并生成 L0~L3 阶梯",
-                        "Auto-derives L0~L3 tonal hierarchy",
-                    ),
+                    title: &crate::t!("settings.appearance.custom_surface_label"),
+                    subtitle: &crate::t!("settings.appearance.custom_surface_short_sub"),
                     presets: CUSTOM_SURFACE_SWATCHES,
                     active_hex: cfg.custom_surface_hex.as_deref(),
                     input: &self.surface_hex_input,
@@ -237,12 +225,8 @@ impl SettingsView {
             self.render_custom_color_card(
                 CustomColorCardSpec {
                     key: "accent",
-                    title: bi(cfg.locale, "主题强调色 (Accent)", "Theme Accent"),
-                    subtitle: bi(
-                        cfg.locale,
-                        "自动生成柔底面与高对比文字",
-                        "Auto-derives soft tint and contrast ink",
-                    ),
+                    title: &crate::t!("settings.appearance.custom_accent_label"),
+                    subtitle: &crate::t!("settings.appearance.custom_accent_short_sub"),
                     presets: CUSTOM_ACCENT_SWATCHES,
                     active_hex: cfg.custom_accent_hex.as_deref(),
                     input: &self.accent_hex_input,
@@ -347,12 +331,8 @@ impl SettingsView {
         let motion_row = two_col_row(
             self.config_switch_card(
                 "toggle-vibrancy",
-                bi(cfg.locale, "系统原生窗口毛玻璃", "Native Window Vibrancy"),
-                bi(
-                    cfg.locale,
-                    "默认关闭以保三端一致",
-                    "Off by default for cross-OS parity",
-                ),
+                &crate::t!("settings.appearance.vibrancy_label"),
+                &crate::t!("settings.appearance.vibrancy_short_sub"),
                 cfg.window_vibrancy,
                 false,
                 s,
@@ -363,16 +343,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-smooth-morph",
-                bi(
-                    cfg.locale,
-                    "平滑抽屉与主题渐变",
-                    "Smooth Drawer & Theme Fade",
-                ),
-                bi(
-                    cfg.locale,
-                    "180ms 缩放 / 280ms 变色",
-                    "180ms drawer / 280ms theme fade",
-                ),
+                &crate::t!("settings.appearance.smooth_fade_label"),
+                &crate::t!("settings.appearance.smooth_fade_sub"),
                 cfg.smooth_collapse_animation,
                 false,
                 s,
@@ -437,26 +409,26 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let presets: &[(ThemeId, &str, &str)] = &[
+        let presets = [
             (
                 ThemeId::MinimalLight,
-                "Main V2 Light",
-                bi(cfg.locale, "浅色默认", "Light Default"),
+                std::borrow::Cow::Borrowed("Main V2 Light"),
+                crate::t!("settings.appearance.preset_light_default"),
             ),
             (
                 ThemeId::CatppuccinLatte,
-                bi(cfg.locale, "Latte 柔和浅", "Latte"),
-                bi(cfg.locale, "浅色备选", "Light Alt"),
+                crate::t!("settings.appearance.preset_latte_name"),
+                crate::t!("settings.appearance.preset_light_alt"),
             ),
             (
                 ThemeId::ZedOneDark,
-                "One Dark",
-                bi(cfg.locale, "深色默认", "Dark Default"),
+                std::borrow::Cow::Borrowed("One Dark"),
+                crate::t!("settings.appearance.preset_dark_default"),
             ),
             (
                 ThemeId::CatppuccinMocha,
-                bi(cfg.locale, "Mocha 深紫", "Mocha"),
-                bi(cfg.locale, "深色备选", "Dark Alt"),
+                crate::t!("settings.appearance.preset_mocha_name"),
+                crate::t!("settings.appearance.preset_dark_alt"),
             ),
         ];
 
@@ -465,7 +437,7 @@ impl SettingsView {
             .flex()
             .items_stretch()
             .gap(px(spx(ui_scale, 8.0)))
-            .children(presets.iter().copied().map(|(theme_id, name, role_tag)| {
+            .children(presets.into_iter().map(|(theme_id, name, role_tag)| {
                 let active = if theme_id.is_dark() {
                     cfg.dark_theme == theme_id
                 } else {
@@ -474,8 +446,8 @@ impl SettingsView {
                 let rt = Rc::clone(&self.runtime);
                 miniature_theme_card(
                     theme_id,
-                    name,
-                    role_tag,
+                    &name,
+                    &role_tag,
                     active,
                     ui_scale,
                     bold_weight,
@@ -740,13 +712,9 @@ impl SettingsView {
             .into_any_element();
 
         bento_horizontal_card(
-            bi(cfg.locale, "全局等比缩放 (UiScale)", "Global UI Scale"),
+            &crate::t!("settings.appearance.ui_scale_label"),
             None,
-            Some(bi(
-                cfg.locale,
-                "左右栏、卡片与字体同步缩放",
-                "Proportional layout, cards, and typography",
-            )),
+            Some(&crate::t!("settings.appearance.ui_scale_sub")),
             controls,
             8.0,
             12.0,

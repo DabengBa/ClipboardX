@@ -15,8 +15,8 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bi, sec_head,
-    segmented_track_bar, spx, two_col_row, vertical_seg_subcard,
+    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, sec_head, segmented_track_bar,
+    spx, two_col_row, vertical_seg_subcard,
 };
 
 impl SettingsView {
@@ -65,10 +65,10 @@ impl SettingsView {
                 WindowPopupPosition::ALL.iter().copied().map(|pos| {
                     let label = match pos {
                         WindowPopupPosition::FollowCaret => {
-                            bi(cfg.locale, "输入光标", "Input Caret").to_owned()
+                            crate::t!("settings.general.pos_caret_short").into_owned()
                         }
                         WindowPopupPosition::RememberLast => {
-                            bi(cfg.locale, "记住位置", "Remember").to_owned()
+                            crate::t!("settings.general.pos_remember_short").into_owned()
                         }
                         _ => crate::t!(pos.i18n_key()).into_owned(),
                     };
@@ -100,11 +100,7 @@ impl SettingsView {
             format!(
                 "{} · {}",
                 crate::t!("settings.general.blur_behavior"),
-                bi(
-                    cfg.locale,
-                    "Wayland 自动隐藏并释放显存",
-                    "Wayland Auto-Hide"
-                )
+                crate::t!("settings.general.wayland_autohide_badge")
             )
         };
         let blur_card = vertical_seg_subcard(
@@ -115,7 +111,7 @@ impl SettingsView {
                 bold,
                 vec![
                     (
-                        bi(cfg.locale, "悬浮胶囊", "Floating Capsule").to_owned(),
+                        crate::t!("settings.general.blur_capsule_short").into_owned(),
                         effective_blur == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
                             let rt = Rc::clone(&rt_blur);
@@ -130,7 +126,7 @@ impl SettingsView {
                         })) as SegmentClickHandler,
                     ),
                     (
-                        bi(cfg.locale, "自动隐藏", "Auto Hide").to_owned(),
+                        crate::t!("settings.general.blur_autohide_short").into_owned(),
                         effective_blur == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
                             rt_blur.update_config(|c| {
@@ -207,16 +203,8 @@ impl SettingsView {
         let win_sw_row = two_col_row(
             self.config_switch_card(
                 "toggle-edge-snap",
-                bi(
-                    cfg.locale,
-                    "胶囊靠近屏幕边缘自动磁吸",
-                    "Auto-Snap Capsule Near Edges",
-                ),
-                bi(
-                    cfg.locale,
-                    "靠近边缘自动磁吸悬浮，拖至中间自由停驻",
-                    "Snap near edges or float freely anywhere",
-                ),
+                &crate::t!("settings.general.capsule_snap_label"),
+                &crate::t!("settings.general.capsule_snap_sub"),
                 cfg.auto_edge_snap,
                 !capsule_supported,
                 s,
@@ -227,16 +215,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-hide-capsule-fullscreen",
-                bi(
-                    cfg.locale,
-                    "全屏游戏自动隐藏胶囊",
-                    "Hide Capsule in Fullscreen",
-                ),
-                bi(
-                    cfg.locale,
-                    "退出全屏后自动恢复显示",
-                    "Restore automatically on exit",
-                ),
+                &crate::t!("settings.general.capsule_fullscreen_label"),
+                &crate::t!("settings.general.capsule_fullscreen_short_sub"),
                 cfg.hide_capsule_in_fullscreen,
                 false,
                 s,
@@ -283,11 +263,7 @@ impl SettingsView {
             self.config_switch_card(
                 "toggle-pin-dblclick",
                 &crate::t!("settings.general.pin_dblclick_close"),
-                bi(
-                    cfg.locale,
-                    "也可按 Esc 或 × 关闭",
-                    "Esc or close button still works",
-                ),
+                &crate::t!("settings.general.pin_dblclick_short_sub"),
                 cfg.pin_double_click_close,
                 false,
                 s,
@@ -298,16 +274,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-pin-hide-panel",
-                bi(
-                    cfg.locale,
-                    "贴出后自动收起主面板",
-                    "Hide Panel After Pinning",
-                ),
-                bi(
-                    cfg.locale,
-                    "不遮挡参考贴纸内容",
-                    "Keep pinned reference unobstructed",
-                ),
+                &crate::t!("settings.general.pin_hide_short_label"),
+                &crate::t!("settings.general.pin_hide_short_sub"),
                 cfg.pin_hide_panel_after_pin,
                 false,
                 s,

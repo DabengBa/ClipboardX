@@ -16,7 +16,7 @@ use crate::runtime::OcrDownloadStatus;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bi, card_action_btn, sec_head, spx,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn, sec_head, spx,
     status_banner, title_subtitle_stack, tone_badge,
 };
 
@@ -89,11 +89,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 6.5)))
             .child(sec_head(
-                bi(
-                    cfg.locale,
-                    "系统原生 OCR（零额外体积 · 真实能力探针）",
-                    "System Native OCR (Zero-Footprint Probe)",
-                ),
+                &crate::t!("settings.ocr.native_section_head"),
                 None,
                 s,
                 bold,
@@ -172,13 +168,9 @@ impl SettingsView {
             .into_any_element();
 
         let probe_card = bento_horizontal_card(
-            bi(cfg.locale, "当前原生引擎状态", "Native Engine Status"),
+            &crate::t!("settings.ocr.native_status_label"),
             None,
-            Some(bi(
-                cfg.locale,
-                "后台异步探测，绝不阻塞主界面帧率",
-                "Probed asynchronously off the UI thread",
-            )),
+            Some(&crate::t!("settings.ocr.native_status_sub")),
             status_pill,
             8.0,
             12.0,
@@ -191,11 +183,7 @@ impl SettingsView {
         let auto_ocr_card = self.config_switch_card(
             "toggle-auto-ocr",
             &crate::t!("settings.ocr.auto_native_sub"),
-            bi(
-                cfg.locale,
-                "检索框可直接秒搜历史截图文字",
-                "Instantly search recognized screenshot text",
-            ),
+            &crate::t!("settings.ocr.auto_ocr_short_sub"),
             cfg.auto_ocr_native,
             false,
             s,
@@ -430,7 +418,7 @@ impl SettingsView {
             if active {
                 crate::t!("settings.ocr.enabled_badge").into_owned()
             } else {
-                bi(cfg.locale, "已安装", "Installed").to_owned()
+                crate::t!("settings.ocr.installed_badge").into_owned()
             },
             if active {
                 palette.accent_blue_soft
@@ -583,7 +571,7 @@ impl SettingsView {
 
     fn render_offline_import_and_strategy_card(
         &self,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         ui_scale: f32,
         bold_weight: FontWeight,
         palette: &ThemePalette,
@@ -633,17 +621,13 @@ impl SettingsView {
                     .gap(px(spx(s, 6.0)))
                     .child(platform_strategy_tile(
                         "Windows",
-                        bi(
-                            cfg.locale,
-                            "WinRT 原生 / RapidOCR",
-                            "WinRT Native / RapidOCR",
-                        ),
+                        &crate::t!("settings.ocr.platform_win_engine"),
                         s,
                         palette,
                     ))
                     .child(platform_strategy_tile(
                         "macOS",
-                        bi(cfg.locale, "Apple Vision 原生", "Apple Vision Native"),
+                        &crate::t!("settings.ocr.platform_macos_engine"),
                         s,
                         palette,
                     ))

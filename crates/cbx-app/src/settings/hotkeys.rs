@@ -17,7 +17,7 @@ use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, bi, sec_head,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, sec_head,
     sec_pill_btn, spx, status_banner, two_col_row,
 };
 
@@ -80,7 +80,7 @@ impl SettingsView {
             .child(two_col_row(
                 slot_card(
                     "hotkey-row-toggle",
-                    bi(cfg.locale, "唤出 / 隐藏主面板", "Toggle Main Panel"),
+                    &crate::t!("settings.general.hotkey_toggle_label"),
                     &cfg.toggle_hotkey,
                     true,
                     HotkeySlot::Toggle,
@@ -100,7 +100,7 @@ impl SettingsView {
             .child(two_col_row(
                 slot_card(
                     "hotkey-row-compact",
-                    bi(cfg.locale, "切换单双栏模式", "Toggle Slim / Dual"),
+                    &crate::t!("settings.general.hotkey_compact_label"),
                     &cfg.compact_hotkey,
                     false,
                     HotkeySlot::Compact,
@@ -108,7 +108,7 @@ impl SettingsView {
                 ),
                 slot_card(
                     "hotkey-row-pause",
-                    bi(cfg.locale, "暂停 / 恢复监听", "Pause / Resume Watch"),
+                    &crate::t!("settings.general.hotkey_pause_label"),
                     &cfg.pause_hotkey,
                     false,
                     HotkeySlot::Pause,
@@ -136,15 +136,15 @@ impl SettingsView {
                 cfg.hotkey_trigger_mode,
                 [
                     (
-                        bi(cfg.locale, "智能混合", "Smart Hybrid").to_owned(),
+                        crate::t!("settings.general.mode_hybrid_short").into_owned(),
                         HotkeyTriggerMode::SmartHybrid,
                     ),
                     (
-                        bi(cfg.locale, "按住显示", "Hold to Peek").to_owned(),
+                        crate::t!("settings.general.mode_hold_short").into_owned(),
                         HotkeyTriggerMode::HoldToPeek,
                     ),
                     (
-                        bi(cfg.locale, "点按切换", "Tap Toggle").to_owned(),
+                        crate::t!("settings.general.mode_toggle_short").into_owned(),
                         HotkeyTriggerMode::Toggle,
                     ),
                 ],

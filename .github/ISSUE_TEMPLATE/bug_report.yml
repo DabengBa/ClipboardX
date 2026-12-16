@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for helping improve **ClipboardX**! / 感谢反馈帮助改进 **ClipboardX**！
-        ClipboardX runs 100% offline with zero telemetry. Open **Settings → About → Diagnostics & Runtime Logs** (**设置 → 关于 → 环境诊断与运行日志**) to click **Copy Diagnostic Report** (**复制诊断报告**) in one click, or **Open Logs Folder** (**打开日志目录**) to attach `clipboardx.log` — zero clipboard records, vault credentials, window titles, or OS usernames are ever included.
+        ClipboardX runs 100% offline with zero telemetry. Open **Settings → About → Diagnostics & Runtime Logs** (**设置 → 关于 → 环境诊断与运行日志**) to click **Copy Diagnostic Report** (**复制诊断报告**) in one click, or **Open Logs Folder** (**打开日志目录**) to attach the latest `clipboardx.log.YYYY-MM-DD` (plus `clipboardx-ui.log.YYYY-MM-DD` on macOS/Linux dual-process or `clipboardx-crash.log` if present) — zero clipboard records, vault credentials, window titles, or OS usernames are ever included.
 
   - type: textarea
     id: summary
@@ -69,7 +69,7 @@ body:
     attributes:
       label: "Runtime Logs (Optional) / 运行日志（可选，排查崩溃/卡死/热键问题强烈推荐）"
       description: |
-        Click **Settings (⚙) → About → Diagnostics & Runtime Logs → Open Logs Folder** (**设置 → 关于 → 环境诊断与运行日志 → 打开日志目录**), then drag-and-drop `clipboardx.log` here or paste the relevant log lines around the issue timestamp.
-      placeholder: "Paste relevant lines from clipboardx.log or drag-and-drop the log file here..."
+        Click **Settings (⚙) → About → Diagnostics & Runtime Logs → Open Logs Folder** (**设置 → 关于 → 环境诊断与运行日志 → 打开日志目录**), then drag-and-drop the latest `clipboardx.log.YYYY-MM-DD` (and `clipboardx-ui.log.YYYY-MM-DD` / `clipboardx-crash.log` if present) here or paste the relevant log lines around the issue timestamp.
+      placeholder: "Paste relevant lines from clipboardx.log.YYYY-MM-DD / clipboardx-ui.log.YYYY-MM-DD or drag-and-drop the log file here..."
     validations:
       required: false

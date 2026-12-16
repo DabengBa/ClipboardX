@@ -17,7 +17,7 @@ use crate::runtime::UpdateStatus;
 
 use super::SettingsView;
 use super::about::REPO_URL;
-use super::shared::{bi, card_action_btn, spx};
+use super::shared::{card_action_btn, spx};
 
 const SUMMARY_MAX_ITEMS: usize = 5;
 
@@ -167,11 +167,7 @@ impl SettingsView {
                             .line_height(px(spx(s, 13.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_green_ink)
-                            .child(bi(
-                                cfg.locale,
-                                "● Ed25519 + SHA-256 已验签",
-                                "● Ed25519 + SHA-256 Verified",
-                            )),
+                            .child(crate::t!("settings.about.verified_sig_badge").into_owned()),
                     )
                     .child(settings_close_button(
                         "settings-release-notes-close-btn",
@@ -530,9 +526,9 @@ fn classify_section_heading(title: &str) -> ReleaseSectionTone {
     }
 }
 
-pub(super) fn parse_release_notes_sections(raw: &str, locale: Locale) -> Vec<ReleaseNotesSection> {
+pub(super) fn parse_release_notes_sections(raw: &str, _locale: Locale) -> Vec<ReleaseNotesSection> {
     let mut sections: Vec<ReleaseNotesSection> = Vec::new();
-    let default_title = bi(locale, "✨ 本次更新内容", "✨ What's New").to_owned();
+    let default_title = crate::t!("settings.about.release_notes_default_title").into_owned();
 
     for raw_line in raw.lines() {
         let line = raw_line.trim();
@@ -586,14 +582,7 @@ pub(super) fn parse_release_notes_sections(raw: &str, locale: Locale) -> Vec<Rel
         sections.push(ReleaseNotesSection {
             title: default_title,
             tone: ReleaseSectionTone::FeatureBlue,
-            items: vec![
-                bi(
-                    locale,
-                    "包含功能体验优化与稳定性改进。",
-                    "Includes usability improvements and stability fixes.",
-                )
-                .to_owned(),
-            ],
+            items: vec![crate::t!("settings.about.release_notes_fallback_item").into_owned()],
         });
     }
     sections

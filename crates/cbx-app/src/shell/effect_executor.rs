@@ -542,8 +542,8 @@ pub(super) fn schedule_main_window_hide(
 
         // On platforms with zero warm-standby grace (Linux), exit the ephemeral UI worker shortly
         // after panel dismissal so the kernel physically reclaims 100% of Vulkan/Mesa/Fontconfig
-        // pages immediately. Platforms with warm-standby grace (macOS 60s) stay warm for instant
-        // re-summoning and exit via `tick()` upon reaching 60s `DeepReclaimed`.
+        // pages immediately. Platforms with warm-standby grace (macOS 20s) stay warm for instant
+        // re-summoning and exit via `tick()` once the grace period elapses.
         let should_exit_immediately = effective_ephemeral_worker_warm_standby_secs() == 0
             && cx.update(|_| {
                 weak_ctrl

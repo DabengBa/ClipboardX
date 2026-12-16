@@ -13,7 +13,7 @@ use crate::platform_bridge::ui_weight_bold;
 use super::SettingsView;
 use super::shared::{
     SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
-    bento_switch_card, bi, recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner,
+    bento_switch_card, recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner,
     title_subtitle_stack, two_col_row,
 };
 
@@ -82,12 +82,8 @@ impl SettingsView {
         let row_a = two_col_row(
             self.config_switch_card(
                 "toggle-paste-plain-default",
-                bi(cfg.locale, "默认纯文本粘贴", "Paste Plain Text"),
-                bi(
-                    cfg.locale,
-                    "剥离网页与文档富文本样式",
-                    "Strip rich web and document styles",
-                ),
+                &crate::t!("settings.general.paste_plain_label"),
+                &crate::t!("settings.general.paste_plain_short_sub"),
                 cfg.paste_plain_text_by_default,
                 false,
                 s,
@@ -98,12 +94,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-move-to-top",
-                bi(cfg.locale, "用后移至列表顶部", "Move to Top on Use"),
-                bi(
-                    cfg.locale,
-                    "置顶与收藏项顺序保持不变",
-                    "Pinned item order stays intact",
-                ),
+                &crate::t!("settings.general.move_top_label"),
+                &crate::t!("settings.general.move_top_short_sub"),
                 cfg.move_to_top_on_use,
                 false,
                 s,
@@ -206,12 +198,8 @@ impl SettingsView {
         let row_b = two_col_row(
             self.config_switch_card(
                 "toggle-launch-startup",
-                bi(cfg.locale, "开机自动启动", "Launch at Startup"),
-                bi(
-                    cfg.locale,
-                    "登录系统后静默驻留后台",
-                    "Run silently in background on login",
-                ),
+                &crate::t!("settings.general.launch_startup_label"),
+                &crate::t!("settings.general.launch_startup_short_sub"),
                 cfg.launch_at_startup,
                 false,
                 s,
@@ -222,12 +210,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-show-tray-icon",
-                bi(cfg.locale, "系统托盘常驻", "Resident System Tray"),
-                bi(
-                    cfg.locale,
-                    "静默常驻内存 < 15 MB",
-                    "Low standby memory footprint",
-                ),
+                &crate::t!("settings.general.tray_resident_label"),
+                &crate::t!("settings.general.tray_resident_sub"),
                 cfg.show_tray_icon,
                 false,
                 s,

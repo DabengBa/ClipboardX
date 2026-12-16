@@ -9,7 +9,7 @@ pub(super) use cbx_ui_primitives::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, Locale};
+use cbx_model::{AppConfig, LayoutSpec};
 use cbx_ui_primitives::{
     ThemePalette, input_shield, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
@@ -22,15 +22,6 @@ use gpui_kit::{
 };
 
 use super::SettingsView;
-
-/// Selects a concise localized string literal matching `locale` when a micro-label does not
-/// carry a dedicated catalog entry.
-pub(super) const fn bi(locale: Locale, zh: &'static str, en: &'static str) -> &'static str {
-    match locale {
-        Locale::ZhCn => zh,
-        Locale::EnUs => en,
-    }
-}
 
 /// Renders two equal-width cards side by side inside a `ContentIsland`.
 pub(super) fn two_col_row(
@@ -564,11 +555,5 @@ mod tests {
         assert_eq!(next_cycle(OPTS, 0), 7);
         assert_eq!(next_cycle(OPTS, 999), 7);
         assert_eq!(next_cycle(&[], 42_u32), 42);
-    }
-
-    #[test]
-    fn bilingual_helper_selects_matching_locale_copy() {
-        assert_eq!(bi(Locale::ZhCn, "中文", "EN"), "中文");
-        assert_eq!(bi(Locale::EnUs, "中文", "EN"), "EN");
     }
 }

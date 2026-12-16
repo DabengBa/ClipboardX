@@ -15,7 +15,7 @@
 | **读取/解析失败语义为「未知」，绝非「空」** | 配置文件、密钥文件、更新状态文件或权限检查发生读取/解析错误时，**严禁当作“不存在/空列表”静默重建或放行**（Fail-Closed）；尤其是密钥与加密库，读取失败绝不得生成新密钥覆写旧库。 |
 | **绝不静默覆盖用户显式配置** | 新增默认值、配置迁移或自动策略时，必须显式测试“用户已手动设定不同值”的场景，确保不覆写用户意图。 |
 | **高频路径必须按调用频率计费** | 凡落入剪贴板轮询、热键回调、悬停/滚动每帧渲染、列表刷新的逻辑，必须严控分配与 I/O（采样指纹、自适应退避、预计算 `PreparedPreview`、有界 LRU），先做廉价短路检查再做重解析。 |
-| **三端差异严守单点隔离** | 平台差异只能落在 `crates/platform/{win,macos,linux}/*` 与 `PlatformCapabilities` / `cbx-shell-fsm::policy`；严禁在 `cbx-engine`、`cbx-storage-*`、`cbx-ocr`、`cbx-updater`、`cbx-ui-primitives`、`cbx-app` 业务层散落 `#[cfg(target_os)]`。 |
+| **三端差异严守单点隔离** | 平台差异只能落在 `crates/platform/cbx-platform-{win,macos,linux}` 与 `PlatformCapabilities` / `cbx-shell-fsm::policy`；严禁在 `cbx-engine`、`cbx-storage`、`cbx-sync`、`cbx-ocr`、`cbx-updater`、`cbx-ui-primitives`、`cbx-app` 业务层散落 `#[cfg(target_os)]`。 |
 | **不盲信抽象层，按目标 OS/应用真实行为验证** | 与外部桌面应用、OS 协议、签名/打包机制交互时，必须查清真实字段值与系统行为（如 `CanIncludeInClipboardHistory == 0`、`NSPasteboard.changeCount`、`App Translocation`、`$APPIMAGE`），绝不靠猜。 |
 
 ---
@@ -41,7 +41,7 @@
      cargo clippy --workspace --all-targets -- -D warnings
      cargo test --workspace --all-targets
      ```
-   - 改动涉及 `crates/platform/macos/*`、`crates/platform/linux/*`、`cbx-updater` 或 `cfg(unix)` 分支时，在 Windows 宿主机须使用 `cargo clippy --target {aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu} -- -D warnings` 对平台包与门面包做交叉静态校验。
+   - 改动涉及 `crates/platform/cbx-platform-macos`、`crates/platform/cbx-platform-linux`、`cbx-updater` 或 `cfg(unix)` 分支时，在 Windows 宿主机须使用 `cargo clippy --target {aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu} -- -D warnings` 对平台包与门面包做交叉静态校验。
    - 未能在真机 macOS/Linux 实测的行为，**必须在 Commit Body 与汇报中如实写明“未真机实测”**，严禁夸大验证范围。
 
 ---

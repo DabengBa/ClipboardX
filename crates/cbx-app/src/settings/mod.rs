@@ -45,7 +45,7 @@ use crate::platform_bridge::{platform_meta_key_label, ui_weight_bold};
 use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
-use self::shared::{CloseCallback, bi, set_input_placeholder, spx, subscribe_enter_submit};
+use self::shared::{CloseCallback, set_input_placeholder, spx, subscribe_enter_submit};
 use self::sync_card::build_sync_input_entities;
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
@@ -167,24 +167,14 @@ impl SettingsView {
             cx,
         );
         let vault_old_pass_input = make_input(
-            bi(
-                cfg.locale,
-                "输入当前主密码...",
-                "Enter current master passphrase...",
-            )
-            .to_owned(),
+            crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
             None,
             true,
             window,
             cx,
         );
         let vault_new_pass_input = make_input(
-            bi(
-                cfg.locale,
-                "输入新主密码（至少 4 位）...",
-                "Enter new master passphrase (min 4 chars)...",
-            )
-            .to_owned(),
+            crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
             None,
             true,
             window,
@@ -445,7 +435,6 @@ impl SettingsView {
 
     /// Synchronizes input placeholder texts after an interactive UI locale change.
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let locale = self.runtime.snapshot_config().locale;
         for (input, text) in [
             (
                 &self.blacklist_input,
@@ -465,21 +454,11 @@ impl SettingsView {
             ),
             (
                 &self.vault_old_pass_input,
-                bi(
-                    locale,
-                    "输入当前主密码...",
-                    "Enter current master passphrase...",
-                )
-                .to_owned(),
+                crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
             ),
             (
                 &self.vault_new_pass_input,
-                bi(
-                    locale,
-                    "输入新主密码（至少 4 位）...",
-                    "Enter new master passphrase (min 4 chars)...",
-                )
-                .to_owned(),
+                crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
             ),
             (
                 &self.external_editor_input,

@@ -15,9 +15,8 @@ use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bi,
-    card_action_btn, recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner,
-    title_subtitle_stack,
+    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn,
+    recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner, title_subtitle_stack,
 };
 
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 10, 15, 30, 60];
@@ -110,11 +109,7 @@ impl SettingsView {
         } else {
             crate::t!("vault.status_locked_pill").into_owned()
         };
-        let status_sub = bi(
-            cfg.locale,
-            "独立 ChaCha20 信封加密 · 密钥内存经 Zeroizing 自动擦除",
-            "Independent ChaCha20 envelope encryption · Zeroizing memory wipe",
-        );
+        let status_sub = crate::t!("settings.vault_privacy.vault_envelope_sub");
 
         let pw_btn_label = if has_envelope {
             crate::t!("settings.vault_privacy.change_pass").into_owned()
@@ -154,7 +149,7 @@ impl SettingsView {
                     )
                     .child(title_subtitle_stack(
                         status_headline,
-                        Some(status_sub.to_owned()),
+                        Some(status_sub.into_owned()),
                         11.0,
                         9.0,
                         bold,
@@ -207,20 +202,13 @@ impl SettingsView {
                         !unlocked,
                         false,
                         s,
-                        cx.listener({
-                            let locale = cfg.locale;
-                            move |this, _, _, cx| {
-                                let _ = rt_lock.engine.lock_vault();
-                                rt_lock.notify_daemon_vault_locked();
-                                rt_lock.notify_ui(UiEvent::HistoryUpdated);
-                                let msg = bi(
-                                    locale,
-                                    "账号保险箱已立即锁定并擦除内存密钥",
-                                    "Account vault locked and memory keys wiped",
-                                )
-                                .to_owned();
-                                this.show_feedback_toast(msg, false, cx);
-                            }
+                        cx.listener(move |this, _, _, cx| {
+                            let _ = rt_lock.engine.lock_vault();
+                            rt_lock.notify_daemon_vault_locked();
+                            rt_lock.notify_ui(UiEvent::HistoryUpdated);
+                            let msg =
+                                crate::t!("settings.vault_privacy.locked_wiped_toast").into_owned();
+                            this.show_feedback_toast(msg, false, cx);
                         }),
                     )),
             )
@@ -232,12 +220,7 @@ impl SettingsView {
             .reason_locale_key()
             .map(|k| crate::i18n::translate(k).into_owned())
             .unwrap_or_else(|| {
-                bi(
-                    cfg.locale,
-                    "DEK 托管系统密钥环，或按空闲超时自动上锁验证主口令",
-                    "System keychain DEK or idle timeout passphrase verification",
-                )
-                .to_owned()
+                crate::t!("settings.vault_privacy.unlock_strategy_sub").into_owned()
             });
 
         let timeout_seg_label = match cfg.locale {
@@ -252,7 +235,7 @@ impl SettingsView {
         };
         let pol_items: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
-                bi(cfg.locale, "免密本机", "Trusted").to_owned(),
+                crate::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
                     && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                 Rc::new(cx.listener({
@@ -291,7 +274,7 @@ impl SettingsView {
                 })),
             ),
             (
-                bi(cfg.locale, "单次会话", "Session").to_owned(),
+                crate::t!("settings.vault_privacy.policy_session_short").into_owned(),
                 cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                 Rc::new(cx.listener(move |_, _, _, cx| {
                     let _ = rt_pol.engine.clear_vault_trusted_cache();
@@ -304,7 +287,7 @@ impl SettingsView {
         ];
 
         let unlock_policy_card = bento_horizontal_card(
-            bi(cfg.locale, "解锁方式策略", "Unlock Strategy"),
+            &crate::t!("settings.vault_privacy.unlock_strategy_label"),
             None,
             Some(&policy_sub),
             segmented_track_bar("vault-policy-seg", pol_spec, bold, pol_items, palette),
@@ -347,7 +330,7 @@ impl SettingsView {
                 el.child(status_banner(msg, bg, fg, s, false))
             })
             .child(sec_head(
-                bi(cfg.locale, "解锁与超时策略", "Unlock & Timeout Policy"),
+                &crate::t!("settings.vault_privacy.section_unlock_head"),
                 None,
                 s,
                 bold,
@@ -379,11 +362,7 @@ impl SettingsView {
                 },
             )
             .child(sec_head(
-                bi(
-                    cfg.locale,
-                    "敏感连填与内存防护",
-                    "Autofill & Clipboard Hygiene",
-                ),
+                &crate::t!("settings.vault_privacy.section_autofill_head"),
                 None,
                 s,
                 bold,

@@ -17,8 +17,8 @@ use crate::runtime::{StorageBreakdown, UiEvent};
 
 use super::SettingsView;
 use super::shared::{
-    bento_subcard, bi, card_action_btn, next_cycle, recessed_input_slot, sec_head, spx,
-    status_banner, title_subtitle_stack, tone_badge,
+    bento_subcard, card_action_btn, next_cycle, recessed_input_slot, sec_head, spx, status_banner,
+    title_subtitle_stack, tone_badge,
 };
 
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
@@ -220,11 +220,7 @@ impl SettingsView {
             .child(self.render_data_dir_card(s, bold, palette, cx))
             .child(self.render_e2ee_webdav_sync_section(cfg, s, bold, palette, cx))
             .child(sec_head(
-                bi(
-                    cfg.locale,
-                    ".cbx 离线加密归档 & Ditto 迁移",
-                    ".cbx Encrypted Archive & Ditto Migration",
-                ),
+                &crate::t!("settings.storage.archive_section_head"),
                 None,
                 s,
                 bold,
@@ -764,7 +760,7 @@ impl SettingsView {
 
     fn render_ditto_migration_card(
         &self,
-        cfg: &AppConfig,
+        _cfg: &AppConfig,
         ui_scale: f32,
         bold_weight: FontWeight,
         palette: &ThemePalette,
@@ -775,20 +771,11 @@ impl SettingsView {
         let is_importing = self.ditto_importing;
 
         let title = if detected_ditto.is_some() {
-            bi(
-                cfg.locale,
-                "已检测到本机 Ditto.db（流式迁移）",
-                "Local Ditto.db Detected (Streaming)",
-            )
-            .to_owned()
+            crate::t!("settings.storage.ditto_detected_title").into_owned()
         } else {
             crate::t!("settings.storage.ditto_title").into_owned()
         };
-        let subtitle = bi(
-            cfg.locale,
-            "只读导入文本/图片/分组/收藏与备注，自动去重",
-            "Read-only import of clips, images, groups, and pins",
-        );
+        let subtitle = crate::t!("settings.storage.ditto_short_sub");
 
         bento_subcard(9.0, 12.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
             .child(
@@ -800,7 +787,7 @@ impl SettingsView {
                     .gap(px(spx(s, 8.0)))
                     .child(title_subtitle_stack(
                         title,
-                        Some(subtitle.to_owned()),
+                        Some(subtitle.into_owned()),
                         10.5,
                         9.0,
                         bold_weight,
@@ -817,7 +804,7 @@ impl SettingsView {
                             .when_some(detected_ditto, |row, path| {
                                 row.child(card_action_btn(
                                     "settings-ditto-quick-import",
-                                    bi(cfg.locale, "一键导入", "Quick Import"),
+                                    &crate::t!("settings.storage.ditto_quick_short_btn"),
                                     25.0,
                                     9.0,
                                     9.5,
@@ -834,7 +821,7 @@ impl SettingsView {
                             })
                             .child(card_action_btn(
                                 "settings-ditto-choose-import",
-                                bi(cfg.locale, "选择文件...", "Choose File..."),
+                                &crate::t!("settings.storage.ditto_choose_short_btn"),
                                 25.0,
                                 8.0,
                                 9.5,

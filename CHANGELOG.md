@@ -54,7 +54,7 @@
 
 ### 🧭 定位到时间线、轻量来源窗口标题与快捷交互升级（#12, #38）
 - **「定位到时间线」、轻量来源窗口标题与单栏右键防误关（#12）**：搜索/筛选态按需提供「定位到时间线」（单栏外置右键菜单 / 双栏右栏顶部芯片），一键清空筛选、自动扩展深层历史窗口、居中高亮并防鼠标被动悬停覆盖，再次点击当前激活 Tab 平滑回顶；双栏右栏与单栏 Hover 预览新增清理后的轻量来源窗口标题（自动剔除无痕模式/敏感凭据/疑似密钥与云同步、全仓静态门禁保证日志零明文）；修复单栏外置右键弹窗弹出瞬间被焦点轮询误关。
-- **`Cmd/Ctrl+Enter` 仅复制并收起、顶栏全图标 Tooltip 与 macOS 原生生态（#38, #40, #41, #42）**：新增 **`⌘Enter` / `Ctrl+Enter`** 仅复制并自动收起面板（保留 `Enter` 默认直贴、`Shift+Enter` 纯文本直贴、`Cmd/Ctrl+C` 仅复制保窗，支持搜索框聚焦与多选合并并同步快捷键速查表）；顶栏 9 个纯图标按钮全量补齐主题同步悬停 Tooltip；macOS 菜单栏切换系统自适应着色品牌剪影模板图标，并正式上线官方 Homebrew Cask（`GXSZone/clipboardx/clipboardx` 与 `clipboardx@beta`）及发布后自动同步校验值。
+- **`Cmd/Ctrl+Enter` 仅复制并收起、顶栏全图标 Tooltip 与 macOS 原生生态（#38, #40, #41, #42）**：新增 **`⌘Enter` / `Ctrl+Enter`** 仅复制并自动收起面板（保留 `Enter` 默认直贴、`Shift+Enter` 纯文本直贴、`Cmd/Ctrl+C` 仅复制保窗，支持搜索框聚焦与多选合并并同步快捷键速查表）；顶栏 9 个纯图标按钮全量补齐主题同步悬停 Tooltip；macOS 菜单栏切换系统自适应着色品牌剪影模板图标，并正式上线官方 Homebrew Cask（先执行 `brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git`，再按需安装 `gxszone/clipboardx/clipboardx` 或 `gxszone/clipboardx/clipboardx@beta`）及发布后自动同步校验值。
 
 ### 🙏 社区致谢
 衷心感谢 `@ye4241`（PR #40 / #41 / #42 与 macOS 真机实测）、`@SHENRUN622`（Issue #44 与 PR #45）、`@lhuanyun`（Issue #39 深度性能体检）、`@tonghejiao`（Issue #36 / #38）与 `@kadidalax`（Issue #12）的宝贵反馈与贡献！
@@ -92,7 +92,7 @@
 - 完善单栏外置右键弹窗与主面板的焦点协同、6px 间隙保护、外点宽限期及主窗 `Esc` 优先关闭逻辑，彻底消除弹出瞬间被焦点轮询误关的问题；同时维持“仅单栏用右键菜单、双栏由右栏操作”的清晰交互边界。
 
 ### 🍺 macOS Homebrew Cask 与 Beta 通道支持（PR #40 / #41，鸣谢 `@ye4241`）
-- 新增官方 Homebrew Cask 配方，支持通过 `brew install --cask GXSZone/clipboardx/clipboardx`（稳定版）与 `brew install --cask GXSZone/clipboardx/clipboardx@beta`（测试版）安装、升级与清理，且发布流水线在发版后自动同步对应通道 Cask 与校验值；README 同步保留 `xattr -dr com.apple.quarantine` 备选命令。
+- 新增官方 Homebrew Cask 配方，首次执行 `brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git` 后，支持通过 `brew install --cask gxszone/clipboardx/clipboardx`（稳定版）与 `brew install --cask gxszone/clipboardx/clipboardx@beta`（测试版）安装、升级与清理，且发布流水线在发版后自动同步对应通道 Cask 与校验值；README 同步保留 `xattr -dr com.apple.quarantine` 备选命令。
 
 ---
 

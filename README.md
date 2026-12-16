@@ -46,8 +46,8 @@
 
 ## Core Features
 
-- **Native Rust + GPUI Low Memory Footprint**: Pure native GPU-accelerated rendering with measured Private Working Set around **2.2 MB** in standby capsule mode and **< 20 MB** peak across active multi-window interactions.
-- **Floating Panel ↔ Liquid Frosted Capsule & Custom Popup Position**: Automatically glides into a `38×58` edge-docked glass capsule on blur, pulses softly on every new copy, pops back on hover, and supports edge-snapping drag; choose between **Auto Edge**, **Follow Cursor**, or **Remember Last Position** when summoning, and press `Ctrl + \` for `180ms` dual (`768×440`) ↔ compact (`336×440`) morphing.
+- **Native Rust + GPUI Low Memory Footprint**: Pure native GPUI rendering (Direct3D GPU on Windows, default zero-GPU 2D dirty-rect software rasterizer on macOS `IOSurface` and Linux `shm`, plus zero-GPU resident thin daemon `clipboardx-daemon` on macOS/Linux) with single-digit MiB standby footprint (~2.2 MB Private Working Set on Windows, ~7.2 MB daemon-only on macOS) and low active peaks.
+- **Floating Panel ↔ Liquid Frosted Capsule & 4 Popup Positions**: Automatically glides into a `38×58` edge-docked glass capsule on blur, pulses softly on every new copy, pops back on hover, and supports edge-snapping drag; choose among **Auto Edge**, **Follow Cursor**, **Follow Input Caret**, or **Remember Last Position** when summoning, and press `Ctrl + \` for `180ms` dual (`768×440`) ↔ compact (`336×440`) morphing.
 - **Desktop Stickers (Pin to Screen)**: Pin any screenshot, text/code snippet, file list, or color swatch onto your desktop in independent borderless always-on-top floating windows (`Ctrl + T`, right-click menu, or preview button); supports drag-anywhere, wheel zoom (`50%–250%`), `Ctrl + Wheel` opacity (`30%–100%`), one-click copy/OCR, and configurable double-click close & default opacity.
 - **Global Proportional UI Scale & Custom Palette**: Customize global UI scaling (`90%–150%` in 5% steps) so window geometry, fonts, row heights, and spacing scale together cleanly on HiDPI displays; pick any custom `#HEX` **Panel Surface** and **Accent Color** (plus curated low-saturation presets) with automatic WCAG contrast protection and 4-level borderless tonal derivation.
 - **Smart Hybrid Hotkey & Direct Paste**: `Alt + V` (`Cmd + Shift + V` on macOS, plus optional Windows `Win + V` override) taps to toggle and holds to peek with OS auto-repeat suppression; click or press `Enter` to paste straight into your previous window, or hit `Ctrl + 1~9` for instant top-9 paste.
@@ -63,8 +63,10 @@
 | `Alt + V` (`Cmd + Shift + V` on macOS) | Smart Hybrid summon / hide (tap to toggle, hold to peek) |
 | `Ctrl + \` | `180ms` morph between `768×440` dual-pane and `336×440` compact view |
 | `Ctrl + Alt + P` | Pause / resume clipboard monitoring |
+| `Ctrl + Shift + G` (`Cmd + Shift + G` on macOS) | Advance sequential paste queue (auto-paste next queued clip) |
 | `Enter` / Left-Click | Direct paste into previous window (**Auto-Fill** in Vault) |
 | `Shift + Enter` | Paste plain text (or password only in Vault) |
+| `Ctrl + Enter` (`Cmd + Enter` on macOS) | Copy selected item(s) only without auto-paste and dismiss panel |
 | `Ctrl + 1` – `Ctrl + 9` | Direct-paste item #1 – #9 immediately |
 | `Ctrl + T` (`Cmd + T` on macOS) | Pin selected item to screen as an always-on-top desktop sticker |
 | `Ctrl + P` / `Ctrl + S` (`Cmd + P` / `Cmd + S` on macOS) | Pin selected item to top of list / toggle `★ Favorites` |
@@ -131,7 +133,7 @@ ClipboardX uses a **14-crate three-tier isolated architecture** with a strict DA
 | `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), word splitter, `.cbx` archives, unwind parser bulkhead, and single-writer `CoreEngineActor` |
 | `cbx-shell-fsm` | Pure functional window-shell state machine, focus arbitration, hover-triangle geometry, and sequential paste queue (zero UI dependency) |
 | `cbx-ui-primitives` | Lean `gpui-kit` visual primitives, cached tonal palettes, local SVG icons, spring motion tokens, and proportional `UiScale` |
-| `cbx-app` | GPUI desktop host (`clipboardx` binary, zero `rusqlite`, zero `target_os`) assembling resident panel, dock capsule, dual-pane batch manager, stickers, color loupe, vault, and settings |
+| `cbx-app` | GPUI desktop host (`clipboardx` UI binary + zero-GPU resident `clipboardx-daemon`, zero `rusqlite`, zero `target_os`) assembling resident panel, dock capsule, dual-pane batch manager, stickers, color loupe, vault, and settings |
 
 ---
 

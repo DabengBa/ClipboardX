@@ -15,7 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, PathPromptOptions, SharedString, div, px};
 
 use super::SettingsView;
-use super::shared::{bento_subcard, bi, card_action_btn, spx, tone_badge};
+use super::shared::{bento_subcard, card_action_btn, spx, tone_badge};
 use super::storage::format_storage_bytes;
 
 pub(super) fn localized_source_badge(
@@ -373,13 +373,8 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| {
                         match rt_open.platform.system.reveal_file_in_os(&dir_for_open) {
                             Ok(()) => {
-                                let locale = rt_open.snapshot_config().locale;
-                                let msg = bi(
-                                    locale,
-                                    "已在系统文件管理器中打开数据目录",
-                                    "Opened data directory in system file manager",
-                                )
-                                .to_owned();
+                                let msg = crate::t!("settings.storage.opened_data_dir_toast")
+                                    .into_owned();
                                 this.show_feedback_toast(msg, false, cx);
                             }
                             Err(err) => {

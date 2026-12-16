@@ -15,9 +15,8 @@ use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, bi,
-    card_action_btn, colored_removable_chip, recessed_input_slot, sec_head, sec_pill_btn, spx,
-    two_col_row,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, card_action_btn,
+    colored_removable_chip, recessed_input_slot, sec_head, sec_pill_btn, spx, two_col_row,
 };
 
 const MAX_IGNORE_REGEX_PATTERN_BYTES: usize = 512;
@@ -118,23 +117,14 @@ impl SettingsView {
             .reason_locale_key()
             .map(|k| crate::i18n::translate(k).into_owned())
             .unwrap_or_else(|| {
-                bi(
-                    cfg.locale,
-                    "共享桌面时自动隐身",
-                    "Hide panel during screen share",
-                )
-                .to_owned()
+                crate::t!("settings.vault_privacy.screen_capture_short_sub").into_owned()
             });
 
         let rt_capture = Rc::clone(&self.runtime);
         let sw_row_1 = two_col_row(
             bento_switch_card(
                 "toggle-hide-screen-capture",
-                bi(
-                    cfg.locale,
-                    "防录屏 / 共享屏幕保护",
-                    "Screen Capture Protection",
-                ),
+                &crate::t!("settings.vault_privacy.screen_capture_label"),
                 &capture_sub,
                 supports_capture && cfg.hide_from_screen_capture,
                 !supports_capture,
@@ -157,12 +147,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-filter-sensitive-secrets",
-                bi(cfg.locale, "跳过高危密钥与私钥", "Skip High-Risk Secrets"),
-                bi(
-                    cfg.locale,
-                    "拦截 PEM / AWS / GitHub",
-                    "Drop PEM, AWS, and GitHub keys",
-                ),
+                &crate::t!("settings.vault_privacy.skip_secrets_label"),
+                &crate::t!("settings.vault_privacy.skip_secrets_short_sub"),
                 cfg.filter_sensitive_secrets,
                 false,
                 s,
@@ -178,12 +164,8 @@ impl SettingsView {
         let sw_row_2 = two_col_row(
             self.config_switch_card(
                 "toggle-ignore-confidential",
-                bi(cfg.locale, "忽略密码管理器协议", "Honor Confidential Flag"),
-                bi(
-                    cfg.locale,
-                    "ConcealedType 原生跳过",
-                    "Skip OS concealed clipboard marks",
-                ),
+                &crate::t!("settings.vault_privacy.confidential_flag_label"),
+                &crate::t!("settings.vault_privacy.confidential_flag_sub"),
                 cfg.ignore_confidential_clipboard,
                 false,
                 s,
@@ -194,12 +176,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-ignore-private-browsing",
-                bi(cfg.locale, "忽略浏览器无痕窗口", "Ignore Private Browsing"),
-                bi(
-                    cfg.locale,
-                    "跳过 InPrivate 隐私窗",
-                    "Skip Incognito & InPrivate copies",
-                ),
+                &crate::t!("settings.vault_privacy.private_browsing_label"),
+                &crate::t!("settings.vault_privacy.private_browsing_short_sub"),
                 cfg.ignore_private_browsing,
                 false,
                 s,
@@ -216,7 +194,7 @@ impl SettingsView {
         let sw_row_3 = two_col_row(
             bento_switch_card(
                 "toggle-mask-sensitive-preview",
-                bi(cfg.locale, "敏感凭据列表脱敏", "Mask Sensitive Previews"),
+                &crate::t!("settings.vault_privacy.mask_preview_label"),
                 &crate::t!("settings.vault_privacy.mask_sensitive_sub"),
                 cfg.mask_sensitive_preview,
                 false,
@@ -594,11 +572,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                bi(
-                    cfg.locale,
-                    "隐私防误采与安全防护",
-                    "Privacy Capture & Secret Filtering",
-                ),
+                &crate::t!("settings.vault_privacy.section_privacy_head"),
                 None,
                 s,
                 bold,

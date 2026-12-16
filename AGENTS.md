@@ -36,7 +36,7 @@ crates/
 ├── cbx-engine/                   # [forbid(unsafe)] SoA 热索引 + 多维检索与语义解析 + 单写者 CoreEngineActor 发布 ArcSwap 快照
 ├── cbx-shell-fsm/                # [forbid(unsafe)] 纯函数窗口外壳状态机与确定性键盘焦点栈（零 UI 依赖）
 ├── cbx-ui-primitives/            # [forbid(unsafe)] 瘦身 gpui-kit 视觉原语、色阶缓存、精选本地 SVG、物理弹簧与统一 UiScale
-└── cbx-app/                      # [forbid(unsafe)] GPUI 桌面端主机（[[bin]] name = "clipboardx"，零 rusqlite，零 target_os，单写者/FocusDriver/EffectExecutor）
+└── cbx-app/                      # [forbid(unsafe)] GPUI 桌面端主机（[[bin]] `clipboardx` + 零 GPU 薄守护 `clipboardx-daemon`，零 rusqlite，零 target_os，单写者/FocusDriver/EffectExecutor）
 ```
 
 **严格 DAG 依赖边（严禁反向、越层或循环依赖）**：
@@ -47,7 +47,7 @@ crates/
 - `cbx-updater`：仅依赖 `cbx-model` + `cbx-platform-shared`。
 - `cbx-sync`：仅依赖 `cbx-model` + `cbx-storage`。
 - `cbx-engine`：仅依赖 `cbx-model` + `cbx-storage`（及可选 `cbx-sync`）。
-- `cbx-app`：仅依赖纯安全门面与业务层，严禁直接依赖 `rusqlite` 或任何 OS 实现包 `cbx-platform-{win,macos,linux}`。
+- `cbx-app`：仅依赖纯安全门面（`cbx-platform` / `cbx-platform-shared`）与业务层，严禁直接依赖 `rusqlite` 或任何 OS 实现包 `cbx-platform-{win,macos,linux}`。
 
 **单点排障铁律**：Windows / macOS / Linux 任一平台故障只在对应 `cbx-platform-{win,macos,linux}` 唯一的故障域单文件内修复，绝不波及同包兄弟能力文件、核心业务与其他两端（详表见 [docs/subsystems/platform-isolation.md](docs/subsystems/platform-isolation.md)）。
 

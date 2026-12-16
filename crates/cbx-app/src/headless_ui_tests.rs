@@ -1185,11 +1185,12 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 4);
 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
+    // Tightening `retention.max_items` triggers immediate pruning in `CoreEngine::update_config`.
     runtime.update_config(|c| c.retention.max_items = 1);
-    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
     let _ = runtime.engine.sync_barrier();
     assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 1);
     assert_eq!(runtime.render_snapshot().total_clip_count, 3);
+    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 0);
 
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
