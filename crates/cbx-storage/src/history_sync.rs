@@ -9,13 +9,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::crypto::sha256_hex;
+use crate::history_formats::append_sync_oplog_tx;
 use crate::history_repo::{HistoryStore, current_unix_ms};
 
 /// Maximum inline byte budget (`64 KiB`) for canonical text/rich-text representations inside a
 /// [`SyncFormatPayload`]; larger payloads and all `image/png` representations reference CAS blobs.
 pub const SYNC_INLINE_FORMAT_MAX_BYTES: usize = 64 * 1024;
 
+/// Reserved `sync_oplog.sync_uuid` prefix for causal custom-group lifecycle operations.
+pub const GROUP_SYNC_OP_UUID_PREFIX: &str = "group-op:";
+
 const SYNC_NODE_ID_META_KEY: &str = "sync_node_id";
+
+/// Cross-device custom group lifecycle operation carried inside [`SyncBatchEvent::group_op`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SyncGroupOp {
+    Create { name: String },
+    Rename { from_name: String, to_name: String },
+    Delete { name: String },
+}
+
+/// Records a causal custom-group lifecycle operation in `sync_oplog` inside an active transaction.
+pub(crate) fn append_group_sync_op_tx(
+    tx: &rusqlite::Transaction<'_>,
+    hlc_clock: &str,
+    op: &SyncGroupOp,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let sync_uuid = format!("{GROUP_SYNC_OP_UUID_PREFIX}{hlc_clock}");
+    let payload = serde_json::to_string(op)
+        .map_err(|err| StorageError::Database(format!("serialize SyncGroupOp: {err}")))?;
+    append_sync_oplog_tx(
+        tx,
+        &sync_uuid,
+        SyncOpKind::Metadata,
+        hlc_clock,
+        &payload,
+        now_ms,
+    )
+}
 
 /// Cross-platform canonical format representation carried inside a [`SyncClipEnvelope`].
 ///
@@ -68,6 +101,8 @@ pub struct SyncBatchEvent {
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<SyncClipEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_op: Option<SyncGroupOp>,
 }
 
 impl SyncBatchEvent {
@@ -328,9 +363,18 @@ mod tests {
 
         let (exported, max_seq) = store_a.export_sync_events_since(0, 100)?;
         assert!(max_seq >= 4);
-        assert_eq!(exported.len(), 1);
+        assert_eq!(exported.len(), 2);
+        assert!(exported.iter().any(|e| {
+            e.group_op
+                == Some(SyncGroupOp::Create {
+                    name: "Architecture".to_owned(),
+                })
+        }));
 
-        let ev = &exported[0];
+        let ev = exported
+            .iter()
+            .find(|e| e.clip.is_some())
+            .ok_or("expected clip sync event")?;
         let clip = ev.clip.as_ref().ok_or("expected clip envelope")?;
         assert_eq!(clip.formats.len(), 2, "NativeRaw stream must be stripped");
         assert!(clip.formats.iter().all(|f| f.format_name != "Biff12"));

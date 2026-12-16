@@ -44,11 +44,13 @@ impl CoreEngine {
         transport: &dyn SyncTransport,
         e2ee_passphrase: &[u8],
     ) -> Result<SyncRunReport, ClipboardXError> {
-        let report = E2eeSyncCoordinator::sync_once(
+        let device_name = self.config().sync_device_name.trim();
+        let report = E2eeSyncCoordinator::sync_once_with_device_name(
             self.service().store(),
             transport,
             e2ee_passphrase,
             now_unix_ms(),
+            (!device_name.is_empty()).then_some(device_name),
         )?;
         if report.pulled_events > 0 {
             self.reload_from_storage()?;

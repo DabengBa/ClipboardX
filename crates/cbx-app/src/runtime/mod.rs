@@ -9,7 +9,7 @@ pub(crate) mod external_editor;
 pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 mod services;
-pub(crate) mod storage_worker;
+pub mod storage_worker;
 mod updater_worker;
 
 use std::cell::RefCell;
@@ -65,8 +65,11 @@ use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
 pub use self::storage_worker::SyncCredentialsStore;
 use self::storage_worker::spawn_isolated_engine_actor_with_cap;
+use self::updater_worker::{
+    PeriodicWebDavSyncDeps, spawn_background_maintenance, spawn_periodic_update_check,
+    spawn_periodic_webdav_sync,
+};
 pub(crate) use self::updater_worker::{load_fresh_pending_update, save_or_clear_pending_update};
-use self::updater_worker::{spawn_background_maintenance, spawn_periodic_update_check};
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +503,7 @@ impl AppRuntime {
             UpdateStatus::Idle
         };
         let update_status = Arc::new(Mutex::new(initial_update_status));
+        let sync_in_flight_depth = Arc::new(AtomicUsize::new(0));
         let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
@@ -526,6 +530,16 @@ impl AppRuntime {
                 ui_tx.clone(),
                 Arc::clone(&ui_wakeup),
             );
+
+            spawn_periodic_webdav_sync(PeriodicWebDavSyncDeps {
+                platform: Arc::clone(&platform),
+                engine: engine.clone(),
+                config: Arc::clone(&shared_config),
+                sync_credentials: sync_credentials.clone(),
+                sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
+                ui_tx: ui_tx.clone(),
+                ui_wakeup: Arc::clone(&ui_wakeup),
+            });
 
             spawn_background_maintenance(updater_worker::BackgroundMaintenanceDeps {
                 platform: Arc::clone(&platform),
@@ -566,7 +580,7 @@ impl AppRuntime {
             update_status,
             update_banner_dismissed: AtomicBool::new(false),
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
-            sync_in_flight_depth: Arc::new(AtomicUsize::new(0)),
+            sync_in_flight_depth,
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,

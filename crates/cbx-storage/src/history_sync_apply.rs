@@ -13,13 +13,14 @@ use serde_json::json;
 
 use crate::history_eviction_pool::{normalize_tag_input, resolve_or_insert_tag_tx};
 use crate::history_formats::{
-    NewFormatRecord, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
-    replace_item_formats_tx,
+    NewFormatRecord, append_sync_oplog_tx, collect_item_format_blob_hashes_tx,
+    merge_missing_item_formats_tx, replace_item_formats_tx,
 };
-use crate::history_maintenance::shift_pin_neighbors;
+use crate::history_maintenance::{shift_pin_neighbors, validate_group_name};
 use crate::history_repo::HistoryStore;
 use crate::history_sync::{
-    SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, sanitize_meta_json_for_sync,
+    SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, SyncGroupOp,
+    sanitize_meta_json_for_sync,
 };
 
 struct LocalMatchRow {
@@ -68,6 +69,10 @@ impl HistoryStore {
         })?;
         let canonical_remote_hlc = remote_ts.encode_sortable();
         let _ = self.hlc_clock().observe_remote(remote_ts, now_ms);
+
+        if let Some(ref group_op) = event.group_op {
+            return self.apply_remote_group_op(group_op, now_ms);
+        }
 
         if event.op_kind == SyncOpKind::Tombstone {
             return self.apply_remote_tombstone(sync_uuid, &canonical_remote_hlc, now_ms);
@@ -136,7 +141,27 @@ impl HistoryStore {
                             "relabel superseded conflict content_hash: {err}"
                         ))
                     })?;
+                    if !conflict.sync_uuid.is_empty() && conflict.sync_uuid != sync_uuid {
+                        let supersede_hlc = self.next_hlc_sortable(now_ms);
+                        let payload = json!({
+                            "reason": "superseded_by_hash_conflict",
+                            "winner_uuid": sync_uuid,
+                        })
+                        .to_string();
+                        append_sync_oplog_tx(
+                            &tx,
+                            &conflict.sync_uuid,
+                            SyncOpKind::Tombstone,
+                            &supersede_hlc,
+                            &payload,
+                            now_ms,
+                        )?;
+                    }
                 }
+
+                let superseded_uuid = (!existing.sync_uuid.is_empty()
+                    && existing.sync_uuid != sync_uuid)
+                    .then(|| existing.sync_uuid.clone());
 
                 let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), now_ms)?;
                 let next_pin = shift_pin_neighbors(&tx, old_pin, clip.pin_order)?;
@@ -244,6 +269,25 @@ impl HistoryStore {
                 }
 
                 replace_item_tags_silent_tx(&tx, existing.id, &clip.tags, now_ms)?;
+
+                if let Some(old_uuid) = superseded_uuid {
+                    // Broadcast a tombstone for the superseded duplicate UUID so third peers
+                    // never resurrect a later-deleted item through the retired UUID.
+                    let supersede_hlc = self.next_hlc_sortable(now_ms);
+                    let payload = json!({
+                        "reason": "superseded_by_hash_merge",
+                        "winner_uuid": sync_uuid,
+                    })
+                    .to_string();
+                    append_sync_oplog_tx(
+                        &tx,
+                        &old_uuid,
+                        SyncOpKind::Tombstone,
+                        &supersede_hlc,
+                        &payload,
+                        now_ms,
+                    )?;
+                }
 
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("commit remote update tx: {err}"))
@@ -379,6 +423,133 @@ impl HistoryStore {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         Ok(deleted_active)
+    }
+
+    fn apply_remote_group_op(
+        &self,
+        group_op: &SyncGroupOp,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("remote group op tx: {err}")))?;
+
+        let changed = match group_op {
+            SyncGroupOp::Create { name } => {
+                let clean = validate_group_name(name)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
+                    params![clean, now_ms],
+                )
+                .map_err(|err| StorageError::Database(format!("remote group create: {err}")))?
+                    > 0
+            }
+            SyncGroupOp::Rename { from_name, to_name } => {
+                let clean_from = validate_group_name(from_name)?;
+                let clean_to = validate_group_name(to_name)?;
+                if clean_from == clean_to {
+                    false
+                } else {
+                    let from_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM groups WHERE name = ?1",
+                            params![clean_from],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::Database(format!(
+                                "remote group rename lookup from: {err}"
+                            ))
+                        })?;
+                    let to_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM groups WHERE name = ?1",
+                            params![clean_to],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::Database(format!("remote group rename lookup to: {err}"))
+                        })?;
+
+                    match (from_id, to_id) {
+                        (Some(src), Some(dst)) if src != dst => {
+                            tx.execute(
+                                "UPDATE clip_items SET group_id = ?1 WHERE group_id = ?2",
+                                params![dst, src],
+                            )
+                            .map_err(|err| {
+                                StorageError::Database(format!("remote group merge items: {err}"))
+                            })?;
+                            tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
+                                .map_err(|err| {
+                                    StorageError::Database(format!(
+                                        "remote group delete merged old name: {err}"
+                                    ))
+                                })?;
+                            true
+                        }
+                        (Some(src), None) => {
+                            tx.execute(
+                                "UPDATE groups SET name = ?1 WHERE id = ?2",
+                                params![clean_to, src],
+                            )
+                            .map_err(|err| {
+                                StorageError::Database(format!("remote group rename update: {err}"))
+                            })?;
+                            true
+                        }
+                        (None, None) => {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
+                                params![clean_to, now_ms],
+                            )
+                            .map_err(|err| {
+                                StorageError::Database(format!(
+                                    "remote group rename ensure target: {err}"
+                                ))
+                            })? > 0
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            SyncGroupOp::Delete { name } => {
+                let clean = validate_group_name(name)?;
+                let target_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM groups WHERE name = ?1",
+                        params![clean],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::Database(format!("remote group delete lookup: {err}"))
+                    })?;
+                if let Some(gid) = target_id {
+                    tx.execute(
+                        "UPDATE clip_items SET group_id = NULL WHERE group_id = ?1",
+                        params![gid],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("remote group delete ungroup items: {err}"))
+                    })?;
+                    tx.execute("DELETE FROM groups WHERE id = ?1", params![gid])
+                        .map_err(|err| {
+                            StorageError::Database(format!("remote group delete row: {err}"))
+                        })?;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("commit remote group op tx: {err}")))?;
+        Ok(changed)
     }
 
     fn materialize_remote_clip_columns(

@@ -15,6 +15,10 @@ pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DAEMON_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_UPDATE_PERIODIC_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const DAEMON_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+pub(crate) const AUTO_SYNC_INITIAL_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const AUTO_SYNC_PERIODIC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const AUTO_SYNC_RETRY_DELAY: Duration = Duration::from_secs(3 * 60);
+pub(crate) const AUTO_SYNC_MUTATION_DEBOUNCE: Duration = Duration::from_secs(45);
 
 /// Returns `true` only when no native event-driven single-instance wakeup socket is active and
 /// the daemon must fall back to polling `data_dir/wakeup.signal`.
@@ -297,6 +301,102 @@ impl DaemonUpdateCheckScheduler {
         self.has_completed_attempt = true;
         self.next_due_at = now + delay;
     }
+}
+
+/// Pure low-power scheduler for background automatic E2EE WebDAV synchronization shared by both
+/// the single-process desktop runtime and the zero-GPU resident thin daemon.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AutoWebDavSyncScheduler {
+    next_due_at: Instant,
+    last_finished_at: Option<Instant>,
+    in_flight: bool,
+    pending_local_mutation: bool,
+}
+
+impl AutoWebDavSyncScheduler {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            next_due_at: now + AUTO_SYNC_INITIAL_DELAY,
+            last_finished_at: None,
+            in_flight: false,
+            pending_local_mutation: false,
+        }
+    }
+
+    /// Accelerates the next automatic sync cycle after a local history mutation while preserving
+    /// a minimum debounce window (`AUTO_SYNC_MUTATION_DEBOUNCE`) to prevent rapid WebDAV chatter.
+    pub(crate) fn note_local_mutation(&mut self, now: Instant) {
+        self.pending_local_mutation = true;
+        if self.in_flight {
+            return;
+        }
+        let earliest = self
+            .last_finished_at
+            .map_or(now + AUTO_SYNC_MUTATION_DEBOUNCE, |last| {
+                (last + AUTO_SYNC_MUTATION_DEBOUNCE).max(now + AUTO_SYNC_MUTATION_DEBOUNCE)
+            });
+        if earliest < self.next_due_at {
+            self.next_due_at = earliest;
+        }
+    }
+
+    /// Arms an expedited initial check when the user enables automatic WebDAV sync at runtime.
+    pub(crate) fn arm_soon(&mut self, now: Instant) {
+        if !self.in_flight {
+            let soon = now + Duration::from_secs(5);
+            if soon < self.next_due_at {
+                self.next_due_at = soon;
+            }
+        }
+    }
+
+    pub(crate) fn should_trigger(
+        &self,
+        now: Instant,
+        enabled: bool,
+        endpoint_configured: bool,
+    ) -> bool {
+        enabled && endpoint_configured && !self.in_flight && now >= self.next_due_at
+    }
+
+    pub(crate) fn next_due_in(
+        &self,
+        now: Instant,
+        enabled: bool,
+        endpoint_configured: bool,
+    ) -> Option<Duration> {
+        if !enabled || !endpoint_configured || self.in_flight {
+            return None;
+        }
+        Some(self.next_due_at.saturating_duration_since(now))
+    }
+
+    pub(crate) fn mark_started(&mut self) {
+        self.in_flight = true;
+        self.pending_local_mutation = false;
+    }
+
+    pub(crate) fn mark_finished(&mut self, now: Instant, succeeded: bool) {
+        self.in_flight = false;
+        self.last_finished_at = Some(now);
+        let delay = if !succeeded {
+            AUTO_SYNC_RETRY_DELAY
+        } else if self.pending_local_mutation {
+            AUTO_SYNC_MUTATION_DEBOUNCE
+        } else {
+            AUTO_SYNC_PERIODIC_INTERVAL
+        };
+        self.next_due_at = now + delay;
+    }
+}
+
+/// Parses the `pulled=<N>` marker emitted on stdout by `--sync-webdav-once`.
+pub(crate) fn parse_sync_once_pulled_count(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pulled="))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -605,5 +705,56 @@ mod tests {
         sched.mark_finished(t2, true);
         assert!(!sched.should_trigger(t2 + Duration::from_secs(60 * 60), true));
         assert!(sched.should_trigger(t2 + DAEMON_UPDATE_PERIODIC_INTERVAL, true));
+    }
+
+    #[test]
+    fn counterexample_auto_webdav_sync_scheduler_gates_on_enabled_endpoint_and_debounces_writes() {
+        let t0 = Instant::now();
+        let mut sched = AutoWebDavSyncScheduler::new(t0);
+
+        // Disabled toggle or empty endpoint must never trigger and return None for idle sleep.
+        assert!(!sched.should_trigger(t0 + Duration::from_secs(600), false, true));
+        assert!(!sched.should_trigger(t0 + Duration::from_secs(600), true, false));
+        assert_eq!(sched.next_due_in(t0, false, true), None);
+        assert_eq!(sched.next_due_in(t0, true, false), None);
+
+        // Initial startup delay (30s) gates the first automatic sync.
+        assert!(!sched.should_trigger(t0 + Duration::from_secs(29), true, true));
+        assert!(sched.should_trigger(t0 + AUTO_SYNC_INITIAL_DELAY, true, true));
+
+        // After success, default cadence waits 5 minutes unless a local mutation arrives.
+        let t1 = t0 + AUTO_SYNC_INITIAL_DELAY;
+        sched.mark_started();
+        assert!(!sched.should_trigger(t1 + Duration::from_secs(600), true, true));
+        sched.mark_finished(t1, true);
+        assert!(!sched.should_trigger(t1 + Duration::from_secs(120), true, true));
+        assert!(sched.should_trigger(t1 + AUTO_SYNC_PERIODIC_INTERVAL, true, true));
+
+        // Local mutation accelerates next sync to the 45s debounce window without hammering.
+        let t_mut = t1 + Duration::from_secs(10);
+        sched.note_local_mutation(t_mut);
+        assert!(!sched.should_trigger(t_mut + Duration::from_secs(44), true, true));
+        assert!(sched.should_trigger(t_mut + AUTO_SYNC_MUTATION_DEBOUNCE, true, true));
+
+        // Failure backs off to 3 minutes.
+        let t_fail = t_mut + AUTO_SYNC_MUTATION_DEBOUNCE;
+        sched.mark_started();
+        sched.mark_finished(t_fail, false);
+        assert!(!sched.should_trigger(t_fail + Duration::from_secs(179), true, true));
+        assert!(sched.should_trigger(t_fail + AUTO_SYNC_RETRY_DELAY, true, true));
+
+        // Enabling at runtime arms a 5s expedited initial sync.
+        let t_enable = t_fail + Duration::from_secs(1);
+        sched.arm_soon(t_enable);
+        assert!(!sched.should_trigger(t_enable + Duration::from_secs(4), true, true));
+        assert!(sched.should_trigger(t_enable + Duration::from_secs(5), true, true));
+    }
+
+    #[test]
+    fn property_parse_sync_once_pulled_count_handles_arbitrary_stdout_lines() {
+        assert_eq!(parse_sync_once_pulled_count(""), 0);
+        assert_eq!(parse_sync_once_pulled_count("pulled=0\n"), 0);
+        assert_eq!(parse_sync_once_pulled_count("noise\npulled=17\r\n"), 17);
+        assert_eq!(parse_sync_once_pulled_count("pulled=notanumber"), 0);
     }
 }

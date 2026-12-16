@@ -139,6 +139,57 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
     Ok((actor, sync_credentials))
 }
 
+/// Executes a single headless automatic E2EE WebDAV synchronization cycle without initializing
+/// GPUI or loading the encrypted credential vault, keeping resident thin daemons TLS-free.
+#[cfg(feature = "gui")]
+pub fn run_webdav_sync_once_headless(
+    paths: &AppPaths,
+    config: &AppConfig,
+    caps: &PlatformCapabilities,
+) -> Result<Option<cbx_sync::SyncRunReport>, ClipboardXError> {
+    let endpoint = config.webdav_endpoint_url.trim();
+    if !config.webdav_sync_enabled || endpoint.is_empty() {
+        return Ok(None);
+    }
+
+    let secret_store =
+        OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path());
+    let Some((webdav_password, e2ee_passphrase)) = secret_store.load_sync_credentials()? else {
+        return Ok(None);
+    };
+    if e2ee_passphrase.is_empty() {
+        return Ok(None);
+    }
+
+    let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
+    let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
+    let remote_dir = if config.webdav_remote_dir.trim().is_empty() {
+        "ClipboardX-Sync"
+    } else {
+        config.webdav_remote_dir.trim()
+    };
+    let transport = cbx_sync::WebDavTransport::new(
+        endpoint,
+        config.webdav_username.trim(),
+        webdav_password,
+        remote_dir,
+    )?;
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let device_name = config.sync_device_name.trim();
+    let report = cbx_sync::E2eeSyncCoordinator::sync_once_with_device_name(
+        &history_store,
+        &transport,
+        &e2ee_passphrase,
+        now_ms,
+        (!device_name.is_empty()).then_some(device_name),
+    )?;
+    Ok(Some(report))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};

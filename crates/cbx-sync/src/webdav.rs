@@ -103,6 +103,7 @@ pub struct InMemorySyncTransport {
     inner: Arc<Mutex<InMemoryRepo>>,
     get_calls: Arc<AtomicUsize>,
     exists_calls: Arc<AtomicUsize>,
+    put_calls: Arc<AtomicUsize>,
 }
 
 impl InMemorySyncTransport {
@@ -120,10 +121,16 @@ impl InMemorySyncTransport {
         self.exists_calls.load(Ordering::Acquire)
     }
 
+    /// Number of `put_bytes` / `put_bytes_if_absent` write calls executed against this transport.
+    pub fn put_call_count(&self) -> usize {
+        self.put_calls.load(Ordering::Acquire)
+    }
+
     /// Resets call counters for phase-specific bandwidth assertions in tests.
     pub fn reset_call_counts(&self) {
         self.get_calls.store(0, Ordering::Release);
         self.exists_calls.store(0, Ordering::Release);
+        self.put_calls.store(0, Ordering::Release);
     }
 
     /// Returns a snapshot of all stored relative paths and raw bytes for zero-plaintext auditing.
@@ -178,6 +185,7 @@ impl SyncTransport for InMemorySyncTransport {
     }
 
     fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError> {
+        self.put_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_path, false)?;
         let mut guard = self
             .inner
@@ -191,6 +199,7 @@ impl SyncTransport for InMemorySyncTransport {
     }
 
     fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        self.put_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_path, false)?;
         let mut guard = self
             .inner
@@ -270,8 +279,10 @@ impl WebDavTransport {
 
         // Loopback endpoints connect directly; all other endpoints strictly honor configured proxy
         // policy without silent direct-connection fallback that could leak Basic credentials.
-        let is_loopback = is_loopback_endpoint(&lower_url);
-        let agent = build_webdav_agent(!is_loopback);
+        // Redirects are disabled globally and HTTPS endpoints enforce `https_only(true)` so a
+        // server cannot downgrade `https://` to plaintext `http://` or pivot into SSRF targets.
+        let policy = resolve_webdav_agent_policy(&lower_url);
+        let agent = build_webdav_agent(policy);
 
         Ok(Self {
             base_endpoint: trimmed_url.to_owned(),
@@ -326,7 +337,7 @@ impl WebDavTransport {
         let status = resp.status().as_u16();
 
         match status {
-            200..=299 | 301 | 302 | 405 => Ok(()),
+            200..=299 | 405 => Ok(()),
             401 | 403 => Err(SyncError::Unauthorized(format!("MKCOL HTTP {status}"))),
             other => Err(SyncError::Transport(format!(
                 "MKCOL unexpected HTTP {other}"
@@ -515,18 +526,34 @@ impl SyncTransport for WebDavTransport {
     }
 }
 
-fn build_webdav_agent(use_env_proxy: bool) -> Agent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebDavAgentPolicy {
+    use_env_proxy: bool,
+    https_only: bool,
+    max_redirects: u32,
+}
+
+fn resolve_webdav_agent_policy(lower_url: &str) -> WebDavAgentPolicy {
+    WebDavAgentPolicy {
+        use_env_proxy: !is_loopback_endpoint(lower_url),
+        https_only: lower_url.starts_with("https://"),
+        max_redirects: 0,
+    }
+}
+
+fn build_webdav_agent(policy: WebDavAgentPolicy) -> Agent {
     let tls_config = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .build();
-    let proxy = if use_env_proxy {
+    let proxy = if policy.use_env_proxy {
         Proxy::try_from_env()
     } else {
         None
     };
 
     Agent::config_builder()
-        .https_only(false)
+        .https_only(policy.https_only)
+        .max_redirects(policy.max_redirects)
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
         .timeout_connect(Some(WEBDAV_CONNECT_TIMEOUT))
@@ -862,5 +889,91 @@ mod tests {
         ] {
             assert_eq!(is_private_or_loopback_endpoint(url), expected, "url={url}");
         }
+    }
+
+    #[test]
+    fn property_webdav_agent_policy_disables_redirects_and_locks_https_endpoints() {
+        for (url, expect_https_only, expect_proxy) in [
+            ("https://dav.example.com/dav", true, true),
+            ("https://127.0.0.1:8443/dav", true, false),
+            ("http://127.0.0.1:5244/dav", false, false),
+            ("http://192.168.1.50:5244/dav", false, true),
+        ] {
+            let policy = resolve_webdav_agent_policy(url);
+            assert_eq!(policy.https_only, expect_https_only, "url={url}");
+            assert_eq!(policy.use_env_proxy, expect_proxy, "url={url}");
+            assert_eq!(policy.max_redirects, 0, "url={url}");
+        }
+    }
+
+    #[test]
+    fn counterexample_webdav_refuses_302_redirect_and_never_follows_to_ssrf_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let trap_listener = TcpListener::bind("127.0.0.1:0")?;
+        let trap_port = trap_listener.local_addr()?.port();
+        trap_listener.set_nonblocking(true)?;
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_hit_bg = Arc::clone(&trap_hit);
+        let trap_stop = Arc::new(AtomicBool::new(false));
+        let trap_stop_bg = Arc::clone(&trap_stop);
+        let trap_thread = std::thread::spawn(move || {
+            while !trap_stop_bg.load(Ordering::Acquire) {
+                if let Ok((mut s, _)) = trap_listener.accept() {
+                    trap_hit_bg.store(true, Ordering::Release);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0")?;
+        let redirect_port = redirect_listener.local_addr()?.port();
+        let redirect_thread = std::thread::spawn(move || {
+            // Serve 3 requests: MKCOL, GET, HEAD.
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = redirect_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let transport = WebDavTransport::new(
+            format!("http://127.0.0.1:{redirect_port}/dav"),
+            "user",
+            Zeroizing::new("secret".to_owned()),
+            "ClipboardX-Sync",
+        )?;
+
+        assert!(
+            transport.ensure_dir("batches").is_err(),
+            "MKCOL 302 redirect must not be treated as collection creation success"
+        );
+        assert!(
+            transport.get_optional("repo_meta.json").is_err(),
+            "GET 302 redirect must fail instead of following Location"
+        );
+        assert!(
+            transport.exists("repo_meta.json").is_err(),
+            "HEAD 302 redirect must fail instead of following Location"
+        );
+
+        let _ = redirect_thread.join();
+        trap_stop.store(true, Ordering::Release);
+        let _ = trap_thread.join();
+        assert!(
+            !trap_hit.load(Ordering::Acquire),
+            "WebDAV transport must never follow HTTP 302 redirects to another target"
+        );
+        Ok(())
     }
 }

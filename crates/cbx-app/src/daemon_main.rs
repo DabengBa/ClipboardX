@@ -17,7 +17,7 @@ pub mod logging;
 pub mod runtime {
     pub(crate) mod background_workers;
     pub(crate) mod confidential_scrubber;
-    pub(crate) mod storage_worker;
+    pub mod storage_worker;
 
     pub(crate) mod config_persister {
         pub(crate) use crate::daemon::shared::should_skip_captured_payload;
@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     if daemon::has_flag(&cli_args, "--smoke-test")
         || daemon::has_flag(&cli_args, daemon::UI_WORKER_CLI_FLAG)
         || daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG)
+        || daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG)
     {
         return delegate_to_ui_binary(&cli_args);
     }

@@ -469,9 +469,9 @@ fn verify_full_dual_device_scenario(
     let id_img_a = store_a.upsert_item(&img_rec)?;
     store_a.set_item_tags(id_img_a, &["#screenshot".to_owned()], 11_050)?;
 
-    // 3. Push from Device A.
+    // 3. Push from Device A (2 clips + 1 causal group-create event).
     let push_report = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 12_000)?;
-    assert_eq!(push_report.pushed_events, 2);
+    assert_eq!(push_report.pushed_events, 3);
     assert_eq!(push_report.pushed_blobs, 1);
     assert_eq!(push_report.pulled_events, 0);
 
@@ -517,7 +517,7 @@ fn verify_full_dual_device_scenario(
 
     // 5. Pull on macOS Device B with authentic passphrase.
     let pull_report = E2eeSyncCoordinator::sync_once(&store_b, transport_b, e2ee_pass, 13_000)?;
-    assert_eq!(pull_report.pulled_events, 2);
+    assert_eq!(pull_report.pulled_events, 3);
     assert_eq!(pull_report.pulled_blobs, 1);
     assert_eq!(pull_report.pushed_events, 0);
 
@@ -824,5 +824,209 @@ fn counterexample_concurrent_repo_bootstrap_converges_on_first_writer_salt() -> 
         Some(winner_meta),
         "loser must preserve first writer's repo_meta.json salt verbatim"
     );
+    Ok(())
+}
+
+fn make_plain_text_record(text: &str, ts_ms: i64) -> NewClipRecord {
+    NewClipRecord {
+        content_hash: sha256_hex(text.as_bytes()),
+        kind: ClipKind::Text,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: text.to_owned(),
+        search_text: text.to_owned(),
+        pinyin_index: String::new(),
+        payload_inline: Some(text.to_owned()),
+        blob_ref: None,
+        thumb_ref: None,
+        meta_json: "{}".to_owned(),
+        source_app_name: Some("Editor".to_owned()),
+        source_app_id: None,
+        byte_size: text.len() as u64,
+        timestamp_ms: ts_ms,
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            text.as_bytes().to_vec(),
+        )],
+    }
+}
+
+#[test]
+fn counterexample_same_hash_offline_duplicate_merge_tombstones_retired_uuid_for_third_peer()
+-> TestResult {
+    let dir_a = TempDirGuard::new("dup_a")?;
+    let dir_b = TempDirGuard::new("dup_b")?;
+    let dir_c = TempDirGuard::new("dup_c")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let store_c = open_device_store(&dir_c)?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"same-hash-tombstone-passphrase";
+
+    // Both A and B copy the identical sensitive secret while offline, minting distinct sync_uuids.
+    let secret = "sk-live-offline-duplicate-99887766";
+    let _id_a = store_a.upsert_item(&make_plain_text_record(secret, 10_000))?;
+    let id_b = store_b.upsert_item(&make_plain_text_record(secret, 20_000))?;
+
+    // A pushes uuid_A, B pushes uuid_B, then A pulls uuid_B and adopts it by hash match.
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 21_000)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 22_000)?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 23_000)?;
+
+    // B deletes the secret and pushes Tombstone(uuid_B); A syncs and pushes Tombstone(uuid_A).
+    store_b.delete_item(id_b)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 30_000)?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 31_000)?;
+    assert_eq!(store_a.total_count()?, 0);
+    assert_eq!(store_b.total_count()?, 0);
+
+    // A brand-new third device C syncing all historical batches must NEVER resurrect the secret
+    // through the retired uuid_A!
+    E2eeSyncCoordinator::sync_once(&store_c, &transport, pass, 32_000)?;
+    assert_eq!(
+        store_c.total_count()?,
+        0,
+        "third device must not resurrect deleted item through retired duplicate sync_uuid"
+    );
+    Ok(())
+}
+
+#[test]
+fn counterexample_group_crud_create_rename_delete_converges_without_zombie_groups() -> TestResult {
+    let dir_a = TempDirGuard::new("grp_a")?;
+    let dir_b = TempDirGuard::new("grp_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"group-crud-sync-passphrase";
+
+    // 1. Empty group creation and rename sync cleanly without members.
+    let empty_id = store_a.create_group("EmptyDrafts", 1_000)?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 1_100)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 1_200)?;
+    let names_b1: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    assert_eq!(names_b1, vec!["EmptyDrafts".to_owned()]);
+
+    store_a.rename_group(empty_id, "EmptyArchive")?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 2_100)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 2_200)?;
+    let names_b2: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    assert_eq!(
+        names_b2,
+        vec!["EmptyArchive".to_owned()],
+        "renamed empty group must not leave zombie old name on peer"
+    );
+
+    // 2. Populated group rename and delete migrate members and remove old names cleanly.
+    let work_id = store_a.create_group("Work", 3_000)?;
+    let clip_id = store_a.upsert_item(&make_plain_text_record("quarterly roadmap", 3_010))?;
+    store_a.assign_group(clip_id, Some(work_id))?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 3_100)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 3_200)?;
+
+    store_a.rename_group(work_id, "Clients")?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 4_100)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 4_200)?;
+    let names_b3: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    assert_eq!(
+        names_b3,
+        vec!["EmptyArchive".to_owned(), "Clients".to_owned()],
+        "populated group rename must eliminate old 'Work' zombie group on peer"
+    );
+    let clients_b = store_b
+        .list_groups()?
+        .into_iter()
+        .find(|g| g.name == "Clients")
+        .ok_or("Clients group missing on B")?;
+    let grouped_on_b =
+        store_b.query_summary_rows_only(FilterTab::All, Some(clients_b.id), false, 10)?;
+    assert_eq!(grouped_on_b.len(), 1);
+
+    store_a.delete_group(work_id)?;
+    store_a.delete_group(empty_id)?;
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 5_100)?;
+    E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 5_200)?;
+    assert!(
+        store_b.list_groups()?.is_empty(),
+        "deleted groups must be removed from peer groups table"
+    );
+    assert_eq!(
+        store_b.total_count()?,
+        1,
+        "deleting a group must retain the underlying clip ungrouped on peer"
+    );
+    Ok(())
+}
+
+#[test]
+fn property_idle_sync_skips_manifest_rewrites_and_many_batches_compact_losslessly() -> TestResult {
+    let dir_a = TempDirGuard::new("compact_a")?;
+    let dir_b = TempDirGuard::new("compact_b")?;
+    let dir_c = TempDirGuard::new("compact_c")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let store_c = open_device_store(&dir_c)?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"manifest-compaction-passphrase";
+
+    // Initial handshake registers both nodes.
+    E2eeSyncCoordinator::sync_once_with_device_name(
+        &store_a,
+        &transport,
+        pass,
+        1_000,
+        Some("Workstation-A"),
+    )?;
+    E2eeSyncCoordinator::sync_once_with_device_name(
+        &store_b,
+        &transport,
+        pass,
+        1_100,
+        Some("Laptop-B"),
+    )?;
+    E2eeSyncCoordinator::sync_once_with_device_name(
+        &store_a,
+        &transport,
+        pass,
+        1_200,
+        Some("Workstation-A"),
+    )?;
+
+    // Steady-state no-op sync must execute ZERO remote PUT writes (no redundant manifest.cxs clobber).
+    transport.reset_call_counts();
+    let idle_a = E2eeSyncCoordinator::sync_once_with_device_name(
+        &store_a,
+        &transport,
+        pass,
+        1_300,
+        Some("Workstation-A"),
+    )?;
+    let idle_b = E2eeSyncCoordinator::sync_once_with_device_name(
+        &store_b,
+        &transport,
+        pass,
+        1_400,
+        Some("Laptop-B"),
+    )?;
+    assert_eq!(idle_a, SyncRunReport::default());
+    assert_eq!(idle_b, SyncRunReport::default());
+    assert_eq!(
+        transport.put_call_count(),
+        0,
+        "steady-state sync with no new mutations must not rewrite manifest.cxs or node manifests"
+    );
+
+    // Push 35 separate micro-batches from A to trigger automatic oldest-batch compaction (> 32).
+    for i in 0..35usize {
+        let ts = 10_000 + (i as i64) * 100;
+        let text = format!("compacted-sync-clip-{i:02}");
+        store_a.upsert_item(&make_plain_text_record(&text, ts))?;
+        E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, ts + 10)?;
+    }
+
+    // A brand-new third device C must losslessly receive all 35 clips after compaction.
+    let pulled_c = E2eeSyncCoordinator::sync_once(&store_c, &transport, pass, 50_000)?;
+    assert_eq!(pulled_c.pulled_events, 35);
+    assert_eq!(store_c.total_count()?, 35);
     Ok(())
 }

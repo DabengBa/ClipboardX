@@ -15,8 +15,8 @@ use serde_json::Value;
 use crate::history_formats::{NewFormatRecord, derive_canonical_formats_from_columns};
 use crate::history_repo::HistoryStore;
 use crate::history_sync::{
-    SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, SyncFormatPayload,
-    sanitize_meta_json_for_sync,
+    GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
+    SyncFormatPayload, SyncGroupOp, sanitize_meta_json_for_sync,
 };
 
 struct CoalescedOplogEntry {
@@ -104,7 +104,7 @@ impl HistoryStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT seq, sync_uuid, op_kind, hlc_clock, created_at
+                "SELECT seq, sync_uuid, op_kind, hlc_clock, payload_json, created_at
                  FROM sync_oplog
                  WHERE seq > ?1
                  ORDER BY seq ASC
@@ -119,21 +119,39 @@ impl HistoryStore {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
                 ))
             })
             .map_err(|err| StorageError::Database(format!("query export_sync_events: {err}")))?;
 
         let mut max_seq = after_seq;
         let mut by_uuid: BTreeMap<String, CoalescedOplogEntry> = BTreeMap::new();
+        let mut group_events: Vec<(i64, SyncBatchEvent)> = Vec::new();
 
         for row in rows {
-            let (seq, sync_uuid, op_raw, hlc_clock, created_at_ms) =
+            let (seq, sync_uuid, op_raw, hlc_clock, payload_json, created_at_ms) =
                 row.map_err(|err| StorageError::Database(err.to_string()))?;
             if seq > max_seq {
                 max_seq = seq;
             }
             if sync_uuid.trim().is_empty() {
+                continue;
+            }
+            if sync_uuid.starts_with(GROUP_SYNC_OP_UUID_PREFIX) {
+                if let Ok(group_op) = serde_json::from_str::<SyncGroupOp>(&payload_json) {
+                    group_events.push((
+                        seq,
+                        SyncBatchEvent {
+                            sync_uuid,
+                            op_kind: SyncOpKind::Metadata,
+                            hlc_clock,
+                            created_at_ms,
+                            clip: None,
+                            group_op: Some(group_op),
+                        },
+                    ));
+                }
                 continue;
             }
             let op_kind = parse_sync_op_kind(&op_raw);
@@ -163,7 +181,7 @@ impl HistoryStore {
             }
         }
 
-        if by_uuid.is_empty() {
+        if by_uuid.is_empty() && group_events.is_empty() {
             return Ok((Vec::new(), max_seq));
         }
 
@@ -174,18 +192,25 @@ impl HistoryStore {
                 .then_with(|| a.last_seq.cmp(&b.last_seq))
         });
 
-        let mut events = Vec::with_capacity(ordered_entries.len());
+        let mut stamped_events: Vec<(i64, SyncBatchEvent)> =
+            Vec::with_capacity(ordered_entries.len().saturating_add(group_events.len()));
+        stamped_events.extend(group_events);
+
         for entry in ordered_entries {
             let maybe_item = load_export_item_by_uuid_conn(&conn, &entry.sync_uuid)?;
             match maybe_item {
                 None => {
-                    events.push(SyncBatchEvent {
-                        sync_uuid: entry.sync_uuid,
-                        op_kind: SyncOpKind::Tombstone,
-                        hlc_clock: entry.max_hlc,
-                        created_at_ms: entry.latest_created_at_ms,
-                        clip: None,
-                    });
+                    stamped_events.push((
+                        entry.last_seq,
+                        SyncBatchEvent {
+                            sync_uuid: entry.sync_uuid,
+                            op_kind: SyncOpKind::Tombstone,
+                            hlc_clock: entry.max_hlc,
+                            created_at_ms: entry.latest_created_at_ms,
+                            clip: None,
+                            group_op: None,
+                        },
+                    ));
                 }
                 Some(item) if item.lifecycle == ClipLifecycleState::Tombstone => {
                     let effective_hlc = if item.hlc_clock > entry.max_hlc {
@@ -193,13 +218,17 @@ impl HistoryStore {
                     } else {
                         entry.max_hlc
                     };
-                    events.push(SyncBatchEvent {
-                        sync_uuid: entry.sync_uuid,
-                        op_kind: SyncOpKind::Tombstone,
-                        hlc_clock: effective_hlc,
-                        created_at_ms: entry.latest_created_at_ms,
-                        clip: None,
-                    });
+                    stamped_events.push((
+                        entry.last_seq,
+                        SyncBatchEvent {
+                            sync_uuid: entry.sync_uuid,
+                            op_kind: SyncOpKind::Tombstone,
+                            hlc_clock: effective_hlc,
+                            created_at_ms: entry.latest_created_at_ms,
+                            clip: None,
+                            group_op: None,
+                        },
+                    ));
                 }
                 Some(item)
                     if !is_item_eligible_for_remote_sync(
@@ -208,7 +237,32 @@ impl HistoryStore {
                         &item.meta_json,
                     ) =>
                 {
-                    // Skip PendingEviction, ephemeral OTP codes, and machine-local file paths.
+                    // If a previously synced active clip was edited into an OTP code, emit a
+                    // tombstone so peers retract the older non-OTP copy; newly captured OTP items,
+                    // PendingEviction entries, and local-only Files remain silently local.
+                    if matches!(item.lifecycle, ClipLifecycleState::Active)
+                        && !matches!(item.kind, ClipKind::Files)
+                        && meta_json_is_otp(&item.meta_json)
+                        && entry.latest_op == SyncOpKind::Metadata
+                        && !entry.saw_upsert
+                    {
+                        let effective_hlc = if item.hlc_clock > entry.max_hlc {
+                            item.hlc_clock
+                        } else {
+                            entry.max_hlc
+                        };
+                        stamped_events.push((
+                            entry.last_seq,
+                            SyncBatchEvent {
+                                sync_uuid: entry.sync_uuid,
+                                op_kind: SyncOpKind::Tombstone,
+                                hlc_clock: effective_hlc,
+                                created_at_ms: entry.latest_created_at_ms,
+                                clip: None,
+                                group_op: None,
+                            },
+                        ));
+                    }
                     continue;
                 }
                 Some(item) => {
@@ -226,35 +280,46 @@ impl HistoryStore {
                         SyncOpKind::Metadata
                     };
 
-                    events.push(SyncBatchEvent {
-                        sync_uuid: entry.sync_uuid,
-                        op_kind: effective_op,
-                        hlc_clock: effective_hlc,
-                        created_at_ms: entry.latest_created_at_ms,
-                        clip: Some(SyncClipEnvelope {
-                            kind: item.kind,
-                            content_hash: item.content_hash,
-                            subtype: item.subtype,
-                            detected_lang: item.detected_lang,
-                            preview_text: item.preview_text,
-                            search_text: item.search_text,
-                            pinyin_index: item.pinyin_index,
-                            ocr_text: item.ocr_text,
-                            alias: item.alias,
-                            derived_text: item.derived_text,
-                            group_name: item.group_name,
-                            tags,
-                            is_pinned: item.is_pinned,
-                            pin_order: item.pin_order,
-                            meta_json: sanitize_meta_json_for_sync(&item.meta_json),
-                            created_at: item.created_at,
-                            updated_at: item.updated_at,
-                            formats,
-                        }),
-                    });
+                    stamped_events.push((
+                        entry.last_seq,
+                        SyncBatchEvent {
+                            sync_uuid: entry.sync_uuid,
+                            op_kind: effective_op,
+                            hlc_clock: effective_hlc,
+                            created_at_ms: entry.latest_created_at_ms,
+                            clip: Some(SyncClipEnvelope {
+                                kind: item.kind,
+                                content_hash: item.content_hash,
+                                subtype: item.subtype,
+                                detected_lang: item.detected_lang,
+                                preview_text: item.preview_text,
+                                search_text: item.search_text,
+                                pinyin_index: item.pinyin_index,
+                                ocr_text: item.ocr_text,
+                                alias: item.alias,
+                                derived_text: item.derived_text,
+                                group_name: item.group_name,
+                                tags,
+                                is_pinned: item.is_pinned,
+                                pin_order: item.pin_order,
+                                meta_json: sanitize_meta_json_for_sync(&item.meta_json),
+                                created_at: item.created_at,
+                                updated_at: item.updated_at,
+                                formats,
+                            }),
+                            group_op: None,
+                        },
+                    ));
                 }
             }
         }
+
+        stamped_events.sort_by(|(seq_a, ev_a), (seq_b, ev_b)| {
+            ev_a.hlc_clock
+                .cmp(&ev_b.hlc_clock)
+                .then_with(|| seq_a.cmp(seq_b))
+        });
+        let events = stamped_events.into_iter().map(|(_, ev)| ev).collect();
 
         Ok((events, max_seq))
     }

@@ -37,13 +37,15 @@ use super::ipc::{
     decode_autofill_action, decode_dek_hex, decode_ipc_frame, encode_dek_hex, encode_ipc_frame,
 };
 use super::state::{
-    DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason,
-    RetentionPruneTracker, compute_daemon_idle_wait, should_poll_wakeup_signal_file,
+    AutoWebDavSyncScheduler, DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs,
+    DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
+    compute_daemon_idle_wait, parse_sync_once_pulled_count, should_poll_wakeup_signal_file,
     should_retry_without_gpu_affinity,
 };
 use super::{
     CHECK_UPDATE_ONCE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
-    UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary, settings_tab_cli_token,
+    SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary,
+    settings_tab_cli_token,
 };
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
@@ -74,6 +76,10 @@ enum DaemonEvent {
     },
     UpdateCheckFinished {
         succeeded: bool,
+    },
+    AutoSyncFinished {
+        succeeded: bool,
+        pulled_events: usize,
     },
     ShutdownSignal,
 }
@@ -645,6 +651,7 @@ pub fn run_thin_daemon(
     let mut last_tray_retry = start_instant;
     let mut retention_tracker = RetentionPruneTracker::new(start_instant);
     let mut update_scheduler = DaemonUpdateCheckScheduler::new(start_instant);
+    let mut auto_sync_scheduler = AutoWebDavSyncScheduler::new(start_instant);
     let mut running = true;
 
     while running {
@@ -686,6 +693,15 @@ pub fn run_thin_daemon(
                     .saturating_sub(loop_now.saturating_duration_since(last_tray_retry));
                 idle_wait = idle_wait.min(retry_in);
             }
+            if active_worker.is_none()
+                && let Some(sync_in) = auto_sync_scheduler.next_due_in(
+                    loop_now,
+                    cfg_now.webdav_sync_enabled,
+                    !cfg_now.webdav_endpoint_url.trim().is_empty(),
+                )
+            {
+                idle_wait = idle_wait.min(sync_in.max(DAEMON_MIN_IDLE_WAIT));
+            }
             match event_rx.recv_timeout(idle_wait) {
                 Ok(ev) => {
                     pending_events.push(ev);
@@ -721,6 +737,7 @@ pub fn run_thin_daemon(
                     );
                 }
                 DaemonEvent::HistoryMutated => {
+                    auto_sync_scheduler.note_local_mutation(Instant::now());
                     if let Some(worker) = active_worker.as_mut() {
                         let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
                     } else {
@@ -770,6 +787,18 @@ pub fn run_thin_daemon(
                 }
                 DaemonEvent::UpdateCheckFinished { succeeded } => {
                     update_scheduler.mark_finished(Instant::now(), succeeded);
+                }
+                DaemonEvent::AutoSyncFinished {
+                    succeeded,
+                    pulled_events,
+                } => {
+                    auto_sync_scheduler.mark_finished(Instant::now(), succeeded);
+                    if pulled_events > 0 {
+                        let _ = engine.reload_from_storage();
+                        if let Some(worker) = active_worker.as_mut() {
+                            let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
+                        }
+                    }
                 }
                 DaemonEvent::ShutdownSignal => {
                     running = false;
@@ -931,6 +960,9 @@ pub fn run_thin_daemon(
                                     || reloaded.retention.max_days != prev.retention.max_days;
                                 if retention_tightened {
                                     retention_tracker.force_startup_or_config_sweep();
+                                }
+                                if reloaded.webdav_sync_enabled && !prev.webdav_sync_enabled {
+                                    auto_sync_scheduler.arm_soon(Instant::now());
                                 }
 
                                 let hotkeys_changed = prev.toggle_hotkey != reloaded.toggle_hotkey
@@ -1168,6 +1200,7 @@ pub fn run_thin_daemon(
         let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
         if newly_written > 0 {
             retention_tracker.record_writes(newly_written);
+            auto_sync_scheduler.note_local_mutation(Instant::now());
         }
 
         let now = Instant::now();
@@ -1189,7 +1222,8 @@ pub fn run_thin_daemon(
                 let _ = engine.purge_expired_otp();
             }
         }
-        let bg_update_enabled = shared_config.load().background_auto_update;
+        let cfg_for_jobs = shared_config.load();
+        let bg_update_enabled = cfg_for_jobs.background_auto_update;
         if active_worker.is_none() && update_scheduler.should_trigger(now, bg_update_enabled) {
             update_scheduler.mark_started();
             let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
@@ -1212,6 +1246,48 @@ pub fn run_thin_daemon(
                         cmd.status().is_ok_and(|s| s.success())
                     });
                     send_daemon_event(&plat, &tx, DaemonEvent::UpdateCheckFinished { succeeded });
+                });
+        }
+        let auto_sync_enabled = cfg_for_jobs.webdav_sync_enabled;
+        let auto_sync_endpoint_ok = !cfg_for_jobs.webdav_endpoint_url.trim().is_empty();
+        if active_worker.is_none()
+            && auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
+        {
+            auto_sync_scheduler.mark_started();
+            let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
+            let tx = event_tx.clone();
+            let plat = Arc::clone(&platform);
+            let _ = thread::Builder::new()
+                .name("clipboardx-daemon-auto-sync".to_owned())
+                .spawn(move || {
+                    let (succeeded, pulled_events) =
+                        std::env::current_exe().ok().map_or((false, 0), |cur| {
+                            let ui_bin = resolve_sibling_ui_binary(&cur);
+                            let mut cmd = Command::new(ui_bin);
+                            cmd.arg(SYNC_WEBDAV_ONCE_CLI_FLAG);
+                            if let Some(dir) = data_dir_arg.as_deref() {
+                                cmd.arg("--data-dir").arg(dir);
+                            }
+                            cmd.stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null());
+                            plat.system.configure_background_child_command(&mut cmd);
+                            match cmd.output() {
+                                Ok(out) if out.status.success() => {
+                                    let stdout = String::from_utf8_lossy(&out.stdout);
+                                    (true, parse_sync_once_pulled_count(&stdout))
+                                }
+                                _ => (false, 0),
+                            }
+                        });
+                    send_daemon_event(
+                        &plat,
+                        &tx,
+                        DaemonEvent::AutoSyncFinished {
+                            succeeded,
+                            pulled_events,
+                        },
+                    );
                 });
         }
         let max_items_enabled = shared_config.load().retention.max_items > 0;

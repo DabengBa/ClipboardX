@@ -27,6 +27,9 @@ const KEY_CHECK_MAGIC: &str = "clipboardx-e2ee-key-check-v1";
 const LOCAL_PUSHED_WATERMARK_KEY: &str = "sync_local_pushed_seq";
 const LOCAL_REPO_SALT_WATERMARK_PREFIX: &str = "sync_repo_epoch:";
 const EXPORT_BATCH_LIMIT: usize = 200;
+const MAX_UNCOMPACTED_NODE_BATCHES: usize = 32;
+const COMPACT_OLDEST_BATCH_COUNT: usize = 16;
+const MAX_COMPACTED_BATCH_EVENTS: usize = 4_000;
 
 /// Summary metrics emitted by a single bidirectional [`E2eeSyncCoordinator::sync_once`] cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +66,8 @@ struct NodeBatchDescriptor {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NodeManifest {
     node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
     latest_seq: i64,
     batches: Vec<NodeBatchDescriptor>,
 }
@@ -92,6 +97,18 @@ impl E2eeSyncCoordinator {
         passphrase: &[u8],
         now_ms: i64,
     ) -> Result<SyncRunReport, SyncError> {
+        Self::sync_once_with_device_name(store, transport, passphrase, now_ms, None)
+    }
+
+    /// Executes one atomic push-then-pull E2EE synchronization cycle, recording an optional
+    /// human-readable `device_name` inside the encrypted local node manifest.
+    pub fn sync_once_with_device_name(
+        store: &HistoryStore,
+        transport: &dyn SyncTransport,
+        passphrase: &[u8],
+        now_ms: i64,
+        device_name: Option<&str>,
+    ) -> Result<SyncRunReport, SyncError> {
         transport.ensure_dir("")?;
         transport.ensure_dir("batches")?;
         transport.ensure_dir("blobs")?;
@@ -101,15 +118,28 @@ impl E2eeSyncCoordinator {
         let repo_changed = check_and_record_repo_epoch(store, &repo_salt_hex)?;
 
         let local_node_id = store.local_sync_node_id()?;
-        let mut known_nodes = discover_known_nodes(transport, &master_key)?;
+        let (mut known_nodes, remote_manifest_nodes) =
+            discover_known_nodes_with_manifest(transport, &master_key)?;
         let added_self = known_nodes.insert(local_node_id.clone());
+
+        let normalized_device_name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         let mut local_manifest = load_node_manifest(transport, &master_key, &local_node_id)?
             .unwrap_or_else(|| NodeManifest {
                 node_id: local_node_id.clone(),
+                device_name: normalized_device_name.clone(),
                 latest_seq: 0,
                 batches: Vec::new(),
             });
+        let mut node_manifest_dirty = false;
+        if normalized_device_name.is_some() && local_manifest.device_name != normalized_device_name
+        {
+            local_manifest.device_name = normalized_device_name;
+            node_manifest_dirty = true;
+        }
 
         let mut report = SyncRunReport::default();
 
@@ -182,18 +212,37 @@ impl E2eeSyncCoordinator {
                 rel_path: batch_rel,
             });
             local_manifest.batches.sort_by_key(|b| b.max_seq);
+            let _ = compact_local_batches_if_needed(
+                transport,
+                &master_key,
+                &local_node_id,
+                &mut local_manifest,
+                now_ms,
+            );
             save_node_manifest(transport, &master_key, &local_manifest)?;
             wrote_local_node_manifest = true;
+            node_manifest_dirty = false;
 
             store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, batch_max_seq)?;
             report.pushed_events += event_count;
             last_pushed_seq = batch_max_seq;
         }
 
-        if added_self && !wrote_local_node_manifest && local_manifest.batches.is_empty() {
+        if (added_self && !wrote_local_node_manifest && local_manifest.batches.is_empty())
+            || node_manifest_dirty
+        {
             save_node_manifest(transport, &master_key, &local_manifest)?;
         }
-        save_root_manifest(transport, &master_key, &known_nodes)?;
+        // Only write `manifest.cxs` when node membership actually changed (or the root manifest
+        // is missing), preventing unconditional overwrites from racing with concurrent peers.
+        if remote_manifest_nodes.as_ref() != Some(&known_nodes) {
+            if let Ok((fresh_nodes, _)) = discover_known_nodes_with_manifest(transport, &master_key)
+            {
+                known_nodes.extend(fresh_nodes);
+            }
+            known_nodes.insert(local_node_id.clone());
+            save_root_manifest(transport, &master_key, &known_nodes)?;
+        }
 
         // Pull stage: fetch unseen batches from all peer nodes in causal HLC order.
         for peer_node_id in &known_nodes {
@@ -398,21 +447,25 @@ fn check_and_record_repo_epoch(
     Ok(prev != 0)
 }
 
-fn discover_known_nodes(
+fn discover_known_nodes_with_manifest(
     transport: &dyn SyncTransport,
     master_key: &E2eeMasterKey,
-) -> Result<BTreeSet<String>, SyncError> {
+) -> Result<(BTreeSet<String>, Option<BTreeSet<String>>), SyncError> {
     let mut nodes = BTreeSet::new();
+    let mut manifest_nodes = None;
 
     if let Some(sealed_root) = transport.get_optional(ROOT_MANIFEST_PATH)? {
         let plain = open_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &sealed_root)?;
         let root: RootManifest = serde_json::from_slice(&plain)
             .map_err(|err| SyncError::Crypto(format!("corrupt manifest.cxs: {err}")))?;
+        let mut from_manifest = BTreeSet::new();
         for n in root.nodes {
             if is_safe_node_id(&n) {
-                nodes.insert(n);
+                nodes.insert(n.clone());
+                from_manifest.insert(n);
             }
         }
+        manifest_nodes = Some(from_manifest);
     }
 
     if let Ok(propfind_files) = transport.list_dir_files("nodes") {
@@ -425,7 +478,95 @@ fn discover_known_nodes(
         }
     }
 
-    Ok(nodes)
+    Ok((nodes, manifest_nodes))
+}
+
+/// Compacts the oldest `COMPACT_OLDEST_BATCH_COUNT` entries of `local_manifest.batches` into a
+/// single deduplicated batch file whenever the batch list exceeds `MAX_UNCOMPACTED_NODE_BATCHES`,
+/// keeping node manifest size bounded while preserving idempotent `max_seq` watermarks for peers.
+fn compact_local_batches_if_needed(
+    transport: &dyn SyncTransport,
+    master_key: &E2eeMasterKey,
+    local_node_id: &str,
+    local_manifest: &mut NodeManifest,
+    now_ms: i64,
+) -> Result<bool, SyncError> {
+    if local_manifest.batches.len() <= MAX_UNCOMPACTED_NODE_BATCHES {
+        return Ok(false);
+    }
+
+    let merge_count = COMPACT_OLDEST_BATCH_COUNT.min(local_manifest.batches.len());
+    if merge_count < 2 {
+        return Ok(false);
+    }
+
+    let prefix = &local_manifest.batches[..merge_count];
+    let first_prev = prefix[0].prev_seq;
+    let last_max = prefix[merge_count - 1].max_seq;
+
+    let mut latest_clip_by_uuid: std::collections::BTreeMap<String, SyncBatchEvent> =
+        std::collections::BTreeMap::new();
+    let mut group_ops: Vec<SyncBatchEvent> = Vec::new();
+    let mut seen_group_uuids: BTreeSet<String> = BTreeSet::new();
+
+    for desc in prefix {
+        let Some(raw) = transport.get_optional(&desc.rel_path)? else {
+            return Ok(false);
+        };
+        let aad = format!("batch:{local_node_id}:{}", desc.max_seq);
+        let plain = zeroize::Zeroizing::new(open_e2ee_payload(master_key, aad.as_bytes(), &raw)?);
+        let batch: EncryptedBatchPayload = serde_json::from_slice(&plain).map_err(|err| {
+            SyncError::Crypto(format!("corrupt local sync batch during compaction: {err}"))
+        })?;
+        for ev in batch.events {
+            if ev.group_op.is_some() {
+                if seen_group_uuids.insert(ev.sync_uuid.clone()) {
+                    group_ops.push(ev);
+                }
+            } else {
+                match latest_clip_by_uuid.get(&ev.sync_uuid) {
+                    Some(existing) if existing.hlc_clock >= ev.hlc_clock => {}
+                    _ => {
+                        latest_clip_by_uuid.insert(ev.sync_uuid.clone(), ev);
+                    }
+                }
+            }
+        }
+        if latest_clip_by_uuid.len().saturating_add(group_ops.len()) > MAX_COMPACTED_BATCH_EVENTS {
+            return Ok(false);
+        }
+    }
+
+    let mut merged_events: Vec<SyncBatchEvent> =
+        latest_clip_by_uuid.into_values().chain(group_ops).collect();
+    merged_events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
+
+    let compacted_rel = format!("batches/{local_node_id}-{last_max}.cxs");
+    let compacted_aad = format!("batch:{local_node_id}:{last_max}");
+    let compacted_payload = EncryptedBatchPayload {
+        node_id: local_node_id.to_owned(),
+        prev_seq: first_prev,
+        max_seq: last_max,
+        created_at_ms: now_ms,
+        events: merged_events,
+    };
+    let compacted_json = zeroize::Zeroizing::new(
+        serde_json::to_vec(&compacted_payload)
+            .map_err(|err| SyncError::Crypto(format!("serialize compacted sync batch: {err}")))?,
+    );
+    let sealed = seal_e2ee_payload(master_key, compacted_aad.as_bytes(), &compacted_json)?;
+    transport.put_bytes(&compacted_rel, &sealed)?;
+
+    local_manifest.batches.drain(..merge_count);
+    local_manifest.batches.insert(
+        0,
+        NodeBatchDescriptor {
+            prev_seq: first_prev,
+            max_seq: last_max,
+            rel_path: compacted_rel,
+        },
+    );
+    Ok(true)
 }
 
 fn save_root_manifest(

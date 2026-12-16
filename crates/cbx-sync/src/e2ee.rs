@@ -23,6 +23,8 @@ pub const E2EE_REPO_SALT_LEN: usize = 16;
 const E2EE_KEY_LEN: usize = 32;
 const E2EE_NONCE_LEN: usize = 24;
 const E2EE_TAG_LEN: usize = 16;
+/// Lower cryptographic floor kept at 4 bytes for backward-compatible opening of existing sync
+/// repositories; the Settings UI enforces a stricter 6-character minimum for newly saved passphrases.
 const MIN_PASSPHRASE_BYTES: usize = 4;
 const HKDF_SYNC_AEAD_INFO: &[u8] = b"clipboardx.sync.e2ee.aead.v1";
 

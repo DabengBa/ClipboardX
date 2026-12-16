@@ -91,6 +91,31 @@ fn run_check_update_once() -> ExitCode {
     }
 }
 
+fn run_sync_webdav_once() -> ExitCode {
+    let Ok(paths) = AppPaths::resolve_default() else {
+        return ExitCode::FAILURE;
+    };
+    let platform = global_platform_bundle();
+    let caps = platform.capabilities();
+    let Ok(mut cfg) =
+        ConfigStore::new(paths.config_path.clone()).load_or_default_for_os(caps.os_kind())
+    else {
+        return ExitCode::FAILURE;
+    };
+    cfg.normalize_legacy_fields();
+    match crate::runtime::storage_worker::run_webdav_sync_once_headless(&paths, &cfg, &caps) {
+        Ok(Some(report)) => {
+            let _ = writeln!(std::io::stdout(), "pulled={}", report.pulled_events);
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            let _ = writeln!(std::io::stdout(), "pulled=0");
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SmokeLaunchConfig {
     enabled: bool,
@@ -459,6 +484,9 @@ fn main() -> ExitCode {
     }
     if daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
         return run_check_update_once();
+    }
+    if daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
+        return run_sync_webdav_once();
     }
 
     let smoke_cfg = parse_smoke_launch_config(

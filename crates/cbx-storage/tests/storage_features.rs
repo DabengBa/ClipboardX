@@ -471,8 +471,20 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
     assert_eq!(store.get_item(clip_b)?.summary.group_id, Some(work_id));
 
     let (rename_events, after_rename_seq) = store.export_sync_events_since(baseline_seq, 100)?;
-    assert_eq!(rename_events.len(), 2);
-    for ev in &rename_events {
+    assert_eq!(rename_events.len(), 3);
+    assert!(rename_events.iter().any(|ev| {
+        ev.group_op
+            == Some(cbx_storage::SyncGroupOp::Rename {
+                from_name: "Work".to_owned(),
+                to_name: "Engineering".to_owned(),
+            })
+    }));
+    let rename_clip_events: Vec<_> = rename_events
+        .iter()
+        .filter(|ev| ev.clip.is_some())
+        .collect();
+    assert_eq!(rename_clip_events.len(), 2);
+    for ev in &rename_clip_events {
         assert_eq!(
             ev.clip.as_ref().and_then(|c| c.group_name.as_deref()),
             Some("Engineering")
@@ -486,8 +498,19 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
     assert_eq!(store.get_item(clip_b)?.summary.group_id, None);
 
     let (delete_events, _) = store.export_sync_events_since(after_rename_seq, 100)?;
-    assert_eq!(delete_events.len(), 2);
-    for ev in &delete_events {
+    assert_eq!(delete_events.len(), 3);
+    assert!(delete_events.iter().any(|ev| {
+        ev.group_op
+            == Some(cbx_storage::SyncGroupOp::Delete {
+                name: "Engineering".to_owned(),
+            })
+    }));
+    let delete_clip_events: Vec<_> = delete_events
+        .iter()
+        .filter(|ev| ev.clip.is_some())
+        .collect();
+    assert_eq!(delete_clip_events.len(), 2);
+    for ev in &delete_clip_events {
         assert_eq!(ev.clip.as_ref().and_then(|c| c.group_name.as_deref()), None);
     }
 

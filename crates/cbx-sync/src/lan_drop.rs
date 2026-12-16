@@ -8,7 +8,7 @@
 //!   `<= 16 MiB` request body ceiling before decoding text or transcoding uploaded images to PNG
 
 use std::io::{Cursor, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,8 @@ pub const DEFAULT_LAN_DROP_TTL_SECS: u64 = 300;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_POLL_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_LAN_CONN_TOTAL_DURATION: Duration = Duration::from_secs(10);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Configuration parameters for starting an on-demand [`LanDropServer`] session.
@@ -96,22 +98,68 @@ pub enum LanSharedClip {
     },
 }
 
+/// Ranks candidate local IPv4 addresses, preferring real RFC 1918 LAN interfaces over virtual
+/// Docker bridge (`172.17.0.0/16`), link-local (`169.254.0.0/16`), or CGNAT (`100.64.0.0/10`)
+/// tunnels, and falling back to `127.0.0.1` when no usable non-loopback address exists.
+pub(crate) fn select_preferred_lan_ipv4(candidates: &[Ipv4Addr]) -> Ipv4Addr {
+    fn score(ip: Ipv4Addr) -> Option<u8> {
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+            return None;
+        }
+        let oct = ip.octets();
+        if oct[0] == 192 && oct[1] == 168 {
+            return Some(100);
+        }
+        if oct[0] == 10 {
+            return Some(90);
+        }
+        if oct[0] == 172 && (16..=31).contains(&oct[1]) {
+            if oct[1] == 17 {
+                // Common default Docker bridge interface; prefer genuine physical LAN subnets first.
+                return Some(40);
+            }
+            return Some(80);
+        }
+        if oct[0] == 100 && (64..=127).contains(&oct[1]) {
+            return Some(30);
+        }
+        if ip.is_link_local() {
+            return Some(20);
+        }
+        Some(10)
+    }
+
+    candidates
+        .iter()
+        .copied()
+        .filter_map(|ip| score(ip).map(|rank| (rank, ip)))
+        .max_by_key(|(rank, _)| *rank)
+        .map_or(Ipv4Addr::LOCALHOST, |(_, ip)| ip)
+}
+
 /// Detects the primary outbound LAN IPv4 address without sending any network packets on the wire,
 /// falling back to `"127.0.0.1"` when offline or isolated.
 pub fn detect_lan_ipv4() -> String {
-    const PROBE_TARGETS: &[&str] = &["10.255.255.255:80", "192.168.255.255:80", "192.0.2.1:80"];
+    // Pure unicast routing probes avoid `EACCES` on Linux/BSD sockets without `SO_BROADCAST`.
+    const PROBE_TARGETS: &[&str] = &[
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "192.0.2.1:80",
+        "198.51.100.1:80",
+        "203.0.113.1:80",
+    ];
+    let mut candidates = Vec::new();
     for target in PROBE_TARGETS {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect(target).is_ok()
             && let Ok(local) = sock.local_addr()
             && let IpAddr::V4(v4) = local.ip()
-            && !v4.is_unspecified()
-            && !v4.is_loopback()
         {
-            return v4.to_string();
+            candidates.push(v4);
         }
     }
-    "127.0.0.1".to_owned()
+    select_preferred_lan_ipv4(&candidates).to_string()
 }
 
 /// Constant-time byte comparison preventing timing side-channel probing of the 128-bit session token.
@@ -386,12 +434,22 @@ fn run_accept_loop(
                 let tok = expected_token.clone();
                 let shared = Arc::clone(&shared_clip);
                 let cb = Arc::clone(&callback);
+                let conn_stop = Arc::clone(&stop_flag);
+                let _ = stream.set_read_timeout(Some(STREAM_POLL_READ_TIMEOUT));
                 let spawn_res = thread::Builder::new()
                     .name("cbx-lan-conn".to_owned())
                     .spawn(move || {
                         let _guard = slot_guard;
+                        let deadline = Instant::now() + MAX_LAN_CONN_TOTAL_DURATION;
                         let _ = catch_unwind(AssertUnwindSafe(|| {
-                            handle_http_connection(&mut stream, &tok, &shared, &cb);
+                            handle_http_connection(
+                                &mut stream,
+                                &tok,
+                                &shared,
+                                &cb,
+                                deadline,
+                                &conn_stop,
+                            );
                         }));
                     });
                 if spawn_res.is_err() {
@@ -425,7 +483,41 @@ struct ParsedHttpHead {
     prefetched_body: Vec<u8>,
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, (u16, &'static str)> {
+fn read_chunk_with_deadlines(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    conn_deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> Result<usize, (u16, &'static str)> {
+    let idle_deadline = Instant::now() + STREAM_IO_TIMEOUT;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err((503, "Service Unavailable"));
+        }
+        let now = Instant::now();
+        if now >= conn_deadline || now >= idle_deadline {
+            return Err((408, "Request Timeout"));
+        }
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err((400, "Bad Request")),
+        }
+    }
+}
+
+fn read_http_head(
+    stream: &mut TcpStream,
+    conn_deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> Result<ParsedHttpHead, (u16, &'static str)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -435,7 +527,7 @@ fn read_http_head(stream: &mut TcpStream) -> Result<ParsedHttpHead, (u16, &'stat
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err((431, "Request Header Fields Too Large"));
         }
-        let n = stream.read(&mut chunk).map_err(|_| (400, "Bad Request"))?;
+        let n = read_chunk_with_deadlines(stream, &mut chunk, conn_deadline, stop_flag)?;
         if n == 0 {
             return Err((400, "Bad Request"));
         }
@@ -501,11 +593,14 @@ fn find_header_terminator(buf: &[u8]) -> Option<usize> {
 fn read_bounded_body(
     stream: &mut TcpStream,
     head: &ParsedHttpHead,
+    conn_deadline: Instant,
+    stop_flag: &AtomicBool,
 ) -> Result<Vec<u8>, (u16, &'static str)> {
     if head.prefetched_body.len() > MAX_LAN_DROP_BODY_BYTES {
         return Err((413, "Payload Too Large"));
     }
 
+    let mut chunk = [0u8; 8192];
     if let Some(expected_len) = head.content_length {
         if expected_len > MAX_LAN_DROP_BODY_BYTES {
             return Err((413, "Payload Too Large"));
@@ -513,22 +608,37 @@ fn read_bounded_body(
         let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
         let take_from_prefetch = head.prefetched_body.len().min(expected_len);
         body.extend_from_slice(&head.prefetched_body[..take_from_prefetch]);
-        let remaining = expected_len - body.len();
-        if remaining > 0 {
-            stream
-                .take(remaining as u64)
-                .read_to_end(&mut body)
-                .map_err(|_| (400, "Bad Request"))?;
-            if body.len() != expected_len {
+        while body.len() < expected_len {
+            let need = (expected_len - body.len()).min(chunk.len());
+            let n =
+                read_chunk_with_deadlines(stream, &mut chunk[..need], conn_deadline, stop_flag)?;
+            if n == 0 {
                 return Err((400, "Bad Request"));
             }
+            body.extend_from_slice(&chunk[..n]);
         }
         Ok(body)
     } else {
         let mut body = head.prefetched_body.clone();
-        let budget = (MAX_LAN_DROP_BODY_BYTES + 1).saturating_sub(body.len());
-        if budget > 0 {
-            let _ = stream.take(budget as u64).read_to_end(&mut body);
+        loop {
+            if body.len() > MAX_LAN_DROP_BODY_BYTES {
+                return Err((413, "Payload Too Large"));
+            }
+            let budget = (MAX_LAN_DROP_BODY_BYTES + 1).saturating_sub(body.len());
+            if budget == 0 {
+                return Err((413, "Payload Too Large"));
+            }
+            let max_read = budget.min(chunk.len());
+            let n = read_chunk_with_deadlines(
+                stream,
+                &mut chunk[..max_read],
+                conn_deadline,
+                stop_flag,
+            )?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
         }
         if body.len() > MAX_LAN_DROP_BODY_BYTES {
             return Err((413, "Payload Too Large"));
@@ -542,8 +652,10 @@ fn handle_http_connection(
     expected_token: &str,
     shared_clip: &Arc<Mutex<Option<LanSharedClip>>>,
     callback: &Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
+    conn_deadline: Instant,
+    stop_flag: &AtomicBool,
 ) {
-    let head = match read_http_head(stream) {
+    let head = match read_http_head(stream, conn_deadline, stop_flag) {
         Ok(h) => h,
         Err((code, msg)) => {
             let _ = write_http_response(
@@ -597,7 +709,7 @@ fn handle_http_connection(
             );
         }
         ("POST", "text") => {
-            let body = match read_bounded_body(stream, &head) {
+            let body = match read_bounded_body(stream, &head, conn_deadline, stop_flag) {
                 Ok(b) => b,
                 Err((code, msg)) => {
                     let _ = write_http_response(
@@ -610,11 +722,23 @@ fn handle_http_connection(
                     return;
                 }
             };
-            let decoded_text = if head.content_type.contains("application/json")
-                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body)
-                && let Some(t) = val.get("text").and_then(|v| v.as_str())
-            {
-                t.to_owned()
+            let decoded_text = if head.content_type.contains("application/json") {
+                match serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|val| val.get("text").and_then(|v| v.as_str()).map(str::to_owned))
+                {
+                    Some(t) => t,
+                    None => {
+                        let _ = write_http_response(
+                            stream,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            br#"{"ok":false,"error":"invalid JSON text payload"}"#,
+                        );
+                        return;
+                    }
+                }
             } else {
                 match String::from_utf8(body) {
                     Ok(s) => s,
@@ -654,7 +778,7 @@ fn handle_http_connection(
             );
         }
         ("POST", "image") => {
-            let body = match read_bounded_body(stream, &head) {
+            let body = match read_bounded_body(stream, &head, conn_deadline, stop_flag) {
                 Ok(b) => b,
                 Err((code, msg)) => {
                     let _ = write_http_response(
@@ -1182,5 +1306,90 @@ mod tests {
         fake_png.extend_from_slice(&ihdr);
         fake_png.extend_from_slice(&0u32.to_be_bytes());
         assert!(decode_bounded_lan_image(&fake_png).is_err());
+    }
+
+    #[test]
+    fn counterexample_lan_drop_rejects_malformed_json_and_truncated_stream_without_content_length()
+    -> TestResult {
+        let received: Arc<Mutex<Vec<LanReceivedItem>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_sink = Arc::clone(&received);
+
+        let server = LanDropServer::start(
+            LanDropConfig {
+                bind_ip: "127.0.0.1".to_owned(),
+                port: 0,
+                advertise_host: None,
+                ttl: Duration::from_secs(60),
+                qr_module_px: 4,
+            },
+            move |item| {
+                if let Ok(mut guard) = recv_sink.lock() {
+                    guard.push(item);
+                }
+            },
+        )?;
+        let addr = server.local_addr();
+        let token = server.token().to_owned();
+
+        // Counterexample 1: Malformed JSON with `application/json` must return 400 and never ingest raw JSON.
+        let bad_json = "{broken";
+        let bad_json_req = format!(
+            "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_json}",
+            bad_json.len()
+        );
+        let resp1 = send_raw_http(addr, bad_json_req.as_bytes())?;
+        assert_eq!(parse_http_status_and_body(&resp1).map(|p| p.0), Some(400));
+
+        // Counterexample 2: Valid JSON missing `"text"` field must also return 400.
+        let missing_field = r#"{"other":"value"}"#;
+        let missing_req = format!(
+            "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{missing_field}",
+            missing_field.len()
+        );
+        let resp2 = send_raw_http(addr, missing_req.as_bytes())?;
+        assert_eq!(parse_http_status_and_body(&resp2).map(|p| p.0), Some(400));
+
+        // Counterexample 3: Upload without Content-Length that stalls mid-body must fail with 408
+        // instead of swallowing the timeout error and ingesting partial text.
+        let mut stalled = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        stalled.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let partial_req = format!(
+            "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\r\nhalf-written-secret"
+        );
+        stalled.write_all(partial_req.as_bytes())?;
+        stalled.flush()?;
+        let mut resp3 = Vec::new();
+        stalled.read_to_end(&mut resp3)?;
+        assert_eq!(parse_http_status_and_body(&resp3).map(|p| p.0), Some(408));
+
+        assert!(
+            received.lock().map_err(|_| "poisoned")?.is_empty(),
+            "none of the malformed or stalled requests may invoke the clipboard callback"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn property_select_preferred_lan_ipv4_prefers_real_rfc1918_over_docker_vpn_and_link_local() {
+        assert_eq!(
+            select_preferred_lan_ipv4(&[
+                Ipv4Addr::new(127, 0, 0, 1),
+                Ipv4Addr::new(169, 254, 12, 34),
+                Ipv4Addr::new(100, 64, 0, 1),
+                Ipv4Addr::new(172, 17, 0, 1),
+                Ipv4Addr::new(192, 168, 1, 88),
+            ]),
+            Ipv4Addr::new(192, 168, 1, 88)
+        );
+        assert_eq!(
+            select_preferred_lan_ipv4(
+                &[Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(10, 0, 1, 42),]
+            ),
+            Ipv4Addr::new(10, 0, 1, 42)
+        );
+        assert_eq!(
+            select_preferred_lan_ipv4(&[Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]),
+            Ipv4Addr::LOCALHOST
+        );
     }
 }

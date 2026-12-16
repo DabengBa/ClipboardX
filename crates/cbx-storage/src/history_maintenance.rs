@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::history_formats::append_sync_oplog_tx;
 use crate::history_queries::collect_mapped_rows;
 use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
+use crate::history_sync::{SyncGroupOp, append_group_sync_op_tx};
 
 pub(crate) const GC_BLOB_REFERENCED_EXISTS_SQL: &str = "
     SELECT EXISTS(SELECT 1 FROM clip_items WHERE blob_ref = ?1 AND blob_ref IS NOT NULL)
@@ -248,23 +249,43 @@ impl HistoryStore {
         )
     }
 
-    /// Creates a new custom group (or returns the existing group ID with the same name).
+    /// Creates a new custom group (or returns the existing group ID with the same name) and
+    /// appends a causal group-creation oplog event when a new group is inserted.
     pub fn create_group(&self, name: &str, now_ms: i64) -> Result<GroupId, StorageError> {
         let trimmed = validate_group_name(name)?;
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
-            params![trimmed, now_ms],
-        )
-        .map_err(|err| StorageError::Database(format!("create_group failed: {err}")))?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("create_group tx: {err}")))?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
+                params![trimmed, now_ms],
+            )
+            .map_err(|err| StorageError::Database(format!("create_group failed: {err}")))?;
 
-        let id: i64 = conn
+        let id: i64 = tx
             .query_row(
                 "SELECT id FROM groups WHERE name = ?1",
                 params![trimmed],
                 |r| r.get(0),
             )
             .map_err(|err| StorageError::Database(format!("lookup group failed: {err}")))?;
+
+        if inserted > 0 {
+            let hlc = self.next_hlc_sortable(now_ms);
+            append_group_sync_op_tx(
+                &tx,
+                &hlc,
+                &SyncGroupOp::Create {
+                    name: trimmed.to_owned(),
+                },
+                now_ms,
+            )?;
+        }
+
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("create_group commit: {err}")))?;
         Ok(GroupId(id))
     }
 
@@ -362,6 +383,17 @@ impl HistoryStore {
                 )?;
             }
         }
+
+        let group_hlc = self.next_hlc_sortable(now_ms);
+        append_group_sync_op_tx(
+            &tx,
+            &group_hlc,
+            &SyncGroupOp::Rename {
+                from_name: current_name,
+                to_name: trimmed.to_owned(),
+            },
+            now_ms,
+        )?;
 
         tx.commit()
             .map_err(|err| StorageError::Database(format!("rename_group commit: {err}")))?;
@@ -557,6 +589,15 @@ impl HistoryStore {
             list
         };
 
+        let deleted_name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM groups WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("delete_group lookup: {err}")))?;
+
         tx.execute("DELETE FROM groups WHERE id = ?1", params![id.0])
             .map_err(|err| StorageError::Database(format!("delete_group failed: {err}")))?;
 
@@ -582,6 +623,11 @@ impl HistoryStore {
                     now_ms,
                 )?;
             }
+        }
+
+        if let Some(name) = deleted_name {
+            let group_hlc = self.next_hlc_sortable(now_ms);
+            append_group_sync_op_tx(&tx, &group_hlc, &SyncGroupOp::Delete { name }, now_ms)?;
         }
 
         tx.commit()
