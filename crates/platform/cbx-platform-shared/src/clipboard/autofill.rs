@@ -4,8 +4,9 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_model::{
-    ClipboardPayload, ClipboardXError, ForegroundWindowToken, PlatformCapabilities, PlatformError,
-    SimulatedKey, VaultEntry, VaultSecretDetail,
+    ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch, ClipboardXError,
+    ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
+    VaultSecretDetail,
 };
 
 use super::gate::SelfWriteSuppressor;
@@ -25,7 +26,24 @@ pub enum AutofillAction {
 pub trait AutofillTargetDriver {
     fn capabilities(&self) -> PlatformCapabilities;
     fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError>;
+    /// Reads a multi-format snapshot preserving any OS-native confidential marker metadata.
+    fn read_clipboard_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        Ok(self
+            .read_clipboard_snapshot()?
+            .map(ClipboardWriteBatch::primary_only))
+    }
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError>;
+    /// Writes a multi-format batch while honoring [`ClipboardSensitivity::Confidential`] markers.
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        match batch.sensitivity {
+            ClipboardSensitivity::Confidential => match &batch.primary {
+                ClipboardPayload::Text { plain } => self.write_confidential_text(plain),
+                ClipboardPayload::RichText { plain, .. } => self.write_confidential_text(plain),
+                _ => self.write_clipboard(&batch.primary),
+            },
+            ClipboardSensitivity::Standard => self.write_clipboard(&batch.primary),
+        }
+    }
     /// Atomically writes sensitive credential text to the OS clipboard with OS-standard
     /// confidential/history-exclusion markers so external history managers never capture it.
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError>;
@@ -45,7 +63,7 @@ pub trait AutofillTargetDriver {
 pub struct ClipboardRestoreGuard<'a> {
     driver: &'a dyn AutofillTargetDriver,
     suppressor: &'a SelfWriteSuppressor,
-    previous_payload: Option<ClipboardPayload>,
+    previous_batch: Option<ClipboardWriteBatch>,
     restore_enabled: bool,
     wrote_sensitive_secret: bool,
 }
@@ -65,8 +83,8 @@ impl<'a> ClipboardRestoreGuard<'a> {
         restore_enabled: bool,
         wrote_sensitive_secret: bool,
     ) -> Self {
-        let previous_payload = if restore_enabled {
-            driver.read_clipboard_snapshot().ok().flatten()
+        let previous_batch = if restore_enabled {
+            driver.read_clipboard_batch_snapshot().ok().flatten()
         } else {
             None
         };
@@ -74,7 +92,7 @@ impl<'a> ClipboardRestoreGuard<'a> {
         Self {
             driver,
             suppressor,
-            previous_payload,
+            previous_batch,
             restore_enabled,
             wrote_sensitive_secret,
         }
@@ -89,9 +107,9 @@ impl Drop for ClipboardRestoreGuard<'_> {
         thread::sleep(Duration::from_millis(150));
         self.suppressor.suppress_all_for(Duration::from_millis(600));
         if self.restore_enabled {
-            match &self.previous_payload {
+            match &self.previous_batch {
                 Some(prev) => {
-                    if let Err(err) = self.driver.write_clipboard(prev) {
+                    if let Err(err) = self.driver.write_clipboard_batch(prev) {
                         tracing::warn!(
                             error = %err,
                             "failed to restore previous clipboard after autofill; clearing clipboard to prevent secret retention"
@@ -664,5 +682,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct ConfidentialSnapshotDriver {
+        prior_batch: Option<ClipboardWriteBatch>,
+        restored_batches: std::sync::Mutex<Vec<ClipboardWriteBatch>>,
+        ops: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl AutofillTargetDriver for ConfidentialSnapshotDriver {
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities::windows_desktop()
+        }
+
+        fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+            Ok(self.prior_batch.as_ref().map(|b| b.primary.clone()))
+        }
+
+        fn read_clipboard_batch_snapshot(
+            &self,
+        ) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+            Ok(self.prior_batch.clone())
+        }
+
+        fn write_clipboard(&self, _payload: &ClipboardPayload) -> Result<(), PlatformError> {
+            if let Ok(mut ops) = self.ops.lock() {
+                ops.push("write_standard".to_owned());
+            }
+            Ok(())
+        }
+
+        fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+            if let Ok(mut restored) = self.restored_batches.lock() {
+                restored.push(batch.clone());
+            }
+            if let Ok(mut ops) = self.ops.lock() {
+                ops.push(format!("write_batch:{:?}", batch.sensitivity));
+            }
+            Ok(())
+        }
+
+        fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+            if let Ok(mut ops) = self.ops.lock() {
+                ops.push(format!("write_confidential:{secret}"));
+            }
+            Ok(())
+        }
+
+        fn clear_clipboard(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn restore_and_verify_autofill_target(
+            &self,
+            _target: ForegroundWindowToken,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn is_foreground_window(&self, _target: ForegroundWindowToken) -> bool {
+            true
+        }
+
+        fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn simulate_key_tap(&self, _key: SimulatedKey) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn counterexample_restore_guard_preserves_third_party_confidential_clipboard_sensitivity() {
+        let driver = ConfidentialSnapshotDriver {
+            prior_batch: Some(ClipboardWriteBatch::confidential_text(
+                "1password-prior-secret",
+            )),
+            restored_batches: std::sync::Mutex::new(Vec::new()),
+            ops: std::sync::Mutex::new(Vec::new()),
+        };
+        let suppressor = SelfWriteSuppressor::new();
+        assert!(
+            execute_account_autofill(
+                &driver,
+                &suppressor,
+                Some(ForegroundWindowToken(88)),
+                &sample_entry(false),
+                AutofillAction::PasswordOnly,
+                true,
+            )
+            .is_ok()
+        );
+        let restored = driver
+            .restored_batches
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].sensitivity, ClipboardSensitivity::Confidential);
+        assert_eq!(
+            restored[0].primary,
+            ClipboardPayload::Text {
+                plain: "1password-prior-secret".to_owned()
+            }
+        );
+        let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert!(!ops.iter().any(|op| op == "write_standard"));
     }
 }

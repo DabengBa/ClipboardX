@@ -1,8 +1,44 @@
 //! Windows Win32 and DWM window framing backend for the main floating panel, pin-sticker windows,
 //! rounded-corner hit-test pass-through, capture exclusion, and zero-tear atomic transitions.
 
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_model::{AppConfig, BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge};
 use cbx_platform_shared::WindowFrameBackend;
+
+const WIN32_WS_POPUP: u32 = 0x8000_0000;
+const WIN32_WS_CAPTION: u32 = 0x00C0_0000;
+const WIN32_WS_THICKFRAME: u32 = 0x0004_0000;
+const WIN32_WS_DLGFRAME: u32 = 0x0040_0000;
+
+/// Returns `true` when a Win32 window style describes a borderless popup candidate suitable
+/// for pin-sticker chrome (popup without titlebar, dialog frame, or resizable thick frame).
+pub const fn is_win32_pin_sticker_window_style(style: u32) -> bool {
+    (style & WIN32_WS_POPUP) != 0
+        && (style & (WIN32_WS_CAPTION | WIN32_WS_THICKFRAME | WIN32_WS_DLGFRAME)) == 0
+}
+
+/// Computes the outer Win32 `(min_track, max_track)` sizes for `WM_GETMINMAXINFO`, ensuring
+/// `max_track` bounds the main panel to `AppConfig` ceilings scaled by `dpi` and never falls
+/// below `min_track`.
+pub fn compute_win32_main_track_bounds(
+    min_outer: (i32, i32),
+    dpi: u32,
+    shadow_pad: i32,
+    nc_delta: (i32, i32),
+) -> ((i32, i32), (i32, i32)) {
+    let scale = f64::from(dpi.max(48)) / f64::from(BASE_DPI);
+    let max_vis_w = (f64::from(AppConfig::DUAL_WIDTH_MAX) * scale).ceil() as i32;
+    let max_vis_h = (f64::from(AppConfig::WINDOW_HEIGHT_MAX) * scale).ceil() as i32;
+    let pad = shadow_pad.max(0).saturating_mul(2);
+    let max_outer_w = max_vis_w
+        .saturating_add(pad)
+        .saturating_add(nc_delta.0.max(0))
+        .max(min_outer.0);
+    let max_outer_h = max_vis_h
+        .saturating_add(pad)
+        .saturating_add(nc_delta.1.max(0))
+        .max(min_outer.1);
+    (min_outer, (max_outer_w, max_outer_h))
+}
 
 /// Windows native implementation of [`WindowFrameBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -62,14 +98,15 @@ mod frame {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, ReleaseCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
-        HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
-        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN, WM_SETICON,
+        EnumWindows, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
+        LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+        WM_SETICON,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -141,16 +178,22 @@ mod frame {
             return LRESULT(MA_NOACTIVATE as isize);
         }
         if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+            // SAFETY: Forward first so Win32/toolkit populate default `ptMaxSize` and `ptMaxPosition`
+            // before clamping track bounds in place.
+            let _ = unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) };
             let dpi = query_window_dpi(hwnd);
             let min_vis = global_window_chrome().main_min_visual_size_phys(dpi);
             let margin = shadow_margin_for_hwnd(hwnd);
             let nc_delta = non_client_size_delta(hwnd);
-            let (min_outer_w, min_outer_h) =
-                compute_min_track_outer_size(min_vis, margin, nc_delta);
+            let min_outer = compute_min_track_outer_size(min_vis, margin, nc_delta);
+            let ((min_outer_w, min_outer_h), (max_outer_w, max_outer_h)) =
+                super::compute_win32_main_track_bounds(min_outer, dpi, margin, nc_delta);
             // SAFETY: For `WM_GETMINMAXINFO`, Win32 passes a valid mutable `MINMAXINFO` pointer in `lparam`.
             let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             mmi.ptMinTrackSize.x = min_outer_w;
             mmi.ptMinTrackSize.y = min_outer_h;
+            mmi.ptMaxTrackSize.x = max_outer_w;
+            mmi.ptMaxTrackSize.y = max_outer_h;
             return LRESULT(0);
         }
         if msg == WM_NCHITTEST {
@@ -276,28 +319,41 @@ mod frame {
         }
     }
 
+    unsafe fn is_pin_sticker_hwnd_candidate(hwnd: HWND, self_pid: u32) -> bool {
+        let raw = hwnd.0 as usize;
+        if global_window_roles().is_reserved_for_other_role(raw, WindowRole::PinSticker) {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid stack mutable u32; style and bounds checks are read-only.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != self_pid
+                || is_layered_window(hwnd)
+                || is_substantial_visible_hwnd(hwnd).is_none()
+            {
+                return false;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            super::is_win32_pin_sticker_window_style(style)
+        }
+    }
+
     pub(super) fn configure_pin_sticker_window() {
         let self_pid = std::process::id();
         let roles = global_window_roles();
 
-        // SAFETY: Validates process ownership and role mutual exclusion before applying idempotent
-        // DWM frame/border/rounding suppression, outer-margin hit-test pass-through, and topmost
-        // elevation to every live pin-sticker window owned by this process.
+        // SAFETY: Validates process ownership, role mutual exclusion, and borderless popup style
+        // before applying idempotent DWM frame suppression, outer-margin hit-test pass-through,
+        // and topmost elevation. Prefer the newly activated popup window so unrelated process
+        // windows (dialogs or secondary framed windows) are never hijacked.
         unsafe {
             let active = GetActiveWindow();
-            if !active.0.is_null() {
+            if !active.0.is_null() && is_pin_sticker_hwnd_candidate(active, self_pid) {
                 let raw = active.0 as usize;
-                if !roles.is_reserved_for_other_role(raw, WindowRole::PinSticker) {
-                    let mut pid: u32 = 0;
-                    GetWindowThreadProcessId(active, Some(&mut pid));
-                    if pid == self_pid
-                        && !is_layered_window(active)
-                        && is_substantial_visible_hwnd(active).is_some()
-                    {
-                        roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
-                        apply_pin_sticker_chrome(active);
-                    }
-                }
+                roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
+                apply_pin_sticker_chrome(active);
+                return;
             }
 
             struct StickerSuppressor {
@@ -307,22 +363,15 @@ mod frame {
             unsafe extern "system" fn enum_stickers(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 // SAFETY: `lparam` points to stack-pinned `StickerSuppressor` for `EnumWindows`.
                 let ctx = unsafe { &*(lparam.0 as *const StickerSuppressor) };
-                let raw = hwnd.0 as usize;
-                let roles = global_window_roles();
-                if roles.is_reserved_for_other_role(raw, WindowRole::PinSticker) {
-                    return BOOL(1);
-                }
-                let mut pid: u32 = 0;
-                // SAFETY: `pid` is a valid stack mutable u32.
-                unsafe {
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                }
-                if pid == ctx.self_pid
-                    && !is_layered_window(hwnd)
-                    && is_substantial_visible_hwnd(hwnd).is_some()
-                {
-                    roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
-                    // SAFETY: `hwnd` is a validated live window owned by the current process.
+                // SAFETY: `hwnd` is enumerated by Win32; candidate filter checks PID, role, and style.
+                if unsafe { is_pin_sticker_hwnd_candidate(hwnd, ctx.self_pid) } {
+                    let raw = hwnd.0 as usize;
+                    global_window_roles().register_with_liveness(
+                        WindowRole::PinSticker,
+                        raw,
+                        is_hwnd_live,
+                    );
+                    // SAFETY: `hwnd` is a validated live borderless popup owned by this process.
                     unsafe {
                         apply_pin_sticker_chrome(hwnd);
                     }
@@ -1064,6 +1113,39 @@ mod tests {
                     assert_eq!(ow - pad * 2 - nc_w, vw);
                     assert_eq!(oh - pad * 2 - nc_h, vh);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_pin_sticker_style_filter_rejects_framed_dialogs_and_resizable_windows() {
+        // Pure borderless WS_POPUP sticker passes.
+        assert!(is_win32_pin_sticker_window_style(WIN32_WS_POPUP));
+        // Standard overlapped / file-dialog / resizable window styles are rejected.
+        assert!(!is_win32_pin_sticker_window_style(0));
+        assert!(!is_win32_pin_sticker_window_style(
+            WIN32_WS_POPUP | WIN32_WS_CAPTION
+        ));
+        assert!(!is_win32_pin_sticker_window_style(
+            WIN32_WS_POPUP | WIN32_WS_DLGFRAME
+        ));
+        assert!(!is_win32_pin_sticker_window_style(
+            WIN32_WS_POPUP | WIN32_WS_THICKFRAME
+        ));
+    }
+
+    #[test]
+    fn property_win32_main_track_bounds_always_dominate_min_track_and_scale_with_dpi() {
+        for dpi in [96_u32, 120, 144, 192, 240] {
+            for pad in [0_i32, 14, 28] {
+                let min_outer = (360, 380);
+                let (min_b, max_b) = compute_win32_main_track_bounds(min_outer, dpi, pad, (2, 2));
+                assert_eq!(min_b, min_outer);
+                assert!(max_b.0 >= min_b.0);
+                assert!(max_b.1 >= min_b.1);
+                let min_expected_w =
+                    (f64::from(AppConfig::DUAL_WIDTH_MAX) * f64::from(dpi) / 96.0).ceil() as i32;
+                assert!(max_b.0 >= min_expected_w);
             }
         }
     }

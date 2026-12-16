@@ -64,19 +64,42 @@ pub(crate) const fn should_reinstall_silently_unhooked(
 }
 
 const PASSIVE_RING_CAPACITY: usize = 64;
+const PASSIVE_RING_MASK: usize = PASSIVE_RING_CAPACITY - 1;
+const PASSIVE_RING_MAX_PUSH_ATTEMPTS: usize = 8;
 
-/// Fixed-capacity lock-free atomic ring buffer for passive-overlay keystrokes captured inside
-/// `WH_KEYBOARD_LL`, guaranteeing zero mutex contention and zero heap allocation in the hook proc.
+struct PassiveRingSlot {
+    seq: AtomicUsize,
+    val: AtomicU64,
+}
+
+/// Fixed-capacity MPMC lock-free atomic ring buffer (Vyukov sequence-stamped design) for
+/// passive-overlay keystrokes captured inside `WH_KEYBOARD_LL`, guaranteeing zero mutex
+/// contention, zero heap allocation, and linearizable safety even during overlapping hook
+/// rebind transitions and concurrent consumer drains/clears.
 pub(crate) struct LockFreePassiveKeyRing {
-    slots: [AtomicU64; PASSIVE_RING_CAPACITY],
+    slots: [PassiveRingSlot; PASSIVE_RING_CAPACITY],
     write_idx: AtomicUsize,
     read_idx: AtomicUsize,
 }
 
 impl LockFreePassiveKeyRing {
     pub(crate) const fn new() -> Self {
+        let mut slots = [const {
+            PassiveRingSlot {
+                seq: AtomicUsize::new(0),
+                val: AtomicU64::new(0),
+            }
+        }; PASSIVE_RING_CAPACITY];
+        let mut i = 0;
+        while i < PASSIVE_RING_CAPACITY {
+            slots[i] = PassiveRingSlot {
+                seq: AtomicUsize::new(i),
+                val: AtomicU64::new(0),
+            };
+            i += 1;
+        }
         Self {
-            slots: [const { AtomicU64::new(0) }; PASSIVE_RING_CAPACITY],
+            slots,
             write_idx: AtomicUsize::new(0),
             read_idx: AtomicUsize::new(0),
         }
@@ -85,45 +108,72 @@ impl LockFreePassiveKeyRing {
     /// Lock-free producer push callable safely inside `WH_KEYBOARD_LL` with zero allocation.
     pub(crate) fn push(&self, ev: PassivePanelKeyEvent) {
         let encoded = ev.to_non_zero_u64();
-        let w = self.write_idx.load(Ordering::Relaxed);
-        let r = self.read_idx.load(Ordering::Acquire);
-        if w.wrapping_sub(r) >= PASSIVE_RING_CAPACITY {
-            // Drop oldest unread event without blocking the low-level keyboard hook.
-            let _ = self.read_idx.compare_exchange(
-                r,
-                r.wrapping_add(1),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
+        let mut pos = self.write_idx.load(Ordering::Relaxed);
+        for _ in 0..PASSIVE_RING_MAX_PUSH_ATTEMPTS {
+            let slot = &self.slots[pos & PASSIVE_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.write_idx.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        slot.val.store(encoded, Ordering::Relaxed);
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return;
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
+                // Queue is full; evict one oldest item via linearizable `pop` and retry.
+                let _ = self.pop();
+                pos = self.write_idx.load(Ordering::Relaxed);
+            } else {
+                pos = self.write_idx.load(Ordering::Relaxed);
+            }
         }
-        self.slots[w % PASSIVE_RING_CAPACITY].store(encoded, Ordering::Release);
-        self.write_idx.store(w.wrapping_add(1), Ordering::Release);
     }
 
     /// Lock-free consumer pop returning the oldest queued event, if any.
     pub(crate) fn pop(&self) -> Option<PassivePanelKeyEvent> {
+        let mut pos = self.read_idx.load(Ordering::Relaxed);
         loop {
-            let r = self.read_idx.load(Ordering::Acquire);
-            let w = self.write_idx.load(Ordering::Acquire);
-            if r == w {
+            let slot = &self.slots[pos & PASSIVE_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            if diff == 0 {
+                match self.read_idx.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let encoded = slot.val.load(Ordering::Relaxed);
+                        slot.seq
+                            .store(pos.wrapping_add(PASSIVE_RING_CAPACITY), Ordering::Release);
+                        return PassivePanelKeyEvent::from_non_zero_u64(encoded);
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
                 return None;
-            }
-            let encoded = self.slots[r % PASSIVE_RING_CAPACITY].load(Ordering::Acquire);
-            if self
-                .read_idx
-                .compare_exchange(r, r.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-                && let Some(ev) = PassivePanelKeyEvent::from_non_zero_u64(encoded)
-            {
-                return Some(ev);
+            } else {
+                pos = self.read_idx.load(Ordering::Relaxed);
             }
         }
     }
 
-    /// Advances the consumer cursor to discard all buffered events without locking.
+    /// Safely drains all currently queued events without breaking slot sequence invariants.
     pub(crate) fn clear(&self) {
-        let w = self.write_idx.load(Ordering::Acquire);
-        self.read_idx.store(w, Ordering::Release);
+        for _ in 0..PASSIVE_RING_CAPACITY {
+            if self.pop().is_none() {
+                break;
+            }
+        }
     }
 }
 
@@ -1075,7 +1125,9 @@ fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                // Tag self-synthesized inputs so `WH_KEYBOARD_LL` never swallows our own KEYUPs
+                // (e.g., `V up` or `Enter up`) while a recently intercepted hotkey VK is tracked.
+                dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
             },
         },
     }
@@ -1170,6 +1222,9 @@ mod send_input_tests {
         assert_eq!(inputs.len(), 4);
         // SAFETY: `build_ctrl_v_inputs` initializes all 4 entries as `INPUT_KEYBOARD` (`ki`).
         unsafe {
+            for input in &inputs {
+                assert_eq!(input.Anonymous.ki.dwExtraInfo, CLIPBOARDX_MASK_EXTRA_INFO);
+            }
             assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
             assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
             assert_eq!(inputs[1].Anonymous.ki.wVk, VK_V);
@@ -1212,6 +1267,14 @@ mod send_input_tests {
             assert_eq!(inputs.len(), 2);
             // SAFETY: `build_key_tap_inputs` initializes both entries as `INPUT_KEYBOARD` (`ki`).
             unsafe {
+                assert_eq!(
+                    inputs[0].Anonymous.ki.dwExtraInfo,
+                    CLIPBOARDX_MASK_EXTRA_INFO
+                );
+                assert_eq!(
+                    inputs[1].Anonymous.ki.dwExtraInfo,
+                    CLIPBOARDX_MASK_EXTRA_INFO
+                );
                 assert_eq!(inputs[0].Anonymous.ki.wVk, expected_vk);
                 assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
                 assert_eq!(inputs[1].Anonymous.ki.wVk, expected_vk);
@@ -1270,6 +1333,56 @@ mod send_input_tests {
             drained += 1;
         }
         assert!(drained > 0 && drained <= PASSIVE_RING_CAPACITY);
+    }
+
+    #[test]
+    fn property_lock_free_passive_key_ring_mpmc_concurrent_push_pop_clear_never_corrupts() {
+        let ring = Arc::new(LockFreePassiveKeyRing::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut producers = Vec::new();
+        for tid in 0..4u32 {
+            let r = Arc::clone(&ring);
+            producers.push(thread::spawn(move || {
+                for step in 0..400u32 {
+                    let ch = char::from_u32(('a' as u32) + ((tid + step) % 26)).unwrap_or('a');
+                    r.push(PassivePanelKeyEvent::TypeToSearch(ch));
+                }
+            }));
+        }
+        let r_clear = Arc::clone(&ring);
+        let d_clear = Arc::clone(&done);
+        let clearer = thread::spawn(move || {
+            while !d_clear.load(Ordering::Acquire) {
+                r_clear.clear();
+                thread::yield_now();
+            }
+        });
+        let r_cons = Arc::clone(&ring);
+        let d_cons = Arc::clone(&done);
+        let consumer = thread::spawn(move || {
+            let mut valid = 0usize;
+            while !d_cons.load(Ordering::Acquire) {
+                if let Some(ev) = r_cons.pop() {
+                    assert!(
+                        matches!(ev, PassivePanelKeyEvent::TypeToSearch(c) if c.is_ascii_lowercase())
+                    );
+                    valid += 1;
+                } else {
+                    thread::yield_now();
+                }
+            }
+            valid
+        });
+        for handle in producers {
+            assert!(handle.join().is_ok());
+        }
+        done.store(true, Ordering::Release);
+        assert!(clearer.join().is_ok());
+        assert!(consumer.join().is_ok());
+        ring.clear();
+        assert_eq!(ring.pop(), None);
+        ring.push(PassivePanelKeyEvent::TypeToSearch('z'));
+        assert_eq!(ring.pop(), Some(PassivePanelKeyEvent::TypeToSearch('z')));
     }
 
     #[test]

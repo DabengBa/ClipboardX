@@ -554,12 +554,15 @@ fn wakeup_signal_path(data_dir: &Path) -> PathBuf {
     data_dir.join(WAKEUP_SIGNAL_FILE_NAME)
 }
 
-fn parse_wakeup_payload(raw: &str) -> SingleInstanceWakeup {
+fn parse_wakeup_payload(raw: &str) -> Option<SingleInstanceWakeup> {
     let normalized = raw.trim_start_matches('\u{FEFF}').trim();
+    if normalized.is_empty() {
+        return None;
+    }
     if normalized.eq_ignore_ascii_case("toggle") {
-        SingleInstanceWakeup::Toggle
+        Some(SingleInstanceWakeup::Toggle)
     } else {
-        SingleInstanceWakeup::Wake
+        Some(SingleInstanceWakeup::Wake)
     }
 }
 
@@ -567,12 +570,37 @@ pub fn send_single_instance_wakeup(
     data_dir: &Path,
     signal: SingleInstanceWakeup,
 ) -> io::Result<()> {
+    static WAKEUP_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(data_dir)?;
     let payload = match signal {
         SingleInstanceWakeup::Wake => "wake",
         SingleInstanceWakeup::Toggle => "toggle",
     };
-    fs::write(wakeup_signal_path(data_dir), payload)
+    let target = wakeup_signal_path(data_dir);
+    let seq = WAKEUP_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = data_dir.join(format!(
+        ".{WAKEUP_SIGNAL_FILE_NAME}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp, payload) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // On Windows, replacing an existing file via `rename` may collide briefly with a
+            // concurrent reader; remove target and retry atomically once before cleanup.
+            let _ = fs::remove_file(&target);
+            match fs::rename(&tmp, &target) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp);
+                    Err(rename_err)
+                }
+            }
+        }
+    }
 }
 
 pub fn clear_stale_single_instance_wakeup(data_dir: &Path) {
@@ -580,14 +608,27 @@ pub fn clear_stale_single_instance_wakeup(data_dir: &Path) {
 }
 
 pub fn poll_single_instance_wakeup(data_dir: &Path) -> Option<SingleInstanceWakeup> {
+    static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = wakeup_signal_path(data_dir);
-    let raw = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return None,
+    if !path.exists() {
+        return None;
+    }
+    let seq = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = data_dir.join(format!(
+        ".{WAKEUP_SIGNAL_FILE_NAME}.claim.{}.{seq}",
+        std::process::id()
+    ));
+    let raw = if fs::rename(&path, &claim).is_ok() {
+        let bytes = fs::read(&claim).ok();
+        let _ = fs::remove_file(&claim);
+        bytes?
+    } else {
+        let bytes = fs::read(&path).ok()?;
+        let _ = fs::remove_file(&path);
+        bytes
     };
-    let _ = fs::remove_file(&path);
     let text = String::from_utf8_lossy(&raw);
-    Some(parse_wakeup_payload(&text))
+    parse_wakeup_payload(&text)
 }
 
 /// Resolves the persistent executable path registered for OS launch-at-startup.
@@ -1157,6 +1198,21 @@ mod tests {
         assert_eq!(
             resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |_| false).ok(),
             Some(linux_ui.to_path_buf())
+        );
+    }
+
+    #[test]
+    fn counterexample_empty_or_truncated_wakeup_file_never_misclassifies_as_wake() {
+        assert_eq!(parse_wakeup_payload(""), None);
+        assert_eq!(parse_wakeup_payload("   \r\n"), None);
+        assert_eq!(parse_wakeup_payload("\u{FEFF}"), None);
+        assert_eq!(
+            parse_wakeup_payload("toggle"),
+            Some(SingleInstanceWakeup::Toggle)
+        );
+        assert_eq!(
+            parse_wakeup_payload("wake"),
+            Some(SingleInstanceWakeup::Wake)
         );
     }
 }

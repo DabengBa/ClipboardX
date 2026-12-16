@@ -514,13 +514,21 @@ mod win_native {
     pub(super) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
         match probe_transaction_with_optional_hwnd(None, false, true, None, None) {
             NativeClipboardProbe::Ready {
+                formats,
                 native_formats,
+                os_confidential,
                 outcome: ClipboardReadOutcome::Captured(payload, _),
-                ..
-            } => Ok(Some(ClipboardWriteBatch::with_native_formats(
-                payload,
-                native_formats,
-            ))),
+            } => {
+                let mut batch = ClipboardWriteBatch::with_native_formats(payload, native_formats);
+                let is_confidential = os_confidential
+                    || formats.iter().any(|fmt| {
+                        cbx_platform_shared::is_windows_presence_confidential_format(fmt)
+                    });
+                if is_confidential {
+                    batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                }
+                Ok(Some(batch))
+            }
             NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                 Ok(None)
             }

@@ -746,8 +746,16 @@ impl AutofillTargetDriver for PlatformBundle {
         self.read_clipboard_snapshot()
     }
 
+    fn read_clipboard_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        self.read_clipboard_batch_snapshot()
+    }
+
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
         self.write_clipboard(payload)
+    }
+
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.write_clipboard_batch(batch)
     }
 
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {

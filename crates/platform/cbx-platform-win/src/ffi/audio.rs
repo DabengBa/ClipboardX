@@ -19,9 +19,57 @@ const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WHDR_DONE: u32 = 0x0000_0001;
 const WHDR_PREPARED: u32 = 0x0000_0002;
 const MMSYSERR_NOERROR: u32 = 0;
+#[cfg(test)]
+const WAVERR_STILLPLAYING: u32 = 33;
 const AUDIO_DEVICE_IDLE_LEASE: Duration = Duration::from_secs(15);
 /// 12 ms silent lead-in (16-bit mono PCM) warming cold Bluetooth/USB DAC endpoints.
 const AUDIO_LEAD_IN_SILENCE_BYTES: usize = ((AUDIO_CUE_SAMPLE_RATE_HZ as usize) * 12 / 1000) * 2;
+
+/// Teardown safety decision after attempting to unprepare an in-flight WinMM `WaveHdr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaveBufferTeardownDisposition {
+    /// Driver finished and cleared `WHDR_PREPARED`, so both header and PCM bytes can be freed.
+    SafeToFree,
+    /// Driver still holds DMA pointers (`WAVERR_STILLPLAYING` or `WHDR_PREPARED` stuck);
+    /// keep heap allocations pinned and retire the device lease to avoid use-after-free UB.
+    RetainPinnedAndInvalidateLease,
+}
+
+const fn evaluate_wave_unprepare_disposition(
+    unprepare_rc: u32,
+    flags_after: u32,
+) -> WaveBufferTeardownDisposition {
+    if unprepare_rc == MMSYSERR_NOERROR && (flags_after & WHDR_PREPARED) == 0 {
+        WaveBufferTeardownDisposition::SafeToFree
+    } else {
+        WaveBufferTeardownDisposition::RetainPinnedAndInvalidateLease
+    }
+}
+
+/// Heap-pinned WinMM `WaveHdr` and backing PCM buffer whose addresses remain stable
+/// even if the driver delays completion beyond a stack frame return.
+struct PreparedWaveBuffer {
+    hdr: Box<WaveHdr>,
+    _pcm: Box<[u8]>,
+}
+
+impl PreparedWaveBuffer {
+    fn from_vec(pcm_vec: Vec<u8>) -> Option<Self> {
+        let buf_len = u32::try_from(pcm_vec.len()).ok()?;
+        let mut pcm = pcm_vec.into_boxed_slice();
+        let hdr = Box::new(WaveHdr {
+            lp_data: pcm.as_mut_ptr(),
+            dw_buffer_length: buf_len,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: ptr::null_mut(),
+            reserved: 0,
+        });
+        Some(Self { hdr, _pcm: pcm })
+    }
+}
 
 #[repr(C, packed)]
 pub(crate) struct WaveFormatEx {
@@ -114,9 +162,9 @@ fn current_output_device_fingerprint() -> u64 {
 struct WaveOutLease {
     hwo: *mut c_void,
     done_event: OwnedHandle,
-    pcm_scratch: Vec<u8>,
     device_fingerprint: u64,
     needs_lead_in: bool,
+    has_stuck_buffer: bool,
 }
 
 impl WaveOutLease {
@@ -157,9 +205,9 @@ impl WaveOutLease {
         Some(Self {
             hwo,
             done_event,
-            pcm_scratch: Vec::with_capacity(16_384),
             device_fingerprint,
             needs_lead_in: true,
+            has_stuck_buffer: false,
         })
     }
 
@@ -171,45 +219,49 @@ impl WaveOutLease {
         if pcm.is_empty() {
             return Ok(None);
         }
-        self.pcm_scratch.clear();
-        if self.needs_lead_in {
-            self.pcm_scratch.resize(AUDIO_LEAD_IN_SILENCE_BYTES, 0u8);
+        let extra = if self.needs_lead_in {
             self.needs_lead_in = false;
+            AUDIO_LEAD_IN_SILENCE_BYTES
+        } else {
+            0
+        };
+        let mut pcm_vec = Vec::with_capacity(extra.saturating_add(pcm.len()));
+        if extra > 0 {
+            pcm_vec.resize(extra, 0u8);
         }
-        self.pcm_scratch.extend_from_slice(pcm);
+        pcm_vec.extend_from_slice(pcm);
 
-        let Ok(buf_len) = u32::try_from(self.pcm_scratch.len()) else {
+        let Some(mut prepared) = PreparedWaveBuffer::from_vec(pcm_vec) else {
             return Ok(None);
         };
         let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
-        let mut hdr = WaveHdr {
-            lp_data: self.pcm_scratch.as_mut_ptr(),
-            dw_buffer_length: buf_len,
-            dw_bytes_recorded: 0,
-            dw_user: 0,
-            dw_flags: 0,
-            dw_loops: 0,
-            lp_next: ptr::null_mut(),
-            reserved: 0,
-        };
+        let hdr_ptr: *mut WaveHdr = &mut *prepared.hdr;
 
-        // SAFETY: Resets any stale `WOM_OPEN` signal before preparing and queuing `hdr`.
-        // `self.pcm_scratch` and `hdr` remain pinned on this stack frame until `waveOutReset`
-        // / `WHDR_DONE` completes and `waveOutUnprepareHeader` returns.
+        // SAFETY: Resets any stale `WOM_OPEN` signal before preparing and queuing heap-pinned
+        // `prepared.hdr` and `prepared._pcm`. Both heap allocations remain untouched until
+        // `waveOutUnprepareHeader` succeeds and clears `WHDR_PREPARED`; on a stalled driver
+        // (`WAVERR_STILLPLAYING`), `prepared` is intentionally retained pinned instead of freed.
         unsafe {
             let _ = ResetEvent(self.done_event.as_raw());
-            if waveOutPrepareHeader(self.hwo, &mut hdr, hdr_size) != MMSYSERR_NOERROR {
+            if waveOutPrepareHeader(self.hwo, hdr_ptr, hdr_size) != MMSYSERR_NOERROR {
                 return Err(());
             }
-            let write_rc = waveOutWrite(self.hwo, &mut hdr, hdr_size);
+            let write_rc = waveOutWrite(self.hwo, hdr_ptr, hdr_size);
             if write_rc != MMSYSERR_NOERROR {
-                let _ = waveOutUnprepareHeader(self.hwo, &mut hdr, hdr_size);
+                let unprep_rc = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
+                let flags_after = ptr::read_volatile(&(*hdr_ptr).dw_flags);
+                if evaluate_wave_unprepare_disposition(unprep_rc, flags_after)
+                    != WaveBufferTeardownDisposition::SafeToFree
+                {
+                    self.has_stuck_buffer = true;
+                    std::mem::forget(prepared);
+                }
                 return Err(());
             }
 
             let mut preempted_cue: Option<SoundCue> = None;
             for _ in 0..16 {
-                let flags = ptr::read_volatile(&hdr.dw_flags);
+                let flags = ptr::read_volatile(&(*hdr_ptr).dw_flags);
                 if (flags & WHDR_DONE) != 0 {
                     break;
                 }
@@ -224,12 +276,36 @@ impl WaveOutLease {
                 let _ = WaitForSingleObject(self.done_event.as_raw(), 30);
             }
 
-            if (ptr::read_volatile(&hdr.dw_flags) & WHDR_DONE) == 0 {
+            if (ptr::read_volatile(&(*hdr_ptr).dw_flags) & WHDR_DONE) == 0 {
                 let _ = waveOutReset(self.hwo);
             }
-            if (ptr::read_volatile(&hdr.dw_flags) & WHDR_PREPARED) != 0 {
-                let _ = waveOutUnprepareHeader(self.hwo, &mut hdr, hdr_size);
+
+            let mut disposition = WaveBufferTeardownDisposition::RetainPinnedAndInvalidateLease;
+            for _ in 0..8 {
+                let flags = ptr::read_volatile(&(*hdr_ptr).dw_flags);
+                if (flags & WHDR_PREPARED) == 0 {
+                    disposition = WaveBufferTeardownDisposition::SafeToFree;
+                    break;
+                }
+                let unprep_rc = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
+                let flags_after = ptr::read_volatile(&(*hdr_ptr).dw_flags);
+                disposition = evaluate_wave_unprepare_disposition(unprep_rc, flags_after);
+                if disposition == WaveBufferTeardownDisposition::SafeToFree {
+                    break;
+                }
+                let _ = waveOutReset(self.hwo);
+                let _ = WaitForSingleObject(self.done_event.as_raw(), 20);
             }
+
+            if disposition != WaveBufferTeardownDisposition::SafeToFree {
+                tracing::warn!(
+                    "WinMM audio driver kept WaveHdr prepared after reset; pinning buffer and retiring device lease"
+                );
+                self.has_stuck_buffer = true;
+                std::mem::forget(prepared);
+                return Err(());
+            }
+
             Ok(preempted_cue)
         }
     }
@@ -238,10 +314,12 @@ impl WaveOutLease {
 impl Drop for WaveOutLease {
     fn drop(&mut self) {
         if !self.hwo.is_null() {
-            // SAFETY: `self.hwo` was opened by `waveOutOpen` and has no prepared headers in flight.
-            unsafe {
-                let _ = waveOutReset(self.hwo);
-                let _ = waveOutClose(self.hwo);
+            if !self.has_stuck_buffer {
+                // SAFETY: `self.hwo` was opened by `waveOutOpen` and has no prepared headers in flight.
+                unsafe {
+                    let _ = waveOutReset(self.hwo);
+                    let _ = waveOutClose(self.hwo);
+                }
             }
             self.hwo = ptr::null_mut();
         }
@@ -317,5 +395,41 @@ pub(crate) fn enqueue_sound_cue(cue: SoundCue) {
     });
     if let Some(tx) = sender {
         let _ = tx.try_send(cue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_stuck_wave_header_is_retained_pinned_and_never_freed() {
+        assert_eq!(
+            evaluate_wave_unprepare_disposition(WAVERR_STILLPLAYING, WHDR_PREPARED),
+            WaveBufferTeardownDisposition::RetainPinnedAndInvalidateLease
+        );
+        assert_eq!(
+            evaluate_wave_unprepare_disposition(MMSYSERR_NOERROR, WHDR_PREPARED),
+            WaveBufferTeardownDisposition::RetainPinnedAndInvalidateLease
+        );
+        assert_eq!(
+            evaluate_wave_unprepare_disposition(MMSYSERR_NOERROR, WHDR_DONE),
+            WaveBufferTeardownDisposition::SafeToFree
+        );
+    }
+
+    #[test]
+    fn property_wave_unprepare_only_allows_free_when_rc_ok_and_prepared_bit_clear() {
+        for rc in [MMSYSERR_NOERROR, 1, 5, WAVERR_STILLPLAYING, u32::MAX] {
+            for flags in [0u32, WHDR_DONE, WHDR_PREPARED, WHDR_DONE | WHDR_PREPARED] {
+                let disp = evaluate_wave_unprepare_disposition(rc, flags);
+                let expected = if rc == MMSYSERR_NOERROR && (flags & WHDR_PREPARED) == 0 {
+                    WaveBufferTeardownDisposition::SafeToFree
+                } else {
+                    WaveBufferTeardownDisposition::RetainPinnedAndInvalidateLease
+                };
+                assert_eq!(disp, expected);
+            }
+        }
     }
 }
