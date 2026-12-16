@@ -24,7 +24,8 @@ pub use installer::{
 };
 pub use plugin::{
     ChildCommandConfigurator, ChildCommandHook, JsonRpcOcrProvider, OcrPluginManifest,
-    OcrPluginProtocol, validate_plugin_executable,
+    OcrPluginProtocol, cleanup_stale_ocr_temp_pngs, cleanup_stale_ocr_temp_pngs_in,
+    validate_plugin_executable,
 };
 
 /// Fallback no-op native OCR provider on platforms without built-in OS OCR APIs,
@@ -126,6 +127,14 @@ mod tests {
         assert!(fs::write(plugin_dir.join("plugin.json"), manifest_bytes).is_ok());
         assert!(fs::write(plugin_dir.join("runner.bin"), b"bin").is_ok());
 
+        // Without an `executable.sha256` integrity baseline, `load_provider` must fail closed.
+        let resolved_unverified =
+            resolve_active_provider(Some("demo.ocr"), &root, Arc::clone(&fallback));
+        assert_eq!(resolved_unverified.id(), "native.unavailable");
+
+        let sha = compute_file_sha256_hex(&plugin_dir.join("runner.bin")).unwrap_or_default();
+        assert!(fs::write(plugin_dir.join("executable.sha256"), format!("{sha}\n")).is_ok());
+
         let resolved_plugin = resolve_active_provider_with_configurator(
             Some("demo.ocr"),
             &root,
@@ -137,6 +146,12 @@ mod tests {
         assert_eq!(resolved_plugin.id(), "demo.ocr");
         assert_eq!(resolved_plugin.display_name(), "Demo OCR");
         assert!(resolved_plugin.is_available());
+
+        // Tampering with the executable after install must fail closed on reload.
+        assert!(fs::write(plugin_dir.join("runner.bin"), b"tampered-bin").is_ok());
+        let resolved_tampered =
+            resolve_active_provider(Some("demo.ocr"), &root, Arc::clone(&fallback));
+        assert_eq!(resolved_tampered.id(), "native.unavailable");
 
         let _ = fs::remove_dir_all(&root);
     }

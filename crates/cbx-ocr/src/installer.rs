@@ -179,6 +179,54 @@ fn record_installed_executable_sha256(
     Ok(digest)
 }
 
+/// Audits an extracted plugin directory tree (e.g. from `.7z` extraction) against symbolic links,
+/// entry-count floods, and total uncompressed byte ceilings.
+pub(crate) fn audit_extracted_plugin_tree(
+    root: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), OcrError> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir)
+            .map_err(|err| OcrError::PluginInvalid(format!("audit extracted dir failed: {err}")))?
+        {
+            let entry = entry_res.map_err(|err| {
+                OcrError::PluginInvalid(format!("audit extracted entry failed: {err}"))
+            })?;
+            entries = entries.saturating_add(1);
+            if entries > max_entries {
+                return Err(OcrError::PluginInvalid(format!(
+                    "plugin archive exceeds maximum entry limit ({max_entries})"
+                )));
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                OcrError::PluginInvalid(format!("inspect extracted entry failed: {err}"))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(OcrError::PluginInvalid(
+                    "symbolic links are forbidden inside OCR plugin archives".to_owned(),
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > max_total_bytes {
+                    return Err(OcrError::PluginInvalid(format!(
+                        "plugin archive exceeds maximum extracted size ({max_total_bytes} bytes)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn find_rapidocr_executable(root: &Path) -> Option<(PathBuf, String)> {
     for candidate in RAPIDOCR_EXECUTABLE_CANDIDATES {
         if let Some(path) = find_file_recursive(root, candidate, 3)
@@ -274,7 +322,8 @@ impl OcrPluginManager {
         verify_installed_plugin_integrity(&installed)
     }
 
-    /// Instantiates a JSON-RPC worker provider for an installed plugin ID.
+    /// Instantiates a JSON-RPC worker provider for an installed plugin ID after verifying its
+    /// executable confinement and SHA-256 baseline integrity.
     pub fn load_provider(&self, plugin_id: &str) -> Result<JsonRpcOcrProvider, OcrError> {
         let installed = self
             .list_installed()?
@@ -283,9 +332,10 @@ impl OcrPluginManager {
             .ok_or_else(|| {
                 OcrError::Unavailable(format!("OCR plugin not installed: {plugin_id}"))
             })?;
-        validate_plugin_executable(&installed.install_dir, &installed.manifest.executable)?;
+        let verified_sha256 = verify_installed_plugin_integrity(&installed)?;
         Ok(
             JsonRpcOcrProvider::new(installed.manifest, installed.install_dir)
+                .with_expected_executable_sha256(verified_sha256)
                 .with_optional_command_configurator(self.command_configurator.clone()),
         )
     }
@@ -405,13 +455,14 @@ impl OcrPluginManager {
     }
 
     /// Downloads and installs the official upstream `RapidOCR-json` offline engine,
-    /// falling back across mirror URLs, verifying SHA-256 and archive format before
+    /// falling back across pinned mirror URLs, verifying SHA-256 and archive format before
     /// extracting and generating `plugin.json`.
     #[cfg(feature = "network")]
     pub fn install_official_rapidocr_with_progress(
         &self,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        #[cfg(test)]
         if let Ok(manifest_url) = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL")
             && !manifest_url.trim().is_empty()
         {
@@ -450,8 +501,19 @@ impl OcrPluginManager {
             ));
         }
 
-        let custom_url = std::env::var("CLIPBOARDX_RAPIDOCR_URL").ok();
-        let custom_sha256 = std::env::var("CLIPBOARDX_RAPIDOCR_SHA256").ok();
+        let (custom_url, custom_sha256): (Option<String>, Option<String>) = {
+            #[cfg(test)]
+            {
+                (
+                    std::env::var("CLIPBOARDX_RAPIDOCR_URL").ok(),
+                    std::env::var("CLIPBOARDX_RAPIDOCR_SHA256").ok(),
+                )
+            }
+            #[cfg(not(test))]
+            {
+                (None, None)
+            }
+        };
         let candidate_sources =
             resolve_rapidocr_download_sources(custom_url.as_deref(), custom_sha256.as_deref())?;
 
@@ -603,6 +665,11 @@ impl OcrPluginManager {
             staging_root.path(),
             self.command_configurator.as_ref(),
         )?;
+        audit_extracted_plugin_tree(
+            staging_root.path(),
+            MAX_ZIP_ENTRIES,
+            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+        )?;
 
         let Some((exe_path, exe_name)) = find_rapidocr_executable(staging_root.path()) else {
             return Err(OcrError::PluginInvalid(
@@ -614,6 +681,12 @@ impl OcrPluginManager {
                 "failed to resolve RapidOCR-json directory".to_owned(),
             ));
         };
+        let manifest_dest = package_root.join("plugin.json");
+        if fs::symlink_metadata(&manifest_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(OcrError::PluginInvalid(
+                "symbolic links are forbidden inside OCR plugin archives".to_owned(),
+            ));
+        }
         #[cfg(unix)]
         if exe_path.is_file() {
             use std::os::unix::fs::PermissionsExt;
@@ -1312,6 +1385,19 @@ mod tests {
             found.as_ref().map(|(_, name)| name.as_str()),
             Some("RapidOCR-json")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_audit_extracted_plugin_tree_and_load_provider_enforce_integrity() {
+        let dir = make_test_dir("cbx_plugin_tree_audit");
+        assert!(fs::create_dir_all(dir.join("sub")).is_ok());
+        assert!(fs::write(dir.join("sub/model.bin"), vec![1u8; 256]).is_ok());
+
+        assert!(audit_extracted_plugin_tree(&dir, 10, 1024).is_ok());
+        assert!(audit_extracted_plugin_tree(&dir, 10, 64).is_err());
+        assert!(audit_extracted_plugin_tree(&dir, 1, 1024).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

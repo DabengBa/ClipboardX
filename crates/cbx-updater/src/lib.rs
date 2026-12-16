@@ -35,6 +35,6 @@ pub use lifecycle::{
 };
 pub use manifest::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, ManifestAsset, RELEASE_MANIFEST_ASSET_NAME,
-    SignedUpdateManifest, canonical_asset_signing_bytes, current_platform_key, is_newer_semver,
-    verify_ed25519_hex,
+    SignedUpdateManifest, canonical_asset_signing_bytes, canonical_manifest_signing_bytes,
+    current_platform_key, is_newer_semver, verify_ed25519_hex, version_matches_update_channel,
 };

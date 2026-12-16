@@ -12,7 +12,8 @@ use std::path::Path;
 use cbx_model::UpdateChannel;
 use cbx_updater::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, ManifestAsset, RELEASE_MANIFEST_ASSET_NAME,
-    SignedUpdateManifest, canonical_asset_signing_bytes, verify_ed25519_hex,
+    SignedUpdateManifest, canonical_asset_signing_bytes, canonical_manifest_signing_bytes,
+    verify_ed25519_hex,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -114,14 +115,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let manifest = SignedUpdateManifest {
+    let mut manifest = SignedUpdateManifest {
         schema_version: 1,
         version,
         channel,
         published_at,
         notes,
         assets,
+        manifest_signature_hex: None,
     };
+    let manifest_msg = canonical_manifest_signing_bytes(&manifest);
+    let manifest_sig = hex::encode(signing_key.sign(&manifest_msg).to_bytes());
+    verify_ed25519_hex(DEFAULT_RELEASE_PUBLIC_KEY_HEX, &manifest_msg, &manifest_sig)?;
+    manifest.manifest_signature_hex = Some(manifest_sig);
 
     let out_path = artifacts_dir.join(RELEASE_MANIFEST_ASSET_NAME);
     let json = serde_json::to_string_pretty(&manifest)?;

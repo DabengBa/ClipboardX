@@ -32,6 +32,10 @@ pub struct SignedUpdateManifest {
     pub published_at: String,
     pub notes: String,
     pub assets: BTreeMap<String, ManifestAsset>,
+    /// Detached Ed25519 signature over [`canonical_manifest_signing_bytes`], binding `channel`,
+    /// `published_at`, `notes`, and every asset's `(url, sha256_hex, size_bytes)` against tampering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_signature_hex: Option<String>,
 }
 
 /// Builds the deterministic canonical message signed by Ed25519 for each release asset.
@@ -43,6 +47,48 @@ pub fn canonical_asset_signing_bytes(version: &str, platform: &str, sha256_hex: 
         sha256_hex.trim().to_ascii_lowercase()
     )
     .into_bytes()
+}
+
+/// Builds the length-prefixed canonical manifest signing message binding top-level metadata
+/// (`schema_version`, `version`, `channel`, `published_at`, `notes`) and every asset entry
+/// (`platform`, `url`, `sha256_hex`, `size_bytes`) under one Ed25519 signature.
+pub fn canonical_manifest_signing_bytes(manifest: &SignedUpdateManifest) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"clipboardx-release-manifest-v2\0");
+    buf.extend_from_slice(&manifest.schema_version.to_le_bytes());
+    let channel_str = match manifest.channel {
+        UpdateChannel::Stable => "stable",
+        UpdateChannel::Beta => "beta",
+    };
+    let push_field = |out: &mut Vec<u8>, s: &str| {
+        let bytes = s.as_bytes();
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    push_field(&mut buf, manifest.version.trim());
+    push_field(&mut buf, channel_str);
+    push_field(&mut buf, manifest.published_at.trim());
+    push_field(&mut buf, &manifest.notes);
+    buf.extend_from_slice(&(manifest.assets.len() as u32).to_le_bytes());
+    for (platform, asset) in &manifest.assets {
+        push_field(&mut buf, platform.trim());
+        push_field(&mut buf, asset.url.trim());
+        push_field(&mut buf, &asset.sha256_hex.trim().to_ascii_lowercase());
+        buf.extend_from_slice(&asset.size_bytes.to_le_bytes());
+    }
+    buf
+}
+
+/// Returns `true` when `version` and `channel` are consistent: prerelease SemVer versions
+/// (such as `0.8.11-beta.1` or `1.0.0-rc.1`) must never be advertised under `UpdateChannel::Stable`.
+pub fn version_matches_update_channel(version: &str, channel: UpdateChannel) -> bool {
+    let Some(parsed) = ParsedSemver::parse(version) else {
+        return false;
+    };
+    match channel {
+        UpdateChannel::Stable => parsed.pre.is_none(),
+        UpdateChannel::Beta => true,
+    }
 }
 
 /// Verifies an Ed25519 detached signature over `message` using hex-encoded key and signature.
@@ -295,5 +341,65 @@ mod tests {
 
         let key = current_platform_key();
         assert!(!key.is_empty());
+    }
+
+    #[test]
+    fn counterexample_prerelease_version_cannot_masquerade_as_stable_channel() {
+        assert!(!version_matches_update_channel(
+            "0.8.11-beta.2",
+            UpdateChannel::Stable
+        ));
+        assert!(!version_matches_update_channel(
+            "v1.0.0-rc.1",
+            UpdateChannel::Stable
+        ));
+        assert!(version_matches_update_channel(
+            "0.8.11-beta.2",
+            UpdateChannel::Beta
+        ));
+        assert!(version_matches_update_channel(
+            "0.8.13",
+            UpdateChannel::Stable
+        ));
+    }
+
+    #[test]
+    fn property_manifest_signing_bytes_distinguish_every_metadata_field() {
+        let mut base = SignedUpdateManifest {
+            schema_version: 1,
+            version: "0.8.13".to_owned(),
+            channel: UpdateChannel::Stable,
+            published_at: "2026-12-16T00:00:00Z".to_owned(),
+            notes: "Security release".to_owned(),
+            assets: BTreeMap::from([(
+                "windows-x86_64".to_owned(),
+                ManifestAsset {
+                    url: "https://github.com/GXSZone/ClipboardX/releases/download/v0.8.13/a.zip"
+                        .to_owned(),
+                    sha256_hex: "00".repeat(32),
+                    signature_hex: "11".repeat(64),
+                    size_bytes: 1024,
+                },
+            )]),
+            manifest_signature_hex: None,
+        };
+        let base_bytes = canonical_manifest_signing_bytes(&base);
+
+        let mut mod_channel = base.clone();
+        mod_channel.channel = UpdateChannel::Beta;
+        assert_ne!(base_bytes, canonical_manifest_signing_bytes(&mod_channel));
+
+        let mut mod_notes = base.clone();
+        mod_notes.notes = "Phishing note".to_owned();
+        assert_ne!(base_bytes, canonical_manifest_signing_bytes(&mod_notes));
+
+        let mut mod_pub = base.clone();
+        mod_pub.published_at = "2020-01-01T00:00:00Z".to_owned();
+        assert_ne!(base_bytes, canonical_manifest_signing_bytes(&mod_pub));
+
+        if let Some(asset) = base.assets.get_mut("windows-x86_64") {
+            asset.url = "https://evil.example/a.zip".to_owned();
+        }
+        assert_ne!(base_bytes, canonical_manifest_signing_bytes(&base));
     }
 }

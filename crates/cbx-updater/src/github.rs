@@ -90,7 +90,18 @@ impl GitHubUpdateClient {
         let manifest: SignedUpdateManifest = serde_json::from_str(manifest_json)
             .map_err(|err| UpdaterError::Network(format!("invalid release manifest: {err}")))?;
 
-        if manifest.schema_version != 1 {
+        if !matches!(manifest.schema_version, 1 | 2) {
+            return Err(UpdaterError::VerificationFailed);
+        }
+
+        if !crate::manifest::version_matches_update_channel(&manifest.version, manifest.channel) {
+            return Err(UpdaterError::VerificationFailed);
+        }
+
+        if let Some(manifest_sig) = manifest.manifest_signature_hex.as_deref() {
+            let manifest_msg = crate::manifest::canonical_manifest_signing_bytes(&manifest);
+            verify_ed25519_hex(&self.public_key_hex, &manifest_msg, manifest_sig)?;
+        } else if manifest.schema_version >= 2 {
             return Err(UpdaterError::VerificationFailed);
         }
 
@@ -362,14 +373,18 @@ mod tests {
             },
         );
 
-        let manifest = SignedUpdateManifest {
+        let mut manifest = SignedUpdateManifest {
             schema_version: 1,
             version: "0.2.0".to_owned(),
             channel: UpdateChannel::Beta,
             published_at: "2026-11-23T00:00:00Z".to_owned(),
             notes: "Beta fixes".to_owned(),
             assets,
+            manifest_signature_hex: None,
         };
+        let manifest_msg = crate::manifest::canonical_manifest_signing_bytes(&manifest);
+        manifest.manifest_signature_hex =
+            Some(hex::encode(signing_key.sign(&manifest_msg).to_bytes()));
         let json = serde_json::to_string(&manifest).unwrap_or_default();
 
         let client = GitHubUpdateClient::new("0.1.0")
@@ -386,6 +401,15 @@ mod tests {
             .ok()
             .flatten();
         assert_eq!(found.as_ref().map(|r| r.version.as_str()), Some("0.2.0"));
+
+        // Tampering with release notes or channel must fail manifest_signature_hex verification.
+        let mut tampered_notes = manifest.clone();
+        tampered_notes.notes = "Forged phishing link".to_owned();
+        let tampered_notes_json = serde_json::to_string(&tampered_notes).unwrap_or_default();
+        assert!(matches!(
+            client.evaluate_manifest_json(&tampered_notes_json, UpdateChannel::Beta),
+            Err(UpdaterError::VerificationFailed)
+        ));
 
         // Non-HTTPS download asset URL must fail verification even with a valid signature.
         let mut insecure_assets = BTreeMap::new();

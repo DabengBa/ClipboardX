@@ -298,20 +298,79 @@ pub fn verify_bundle(bundle: &Path, version: &str) -> Result<(), UpdaterError> {
 }
 
 /// Verifies `staged` against `version` and enforces `TeamIdentifier` consistency against `installed`.
+///
+/// Fail-closed: if `codesign -dv` fails on either `installed` or `staged`, verification fails
+/// instead of silently skipping the `TeamIdentifier` downgrade check. Legitimate ad-hoc bundles
+/// exit 0 with `TeamIdentifier=not set` and resolve cleanly to `Ok(None)`.
 pub fn verify_staged_bundle_for_install(
     installed: &Path,
     staged: &Path,
     version: &str,
 ) -> Result<(), UpdaterError> {
     verify_bundle(staged, version)?;
-    let installed_team = query_codesign_team_identifier(installed).ok().flatten();
+    let installed_team = query_codesign_team_identifier(installed)?;
     let staged_team = query_codesign_team_identifier(staged)?;
     verify_team_identifier_consistency(installed_team.as_deref(), staged_team.as_deref())
+}
+
+/// Audits an extracted bundle directory tree (including outputs from `/usr/bin/ditto`) against
+/// entry-count bombs, total byte ceilings, and symbolic links escaping `stage_dir`.
+pub fn audit_extracted_bundle_tree(
+    stage_dir: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), UpdaterError> {
+    let canonical_root = fs::canonicalize(stage_dir).map_err(install_error)?;
+    let mut stack = vec![stage_dir.to_path_buf()];
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir).map_err(install_error)? {
+            let entry = entry_res.map_err(install_error)?;
+            entries = entries.saturating_add(1);
+            if entries > max_entries {
+                return Err(install_error(format!(
+                    "extracted bundle exceeds entry limit ({entries} > {max_entries})"
+                )));
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(install_error)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).map_err(install_error)?;
+                if target.is_absolute() {
+                    return Err(install_error(
+                        "absolute symbolic links are forbidden inside macOS update bundle",
+                    ));
+                }
+                let parent = path.parent().unwrap_or(stage_dir);
+                let resolved = fs::canonicalize(parent.join(&target)).map_err(|_| {
+                    install_error("dangling or escaping symbolic link inside macOS update bundle")
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(install_error(
+                        "symbolic link escapes macOS update staging directory",
+                    ));
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            } else {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > max_total_bytes {
+                    return Err(install_error(format!(
+                        "extracted bundle exceeds size limit ({total_bytes} > {max_total_bytes})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Extracts a verified `.app` bundle ZIP archive into `stage_dir`, using `/usr/bin/ditto` when
 /// available on macOS to preserve extended metadata, or bounded `ZipArchive` extraction otherwise.
 pub(crate) fn extract_bundle_archive(archive: &Path, stage_dir: &Path) -> Result<(), UpdaterError> {
+    let max_total_bytes = MAX_EXTRACTED_BINARY_BYTES.saturating_mul(2);
     if Path::new("/usr/bin/ditto").is_file() {
         run_tool(
             Command::new("/usr/bin/ditto")
@@ -319,6 +378,7 @@ pub(crate) fn extract_bundle_archive(archive: &Path, stage_dir: &Path) -> Result
                 .arg(archive)
                 .arg(stage_dir),
         )?;
+        audit_extracted_bundle_tree(stage_dir, MAX_BUNDLE_ARCHIVE_ENTRIES, max_total_bytes)?;
         return Ok(());
     }
 
@@ -326,7 +386,7 @@ pub(crate) fn extract_bundle_archive(archive: &Path, stage_dir: &Path) -> Result
         archive,
         stage_dir,
         MAX_BUNDLE_ARCHIVE_ENTRIES,
-        MAX_EXTRACTED_BINARY_BYTES.saturating_mul(2),
+        max_total_bytes,
     )
 }
 
@@ -547,6 +607,24 @@ mod tests {
         assert!(validate_stage_path(&installed, &staged_app).is_ok());
         assert!(verify_bundle_metadata(&staged_app, "2.0.0").is_ok());
         assert!(validate_stage_path(&installed, &root.join("other/ClipboardX.app")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_audit_extracted_bundle_tree_rejects_oversized_and_entry_flood() {
+        let root = std::env::temp_dir().join(format!(
+            "cbx_bundle_audit_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(root.join("ClipboardX.app/Contents")).is_ok());
+        assert!(fs::write(root.join("ClipboardX.app/Contents/bin"), vec![0u8; 512]).is_ok());
+
+        assert!(audit_extracted_bundle_tree(&root, 16, 1024).is_ok());
+        assert!(audit_extracted_bundle_tree(&root, 16, 100).is_err());
+        assert!(audit_extracted_bundle_tree(&root, 1, 1024).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -186,11 +186,34 @@ fn detect_linux_strategy(
     let Some(parent) = exe_path.parent() else {
         return SelfUpdateStrategy::ExternalManual;
     };
+    if is_linux_dual_binary_dir(exe_path, |candidate| candidate.is_file()) {
+        // Never overwrite a dual-binary `.tar.gz` installation (`clipboardx` + `clipboardx-daemon`)
+        // with a single-file AppImage; defer to manual package upgrade to keep IPC schemas in lockstep.
+        return SelfUpdateStrategy::ExternalManual;
+    }
     if is_directory_writable(parent) {
         SelfUpdateStrategy::AtomicBinarySwap
     } else {
         SelfUpdateStrategy::ExternalManual
     }
+}
+
+/// Returns `true` when `exe_path` belongs to a dual-binary Linux tarball directory containing
+/// sibling `clipboardx` and `clipboardx-daemon` executables.
+pub fn is_linux_dual_binary_dir(exe_path: &Path, sibling_exists: impl Fn(&Path) -> bool) -> bool {
+    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let sibling_name = if name.ends_with("-daemon") {
+        name.trim_end_matches("-daemon").to_owned()
+    } else {
+        format!("{name}-daemon")
+    };
+    if sibling_name.is_empty() {
+        return false;
+    }
+    let sibling = exe_path.with_file_name(sibling_name);
+    sibling_exists(&sibling)
 }
 
 fn is_writable_appimage_target(appimage_path: &Path) -> bool {
@@ -599,6 +622,7 @@ fn is_windows_msi_installer(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+        || crate::installer::has_msi_ole2_magic(path)
 }
 
 fn launch_windows_msi_installer(
@@ -963,6 +987,69 @@ mod tests {
         assert_eq!(
             opened.borrow().as_str(),
             "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_linux_dual_binary_tarball_falls_back_to_external_manual() {
+        let root = std::env::temp_dir().join(format!(
+            "cbx_updater_dual_bin_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+
+        let ui_exe = root.join("clipboardx");
+        let daemon_exe = root.join("clipboardx-daemon");
+        assert!(fs::write(&ui_exe, b"ui").is_ok());
+        assert!(fs::write(&daemon_exe, b"daemon").is_ok());
+
+        assert!(is_linux_dual_binary_dir(&ui_exe, |p| p.is_file()));
+        assert!(is_linux_dual_binary_dir(&daemon_exe, |p| p.is_file()));
+        assert_eq!(
+            detect_self_update_strategy_for_os(OsKind::Linux, &ui_exe),
+            SelfUpdateStrategy::ExternalManual
+        );
+        assert_eq!(
+            detect_self_update_strategy_for_os(OsKind::Linux, &daemon_exe),
+            SelfUpdateStrategy::ExternalManual
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_windows_msi_magic_never_overwrites_exe_via_atomic_binary_swap() {
+        let root = std::env::temp_dir().join(format!(
+            "cbx_updater_msi_guard_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        assert!(fs::create_dir_all(&root).is_ok());
+
+        let fake_msi = root.join("verified-release-0.8.13.bin");
+        let ole2_payload = [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x01];
+        assert!(fs::write(&fake_msi, ole2_payload).is_ok());
+        assert!(crate::installer::is_windows_msi_artifact(
+            &fake_msi,
+            "https://github.com/GXSZone/ClipboardX/releases/download/v0.8.13/ClipboardX.msi"
+        ));
+        assert!(is_windows_msi_installer(&fake_msi));
+
+        let target_exe = root.join("ClipboardX.exe");
+        assert!(fs::write(&target_exe, b"MZ-ORIGINAL-EXE").is_ok());
+        let replace_res = apply_atomic_binary_replacement(&fake_msi, &target_exe);
+        assert!(
+            replace_res.is_err(),
+            "atomic binary replacement must refuse writing an OLE2 MSI over an .exe"
+        );
+        assert_eq!(
+            fs::read(&target_exe).ok().as_deref(),
+            Some(b"MZ-ORIGINAL-EXE".as_slice())
         );
 
         let _ = fs::remove_dir_all(&root);

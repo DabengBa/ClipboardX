@@ -206,6 +206,38 @@ pub fn verify_staged_file(
     stage_verified_artifact(artifact_path, info, staging_dir, platform_key, current_exe)
 }
 
+const OLE2_COMPOUND_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Returns `true` when `path` begins with the OLE2 compound document header used by `.msi` files.
+pub fn has_msi_ole2_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && header == OLE2_COMPOUND_MAGIC
+}
+
+/// Returns `true` when a downloaded Windows artifact is an MSI installer package based on file
+/// extension, download URL path suffix, or OLE2 compound document magic bytes.
+pub fn is_windows_msi_artifact(artifact_path: &Path, download_url: &str) -> bool {
+    if artifact_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+    {
+        return true;
+    }
+    let url_path = download_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(download_url)
+        .trim();
+    if url_path.to_ascii_lowercase().ends_with(".msi") {
+        return true;
+    }
+    has_msi_ole2_magic(artifact_path)
+}
+
 fn stage_verified_artifact(
     artifact_path: &Path,
     info: &UpdateReleaseInfo,
@@ -228,17 +260,29 @@ fn stage_verified_artifact(
         .and_then(|name| name.to_str())
         .ok_or_else(|| UpdaterError::Install("missing current executable name".to_owned()))?;
     fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
-    let staged_binary = unique_staged_binary_path(staging_dir, &info.version, executable_name);
+
+    let is_zip = is_zip_archive(artifact_path)?;
+    let is_win_msi = platform_key.starts_with("windows-")
+        && !is_zip
+        && is_windows_msi_artifact(artifact_path, &info.download_url);
+    let staged_name = if is_win_msi {
+        "clipboardx-installer.msi"
+    } else {
+        executable_name
+    };
+    let staged_binary = unique_staged_binary_path(staging_dir, &info.version, staged_name);
     let _ = fs::remove_file(&staged_binary);
 
-    if is_zip_archive(artifact_path)? {
+    if is_zip {
         extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
     } else {
         fs::copy(artifact_path, &staged_binary)
             .map_err(|err| UpdaterError::Install(err.to_string()))?;
     }
 
-    ensure_executable_permissions(&staged_binary, None)?;
+    if !is_win_msi {
+        ensure_executable_permissions(&staged_binary, None)?;
+    }
     Ok(StagedUpdate {
         version: info.version.clone(),
         release_url: info.release_url.clone(),
@@ -257,6 +301,15 @@ pub fn apply_atomic_binary_replacement(
         .map_err(|err| UpdaterError::Install(format!("staged binary inaccessible: {err}")))?;
     if meta.len() == 0 {
         return Err(UpdaterError::Install("staged binary is empty".to_owned()));
+    }
+    let target_is_msi = target_binary
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
+    if !target_is_msi && has_msi_ole2_magic(staged_binary) {
+        return Err(UpdaterError::Install(
+            "refusing to overwrite executable binary with an MSI installer package".to_owned(),
+        ));
     }
 
     let original_mode = existing_unix_mode(target_binary);

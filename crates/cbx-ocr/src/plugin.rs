@@ -289,15 +289,75 @@ fn recv_line_before(
     }
 }
 
+/// Removes stale `clipboardx_ocr_*.png` scratch files older than `max_age` from `dir` (and the
+/// legacy process temp directory when `include_system_temp` is `true`).
+pub fn cleanup_stale_ocr_temp_pngs_in(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("clipboardx_ocr_") || !name.ends_with(".png") {
+            continue;
+        }
+        let is_stale = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes stale `clipboardx_ocr_*.png` scratch files left behind by crashed processes in the
+/// system temp directory.
+pub fn cleanup_stale_ocr_temp_pngs(max_age: Duration) -> usize {
+    cleanup_stale_ocr_temp_pngs_in(&std::env::temp_dir(), max_age)
+}
+
 struct TempPngGuard {
     path: PathBuf,
 }
 
 impl TempPngGuard {
+    #[cfg(test)]
     fn write_bytes(bytes: &[u8]) -> Result<Self, OcrError> {
+        Self::write_bytes_in_dir(&std::env::temp_dir(), bytes)
+    }
+
+    fn write_bytes_in_dir(base_dir: &Path, bytes: &[u8]) -> Result<Self, OcrError> {
+        static CLEANED_SYSTEM_TEMP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        CLEANED_SYSTEM_TEMP.get_or_init(|| {
+            let _ = cleanup_stale_ocr_temp_pngs(Duration::from_secs(600));
+        });
+
+        let target_dir = if base_dir == std::env::temp_dir() {
+            base_dir.to_path_buf()
+        } else {
+            let private_dir = base_dir.join(".ocr_tmp");
+            if fs::create_dir_all(&private_dir).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700));
+                }
+                let _ = cleanup_stale_ocr_temp_pngs_in(&private_dir, Duration::from_secs(600));
+                private_dir
+            } else {
+                std::env::temp_dir()
+            }
+        };
+
         let seq = TEMP_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("clipboardx_ocr_{}_{seq}.png", std::process::id()));
+        let path = target_dir.join(format!("clipboardx_ocr_{}_{seq}.png", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -335,6 +395,7 @@ pub struct JsonRpcOcrProvider {
     rpc_timeout: Duration,
     rapidocr_timeout: Duration,
     command_configurator: Option<ChildCommandConfigurator>,
+    expected_executable_sha256: Option<String>,
 }
 
 impl fmt::Debug for JsonRpcOcrProvider {
@@ -360,7 +421,14 @@ impl JsonRpcOcrProvider {
             rpc_timeout: DEFAULT_RPC_REQUEST_TIMEOUT,
             rapidocr_timeout: DEFAULT_RAPIDOCR_REQUEST_TIMEOUT,
             command_configurator: None,
+            expected_executable_sha256: None,
         }
+    }
+
+    /// Binds an expected SHA-256 hex digest verified immediately before spawning each worker.
+    pub(crate) fn with_expected_executable_sha256(mut self, sha256_hex: String) -> Self {
+        self.expected_executable_sha256 = Some(sha256_hex);
+        self
     }
 
     /// Attaches an optional child process command configurator invoked before spawning workers.
@@ -404,6 +472,9 @@ impl JsonRpcOcrProvider {
                 "OCR plugin binary not found: {}",
                 executable_path.display()
             )));
+        }
+        if let Some(expected_sha) = self.expected_executable_sha256.as_deref() {
+            crate::catalog::verify_file_sha256(&executable_path, expected_sha)?;
         }
 
         let mut cmd = Command::new(&executable_path);
@@ -519,7 +590,7 @@ impl OcrProvider for JsonRpcOcrProvider {
             };
             match self.manifest.protocol {
                 OcrPluginProtocol::JsonRpc => {
-                    let temp_png = TempPngGuard::write_bytes(png_bytes)?;
+                    let temp_png = TempPngGuard::write_bytes_in_dir(&self.working_dir, png_bytes)?;
                     send_rpc_request(
                         worker,
                         &self.manifest.id,
