@@ -5,12 +5,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cbx_model::{AppWindowRole, ScreenRect};
 use cbx_shell_fsm::{
-    ExternalContextHoverAction, HoverCardRect, PanelFocusMode, TRAY_MENU_FOCUS_BLUR_GRACE_MS,
-    TRAY_MENU_OUTSIDE_CLICK_GRACE_MS,
+    ExternalContextHoverAction, ExternalContextMenuCloseInput, HoverCardRect, PanelFocusMode,
+    should_close_external_context_menu,
 };
 use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
@@ -179,60 +179,6 @@ impl Render for ExternalContextPopupView {
             .p(px(shadow_margin))
             .bg(gpui_kit::transparent_black())
             .child(card)
-    }
-}
-
-/// Inputs governing whether the standalone slim-mode external context menu should close on a
-/// focus-polling tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExternalContextMenuCloseInput {
-    pub elapsed: Duration,
-    pub non_activating: bool,
-    pub transient_target_alive: bool,
-    pub strict_os_fg: bool,
-    pub os_fg: bool,
-    pub popup_active: bool,
-    pub main_active: bool,
-    pub mouse_just_pressed: bool,
-    pub cursor_over_popup: Option<bool>,
-}
-
-/// Evaluates whether the standalone external context-menu popup should dismiss on the current tick.
-///
-/// Key invariants across Windows, macOS (`NonactivatingPanel`), and Linux:
-/// 1. Outside clicks only dismiss after [`TRAY_MENU_OUTSIDE_CLICK_GRACE_MS`] so the opening
-///    right-click release/bounce never kills a freshly opened menu.
-/// 2. In `non_activating` mode (passive overlay or hover-expanded capsule), dismissal occurs only
-///    on outside clicks or when focus moves to a *different* external application (`!os_fg &&
-///    !transient_target_alive`)—never when ClipboardX itself holds foreground.
-/// 3. In activating mode, the companion main panel stays open right beside the popup; keeping
-///    either the popup or the main panel active while our own process owns OS foreground (`os_fg`)
-///    must NEVER dismiss the menu (preventing instant disappearance when closing a hover preview
-///    or under macOS `NonactivatingPanel` key-window semantics).
-pub fn should_close_external_context_menu(input: ExternalContextMenuCloseInput) -> bool {
-    if input.elapsed >= Duration::from_millis(TRAY_MENU_OUTSIDE_CLICK_GRACE_MS)
-        && input.mouse_just_pressed
-        && input.cursor_over_popup == Some(false)
-    {
-        return true;
-    }
-    if input.non_activating {
-        if input.elapsed >= Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS)
-            && !input.os_fg
-            && !input.transient_target_alive
-        {
-            return true;
-        }
-        return false;
-    }
-    if input.elapsed < Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS) {
-        return false;
-    }
-    let own_surface_active = input.popup_active || input.main_active;
-    if input.strict_os_fg {
-        !input.os_fg || !own_surface_active
-    } else {
-        !own_surface_active
     }
 }
 
@@ -593,6 +539,8 @@ impl ShellController {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -819,76 +767,5 @@ mod tests {
             tracker.is_cursor_over_menu_or_bridge(Some((1573, 240)), 24.0),
             "pointer crossing the 6px gap between main panel and left-docked context menu must remain protected"
         );
-    }
-
-    #[test]
-    fn property_external_context_menu_never_dismisses_while_own_process_holds_focus_without_outside_click()
-     {
-        for elapsed_ms in [0_u64, 50, 200, 300, 500, 2000, 10_000] {
-            for non_activating in [false, true] {
-                for transient_target_alive in [false, true] {
-                    for strict_os_fg in [false, true] {
-                        for (popup_active, main_active) in
-                            [(true, false), (false, true), (true, true)]
-                        {
-                            for cursor_over in [None, Some(true), Some(false)] {
-                                // Without an outside mouse press, owning OS foreground with either
-                                // the popup or companion main panel active must NEVER auto-dismiss.
-                                assert!(
-                                    !should_close_external_context_menu(
-                                        ExternalContextMenuCloseInput {
-                                            elapsed: Duration::from_millis(elapsed_ms),
-                                            non_activating,
-                                            transient_target_alive,
-                                            strict_os_fg,
-                                            os_fg: true,
-                                            popup_active,
-                                            main_active,
-                                            mouse_just_pressed: false,
-                                            cursor_over_popup: cursor_over,
-                                        }
-                                    ),
-                                    "menu unexpectedly closed at {elapsed_ms}ms (non_activating={non_activating}, popup={popup_active}, main={main_active})"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn property_non_activating_context_menu_never_dismisses_solely_from_lack_of_own_focus() {
-        for elapsed_ms in [0_u64, 50, 200, 500, 2000, 10_000] {
-            for strict_os_fg in [false, true] {
-                for os_fg in [false, true] {
-                    for popup_active in [false, true] {
-                        for main_active in [false, true] {
-                            for cursor_over in [None, Some(true)] {
-                                for pressed in [false, true] {
-                                    assert!(
-                                        !should_close_external_context_menu(
-                                            ExternalContextMenuCloseInput {
-                                                elapsed: Duration::from_millis(elapsed_ms),
-                                                non_activating: true,
-                                                transient_target_alive: true,
-                                                strict_os_fg,
-                                                os_fg,
-                                                popup_active,
-                                                main_active,
-                                                mouse_just_pressed: pressed,
-                                                cursor_over_popup: cursor_over,
-                                            }
-                                        ),
-                                        "non-activating menu must stay open while target popup lives and no outside click occurred"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

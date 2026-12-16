@@ -5,12 +5,10 @@ use std::time::Duration;
 
 use cbx_model::PlatformCapabilities;
 
-/// Grace period (milliseconds) before outside mouse clicks dismiss a freshly opened tray menu.
-pub const TRAY_MENU_OUTSIDE_CLICK_GRACE_MS: u64 = 80;
-
-/// Grace period (milliseconds) before focus-loss polling dismisses a freshly opened tray menu
-/// while the OS settles foreground activation.
-pub const TRAY_MENU_FOCUS_BLUR_GRACE_MS: u64 = 220;
+pub use crate::menu_policy::{
+    ExternalContextMenuCloseInput, TRAY_MENU_FOCUS_BLUR_GRACE_MS, TRAY_MENU_OUTSIDE_CLICK_GRACE_MS,
+    should_close_external_context_menu, should_close_tray_menu,
+};
 
 /// Quiet standby duration (seconds) before light cache reclamation runs.
 pub const IDLE_LIGHT_RECLAIM_SECS: u64 = 10;
@@ -157,31 +155,6 @@ pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bo
 /// exception), and on X11 duplicates `_NET_WM_MOVERESIZE`.
 pub const fn should_use_toolkit_window_move_for_blind_drag(caps: &PlatformCapabilities) -> bool {
     caps.uses_toolkit_window_move_for_blind_drag()
-}
-
-/// Evaluates whether the custom tray context menu should close based on outside clicks and focus.
-pub fn should_close_tray_menu(
-    elapsed: Duration,
-    strict_os_foreground_focus: bool,
-    os_fg: bool,
-    window_active: bool,
-    mouse_just_pressed: bool,
-    cursor_over_tray: Option<bool>,
-) -> bool {
-    if elapsed >= Duration::from_millis(TRAY_MENU_OUTSIDE_CLICK_GRACE_MS)
-        && mouse_just_pressed
-        && cursor_over_tray == Some(false)
-    {
-        return true;
-    }
-    if elapsed < Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS) {
-        return false;
-    }
-    if strict_os_foreground_focus {
-        !os_fg || !window_active
-    } else {
-        !window_active
-    }
 }
 
 /// Combines main-window cursor coverage with companion hover-preview and external context-menu
@@ -830,70 +803,6 @@ mod tests {
             compute_standby_poll_interval(false, true, IdleReclaimTier::DeepReclaimed),
             Duration::from_millis(360)
         );
-    }
-
-    #[test]
-    fn tray_menu_closes_on_outside_click_and_strict_os_foreground_loss() {
-        let early = Duration::from_millis(40);
-        let after_click_grace = Duration::from_millis(100);
-        let after_blur_grace = Duration::from_millis(260);
-
-        assert!(!should_close_tray_menu(
-            early,
-            true,
-            false,
-            false,
-            true,
-            Some(false),
-        ));
-        assert!(should_close_tray_menu(
-            after_click_grace,
-            true,
-            true,
-            true,
-            true,
-            Some(false),
-        ));
-        assert!(!should_close_tray_menu(
-            after_click_grace,
-            true,
-            true,
-            true,
-            true,
-            Some(true),
-        ));
-        assert!(should_close_tray_menu(
-            after_blur_grace,
-            true,
-            false,
-            true,
-            false,
-            None,
-        ));
-        assert!(!should_close_tray_menu(
-            after_blur_grace,
-            true,
-            true,
-            true,
-            false,
-            None,
-        ));
-        assert!(!should_close_tray_menu(
-            after_blur_grace,
-            false,
-            false,
-            true,
-            false,
-            None,
-        ));
-        assert!(should_close_tray_menu(
-            after_blur_grace,
-            false,
-            false,
-            false,
-            false,
-            None,
-        ));
     }
 
     #[test]
