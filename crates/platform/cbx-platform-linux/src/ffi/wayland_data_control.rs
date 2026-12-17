@@ -14,12 +14,12 @@ pub(crate) use linux_imp::{
 
 #[cfg(target_os = "linux")]
 mod linux_imp {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_int, c_ulong, c_void};
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -32,31 +32,39 @@ mod linux_imp {
         DC_DEVICE_EVT_SELECTION, DC_DEVICE_REQ_DESTROY, DC_DEVICE_REQ_SET_SELECTION,
         DC_MANAGER_REQ_CREATE_DATA_SOURCE, DC_MANAGER_REQ_DESTROY, DC_MANAGER_REQ_GET_DATA_DEVICE,
         DC_OFFER_EVT_OFFER, DC_OFFER_REQ_DESTROY, DC_OFFER_REQ_RECEIVE, DC_SOURCE_EVT_CANCELLED,
-        DC_SOURCE_EVT_SEND, DC_SOURCE_REQ_DESTROY, DC_SOURCE_REQ_OFFER, DataControlProtocolKind,
+        DC_SOURCE_REQ_DESTROY, DC_SOURCE_REQ_OFFER, DataControlProtocolKind,
         NativeDataControlAvailability, SelectedDataControlGlobals, WL_CALLBACK_EVT_DONE,
-        WL_DISPLAY_EVT_ERROR, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY, WL_DISPLAY_REQ_SYNC,
-        WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND, WL_SEAT_IFACE, WaylandSourceSendDisposition,
-        WlFrame, WlGlobal, WlPayloadBuilder, WlPayloadCursor,
+        WL_DISPLAY_EVT_DELETE_ID, WL_DISPLAY_EVT_ERROR, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY,
+        WL_DISPLAY_REQ_SYNC, WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND, WL_SEAT_IFACE,
+        WaylandSourceSendDisposition, WlFrame, WlGlobal, WlPayloadBuilder, WlPayloadCursor,
         build_wayland_source_batch_mime_entries, classify_wayland_source_send, encode_wl_frame,
-        index_mime_entries, next_wayland_client_object_id, resolve_wayland_socket_path,
-        select_data_control_globals, try_decode_wl_frame,
+        index_mime_entries, is_wayland_source_server_send_frame, next_wayland_client_object_id,
+        resolve_wayland_socket_path, select_data_control_globals, try_decode_wl_frame,
     };
 
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
+    const MSG_CTRUNC: c_int = 0x8;
+    const MSG_DONTWAIT: c_int = 0x40;
     const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
     const MSG_NOSIGNAL: c_int = 0x4000;
     const O_CLOEXEC: c_int = 0x8_0000;
     const O_NONBLOCK: c_int = 0x800;
-    const POLLIN: i16 = 0x0001;
+    pub(super) const POLLIN: i16 = 0x0001;
     const POLLOUT: i16 = 0x0004;
+    pub(super) const POLLERR: i16 = 0x0008;
+    pub(super) const POLLHUP: i16 = 0x0010;
+    const F_GETFL: c_int = 3;
     const F_SETFL: c_int = 4;
     const EINTR: i32 = 4;
     const EAGAIN: i32 = 11;
 
-    const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(650);
+    pub(super) const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(650);
     const MIME_READ_TIMEOUT: Duration = Duration::from_millis(650);
     const SOURCE_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+    const ASYNC_SOURCE_SEND_TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_CONCURRENT_ASYNC_PIPE_WRITERS: usize = 16;
+    const MAX_TRACKED_LIVE_SOURCE_IDS: usize = 4096;
 
     #[repr(C)]
     struct IoVec {
@@ -110,7 +118,20 @@ mod linux_imp {
         cmsg_align(std::mem::size_of::<CMsgHdr>()) + cmsg_align(data_len)
     }
 
-    fn send_bytes_with_optional_fd(
+    pub(super) fn create_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [-1 as c_int; 2];
+        // SAFETY: Creates a private `O_CLOEXEC | O_NONBLOCK` pipe pair.
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Both descriptors were just created by `pipe2` and are owned exclusively here.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: Write descriptor was just created by `pipe2` and are owned exclusively here.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((read_fd, write_fd))
+    }
+
+    pub(super) fn send_bytes_with_optional_fd(
         sock_fd: RawFd,
         data: &[u8],
         fd_to_send: Option<RawFd>,
@@ -173,7 +194,7 @@ mod linux_imp {
         Ok(())
     }
 
-    fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
+    pub(super) fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
         let mut pfd = PollFd {
             fd,
             events,
@@ -193,18 +214,41 @@ mod linux_imp {
         }
     }
 
-    struct WlWireClient {
+    pub(super) struct WlWireClient {
         stream: UnixStream,
         read_buf: Vec<u8>,
         received_fds: VecDeque<OwnedFd>,
         next_id: u32,
         selected: SelectedDataControlGlobals,
+        registry_id: u32,
+        init_sync_id: u32,
         manager_id: u32,
         seat_id: u32,
         device_id: u32,
     }
 
     impl WlWireClient {
+        #[cfg(test)]
+        pub(super) fn new_for_test(stream: UnixStream) -> Self {
+            Self {
+                stream,
+                read_buf: Vec::with_capacity(4096),
+                received_fds: VecDeque::new(),
+                next_id: 7,
+                selected: SelectedDataControlGlobals {
+                    protocol: DataControlProtocolKind::ExtV1,
+                    manager_name: 1,
+                    manager_version: 1,
+                    seat_name: 2,
+                    seat_version: 1,
+                },
+                registry_id: 2,
+                init_sync_id: 3,
+                manager_id: 4,
+                seat_id: 5,
+                device_id: 6,
+            }
+        }
         fn connect_raw() -> Result<UnixStream, NativeDataControlAvailability> {
             let display = std::env::var("WAYLAND_DISPLAY").ok();
             let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -234,6 +278,8 @@ mod linux_imp {
                     seat_name: 0,
                     seat_version: 1,
                 },
+                registry_id: 0,
+                init_sync_id: 0,
                 manager_id: 0,
                 seat_id: 0,
                 device_id: 0,
@@ -241,6 +287,8 @@ mod linux_imp {
 
             let registry_id = client.alloc_id();
             let sync_id = client.alloc_id();
+            client.registry_id = registry_id;
+            client.init_sync_id = sync_id;
             let mut reg_payload = WlPayloadBuilder::new();
             reg_payload.put_u32(registry_id);
             let mut sync_payload = WlPayloadBuilder::new();
@@ -346,6 +394,17 @@ mod linux_imp {
             id
         }
 
+        const fn fixed_non_source_ids(&self) -> [u32; 6] {
+            [
+                WL_DISPLAY_ID,
+                self.registry_id,
+                self.init_sync_id,
+                self.manager_id,
+                self.seat_id,
+                self.device_id,
+            ]
+        }
+
         fn send_request(
             &self,
             object_id: u32,
@@ -371,12 +430,12 @@ mod linux_imp {
             if revents == 0 {
                 return Ok(false);
             }
-            let mut tmp = [0u8; 4096];
+            let mut tmp = [0u8; 16384];
             let mut iov = IoVec {
                 iov_base: tmp.as_mut_ptr().cast::<c_void>(),
                 iov_len: tmp.len(),
             };
-            let mut cmsg_buf = [0usize; 32];
+            let mut cmsg_buf = [0usize; 128];
             let mut hdr = MsgHdr {
                 msg_name: std::ptr::null_mut(),
                 msg_namelen: 0,
@@ -387,8 +446,15 @@ mod linux_imp {
                 msg_flags: 0,
             };
             // SAFETY: `hdr` points to valid stack buffers `tmp` and `cmsg_buf`; `MSG_CMSG_CLOEXEC`
-            // guarantees any received file descriptors inherit `FD_CLOEXEC`.
-            let n = unsafe { recvmsg(self.stream.as_raw_fd(), &raw mut hdr, MSG_CMSG_CLOEXEC) };
+            // guarantees any received file descriptors inherit `FD_CLOEXEC`, and `MSG_DONTWAIT`
+            // avoids blocking on spurious poll wakeups.
+            let n = unsafe {
+                recvmsg(
+                    self.stream.as_raw_fd(),
+                    &raw mut hdr,
+                    MSG_CMSG_CLOEXEC | MSG_DONTWAIT,
+                )
+            };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR) || err.raw_os_error() == Some(EAGAIN) {
@@ -441,6 +507,12 @@ mod linux_imp {
                     offset += step;
                 }
             }
+            if (hdr.msg_flags & MSG_CTRUNC) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Wayland SCM_RIGHTS control message truncated",
+                ));
+            }
             Ok(true)
         }
 
@@ -477,15 +549,7 @@ mod linux_imp {
             mime: &str,
             max_bytes: usize,
         ) -> io::Result<Vec<u8>> {
-            let mut fds = [-1 as c_int; 2];
-            // SAFETY: Creates a private `O_CLOEXEC | O_NONBLOCK` pipe pair.
-            if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: Both descriptors were just created by `pipe2`.
-            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            // SAFETY: Write end ownership is closed immediately after `sendmsg` hands it to the compositor.
-            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let (read_fd, write_fd) = create_nonblocking_pipe()?;
 
             let mut b = WlPayloadBuilder::new();
             b.put_string(mime)?;
@@ -668,7 +732,7 @@ mod linux_imp {
         }
     }
 
-    enum SourceCommand {
+    pub(super) enum SourceCommand {
         Set {
             entries: Vec<(String, Vec<u8>)>,
             reply: mpsc::Sender<Result<(), PlatformError>>,
@@ -678,16 +742,38 @@ mod linux_imp {
         },
     }
 
-    fn write_nonblocking_fd(fd: OwnedFd, data: &[u8]) {
-        let raw = fd.as_raw_fd();
-        // SAFETY: Sets `O_NONBLOCK` on the peer-supplied pipe fd so stalled readers time out cleanly.
-        unsafe {
-            let _ = fcntl(raw, F_SETFL, O_NONBLOCK);
+    static ASYNC_PIPE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+    struct AsyncPipeWriterGuard;
+
+    impl Drop for AsyncPipeWriterGuard {
+        fn drop(&mut self) {
+            ASYNC_PIPE_WRITERS.fetch_sub(1, Ordering::AcqRel);
         }
-        let mut file = std::fs::File::from(fd);
+    }
+
+    fn try_acquire_async_pipe_writer() -> Option<AsyncPipeWriterGuard> {
+        let mut current = ASYNC_PIPE_WRITERS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_ASYNC_PIPE_WRITERS {
+                return None;
+            }
+            match ASYNC_PIPE_WRITERS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(AsyncPipeWriterGuard),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn drain_pipe_with_timeout(mut file: std::fs::File, remaining: &[u8], timeout: Duration) {
         let mut written = 0usize;
-        let deadline = Instant::now() + SOURCE_SEND_TIMEOUT;
-        while written < data.len() && Instant::now() < deadline {
+        let deadline = Instant::now() + timeout;
+        while written < remaining.len() && Instant::now() < deadline {
             let rem_ms = i32::try_from(
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -697,10 +783,10 @@ mod linux_imp {
             let Ok(revents) = poll_fd(file.as_raw_fd(), POLLOUT, rem_ms.max(1)) else {
                 break;
             };
-            if revents == 0 {
+            if revents == 0 || (revents & (POLLERR | POLLHUP)) != 0 {
                 break;
             }
-            match file.write(&data[written..]) {
+            match file.write(&remaining[written..]) {
                 Ok(0) => break,
                 Ok(n) => written += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -710,11 +796,79 @@ mod linux_imp {
         }
     }
 
+    fn serve_source_send_fd(fd: OwnedFd, data: Arc<[u8]>) {
+        let raw = fd.as_raw_fd();
+        // SAFETY: Preserves existing descriptor flags and sets `O_NONBLOCK` so stalled readers time out cleanly.
+        unsafe {
+            let flags = fcntl(raw, F_GETFL);
+            let next_flags = if flags < 0 {
+                O_NONBLOCK
+            } else {
+                flags | O_NONBLOCK
+            };
+            let _ = fcntl(raw, F_SETFL, next_flags);
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut written = 0usize;
+        while written < data.len() {
+            match file.write(&data[written..]) {
+                Ok(0) => return,
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return,
+            }
+        }
+        if written >= data.len() {
+            return;
+        }
+
+        if let Some(guard) = try_acquire_async_pipe_writer() {
+            let file_slot = Arc::new(Mutex::new(Some(file)));
+            let worker_slot = Arc::clone(&file_slot);
+            let data_for_worker = Arc::clone(&data);
+            let spawned = thread::Builder::new()
+                .name("cbx-wl-pipe-wr".to_owned())
+                .spawn(move || {
+                    let _guard = guard;
+                    let taken = worker_slot.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(worker_file) = taken {
+                        drain_pipe_with_timeout(
+                            worker_file,
+                            &data_for_worker[written..],
+                            ASYNC_SOURCE_SEND_TIMEOUT,
+                        );
+                    }
+                });
+            if spawned.is_ok() {
+                return;
+            }
+            if let Ok(mut slot) = file_slot.lock()
+                && let Some(fallback_file) = slot.take()
+            {
+                drain_pipe_with_timeout(fallback_file, &data[written..], SOURCE_SEND_TIMEOUT);
+            }
+            return;
+        }
+
+        drain_pipe_with_timeout(file, &data[written..], SOURCE_SEND_TIMEOUT);
+    }
+
     fn run_native_source_server(cmd_rx: mpsc::Receiver<SourceCommand>, wake_read: OwnedFd) {
+        run_native_source_server_with(cmd_rx, wake_read, || WlWireClient::connect_and_bind().ok());
+    }
+
+    pub(super) fn run_native_source_server_with<F>(
+        cmd_rx: mpsc::Receiver<SourceCommand>,
+        wake_read: OwnedFd,
+        mut connect_client: F,
+    ) where
+        F: FnMut() -> Option<WlWireClient>,
+    {
         let mut client_opt: Option<WlWireClient> = None;
         let mut active_source_id: u32 = 0;
-        let mut active_mimes: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut recent_source_ids: VecDeque<u32> = VecDeque::with_capacity(64);
+        let mut active_mimes: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut live_source_ids: HashSet<u32> = HashSet::with_capacity(64);
         let mut wake_drain = [0u8; 64];
 
         loop {
@@ -741,14 +895,22 @@ mod linux_imp {
                 break;
             }
 
-            if (pfds[0].revents & POLLIN) != 0 {
-                // SAFETY: Drains the non-blocking wakeup pipe.
-                unsafe {
-                    let _ = libc_read_nonblock(wake_read.as_raw_fd(), &mut wake_drain);
-                }
-                while let Ok(cmd) = cmd_rx.try_recv() {
+            if (pfds[0].revents & (POLLIN | POLLHUP)) != 0 {
+                // SAFETY: Drains all pending bytes from the non-blocking wakeup pipe.
+                while unsafe { libc_read_nonblock(wake_read.as_raw_fd(), &mut wake_drain) } > 0 {}
+                loop {
+                    let cmd = match cmd_rx.try_recv() {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if (pfds[0].revents & POLLHUP) != 0 {
+                                return;
+                            }
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    };
                     if client_opt.is_none() {
-                        client_opt = WlWireClient::connect_and_bind().ok();
+                        client_opt = connect_client();
                     }
                     let Some(client) = client_opt.as_mut() else {
                         let err = Err(PlatformError::Unsupported(
@@ -765,12 +927,7 @@ mod linux_imp {
                     if active_source_id != 0 {
                         let _ =
                             client.send_request(active_source_id, DC_SOURCE_REQ_DESTROY, &[], None);
-                        if !recent_source_ids.contains(&active_source_id) {
-                            if recent_source_ids.len() >= 64 {
-                                recent_source_ids.pop_front();
-                            }
-                            recent_source_ids.push_back(active_source_id);
-                        }
+                        live_source_ids.insert(active_source_id);
                         active_source_id = 0;
                         active_mimes.clear();
                     }
@@ -787,7 +944,7 @@ mod linux_imp {
                             );
                             if res.is_err() {
                                 client_opt = None;
-                                recent_source_ids.clear();
+                                live_source_ids.clear();
                             }
                             let _ = reply.send(res.map_err(|e| {
                                 PlatformError::Clipboard(format!(
@@ -796,7 +953,11 @@ mod linux_imp {
                             }));
                         }
                         SourceCommand::Set { entries, reply } => {
-                            let (order, map) = index_mime_entries(entries);
+                            let (order, raw_map) = index_mime_entries(entries);
+                            let map: HashMap<String, Arc<[u8]>> = raw_map
+                                .into_iter()
+                                .map(|(k, v)| (k, Arc::from(v)))
+                                .collect();
                             let src_id = client.alloc_id();
                             let mut create_b = WlPayloadBuilder::new();
                             create_b.put_u32(src_id);
@@ -832,13 +993,17 @@ mod linux_imp {
                             }
                             match setup_res {
                                 Ok(()) => {
+                                    if live_source_ids.len() >= MAX_TRACKED_LIVE_SOURCE_IDS {
+                                        live_source_ids.clear();
+                                    }
+                                    live_source_ids.insert(src_id);
                                     active_source_id = src_id;
                                     active_mimes = map;
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(err) => {
                                     client_opt = None;
-                                    recent_source_ids.clear();
+                                    live_source_ids.clear();
                                     let _ = reply.send(Err(PlatformError::Clipboard(format!(
                                         "native Wayland selection write failed: {err}"
                                     ))));
@@ -849,78 +1014,94 @@ mod linux_imp {
                 }
             }
 
-            if nfds == 2 && (pfds[1].revents & POLLIN) != 0 {
-                let mut disconnected = false;
-                if let Some(client) = client_opt.as_mut() {
+            if nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                let mut disconnected = (pfds[1].revents & POLLIN) == 0;
+                if !disconnected && let Some(client) = client_opt.as_mut() {
                     match client.read_more_bytes(Duration::from_millis(0)) {
-                        Ok(_) => {
-                            while let Ok(Some((frame, consumed))) =
-                                try_decode_wl_frame(&client.read_buf)
-                            {
-                                client.read_buf.drain(..consumed);
-                                let is_known_source = frame.object_id == active_source_id
-                                    || recent_source_ids.contains(&frame.object_id);
-                                if is_known_source && frame.opcode == DC_SOURCE_EVT_SEND {
-                                    // Always pop the SCM_RIGHTS fd for EVERY `send` event, even
-                                    // for recently destroyed sources, so `received_fds` stays in
-                                    // strict 1:1 sync with wire frames and never leaks a newer
-                                    // clipboard secret into an older peer's pipe.
-                                    let fd_opt = client.take_received_fd();
-                                    match classify_wayland_source_send(
-                                        frame.object_id,
-                                        active_source_id,
-                                        fd_opt.is_some(),
-                                    ) {
-                                        WaylandSourceSendDisposition::WriteActive => {
-                                            let mut cur = WlPayloadCursor::new(&frame.payload);
-                                            let mime = cur.take_string().unwrap_or_default();
-                                            if let (Some(fd), Some(bytes)) =
-                                                (fd_opt, active_mimes.get(&mime))
-                                            {
-                                                write_nonblocking_fd(fd, bytes);
-                                            }
-                                        }
-                                        WaylandSourceSendDisposition::DiscardStale
-                                        | WaylandSourceSendDisposition::NoDescriptor => {
-                                            drop(fd_opt);
-                                        }
-                                    }
-                                } else if frame.object_id == active_source_id
-                                    && frame.opcode == DC_SOURCE_EVT_CANCELLED
-                                {
-                                    let _ = client.send_request(
-                                        active_source_id,
-                                        DC_SOURCE_REQ_DESTROY,
-                                        &[],
-                                        None,
-                                    );
-                                    recent_source_ids.retain(|&id| id != active_source_id);
-                                    active_source_id = 0;
-                                    active_mimes.clear();
-                                } else if is_known_source && frame.opcode == DC_SOURCE_EVT_CANCELLED
-                                {
-                                    recent_source_ids.retain(|&id| id != frame.object_id);
-                                } else if frame.object_id == client.device_id {
-                                    let mut cur = WlPayloadCursor::new(&frame.payload);
-                                    if matches!(
-                                        frame.opcode,
-                                        DC_DEVICE_EVT_SELECTION | DC_DEVICE_EVT_PRIMARY_SELECTION
-                                    ) && let Ok(offer_id) = cur.take_u32()
-                                        && offer_id != 0
-                                    {
-                                        client.destroy_offer(offer_id);
-                                    } else if frame.opcode == DC_DEVICE_EVT_FINISHED {
-                                        disconnected = true;
-                                        break;
-                                    }
-                                } else if frame.object_id == WL_DISPLAY_ID
-                                    && frame.opcode == WL_DISPLAY_EVT_ERROR
-                                {
+                        Ok(_) => loop {
+                            let frame = match try_decode_wl_frame(&client.read_buf) {
+                                Ok(Some((frame, consumed))) => {
+                                    client.read_buf.drain(..consumed);
+                                    frame
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
                                     disconnected = true;
                                     break;
                                 }
+                            };
+                            let fixed_ids = client.fixed_non_source_ids();
+                            let known_source = frame.object_id == active_source_id
+                                || live_source_ids.contains(&frame.object_id);
+                            if is_wayland_source_server_send_frame(
+                                frame.object_id,
+                                frame.opcode,
+                                known_source,
+                                &fixed_ids,
+                            ) {
+                                // Always pop the SCM_RIGHTS fd for EVERY `send` event, even
+                                // for cancelled or recently destroyed sources, so `received_fds`
+                                // stays in strict 1:1 sync with wire frames and never leaks a
+                                // newer clipboard secret into an older peer's pipe.
+                                let fd_opt = client.take_received_fd();
+                                match classify_wayland_source_send(
+                                    frame.object_id,
+                                    active_source_id,
+                                    fd_opt.is_some(),
+                                ) {
+                                    WaylandSourceSendDisposition::WriteActive => {
+                                        let mut cur = WlPayloadCursor::new(&frame.payload);
+                                        let mime = cur.take_string().unwrap_or_default();
+                                        if let (Some(fd), Some(bytes)) =
+                                            (fd_opt, active_mimes.get(&mime))
+                                        {
+                                            serve_source_send_fd(fd, Arc::clone(bytes));
+                                        }
+                                    }
+                                    WaylandSourceSendDisposition::DiscardStale
+                                    | WaylandSourceSendDisposition::NoDescriptor => {
+                                        drop(fd_opt);
+                                    }
+                                }
+                            } else if active_source_id != 0
+                                && frame.object_id == active_source_id
+                                && frame.opcode == DC_SOURCE_EVT_CANCELLED
+                            {
+                                let _ = client.send_request(
+                                    active_source_id,
+                                    DC_SOURCE_REQ_DESTROY,
+                                    &[],
+                                    None,
+                                );
+                                active_source_id = 0;
+                                active_mimes.clear();
+                            } else if frame.object_id == WL_DISPLAY_ID
+                                && frame.opcode == WL_DISPLAY_EVT_DELETE_ID
+                            {
+                                let mut cur = WlPayloadCursor::new(&frame.payload);
+                                if let Ok(deleted_id) = cur.take_u32() {
+                                    live_source_ids.remove(&deleted_id);
+                                }
+                            } else if frame.object_id == client.device_id {
+                                let mut cur = WlPayloadCursor::new(&frame.payload);
+                                if matches!(
+                                    frame.opcode,
+                                    DC_DEVICE_EVT_SELECTION | DC_DEVICE_EVT_PRIMARY_SELECTION
+                                ) && let Ok(offer_id) = cur.take_u32()
+                                    && offer_id != 0
+                                {
+                                    client.destroy_offer(offer_id);
+                                } else if frame.opcode == DC_DEVICE_EVT_FINISHED {
+                                    disconnected = true;
+                                    break;
+                                }
+                            } else if frame.object_id == WL_DISPLAY_ID
+                                && frame.opcode == WL_DISPLAY_EVT_ERROR
+                            {
+                                disconnected = true;
+                                break;
                             }
-                        }
+                        },
                         Err(_) => {
                             disconnected = true;
                         }
@@ -930,7 +1111,7 @@ mod linux_imp {
                     client_opt = None;
                     active_source_id = 0;
                     active_mimes.clear();
-                    recent_source_ids.clear();
+                    live_source_ids.clear();
                 }
             }
         }
@@ -944,7 +1125,7 @@ mod linux_imp {
         unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) }
     }
 
-    fn libc_write_wake(fd: RawFd) {
+    pub(super) fn libc_write_wake(fd: RawFd) {
         unsafe extern "C" {
             fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         }
@@ -964,14 +1145,7 @@ mod linux_imp {
         static SERVER: OnceLock<Option<SourceServerHandle>> = OnceLock::new();
         SERVER
             .get_or_init(|| {
-                let mut fds = [-1 as c_int; 2];
-                // SAFETY: Creates a private non-blocking wakeup pipe for the selection server.
-                if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
-                    return None;
-                }
-                // SAFETY: Both descriptors were just created by `pipe2`.
-                let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-                let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+                let (wake_read, wake_write) = create_nonblocking_pipe().ok()?;
                 let (tx, rx) = mpsc::channel();
                 thread::Builder::new()
                     .name("cbx-wl-source-srv".to_owned())
@@ -1067,14 +1241,8 @@ mod linux_imp {
         F: FnMut(Vec<String>) + Send + 'static,
     {
         let mut client = WlWireClient::connect_and_bind()?;
-        let mut fds = [-1 as c_int; 2];
-        // SAFETY: Creates a private non-blocking wakeup pipe for instant watcher shutdown.
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
-            return Err(NativeDataControlAvailability::NoWaylandSocket);
-        }
-        // SAFETY: Both descriptors were created by `pipe2`.
-        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (wake_read, wake_write) = create_nonblocking_pipe()
+            .map_err(|_| NativeDataControlAvailability::NoWaylandSocket)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
 
@@ -1112,13 +1280,23 @@ mod linux_imp {
                         break;
                     }
                     if (pfds[1].revents & POLLIN) == 0 {
+                        if (pfds[1].revents & (POLLHUP | POLLERR)) != 0 {
+                            break;
+                        }
                         continue;
                     }
                     if client.read_more_bytes(Duration::from_millis(0)).is_err() {
                         break;
                     }
-                    while let Ok(Some((frame, consumed))) = try_decode_wl_frame(&client.read_buf) {
-                        client.read_buf.drain(..consumed);
+                    loop {
+                        let frame = match try_decode_wl_frame(&client.read_buf) {
+                            Ok(Some((frame, consumed))) => {
+                                client.read_buf.drain(..consumed);
+                                frame
+                            }
+                            Ok(None) => break,
+                            Err(_) => return,
+                        };
                         if frame.object_id == client.device_id {
                             let mut cur = WlPayloadCursor::new(&frame.payload);
                             match frame.opcode {
@@ -1194,3 +1372,6 @@ mod linux_imp {
         })
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

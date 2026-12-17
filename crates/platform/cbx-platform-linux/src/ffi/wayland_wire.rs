@@ -59,6 +59,23 @@ pub const fn classify_wayland_source_send(
     }
 }
 
+/// Returns `true` when an incoming wire frame on the source server connection is a
+/// `data_source.send(mime, fd)` event carrying an `SCM_RIGHTS` file descriptor that MUST be
+/// popped from `received_fds` to keep the kernel control-message queue 1:1 with wire frames.
+pub fn is_wayland_source_server_send_frame(
+    frame_object_id: u32,
+    frame_opcode: u16,
+    known_source_id: bool,
+    fixed_non_source_ids: &[u32],
+) -> bool {
+    if frame_opcode != DC_SOURCE_EVT_SEND {
+        return false;
+    }
+    known_source_id
+        || ((2..=WL_MAX_CLIENT_OBJECT_ID).contains(&frame_object_id)
+            && !fixed_non_source_ids.contains(&frame_object_id))
+}
+
 /// Standardized Wayland data-control protocol global name (Wayland 1.24+ / KDE Plasma 6.3+).
 pub const EXT_DATA_CONTROL_MANAGER_IFACE: &str = "ext_data_control_manager_v1";
 /// wlroots data-control protocol global name (Sway, Hyprland, Niri, River, COSMIC, KDE <6.3).
@@ -78,6 +95,8 @@ pub(crate) const WL_DISPLAY_REQ_SYNC: u16 = 0;
 pub(crate) const WL_DISPLAY_REQ_GET_REGISTRY: u16 = 1;
 #[cfg(target_os = "linux")]
 pub(crate) const WL_DISPLAY_EVT_ERROR: u16 = 0;
+#[cfg(target_os = "linux")]
+pub(crate) const WL_DISPLAY_EVT_DELETE_ID: u16 = 1;
 #[cfg(target_os = "linux")]
 pub(crate) const WL_CALLBACK_EVT_DONE: u16 = 0;
 #[cfg(target_os = "linux")]
@@ -117,7 +136,6 @@ pub(crate) const DC_OFFER_EVT_OFFER: u16 = 0;
 pub(crate) const DC_SOURCE_REQ_OFFER: u16 = 0;
 #[cfg(target_os = "linux")]
 pub(crate) const DC_SOURCE_REQ_DESTROY: u16 = 1;
-#[cfg(target_os = "linux")]
 pub(crate) const DC_SOURCE_EVT_SEND: u16 = 0;
 #[cfg(target_os = "linux")]
 pub(crate) const DC_SOURCE_EVT_CANCELLED: u16 = 1;
@@ -682,6 +700,71 @@ mod tests {
         ] {
             let next = next_wayland_client_object_id(seed);
             assert!((2..=WL_MAX_CLIENT_OBJECT_ID).contains(&next));
+        }
+    }
+
+    #[test]
+    fn counterexample_cancelled_source_send_frame_still_classified_as_send_consuming_fd() {
+        let fixed_non_sources = [1u32, 2, 3, 4, 5, 6];
+        // Active, recently-cancelled, and unknown client-namespace source IDs with opcode 0
+        // (`DC_SOURCE_EVT_SEND`) must all consume their paired `SCM_RIGHTS` descriptor.
+        assert!(is_wayland_source_server_send_frame(
+            7,
+            0,
+            true,
+            &fixed_non_sources
+        ));
+        assert!(is_wayland_source_server_send_frame(
+            8,
+            0,
+            false,
+            &fixed_non_sources
+        ));
+        assert!(is_wayland_source_server_send_frame(
+            WL_MAX_CLIENT_OBJECT_ID,
+            0,
+            false,
+            &fixed_non_sources
+        ));
+
+        // Fixed singleton / setup IDs must not be mistaken for data sources even on opcode 0.
+        for fixed_id in fixed_non_sources {
+            assert!(!is_wayland_source_server_send_frame(
+                fixed_id,
+                0,
+                false,
+                &fixed_non_sources
+            ));
+        }
+
+        // Null ID and server-allocated offer IDs (>= 0xFF00_0000) are never data sources.
+        assert!(!is_wayland_source_server_send_frame(
+            0,
+            0,
+            false,
+            &fixed_non_sources
+        ));
+        assert!(!is_wayland_source_server_send_frame(
+            0xFF00_0000,
+            0,
+            false,
+            &fixed_non_sources
+        ));
+
+        // Non-zero opcodes (`cancelled=1`, `delete_id=1`, `selection=1`) carry no send FD.
+        for opcode in [1u16, 2, 3] {
+            assert!(!is_wayland_source_server_send_frame(
+                7,
+                opcode,
+                true,
+                &fixed_non_sources
+            ));
+            assert!(!is_wayland_source_server_send_frame(
+                8,
+                opcode,
+                false,
+                &fixed_non_sources
+            ));
         }
     }
 }
