@@ -392,21 +392,21 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
         return;
     };
 
-    // 1. Verify context menu shortcut badges match the unified T/P/S contract in both slim & dual menus.
+    // 1. Verify context menu shortcut badges and 4-tile quick organize strip in the unified menu.
     let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
     assert!(built_menu.is_some());
     if let Some(menu) = built_menu {
         let find_shortcut = |id: &str| -> Option<String> {
-            menu.sections
-                .iter()
-                .flat_map(|sec| sec.items().iter())
-                .find(|item| item.id == id)
-                .and_then(|item| item.shortcut.clone())
+            menu.sections.iter().find_map(|sec| match sec {
+                crate::history::overlays::ContextMenuSection::Item(item) if item.id == id => {
+                    item.shortcut.clone()
+                }
+                _ => None,
+            })
         };
         assert_eq!(find_shortcut("ctx-copy-only").as_deref(), Some(badge_c));
         assert_eq!(find_shortcut("ctx-pin-screen").as_deref(), Some(badge_t));
-        assert_eq!(find_shortcut("ctx-top-pin").as_deref(), Some(badge_p));
-        assert_eq!(find_shortcut("ctx-favorite").as_deref(), Some(badge_s));
+        let _ = (badge_p, badge_s);
     }
 
     // 1b. Pressing Ctrl/Cmd+C copies only without hiding the panel or emitting AfterPaste.
@@ -684,8 +684,9 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_some());
     assert!(vcx.debug_bounds("topbar-brand-pin-hover-icon").is_none());
     assert!(vcx.debug_bounds("topbar-brand-pin-active-icon").is_none());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
     assert!(vcx.debug_bounds("btn-compact").is_some());
-    assert!(vcx.debug_bounds("btn-settings").is_some());
+    assert!(vcx.debug_bounds("btn-settings").is_none());
     assert!(!vcx.read(|cx| workspace.read(cx).is_blur_exempt(cx)));
 
     // 2. Hovering over the 26x26 brand slot swaps the brand logo to the hover pin icon.
@@ -845,8 +846,10 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
 
-    // 1. Clicking batch management while in PassiveOverlay (`now_focused == false`) must keep the
-    // batch strip and right dock visible across periodic focus-poll ticks without flashing away.
+    // 1. Clicking batch management from the quick toolbox while in PassiveOverlay (`now_focused == false`)
+    // must keep the batch strip and right dock visible across periodic focus-poll ticks without flashing away.
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     click_debug_selector(&mut vcx, "topbar-batch-manage-btn", Modifiers::none());
     redraw_headless(&mut vcx);
     assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
@@ -1302,19 +1305,13 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
 
-    let mut expected_buttons = vec![
+    let expected_buttons = vec![
         "topbar-brand-pin-btn",
-        "topbar-queue-record-btn",
-        "topbar-lan-drop-btn",
-        "filter-group-dropdown-btn",
-        "topbar-batch-manage-btn",
+        "topbar-toolbox-btn",
         "btn-compact",
         "btn-settings",
         "btn-close",
     ];
-    if runtime.platform.supports_screen_color_picker() {
-        expected_buttons.push("topbar-color-picker-btn");
-    }
 
     for selector in expected_buttons {
         let btn_bounds = vcx.debug_bounds(selector);

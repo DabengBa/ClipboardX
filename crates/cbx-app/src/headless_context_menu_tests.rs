@@ -61,8 +61,7 @@ fn ingest_text_id(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) -> Op
 
 fn find_menu_item(menu: &BuiltContextMenu, id: &str) -> Option<ContextMenuItem> {
     menu.sections.iter().find_map(|sec| match sec {
-        ContextMenuSection::Group(items) => items.iter().find(|it| it.id == id).cloned(),
-        ContextMenuSection::DangerItem(item) if item.id == id => Some((**item).clone()),
+        ContextMenuSection::Item(item) if item.id == id => Some((**item).clone()),
         _ => None,
     })
 }
@@ -1210,6 +1209,200 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
             p.test_visible_row_count(),
             1,
             "clips in a deleted group must remain in history as ungrouped"
+        );
+    });
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_bounds(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("narrow_dual_dock_clean_bounds");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+        c.remembered_slim_width = Some(350.0);
+        c.remembered_dual_width = Some(640.0);
+    });
+
+    ingest_text(
+        &runtime,
+        "narrow dual pane action dock and text clean popover bounds check",
+        "Editor",
+        1_700_000_050_000,
+    );
+    let _ = runtime.engine.sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let pad = crate::platform_bridge::window_shadow_margin() * 2.0;
+    let total_w = 640.0 + pad;
+    let total_h = 480.0 + pad;
+    let handle = cx.open_window(size(px(total_w), px(total_h)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(_workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let max_visible_right = px(total_w - crate::platform_bridge::window_shadow_margin());
+    let expected_dock_ids = [
+        "preview-act-paste",
+        "preview-act-paste-plain",
+        "preview-act-clean",
+        "preview-act-pin-screen",
+        "preview-act-top-pin",
+        "preview-act-favorite",
+        "preview-act-alias",
+        "preview-act-edit",
+        "preview-act-del",
+    ];
+    for selector in expected_dock_ids {
+        let bounds = vcx.debug_bounds(selector);
+        assert!(
+            bounds.is_some(),
+            "narrow dual pane must still render `{selector}` without dropping actions"
+        );
+        if let Some(b) = bounds {
+            assert!(
+                b.right() <= max_visible_right + px(0.5),
+                "narrow dual pane button `{selector}` clipped past right edge: right={:?}, limit={max_visible_right:?}",
+                b.right()
+            );
+        }
+    }
+
+    let paste_bounds = vcx.debug_bounds("preview-act-paste");
+    if let Some(paste) = paste_bounds {
+        for sibling in [
+            "preview-act-paste-plain",
+            "preview-act-clean",
+            "preview-act-pin-screen",
+            "preview-act-top-pin",
+            "preview-act-favorite",
+            "preview-act-alias",
+            "preview-act-edit",
+            "preview-act-del",
+        ] {
+            if let Some(sb) = vcx.debug_bounds(sibling) {
+                let delta = (f32::from(paste.size.height) - f32::from(sb.size.height)).abs();
+                assert!(
+                    delta <= 0.5,
+                    "primary Paste height ({:?}) must match sibling `{sibling}` height ({:?}) across narrow dock tiers",
+                    paste.size.height,
+                    sb.size.height
+                );
+            }
+        }
+    }
+    click_debug_selector(&mut vcx, "preview-act-clean", Modifiers::none());
+    let clean_card_bounds = vcx.debug_bounds("shared-text-clean-card");
+    assert!(
+        clean_card_bounds.is_some(),
+        "clicking preview-act-clean must open shared-text-clean-card"
+    );
+    if let (Some(card), Some(paste)) = (clean_card_bounds, paste_bounds) {
+        assert!(
+            card.right() <= max_visible_right + px(0.5),
+            "clean popover clipped past right window edge: right={:?}, limit={max_visible_right:?}",
+            card.right()
+        );
+        assert!(
+            card.bottom() <= paste.top() - px(6.0),
+            "clean popover overlapped bottom Action Dock: card_bottom={:?}, paste_top={:?}",
+            card.bottom(),
+            paste.top()
+        );
+    }
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_oversized_capsule(
+    cx: &mut TestAppContext,
+) {
+    use std::time::{Duration, Instant};
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("resize_blocks_capsule_collapse");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+        c.capsule_collapse_delay_ms = 0;
+    });
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let pad = crate::platform_bridge::window_shadow_margin() * 2.0;
+    let handle = cx.open_window(size(px(700.0 + pad), px(440.0 + pad)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Hover-expanded panel with an active OS border resize loop must NEVER collapse to capsule
+    //    even when the cursor swings outside the right edge or `enter_mini_capsule_idle` is called.
+    cbx_model::global_window_chrome().set_main_os_size_move_active(true);
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.test_simulate_hover_expanded_with_passive_focus(cx);
+            assert!(ws.is_blur_exempt(cx));
+            let now = Instant::now();
+            let _ = ws.tick_capsule_hover(now, Some(false), window, cx);
+            let _ =
+                ws.tick_capsule_hover(now + Duration::from_millis(250), Some(false), window, cx);
+            ws.enter_mini_capsule_idle(window, cx);
+            assert!(
+                !ws.test_is_mini_capsule_idle() && !ws.test_is_closing_to_capsule_idle(),
+                "active OS border resize must block capsule collapse and morphing"
+            );
+        });
+    });
+    cbx_model::global_window_chrome().set_main_os_size_move_active(false);
+
+    // 2. Render self-healing invariant: if `MiniCapsuleIdle` is ever paired with a full 700x440
+    //    viewport while the user is holding an OS border resize, rendering immediately heals it
+    //    back to `FullPanel` instead of stretching a white capsule across the entire window.
+    cbx_model::global_window_chrome().set_main_os_size_move_active(true);
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.test_enter_capsule_stage_immediate(cx);
+            assert!(ws.test_is_mini_capsule_idle());
+        });
+    });
+    redraw_headless(&mut vcx);
+    cbx_model::global_window_chrome().set_main_os_size_move_active(false);
+    vcx.read(|cx| {
+        assert!(
+            !workspace.read(cx).test_is_mini_capsule_idle(),
+            "oversized 700x440 viewport in MiniCapsuleIdle during resize must self-heal back to FullPanel"
         );
     });
 

@@ -703,7 +703,7 @@ impl AppConfig {
     }
 
     pub fn effective_dual_width(&self) -> f32 {
-        let min_for_slim = self.effective_slim_width() + self.scale_px(352.0);
+        let min_for_slim = self.effective_slim_width() + self.scale_px(340.0);
         let candidate = match self.remembered_dual_width {
             Some(w) if w.is_finite() && (w - 700.0).abs() > 0.5 => Self::clamp_dual_width(w),
             _ => self.scaled_dual_width(),
@@ -906,9 +906,9 @@ mod tests {
         assert_eq!(cfg.capsule_collapse_delay_ms, 0);
         assert_eq!(cfg.ocr_language_strategy, OcrLanguageStrategy::MixedZhEn);
         assert_eq!(cfg.effective_window_height(), 440.0);
-        assert_eq!(cfg.effective_dual_width(), 768.0);
-        assert_eq!(cfg.effective_slim_width(), 336.0);
-        assert_eq!(cfg.effective_left_column_width(), 316.0);
+        assert_eq!(cfg.effective_dual_width(), 732.0);
+        assert_eq!(cfg.effective_slim_width(), 300.0);
+        assert_eq!(cfg.effective_left_column_width(), 280.0);
         assert_eq!(SettingsTab::ALL.len(), 9);
         assert_eq!(SettingsTab::GROUPS.len(), 3);
     }
@@ -995,12 +995,12 @@ ignore_private_browsing = false
         cfg.remembered_slim_width = Some(412.6);
         assert_eq!(cfg.effective_slim_width(), 413.0);
         cfg.remembered_slim_width = Some(200.0);
-        assert_eq!(cfg.effective_slim_width(), 320.0);
+        assert_eq!(cfg.effective_slim_width(), 288.0);
         cfg.remembered_slim_width = None;
         cfg.remembered_dual_width = Some(820.2);
         assert_eq!(cfg.effective_dual_width(), 820.0);
         cfg.remembered_dual_width = Some(500.0);
-        assert_eq!(cfg.effective_dual_width(), 688.0);
+        assert_eq!(cfg.effective_dual_width(), 640.0);
     }
 
     #[test]
@@ -1017,7 +1017,7 @@ ignore_private_browsing = false
         );
         assert_eq!(
             cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_VAULT_HEIGHT),
-            45.0
+            46.0
         );
         assert_eq!(
             cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
@@ -1055,8 +1055,8 @@ ignore_private_browsing = false
         cfg.ui_scale_percent = 125;
         cfg.ui_font_scale = UiFontScale::Compact;
         cfg.list_item_style = ListItemStyle::DefaultTwoLine;
-        assert_eq!(cfg.scaled_dual_width(), 960.0);
-        assert_eq!(cfg.scaled_slim_width(), 420.0);
+        assert_eq!(cfg.scaled_dual_width(), 915.0);
+        assert_eq!(cfg.scaled_slim_width(), 375.0);
         assert_eq!(cfg.scaled_window_height(), 550.0);
         assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
         assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
@@ -1076,7 +1076,7 @@ ignore_private_browsing = false
         legacy_cfg.normalize_legacy_fields();
         assert_eq!(legacy_cfg.capsule_collapse_delay_ms, 0);
         assert_eq!(legacy_cfg.remembered_dual_width, None);
-        assert_eq!(legacy_cfg.effective_dual_width(), 768.0);
+        assert_eq!(legacy_cfg.effective_dual_width(), 732.0);
     }
 
     #[test]
@@ -1128,7 +1128,7 @@ ignore_private_browsing = false
                 }
             }
 
-            for slim_px in [320.0_f32, 336.0, 380.0, 460.0, 640.0] {
+            for slim_px in [288.0_f32, 300.0, 360.0, 460.0, 640.0] {
                 let cfg = AppConfig {
                     ui_scale_percent: scale_pct,
                     remembered_slim_width: Some(slim_px),

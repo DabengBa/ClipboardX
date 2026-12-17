@@ -5,8 +5,8 @@ use cbx_model::{
     ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, RgbColor, ScreenPixelGrid,
 };
 use cbx_ui_primitives::{
-    AppIcon, ThemePalette, app_icon, is_blind_dragging, mono_font_family,
-    reset_blind_drag_click_guard, settings_close_button, spx, was_blind_drag_consumed,
+    ThemePalette, is_blind_dragging, mono_font_family, reset_blind_drag_click_guard,
+    settings_close_button, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -16,9 +16,6 @@ use gpui_kit::{
 use crate::platform_bridge::ui_weight_bold;
 
 use super::HistoryPanel;
-use super::topbar_tooltips::{
-    TopbarIconButton, TopbarTooltipContext, attach_topbar_tooltip, resolve_topbar_tooltip_spec,
-};
 
 /// Transient state for the active screen magnifier color picker modal.
 pub(crate) struct ColorPickerOverlayState {
@@ -186,85 +183,6 @@ impl HistoryPanel {
             crate::t!("color_picker.picked_toast", hex = hex).to_string(),
             cx,
         );
-    }
-
-    /// Renders the capability-gated screen color picker button inside the main panel top toolbar.
-    pub(super) fn render_topbar_color_picker_btn(
-        &self,
-        box_sz: f32,
-        _slim_visual: bool,
-        ui_scale: f32,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        if !self.runtime.platform.supports_screen_color_picker() {
-            return None;
-        }
-        let active = self.color_picker.is_some();
-        let (bg, fg) = if active {
-            (palette.accent_blue_soft, palette.accent_blue)
-        } else {
-            (palette.bg_recessed, palette.text_secondary)
-        };
-        let ic_sz = spx(ui_scale, 13.0);
-
-        Some(
-            attach_topbar_tooltip(
-                div()
-                    .id("topbar-color-picker-btn")
-                    .debug_selector(|| "topbar-color-picker-btn".to_owned())
-                    .cursor_pointer()
-                    .size(px(box_sz))
-                    .flex_shrink_0()
-                    .rounded(px(spx(ui_scale, 7.0)))
-                    .bg(bg)
-                    .hover(|s| {
-                        if active {
-                            s.opacity(0.90)
-                        } else {
-                            s.bg(palette.bg_control_secondary)
-                        }
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                        reset_blind_drag_click_guard();
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.close_group_popover();
-                            this.confirm_clear_open = false;
-                            (this.on_request)(super::PanelRequest::StartScreenColorPick);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(app_icon(AppIcon::Palette, ic_sz, fg))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(spx(ui_scale, -1.5)))
-                                    .right(px(spx(ui_scale, -2.0)))
-                                    .size(px(spx(ui_scale, 4.5)))
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_blue),
-                            ),
-                    ),
-                resolve_topbar_tooltip_spec(
-                    TopbarIconButton::ScreenColorPicker,
-                    TopbarTooltipContext::default(),
-                ),
-                ui_scale,
-                palette,
-            )
-            .into_any_element(),
-        )
     }
 
     /// Renders the borderless Bento screen magnifier floating modal (`9x9` clickable grid + live swatch).

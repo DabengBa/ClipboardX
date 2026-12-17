@@ -296,19 +296,18 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         let Some(card) = vcx.debug_bounds("preview-url-card") else {
             panic!("{label}: missing preview-url-card bounds");
         };
-        for btn in ["url-btn-open", "url-btn-clean", "url-btn-md"] {
+        for btn in ["url-btn-open", "url-btn-clean"] {
             let Some(b) = vcx.debug_bounds(btn) else {
                 panic!("{label}: missing `{btn}` bounds");
             };
             assert!(
-                f32::from(b.size.height) > 10.0 && f32::from(b.size.width) > 20.0,
-                "{label}: `{btn}` collapsed: {b:?}"
+                f32::from(b.size.height) >= 20.0 && f32::from(b.size.width) >= 32.0,
+                "{label}: `{btn}` collapsed in unified Action Dock: {b:?}"
             );
             assert!(
-                f32::from(b.bottom()) <= f32::from(card.bottom()) + 1.0,
-                "{label}: `{btn}` clipped past card bottom ({:?} > {:?})",
-                b.bottom(),
-                card.bottom()
+                f32::from(b.bottom()) <= 540.0,
+                "{label}: `{btn}` clipped below viewport ({:?})",
+                b.bottom()
             );
         }
         card

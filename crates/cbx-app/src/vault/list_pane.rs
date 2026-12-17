@@ -5,19 +5,19 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, LayoutSpec, ListItemStyle, UiFontScale, VaultFilterTab, VaultRowMeta,
-    resolve_vault_monogram,
+    AppConfig, DsType, LayoutSpec, ListItemStyle, UiFontScale, VaultFilterTab, VaultRowMeta,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, SeamlessRowGeometry, SegmentClickHandler, SegmentedTrackSpec,
-    ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill,
+    ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill, micro_type_tag,
     reset_blind_drag_click_guard, seamless_list_row_shell, segmented_track_bar, spx,
-    type_badge_tile, was_blind_drag_consumed,
+    was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, MouseButton, SharedString, div, px};
 
+use crate::history::preview::format_relative_time;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 
 use super::{VaultEntryActionCb, VaultRowActions, normalize_ui_scale};
@@ -331,6 +331,97 @@ fn render_slim_quick_action_pill(
         .into_any_element()
 }
 
+fn render_vault_text_col(
+    spec: VaultRowRenderSpec,
+    entry: &VaultRowMeta,
+    s: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let elevated = spec.is_active || spec.is_pointer_hovered;
+    let rel_time = format_relative_time(entry.updated_at_ms);
+    let has_user = !entry.username.trim().is_empty();
+    let has_time = !rel_time.is_empty();
+    let meta_px = spx(s, spec.font_scale.px(DsType::CAPTION_PX));
+    let meta_lh = spx(s, spec.font_scale.px(DsType::CAPTION_LH));
+    let tag_label = crate::t!("row_tag.account");
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(spx(s.min(1.0), 3.0)))
+        .child(
+            div()
+                .w_full()
+                .text_size(px(spx(s, spec.font_scale.px(DsType::BODY_PX))))
+                .line_height(px(spx(s, spec.font_scale.px(DsType::BODY_LH))))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(entry.title.clone()),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(spx(s, 14.0)))
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 5.0)))
+                .child(micro_type_tag(&tag_label, elevated, None, s, palette))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(s, 4.0)))
+                        .when(has_user, |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(meta_px))
+                                    .line_height(px(meta_lh))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(entry.username.clone()),
+                            )
+                        })
+                        .when(has_user && has_time, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(meta_px))
+                                    .line_height(px(meta_lh))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(palette.text_muted)
+                                    .child("·"),
+                            )
+                        })
+                        .when(has_time, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .when(rel_time.is_ascii(), |t| {
+                                        t.font_family(inter_font_family())
+                                    })
+                                    .text_size(px(meta_px))
+                                    .line_height(px(meta_lh))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(palette.text_muted)
+                                    .child(rel_time),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_slim_vault_row(
     spec: VaultRowRenderSpec,
     entry: &VaultRowMeta,
@@ -339,12 +430,6 @@ fn render_slim_vault_row(
     palette: &ThemePalette,
     actions: &VaultRowActions,
 ) -> AnyElement {
-    let (monogram, tone) = resolve_vault_monogram(&entry.title);
-    let mask_pill_bg = if spec.is_pointer_hovered {
-        palette.bg_keycap
-    } else {
-        palette.bg_keycap_muted
-    };
     let entry_id = entry.id;
     let ix = spec.ix;
     let show_quick_actions = (spec.is_active || spec.is_pointer_hovered) && spec.vault_unlocked;
@@ -356,25 +441,14 @@ fn render_slim_vault_row(
         let autofill_for_user = actions.on_autofill_inline.clone();
         let copy_pass_cb: Option<VaultEntryActionCb> = actions.on_copy_password_inline.clone();
         let autofill_for_pass = actions.on_autofill_inline.clone();
-        let is_zh = crate::i18n::current_locale()
-            .to_ascii_lowercase()
-            .starts_with("zh");
-        let user_short = if is_zh {
-            "账号".to_owned()
-        } else {
-            "User".to_owned()
-        };
-        let pass_short = if is_zh {
-            "密码".to_owned()
-        } else {
-            "Pass".to_owned()
-        };
+        let user_short = crate::t!("vault.copy_user_short").into_owned();
+        let pass_short = crate::t!("vault.copy_pass_short").into_owned();
 
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(s, 3.5)))
+            .gap(px(spx(s, 3.0)))
             .child(render_slim_quick_action_pill(
                 SharedString::from(format!("vault-inline-autofill-{}", entry_id.0)),
                 crate::t!("vault.autofill_short").into_owned(),
@@ -423,27 +497,16 @@ fn render_slim_vault_row(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(s, 4.0)))
-            .child(
-                div()
-                    .rounded(px(spx(s, 5.0)))
-                    .py(px(spx(s, 2.0)))
-                    .px(px(spx(s, 6.0)))
-                    .bg(mask_pill_bg)
-                    .text_size(px(spx(s, 9.0)))
-                    .line_height(px(spx(s, 13.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_muted)
-                    .child(crate::t!("vault.masked_badge").into_owned()),
-            )
+            .gap(px(spx(s, 5.0)))
             .when(!spec.is_active && spec.ix < 9, |el| {
                 let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
-                let keycap_tone = if spec.is_pointer_hovered {
-                    KeycapTone::Default
-                } else {
-                    KeycapTone::Muted
-                };
-                el.child(keycap_pill(&label, keycap_tone, 8.5, s, palette))
+                el.child(keycap_pill(
+                    &label,
+                    KeycapTone::Default,
+                    DsType::MICRO_PX,
+                    s,
+                    palette,
+                ))
             })
             .into_any_element()
     };
@@ -457,37 +520,7 @@ fn render_slim_vault_row(
         s,
         palette,
     )
-    .child(type_badge_tile(&monogram, tone, 26.0, 7.0, 9.5, s, palette))
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(spx(s.min(1.0), 2.0)))
-            .child(
-                div()
-                    .text_size(px(spx(s, spec.font_scale.px(11.5))))
-                    .line_height(px(spx(s, spec.font_scale.px(15.0))))
-                    .font_weight(if spec.is_active {
-                        ui_weight_bold()
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(palette.text_primary)
-                    .truncate()
-                    .child(entry.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(spx(s, spec.font_scale.px(9.5))))
-                    .line_height(px(spx(s, spec.font_scale.px(13.0))))
-                    .text_color(palette.text_muted)
-                    .truncate()
-                    .child(entry.username.clone()),
-            ),
-    )
+    .child(render_vault_text_col(spec, entry, s, palette))
     .child(right_node)
     .into_any_element()
 }
@@ -499,8 +532,6 @@ fn render_dual_vault_row(
     s: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
-    let (monogram, tone) = resolve_vault_monogram(&entry.title);
-
     seamless_list_row_shell(
         SharedString::from(format!("vault-row-dual-{}", entry.id.0)),
         SeamlessRowGeometry::DUAL_VAULT,
@@ -510,46 +541,20 @@ fn render_dual_vault_row(
         s,
         palette,
     )
-    .child(type_badge_tile(&monogram, tone, 26.0, 7.0, 9.5, s, palette))
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(spx(s.min(1.0), 2.0)))
-            .child(
-                div()
-                    .text_size(px(spx(s, spec.font_scale.px(11.5))))
-                    .line_height(px(spx(s, spec.font_scale.px(15.0))))
-                    .font_weight(if spec.is_active {
-                        ui_weight_bold()
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(palette.text_primary)
-                    .truncate()
-                    .child(entry.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(spx(s, spec.font_scale.px(9.5))))
-                    .line_height(px(spx(s, spec.font_scale.px(13.0))))
-                    .text_color(palette.text_muted)
-                    .truncate()
-                    .child(entry.username.clone()),
-            ),
+    .child(render_vault_text_col(spec, entry, s, palette))
+    .when(
+        !spec.is_active && !spec.is_pointer_hovered && spec.ix < 9,
+        |el| {
+            let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
+            el.child(keycap_pill(
+                &label,
+                KeycapTone::Default,
+                DsType::MICRO_PX,
+                s,
+                palette,
+            ))
+        },
     )
-    .when(!spec.is_active && spec.ix < 9, |el| {
-        let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
-        let keycap_tone = if spec.is_pointer_hovered {
-            KeycapTone::Default
-        } else {
-            KeycapTone::Muted
-        };
-        el.child(keycap_pill(&label, keycap_tone, 8.5, s, palette))
-    })
     .into_any_element()
 }
 
@@ -578,13 +583,13 @@ mod tests {
             ui_scale: 1.0,
             primary_modifier_is_command: true,
         };
-        assert_eq!(resolve_vault_row_metrics(base_spec), (45.0, 3.0));
+        assert_eq!(resolve_vault_row_metrics(base_spec), (46.0, 2.0));
 
         let slim_resting = VaultRowRenderSpec {
             is_slim: true,
             ..base_spec
         };
-        assert_eq!(resolve_vault_row_metrics(slim_resting), (46.0, 3.0));
+        assert_eq!(resolve_vault_row_metrics(slim_resting), (46.0, 2.0));
 
         let slim_active_unlocked = VaultRowRenderSpec {
             is_slim: true,
@@ -594,7 +599,7 @@ mod tests {
         };
         assert_eq!(
             resolve_vault_row_metrics(slim_active_unlocked),
-            (46.0, 3.0),
+            (46.0, 2.0),
             "selected unlocked slim vault row must match resting row height instead of expanding"
         );
 
@@ -604,7 +609,7 @@ mod tests {
             vault_unlocked: false,
             ..base_spec
         };
-        assert_eq!(resolve_vault_row_metrics(slim_locked_selected), (46.0, 3.0));
+        assert_eq!(resolve_vault_row_metrics(slim_locked_selected), (46.0, 2.0));
 
         let compact_single = VaultRowRenderSpec {
             is_slim: true,

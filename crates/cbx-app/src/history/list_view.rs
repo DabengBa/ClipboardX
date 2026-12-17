@@ -8,14 +8,14 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use cbx_model::{
-    BadgeTone, ClipItemId, ClipKind, ClipRowMeta, LayoutSpec, ListItemStyle, SmartSubtype,
+    ClipItemId, ClipKind, ClipRowMeta, DsRadius, DsType, LayoutSpec, ListItemStyle, SmartSubtype,
     UiFontScale,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, KitIcon, SeamlessRowGeometry, ThemePalette, app_icon,
     extract_color_swatch_hsla, inter_font_family, is_blind_dragging, keycap_pill, kit_icon,
-    mono_font_family, reset_blind_drag_click_guard, seamless_list_row_shell, spx, type_badge_tile,
+    micro_type_tag, mono_font_family, reset_blind_drag_click_guard, seamless_list_row_shell, spx,
     was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
@@ -33,7 +33,9 @@ use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
 };
 
-use super::preview_cache::{build_two_line_subtitle, resolve_display_preview};
+use super::preview_cache::{
+    build_two_line_meta_parts, resolve_display_preview, resolve_micro_type_tag_label,
+};
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
     HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState, next_hover_state,
@@ -124,9 +126,12 @@ fn build_shared_row_context_menu_cb(list_weak: &WeakEntity<HistoryPanel>) -> Row
     let weak_ctx = list_weak.clone();
     Rc::new(move |idx, _pos, cx: &mut App| {
         let _ = weak_ctx.update(cx, |panel, cx| {
+            // Dual-pane mode exposes all actions inline on rows and the right Action Dock without
+            // opening an overlay menu that obscures the right preview island.
             if !panel.is_slim {
                 return;
             }
+            panel.close_transient_overlays_for_open();
             (panel.on_request)(PanelRequest::HoverPreview(None));
             panel.select_index(idx, cx);
             panel.pointer_hovered_index = None;
@@ -352,18 +357,25 @@ impl HistoryPanel {
             }
             return;
         }
-        if self.is_slim && self.external_context_anchor_row.is_some() {
-            let (_, next_pointer) =
-                next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
-            if self.pointer_hovered_index == next_pointer {
+        if let Some(anchor_row) = self.external_context_anchor_row {
+            if entered && idx != anchor_row {
+                // Immediately dismiss the open external context menu with zero delay as soon as
+                // the pointer enters any neighboring list row.
+                self.external_context_anchor_row = None;
+                (self.on_request)(PanelRequest::CloseExternalContextMenu);
+            } else if self.is_slim {
+                let (_, next_pointer) =
+                    next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
+                if self.pointer_hovered_index == next_pointer {
+                    return;
+                }
+                self.pointer_hovered_index = next_pointer;
+                let hover_req =
+                    next_pointer.and_then(|ix| self.hover_preview_request_for_index(ix, false));
+                (self.on_request)(PanelRequest::HoverPreview(hover_req));
+                cx.notify();
                 return;
             }
-            self.pointer_hovered_index = next_pointer;
-            let hover_req =
-                next_pointer.and_then(|ix| self.hover_preview_request_for_index(ix, false));
-            (self.on_request)(PanelRequest::HoverPreview(hover_req));
-            cx.notify();
-            return;
         }
         let (next_active, next_pointer) =
             next_hover_state(self.active_index, self.pointer_hovered_index, idx, entered);
@@ -377,6 +389,8 @@ impl HistoryPanel {
 
         if !self.is_slim && !self.is_editing_inline() {
             if active_changed {
+                self.text_clean_popover_open = false;
+                self.text_clean_hovered_kind = None;
                 self.load_preview_entry();
             }
         } else if self.is_slim {
@@ -698,21 +712,30 @@ fn render_batch_checkbox(
     }
 }
 
-fn row_micro_action_btn(
-    id: String,
-    btn_sz: f32,
-    btn_r: f32,
+struct RowMicroBtnStyle {
+    size: f32,
+    radius: f32,
     bg: Hsla,
     hover_bg: Hsla,
+    elevated: bool,
+}
+
+fn row_micro_action_btn(
+    id: String,
+    style: RowMicroBtnStyle,
+    palette: &ThemePalette,
     icon: AnyElement,
     on_trigger: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
+    let shadows = palette.segmented_pill_shadows();
+    let hover_bg = style.hover_bg;
     div()
         .id(SharedString::from(id))
         .cursor_pointer()
-        .size(px(btn_sz))
-        .rounded(px(btn_r))
-        .bg(bg)
+        .size(px(style.size))
+        .rounded(px(style.radius))
+        .bg(style.bg)
+        .when(style.elevated, |el| el.shadow(shadows))
         .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
@@ -839,127 +862,81 @@ fn render_clip_row(
     } else {
         build_query_highlights(&display_title, props.search_query, palette)
     };
-    let (subtitle, allow_subtitle_highlights) = build_two_line_subtitle(
+    let (meta_body, rel_time, allow_subtitle_highlights) = build_two_line_meta_parts(
         summary,
         props.group_label,
         props.mask_sensitive,
         is_sensitive_row,
     );
     let subtitle_highlights = if allow_subtitle_highlights {
-        build_query_highlights(&subtitle, props.search_query, palette)
+        build_query_highlights(&meta_body, props.search_query, palette)
     } else {
         Vec::new()
     };
 
     let geom = SeamlessRowGeometry::DUAL_HISTORY;
-    let anchor_sz = spx(ui_scale, 26.0);
-    let anchor_r = spx(ui_scale, 7.0);
+    let elevated_row = props.is_active || props.is_pointer_hovered || props.is_multi_selected;
 
-    let left_anchor_visual: AnyElement = if props.is_multi_selected && !props.batch_mode {
-        div()
-            .size(px(anchor_sz))
-            .rounded(px(anchor_r))
-            .bg(palette.accent_blue)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(spx(ui_scale, 11.5)))
-            .font_weight(FontWeight::BOLD)
-            .text_color(palette.accent_on_primary)
-            .child("✓")
-            .into_any_element()
-    } else if summary.kind == ClipKind::Image {
-        if let Some(decoded) = props.thumb.clone() {
-            div()
-                .size(px(anchor_sz))
-                .rounded(px(anchor_r))
-                .overflow_hidden()
-                .bg(palette.bg_recessed)
-                .child(
-                    img(decoded.into_image_source())
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .into_any_element()
-        } else {
-            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.5, ui_scale, palette)
-                .into_any_element()
-        }
-    } else if is_color {
-        let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
-            .unwrap_or(palette.accent_blue);
-        div()
-            .size(px(anchor_sz))
-            .rounded(px(anchor_r))
-            .bg(swatch)
-            .into_any_element()
+    let left_checkbox: Option<AnyElement> = if props.batch_mode || props.is_multi_selected {
+        Some(render_batch_checkbox(
+            props.is_multi_selected,
+            props.is_pointer_hovered,
+            15.5,
+            4.5,
+            ui_scale,
+            palette,
+        ))
     } else {
-        let (badge_label, badge_tone) = summary.type_badge();
-        type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.5, ui_scale, palette)
-            .into_any_element()
+        None
     };
 
-    let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let left_slot = if props.batch_mode {
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(spx(ui_scale, 6.0)))
-            .child(render_batch_checkbox(
-                props.is_multi_selected,
-                props.is_pointer_hovered,
-                15.5,
-                4.5,
-                ui_scale,
-                palette,
-            ))
-            .child(
-                div()
-                    .size(px(anchor_sz))
-                    .rounded(px(anchor_r))
-                    .flex_shrink_0()
-                    .child(left_anchor_visual),
-            )
-            .into_any_element()
+    let title_px = if is_mono_title {
+        props.font_scale.px(DsType::MONO_BODY_PX)
     } else {
-        div()
-            .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-            .size(px(anchor_sz))
-            .rounded(px(anchor_r))
-            .flex_shrink_0()
-            .cursor_grab()
-            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                if ev.modifiers.secondary(cx) {
-                    return;
-                }
-                cx.stop_propagation();
-                on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
-            })
-            .child(left_anchor_visual)
-            .into_any_element()
+        props.font_scale.px(DsType::BODY_PX)
+    };
+    let title_lh = if is_mono_title {
+        props.font_scale.px(DsType::MONO_BODY_LH)
+    } else {
+        props.font_scale.px(DsType::BODY_LH)
     };
 
     let title_div = div()
         .w_full()
         .when(is_mono_title, |el| el.font_family(mono_font_family()))
-        .text_size(px(spx(ui_scale, props.font_scale.px(11.5))))
-        .line_height(px(spx(ui_scale, props.font_scale.px(15.0))))
-        .font_weight(if props.is_active || props.is_multi_selected {
-            ui_weight_bold()
-        } else {
-            FontWeight::MEDIUM
-        })
+        .text_size(px(spx(ui_scale, title_px)))
+        .line_height(px(spx(ui_scale, title_lh)))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text_primary)
         .truncate()
         .child(highlighted_styled_text(display_title, title_highlights));
 
-    let subtitle_div = div()
-        .text_size(px(spx(ui_scale, props.font_scale.px(9.5))))
-        .line_height(px(spx(ui_scale, props.font_scale.px(13.0))))
-        .text_color(palette.text_muted)
-        .truncate()
-        .child(highlighted_styled_text(subtitle, subtitle_highlights));
+    let tag_label = resolve_micro_type_tag_label(summary);
+    let color_swatch = is_color.then(|| {
+        extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
+            .unwrap_or(palette.accent_blue)
+    });
+    let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
+    let type_tag_handle = div()
+        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+        .flex_shrink_0()
+        .when(!props.batch_mode, |el| {
+            el.cursor_grab()
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    if ev.modifiers.secondary(cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+                })
+        })
+        .child(micro_type_tag(
+            &tag_label,
+            elevated_row,
+            color_swatch,
+            ui_scale,
+            palette,
+        ));
 
     let tag_pills = render_list_row_tag_pills(
         id,
@@ -969,27 +946,74 @@ fn render_clip_row(
         palette,
         &actions.on_click_tag,
     );
-    let subtitle_row: AnyElement = if summary.has_derived_text() || !tag_pills.is_empty() {
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(spx(ui_scale, 4.0)))
-            .when(summary.has_derived_text(), |el| {
-                el.child(derived_badge_pill(false, ui_scale, palette))
-            })
-            .children(tag_pills)
-            .child(subtitle_div.flex_1().min_w_0())
-            .into_any_element()
-    } else {
-        subtitle_div.w_full().into_any_element()
-    };
+
+    let meta_px = spx(ui_scale, props.font_scale.px(DsType::CAPTION_PX));
+    let meta_lh = spx(ui_scale, props.font_scale.px(DsType::CAPTION_LH));
+    let has_meta_body = !meta_body.is_empty();
+    let has_rel_time = !rel_time.is_empty();
+
+    let subtitle_row = div()
+        .w_full()
+        .h(px(spx(ui_scale, 14.0)))
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 5.0)))
+        .child(type_tag_handle)
+        .when(summary.has_derived_text(), |el| {
+            el.child(derived_badge_pill(false, ui_scale, palette))
+        })
+        .children(tag_pills)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 4.0)))
+                .when(has_meta_body, |el| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(meta_px))
+                            .line_height(px(meta_lh))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(highlighted_styled_text(meta_body, subtitle_highlights)),
+                    )
+                })
+                .when(has_meta_body && has_rel_time, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(meta_px))
+                            .line_height(px(meta_lh))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_muted)
+                            .child("·"),
+                    )
+                })
+                .when(has_rel_time, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .when(rel_time.is_ascii(), |t| t.font_family(inter_font_family()))
+                            .text_size(px(meta_px))
+                            .line_height(px(meta_lh))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_muted)
+                            .child(rel_time),
+                    )
+                }),
+        );
 
     let show_micro_actions = (props.is_active || props.is_pointer_hovered)
         && !props.is_multi_selected
         && !props.batch_mode;
     let btn_sz = spx(ui_scale, geom.micro_btn_size);
-    let btn_r = spx(ui_scale, 5.0);
+    let btn_r = spx(ui_scale, DsRadius::MICRO_BTN);
     let btn_ic_sz = spx(ui_scale, 10.0);
 
     let right_slot: AnyElement = if show_micro_actions {
@@ -999,38 +1023,46 @@ fn render_clip_row(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(ui_scale, 3.5)))
+            .gap(px(spx(ui_scale, 3.0)))
             .child(row_micro_action_btn(
                 format!("clip-row-pin-{}", id.0),
-                btn_sz,
-                btn_r,
-                if is_top_pinned {
-                    palette.accent_blue_soft
-                } else {
-                    palette.bg_subcard
+                RowMicroBtnStyle {
+                    size: btn_sz,
+                    radius: btn_r,
+                    bg: if is_top_pinned {
+                        palette.accent_blue_soft
+                    } else {
+                        palette.bg_subcard
+                    },
+                    hover_bg: palette.accent_blue_soft,
+                    elevated: !is_top_pinned,
                 },
-                palette.accent_blue_soft,
+                palette,
                 kit_icon(
                     KitIcon::Pin,
                     btn_ic_sz,
                     if is_top_pinned {
                         palette.accent_blue
                     } else {
-                        palette.text_secondary
+                        palette.text_muted
                     },
                 ),
                 move |cx| on_toggle_pin(id, is_top_pinned, cx),
             ))
             .child(row_micro_action_btn(
                 format!("clip-row-fav-{}", id.0),
-                btn_sz,
-                btn_r,
-                if is_pinned {
-                    palette.accent_amber_soft
-                } else {
-                    palette.bg_subcard
+                RowMicroBtnStyle {
+                    size: btn_sz,
+                    radius: btn_r,
+                    bg: if is_pinned {
+                        palette.accent_amber_soft
+                    } else {
+                        palette.bg_subcard
+                    },
+                    hover_bg: palette.accent_amber_soft,
+                    elevated: !is_pinned,
                 },
-                palette.accent_amber_soft,
+                palette,
                 kit_icon(
                     if is_pinned {
                         KitIcon::StarFill
@@ -1041,41 +1073,57 @@ fn render_clip_row(
                     if is_pinned {
                         palette.accent_amber
                     } else {
-                        palette.text_secondary
+                        palette.text_muted
                     },
                 ),
                 move |cx| on_toggle_fav(id, cx),
             ))
-            .when(!props.is_active && ix < 9, |el| {
-                let k = slot_keycap_label(ix, props.use_command_mod);
-                el.child(keycap_pill(&k, KeycapTone::Default, 8.8, ui_scale, palette))
-            })
             .into_any_element()
     } else {
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(ui_scale, 4.5)))
+            .gap(px(spx(ui_scale, 5.0)))
             .when(is_top_pinned, |el| {
-                el.child(kit_icon(
-                    KitIcon::Pin,
-                    spx(ui_scale, 10.0),
-                    palette.accent_blue,
-                ))
+                el.child(
+                    div()
+                        .opacity(0.8)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(
+                            KitIcon::Pin,
+                            spx(ui_scale, 9.0),
+                            palette.accent_blue,
+                        )),
+                )
             })
             .when(is_pinned, |el| {
-                el.child(kit_icon(
-                    KitIcon::StarFill,
-                    spx(ui_scale, 10.0),
-                    palette.accent_amber,
-                ))
+                el.child(
+                    div()
+                        .opacity(0.8)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(
+                            KitIcon::StarFill,
+                            spx(ui_scale, 9.0),
+                            palette.accent_amber,
+                        )),
+                )
             })
             .when(
                 !props.is_multi_selected && !props.batch_mode && ix < 9,
                 |el| {
                     let k = slot_keycap_label(ix, props.use_command_mod);
-                    el.child(keycap_pill(&k, KeycapTone::Muted, 8.8, ui_scale, palette))
+                    el.child(keycap_pill(
+                        &k,
+                        KeycapTone::Default,
+                        DsType::MICRO_PX,
+                        ui_scale,
+                        palette,
+                    ))
                 },
             )
             .into_any_element()
@@ -1090,15 +1138,16 @@ fn render_clip_row(
         actions,
         |shell| {
             shell
-                .child(left_slot)
+                .when_some(left_checkbox, |el, cb| el.child(cb))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .gap(px(spx(ui_scale.min(1.0), 1.5)))
+                        .gap(px(spx(ui_scale.min(1.0), 3.0)))
                         .child(title_div)
                         .child(subtitle_row),
                 )

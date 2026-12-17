@@ -15,9 +15,9 @@ pub use assets::{
 };
 pub use bento::{
     ActionDockTier, KeycapTone, SeamlessRowGeometry, SegmentedTrackSpec, action_dock_icon_btn,
-    action_dock_primary_btn, action_dock_secondary_btn, bento_subcard, bento_switch_card,
-    enter_keycap_pill, keycap_pill, seamless_list_row_shell, sec_head, segmented_track_bar,
-    settings_close_button, type_badge_tile,
+    action_dock_primary_btn, action_dock_secondary_btn, action_dock_soft_btn, bento_subcard,
+    bento_switch_card, enter_keycap_pill, keycap_pill, micro_type_tag, seamless_list_row_shell,
+    sec_head, segmented_track_bar, settings_close_button, type_badge_tile,
 };
 pub use controls::{
     CloseCallback, CopySelectedCallback, SegmentClickHandler, SelectableTextSpec, UiScale,

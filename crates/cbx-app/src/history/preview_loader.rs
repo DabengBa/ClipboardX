@@ -744,6 +744,8 @@ impl HistoryPanel {
         {
             self.active_index = Some(clamped);
             self.alias_editing_id = None;
+            self.text_clean_popover_open = false;
+            self.text_clean_hovered_kind = None;
             self.list_state.scroll_to_reveal_item(clamped);
             if self.is_slim {
                 self.revealed_vault_secret = None;

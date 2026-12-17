@@ -1,14 +1,12 @@
-//! Top metadata strip, context utility pills, and three-tier responsive bottom Action Dock
-//! for [`super::render_preview_card`].
+//! Top metadata strip and contextual utility chips for [`super::render_preview_card`].
 
 use std::rc::Rc;
 
 use cbx_engine::format_bytes;
-use cbx_model::{BadgeTone, ClipItem, ClipKind, SmartSubtype};
+use cbx_model::{BadgeTone, ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
 use cbx_ui_primitives::{
-    ActionDockTier, AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, KitIcon, ThemePalette,
-    action_dock_icon_btn, action_dock_primary_btn, action_dock_secondary_btn, app_icon,
-    build_compact_tooltip, kit_icon, spx, was_blind_drag_consumed,
+    AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, app_icon, build_compact_tooltip,
+    inter_font_family, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, SharedString, div, px};
@@ -35,21 +33,23 @@ fn render_top_utility_chip(
     palette: &ThemePalette,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
+    let shadows = palette.segmented_pill_shadows();
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
         .cursor_pointer()
-        .px(px(spx(ui_scale, 8.0)))
-        .py(px(spx(ui_scale, 3.0)))
-        .rounded(px(spx(ui_scale, 6.0)))
+        .px(px(spx(ui_scale, 7.0)))
+        .py(px(spx(ui_scale, 2.0)))
+        .rounded(px(spx(ui_scale, DsRadius::PILL)))
         .bg(if active_copied {
             palette.accent_green_soft
         } else {
-            palette.bg_control_secondary
+            palette.bg_subcard
         })
+        .when(!active_copied, |el| el.shadow(shadows))
         .hover(|s| s.opacity(0.86))
-        .text_size(px(spx(ui_scale, 10.0)))
-        .line_height(px(spx(ui_scale, 14.0)))
+        .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+        .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if active_copied {
             palette.accent_green_ink
@@ -65,8 +65,7 @@ fn render_top_utility_chip(
         .into_any_element()
 }
 
-/// Renders the `h=20` top metadata header with colored type pill, optional group tag,
-/// dimensions/size/time summary, and context utility pills (`Fit`/`1:1`, `Save PNG`, `Copy Paths`, `Minify`).
+/// Renders the lightweight top metadata strip of the right preview island.
 pub(super) fn render_clean_top_meta(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -82,8 +81,124 @@ pub(super) fn render_clean_top_meta(
     let source = summary.source_app_name.as_deref().unwrap_or("System");
     let alias_trimmed = summary.alias.trim();
     let has_alias = !alias_trimmed.is_empty();
-    let zh = is_zh_locale();
+    let time_str = format_relative_time(summary.updated_at_ms);
+    let size_bytes = format_bytes(summary.byte_size);
 
+    // Lightweight URL top metadata bar: status dot + protocol + `· size · source · time` + cleaned pill.
+    if matches!(summary.kind, ClipKind::Text | ClipKind::RichText)
+        && summary.subtype == SmartSubtype::Url
+    {
+        let is_https = item
+            .full_text
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https:");
+        let (dot_bg, proto_fg, proto_text) = if is_https {
+            (palette.accent_green, palette.accent_green_ink, "HTTPS")
+        } else {
+            (palette.accent_blue, palette.accent_blue_ink, "HTTP")
+        };
+        let stripped_count = prep.semantic.stripped_tracking_params.len();
+        let jump_chip = props.show_jump_to_timeline.then(|| {
+            let jump_cb = Rc::clone(&callbacks.on_jump_to_timeline);
+            let jump_id = summary.id;
+            div()
+                .id("top-jump-timeline-chip")
+                .debug_selector(|| "top-jump-timeline-chip".to_owned())
+                .cursor_pointer()
+                .px(px(spx(ui_scale, 6.0)))
+                .py(px(spx(ui_scale, 2.0)))
+                .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+                .bg(palette.accent_blue_soft)
+                .hover(|s| s.opacity(0.86))
+                .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.accent_blue_ink)
+                .on_click(move |_, win, cx| {
+                    if !was_blind_drag_consumed() {
+                        jump_cb(jump_id, win, cx);
+                    }
+                })
+                .child(crate::t!("preview.jump_to_timeline").to_string())
+        });
+
+        return div()
+            .w_full()
+            .h(px(spx(ui_scale, 16.0)))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spx(ui_scale, 8.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(
+                        div()
+                            .size(px(spx(ui_scale, 6.0)))
+                            .rounded_full()
+                            .bg(dot_bg)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(inter_font_family())
+                            .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                            .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(proto_fg)
+                            .child(proto_text),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_muted)
+                            .child(format!("· {size_bytes} · {source} · {time_str}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 4.0)))
+                    .when_some(jump_chip, |el, chip| el.child(chip))
+                    .when(stripped_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(spx(ui_scale, 6.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+                                .bg(palette.accent_blue_soft)
+                                .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                                .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue_ink)
+                                .child(
+                                    crate::t!(
+                                        "preview.url_tracking_cleaned_pill",
+                                        count = stripped_count
+                                    )
+                                    .to_string(),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element();
+    }
+
+    let zh = is_zh_locale();
     let (type_pill_text, type_tone) = match summary.kind {
         ClipKind::Image => (
             format!("{} · PNG", crate::t!("filter.image")),
@@ -92,18 +207,7 @@ pub(super) fn render_clean_top_meta(
         ClipKind::Files => (crate::t!("filter.files").to_string(), BadgeTone::Slate),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
             SmartSubtype::Color => ("COLOR · WCAG".to_owned(), BadgeTone::Amber),
-            SmartSubtype::Url => {
-                let is_https = item
-                    .full_text
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("https:");
-                if is_https {
-                    ("HTTPS · SAFE".to_owned(), BadgeTone::Green)
-                } else {
-                    ("HTTP · URL".to_owned(), BadgeTone::Blue)
-                }
-            }
+            SmartSubtype::Url => ("URL".to_owned(), BadgeTone::Blue),
             SmartSubtype::Jwt => {
                 let alg = prep.jwt_parts.as_ref().map_or("HS256", |j| j.alg.as_str());
                 (format!("JWT · {alg}"), BadgeTone::Purple)
@@ -136,8 +240,6 @@ pub(super) fn render_clean_top_meta(
     };
     let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
 
-    let time_str = format_relative_time(summary.updated_at_ms);
-    let size_bytes = format_bytes(summary.byte_size);
     let meta_summary = match summary.kind {
         ClipKind::Image => {
             let (w, h) = prep.image_dims;
@@ -146,11 +248,6 @@ pub(super) fn render_clean_top_meta(
             } else {
                 format!("{size_bytes} · {time_str}")
             }
-        }
-        ClipKind::Text | ClipKind::RichText
-            if matches!(summary.subtype, SmartSubtype::Code | SmartSubtype::Json) =>
-        {
-            format!("{size_bytes} · {source} · {time_str}")
         }
         _ => format!("{size_bytes} · {source} · {time_str}"),
     };
@@ -298,16 +395,24 @@ pub(super) fn render_clean_top_meta(
                         .into_any_element(),
                 );
             }
-            let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
-            let ext_id = summary.id;
-            text_chips.push(render_top_utility_chip(
-                "top-open-external-editor-chip",
-                crate::t!("editor.open_external").to_string(),
-                false,
-                ui_scale,
-                palette,
-                move |_| ext_cb(ext_id),
-            ));
+            if matches!(
+                summary.subtype,
+                SmartSubtype::Plain
+                    | SmartSubtype::Code
+                    | SmartSubtype::Json
+                    | SmartSubtype::Base64
+            ) {
+                let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
+                let ext_id = summary.id;
+                text_chips.push(render_top_utility_chip(
+                    "top-open-external-editor-chip",
+                    crate::t!("editor.open_external").to_string(),
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_| ext_cb(ext_id),
+                ));
+            }
 
             if matches!(summary.subtype, SmartSubtype::Json | SmartSubtype::Code) {
                 if let Some(minified) = prep.json_minified.clone() {
@@ -602,377 +707,5 @@ pub(super) fn render_clean_top_meta(
                         .child(source_title.to_owned()),
                 ),
         )
-        .into_any_element()
-}
-
-/// Renders the three-tier responsive bottom Action Dock (`h=30 r=8`).
-pub(super) fn render_clean_action_bar(
-    item: &ClipItem,
-    props: &PreviewRenderProps<'_>,
-    palette: &ThemePalette,
-    callbacks: &PreviewCallbacks,
-) -> AnyElement {
-    let ui_scale = props.ui_scale;
-    // Account for the preview island's horizontal padding (`14px * 2 = 28px`) so secondary
-    // buttons collapse cleanly before the rightmost delete button can ever clip.
-    let dock_inner_norm = (props.right_pane_width / ui_scale.max(0.5)) - 28.0;
-    let ultra_tight = dock_inner_norm < 292.0;
-    let tier = if dock_inner_norm < 372.0 {
-        ActionDockTier::Compact
-    } else if dock_inner_norm >= 500.0 {
-        ActionDockTier::Wide
-    } else {
-        ActionDockTier::Standard
-    };
-    let zh = is_zh_locale();
-
-    let id = item.summary.id;
-    let is_pinned = item.summary.is_pinned;
-    let has_alias_or_group = !item.summary.alias.trim().is_empty()
-        || item.summary.group_id.is_some()
-        || !item.summary.tags.is_empty();
-    let is_image = item.summary.kind == ClipKind::Image;
-    let is_files = item.summary.kind == ClipKind::Files;
-    let is_editable_text = matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText);
-    let ocr_trimmed = item.summary.ocr_text.trim();
-    let has_ocr = !ocr_trimmed.is_empty();
-
-    let on_paste = Rc::clone(&callbacks.on_copy);
-    let on_paste_plain = Rc::clone(&callbacks.on_copy);
-    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
-    let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
-    let on_pin = Rc::clone(&callbacks.on_toggle_pin);
-    let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
-    let on_alias = Rc::clone(&callbacks.on_edit_alias);
-    let on_edit = Rc::clone(&callbacks.on_edit_content);
-    let on_del = Rc::clone(&callbacks.on_delete);
-
-    let paste_label = crate::t!("footer.key_paste").to_string();
-    let mut left_group = div()
-        .flex()
-        .items_center()
-        .gap(px(spx(ui_scale, 6.0)))
-        .child(action_dock_primary_btn(
-            "preview-act-paste",
-            Some(AppIcon::Paste),
-            &paste_label,
-            ui_scale,
-            ui_weight_bold(),
-            palette,
-            move |_, _, _| on_paste(id, false),
-        ));
-
-    if let Some(snippet) = props.selected_snippet.clone() {
-        let selected_copied = props.copied_badge == Some("preview-copy-selected");
-        let label = if selected_copied {
-            format!("{} ✓", crate::t!("preview.copied"))
-        } else {
-            crate::t!("preview.copy_selected").to_string()
-        };
-        let cb = Rc::clone(&on_copy_snippet);
-        if tier == ActionDockTier::Compact {
-            left_group = left_group.child(action_dock_icon_btn(
-                "preview-act-copy-selected",
-                app_icon(AppIcon::Copy, spx(ui_scale, 14.0), palette.accent_blue),
-                false,
-                Some((palette.accent_blue_soft, palette.accent_blue)),
-                ui_scale,
-                palette,
-                move |_, _, cx| {
-                    cb(
-                        SharedString::from("preview-copy-selected"),
-                        snippet.clone(),
-                        cx,
-                    )
-                },
-            ));
-        } else {
-            left_group = left_group.child(action_dock_secondary_btn(
-                "preview-act-copy-selected",
-                Some(app_icon(
-                    AppIcon::Copy,
-                    spx(ui_scale, 13.0),
-                    if selected_copied {
-                        palette.accent_green_ink
-                    } else {
-                        palette.text_secondary
-                    },
-                )),
-                &label,
-                false,
-                ui_scale,
-                palette,
-                move |_, _, cx| {
-                    cb(
-                        SharedString::from("preview-copy-selected"),
-                        snippet.clone(),
-                        cx,
-                    )
-                },
-            ));
-        }
-    } else if is_image {
-        if has_ocr {
-            let ocr_copied = props.copied_badge == Some("dock-copy-ocr");
-            let ocr_val = ocr_trimmed.to_owned();
-            let cb = Rc::clone(&on_copy_snippet);
-            let label = if ocr_copied {
-                format!("{} ✓", crate::t!("preview.copied"))
-            } else if zh {
-                "复制 OCR".to_owned()
-            } else {
-                "Copy OCR".to_owned()
-            };
-            if tier == ActionDockTier::Compact {
-                left_group = left_group.child(action_dock_icon_btn(
-                    "preview-act-copy-ocr",
-                    app_icon(AppIcon::Copy, spx(ui_scale, 14.0), palette.text_secondary),
-                    false,
-                    ocr_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
-                    ui_scale,
-                    palette,
-                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
-                ));
-            } else {
-                left_group = left_group.child(action_dock_secondary_btn(
-                    "preview-act-copy-ocr",
-                    Some(app_icon(
-                        AppIcon::Copy,
-                        spx(ui_scale, 13.0),
-                        palette.text_secondary,
-                    )),
-                    &label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
-                ));
-            }
-        } else if props.ocr_engine_available && !props.ocr_running {
-            let run_label = crate::t!("preview.ocr_run").to_string();
-            if tier == ActionDockTier::Compact {
-                left_group = left_group.child(action_dock_icon_btn(
-                    "preview-act-run-ocr",
-                    kit_icon(
-                        KitIcon::ScanText,
-                        spx(ui_scale, 14.0),
-                        palette.text_secondary,
-                    ),
-                    false,
-                    None,
-                    ui_scale,
-                    palette,
-                    move |_, _, _| on_run_ocr(id),
-                ));
-            } else {
-                left_group = left_group.child(action_dock_secondary_btn(
-                    "preview-act-run-ocr",
-                    Some(kit_icon(
-                        KitIcon::ScanText,
-                        spx(ui_scale, 13.0),
-                        palette.text_secondary,
-                    )),
-                    &run_label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_, _, _| on_run_ocr(id),
-                ));
-            }
-        }
-    } else if !is_files && is_editable_text {
-        let plain_label = crate::t!("footer.paste_plain").to_string();
-        if tier == ActionDockTier::Compact {
-            left_group = left_group.child(action_dock_icon_btn(
-                "preview-act-paste-plain",
-                app_icon(AppIcon::Text, spx(ui_scale, 14.0), palette.text_secondary),
-                false,
-                None,
-                ui_scale,
-                palette,
-                move |_, _, _| on_paste_plain(id, true),
-            ));
-        } else {
-            left_group = left_group.child(action_dock_secondary_btn(
-                "preview-act-paste-plain",
-                Some(app_icon(
-                    AppIcon::Text,
-                    spx(ui_scale, 13.0),
-                    palette.text_secondary,
-                )),
-                &plain_label,
-                false,
-                ui_scale,
-                palette,
-                move |_, _, _| on_paste_plain(id, true),
-            ));
-        }
-    }
-
-    let mut right_group = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(spx(ui_scale, if ultra_tight { 4.0 } else { 5.0 })));
-
-    if tier == ActionDockTier::Wide {
-        if is_editable_text {
-            let edit_label = crate::t!("preview.edit").to_string();
-            right_group = right_group.child(action_dock_secondary_btn(
-                "preview-act-edit",
-                Some(app_icon(
-                    AppIcon::Edit,
-                    spx(ui_scale, 13.0),
-                    palette.text_secondary,
-                )),
-                &edit_label,
-                false,
-                ui_scale,
-                palette,
-                move |_, win, cx| on_edit(win, cx),
-            ));
-        }
-        let pin_screen_label = crate::t!("preview.pin_to_screen").to_string();
-        right_group = right_group.child(action_dock_secondary_btn(
-            "preview-act-pin-screen",
-            Some(app_icon(
-                AppIcon::PinScreen,
-                spx(ui_scale, 13.0),
-                palette.text_secondary,
-            )),
-            &pin_screen_label,
-            false,
-            ui_scale,
-            palette,
-            move |_, _, _| on_pin_screen(id),
-        ));
-        let fav_label = if is_pinned {
-            crate::t!("footer.favorited_state").to_string()
-        } else {
-            crate::t!("footer.favorite").to_string()
-        };
-        right_group = right_group.child(action_dock_secondary_btn(
-            "preview-act-favorite",
-            Some(kit_icon(
-                if is_pinned {
-                    KitIcon::StarFill
-                } else {
-                    KitIcon::Star
-                },
-                spx(ui_scale, 13.0),
-                if is_pinned {
-                    palette.accent_amber
-                } else {
-                    palette.text_secondary
-                },
-            )),
-            &fav_label,
-            false,
-            ui_scale,
-            palette,
-            move |_, _, _| on_pin(id),
-        ));
-        let del_label = crate::t!("preview.delete").to_string();
-        right_group = right_group.child(action_dock_secondary_btn(
-            "preview-act-del",
-            Some(kit_icon(
-                KitIcon::Trash,
-                spx(ui_scale, 13.0),
-                palette.accent_red,
-            )),
-            &del_label,
-            true,
-            ui_scale,
-            palette,
-            move |_, _, cx| on_del(id, cx),
-        ));
-    } else {
-        if tier == ActionDockTier::Standard {
-            right_group = right_group.child(action_dock_icon_btn(
-                "preview-act-alias",
-                kit_icon(
-                    KitIcon::Folder,
-                    spx(ui_scale, 13.5),
-                    if has_alias_or_group {
-                        palette.accent_blue
-                    } else {
-                        palette.text_secondary
-                    },
-                ),
-                false,
-                has_alias_or_group.then_some((palette.accent_blue_soft, palette.accent_blue)),
-                ui_scale,
-                palette,
-                move |_, win, cx| on_alias(win, cx),
-            ));
-        }
-        if is_editable_text && !ultra_tight {
-            right_group = right_group.child(action_dock_icon_btn(
-                "preview-act-edit",
-                app_icon(AppIcon::Edit, spx(ui_scale, 14.0), palette.text_secondary),
-                false,
-                None,
-                ui_scale,
-                palette,
-                move |_, win, cx| on_edit(win, cx),
-            ));
-        }
-        if !ultra_tight {
-            right_group = right_group.child(action_dock_icon_btn(
-                "preview-act-pin-screen",
-                app_icon(
-                    AppIcon::PinScreen,
-                    spx(ui_scale, 14.0),
-                    palette.text_secondary,
-                ),
-                false,
-                None,
-                ui_scale,
-                palette,
-                move |_, _, _| on_pin_screen(id),
-            ));
-        }
-        right_group = right_group
-            .child(action_dock_icon_btn(
-                "preview-act-favorite",
-                kit_icon(
-                    if is_pinned {
-                        KitIcon::StarFill
-                    } else {
-                        KitIcon::Star
-                    },
-                    spx(ui_scale, 14.0),
-                    if is_pinned {
-                        palette.accent_amber
-                    } else {
-                        palette.text_secondary
-                    },
-                ),
-                false,
-                is_pinned.then_some((palette.accent_amber_soft, palette.accent_amber)),
-                ui_scale,
-                palette,
-                move |_, _, _| on_pin(id),
-            ))
-            .child(action_dock_icon_btn(
-                "preview-act-del",
-                kit_icon(KitIcon::Trash, spx(ui_scale, 14.0), palette.accent_red),
-                true,
-                None,
-                ui_scale,
-                palette,
-                move |_, _, cx| on_del(id, cx),
-            ));
-    }
-
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spx(ui_scale, 6.0)))
-        .child(left_group)
-        .child(right_group)
         .into_any_element()
 }

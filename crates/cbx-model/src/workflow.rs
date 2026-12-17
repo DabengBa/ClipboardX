@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Pure offline text cleaning and developer identifier naming transformations.
+/// Pure offline text cleaning, path/quote escaping, and developer identifier naming transformations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextTransformKind {
@@ -13,6 +13,7 @@ pub enum TextTransformKind {
     Uppercase,
     MergePdfLines,
     DeduplicateSortLines,
+    SwapSlashes,
     EscapeQuotes,
     UnescapeQuotes,
     CamelCase,
@@ -23,21 +24,43 @@ pub enum TextTransformKind {
 }
 
 impl TextTransformKind {
-    pub const CORE_CLEANING: &'static [Self] = &[
+    /// Basic text cleanup actions (4 items).
+    pub const BASIC_CLEANING: &'static [Self] = &[
         Self::Trim,
         Self::SingleLine,
+        Self::MergePdfLines,
+        Self::DeduplicateSortLines,
+    ];
+
+    /// Path separator, quote escaping, and letter case actions (5 items).
+    pub const SYMBOL_AND_PATH: &'static [Self] = &[
+        Self::SwapSlashes,
+        Self::EscapeQuotes,
+        Self::UnescapeQuotes,
         Self::Lowercase,
         Self::Uppercase,
     ];
 
-    pub const EXTENDED_CLEANING: &'static [Self] = &[
-        Self::MergePdfLines,
-        Self::DeduplicateSortLines,
-        Self::EscapeQuotes,
-        Self::UnescapeQuotes,
+    /// Acronym-aware developer identifier naming conversions (5 items).
+    pub const DEVELOPER_NAMING: &'static [Self] = &[
+        Self::CamelCase,
+        Self::PascalCase,
+        Self::SnakeCase,
+        Self::KebabCase,
+        Self::ScreamingSnakeCase,
     ];
 
-    pub const DEVELOPER_NAMING: &'static [Self] = &[
+    /// All 14 supported transformations in canonical display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Trim,
+        Self::SingleLine,
+        Self::MergePdfLines,
+        Self::DeduplicateSortLines,
+        Self::SwapSlashes,
+        Self::EscapeQuotes,
+        Self::UnescapeQuotes,
+        Self::Lowercase,
+        Self::Uppercase,
         Self::CamelCase,
         Self::PascalCase,
         Self::SnakeCase,
@@ -53,6 +76,7 @@ impl TextTransformKind {
             Self::Uppercase => "context_menu.clean_uppercase",
             Self::MergePdfLines => "transform.merge_pdf_lines",
             Self::DeduplicateSortLines => "transform.dedup_sort_lines",
+            Self::SwapSlashes => "transform.swap_slashes",
             Self::EscapeQuotes => "transform.escape_quotes",
             Self::UnescapeQuotes => "transform.unescape_quotes",
             Self::CamelCase => "transform.camel_case",

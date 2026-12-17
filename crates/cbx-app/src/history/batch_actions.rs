@@ -656,10 +656,11 @@ impl HistoryPanel {
         self.show_toast(crate::t!("toast.copied_file_paths").to_string(), cx);
     }
 
-    pub(super) fn clean_paste_text_clip(
+    pub(super) fn clean_transform_text_clip(
         &mut self,
         id: ClipItemId,
         kind: TextTransformKind,
+        copy_only: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let raw = match self.runtime.engine.load_paste_payload(id, true) {
@@ -670,6 +671,15 @@ impl HistoryPanel {
             },
         };
         let transformed = apply_text_transform(&raw, kind);
+        if copy_only {
+            let payload = ClipboardPayload::Text { plain: transformed };
+            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
+                self.runtime.commit_clip_usage(id);
+                self.record_copied_feedback("clean".to_owned(), cx);
+                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            }
+            return;
+        }
         self.runtime.execute_raw_text_paste(transformed);
         self.runtime.commit_clip_usage(id);
         cx.notify();

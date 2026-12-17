@@ -1,37 +1,35 @@
-//! Zero-border elevated context menus (clipboard history and account vault)
-//! and floating multi-select batch action card for [`HistoryPanel`].
+//! Zero-border elevated context menus (clipboard history and account vault) built strictly
+//! from uniform horizontal single-row items, omitting pin/favorite actions already visible
+//! inline on list rows, and exposing a hover-triggered cascading submenu for text cleaning.
 
 use std::rc::Rc;
 
 use cbx_model::{
-    ClipItemId, ClipKind, PinMoveDirection, ShortcutAction, TextTransformKind, VaultEntryId,
-    VaultRowMeta,
+    ClipItemId, ClipKind, DsRadius, DsType, PinMoveDirection, ShortcutAction, TextTransformKind,
+    VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, KitIcon, ThemePalette, app_icon, enter_keycap_pill, inter_font_family,
-    kit_icon, spx,
+    keycap_pill, kit_icon, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, Window, div, px};
 
-use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
+use crate::platform_bridge::primary_modifier_is_command;
 
-use super::clean_transform_strip::{
-    ContextActionDispatch, compute_clean_transform_block_height, render_clean_paste_block,
-};
+use super::clean_transform_strip::{ContextActionDispatch, clip_supports_text_clean};
 use super::{HistoryPanel, RowEntry};
 
-pub(super) const TEXT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 224.0;
-pub(super) const COMPACT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 206.0;
-pub(super) const VAULT_CONTEXT_MENU_WIDTH: f32 = 196.0;
-pub(super) const CONTEXT_MENU_OUTER_PAD: f32 = 6.5;
-pub(super) const CONTEXT_MENU_GROUP_PAD: f32 = 2.5;
-pub(super) const CONTEXT_MENU_ITEM_H: f32 = 24.0;
-pub(super) const CONTEXT_MENU_ITEM_GAP: f32 = 1.5;
-pub(super) const CONTEXT_MENU_SECTION_GAP: f32 = 4.5;
-pub(super) const VAULT_MENU_SECTION_GAP: f32 = 4.0;
-pub(super) const VAULT_MENU_HEADER_H: f32 = 16.0;
+pub(crate) type CleanSubmenuHoverCb = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+pub(crate) const HISTORY_CONTEXT_MENU_WIDTH: f32 = 208.0;
+pub(crate) const VAULT_CONTEXT_MENU_WIDTH: f32 = 200.0;
+pub(super) const CONTEXT_MENU_OUTER_PAD: f32 = 6.0;
+pub(super) const CONTEXT_MENU_ITEM_H: f32 = 26.0;
+pub(super) const CONTEXT_MENU_ROW_GAP: f32 = 2.0;
+pub(super) const CONTEXT_MENU_DIVIDER_H: f32 = 1.0;
+pub(super) const VAULT_MENU_HEADER_H: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextMenuIcon {
@@ -54,25 +52,23 @@ pub(crate) enum ContextMenuAction {
     },
     ClipCopyOnly(ClipItemId),
     ClipCopyFilePaths(ClipItemId),
-    ClipCleanPaste {
+    OpenTextCleanSubmenu,
+    ClipCleanTransform {
         id: ClipItemId,
         kind: TextTransformKind,
+        copy_only: bool,
     },
     ClipPinToScreen(ClipItemId),
     ClipJumpToTimeline(ClipItemId),
-    ClipToggleTopPin {
-        id: ClipItemId,
-        is_top_pinned: bool,
-    },
     ClipMovePinned {
         id: ClipItemId,
         direction: PinMoveDirection,
     },
     ClipCopyOcr(String),
-    ClipToggleFavorite(ClipItemId),
     ClipEditAlias,
     ClipAssignGroup,
     ClipEditContent,
+    ClipOpenExternalEditor(ClipItemId),
     ClipDelete(ClipItemId),
     VaultAutofill {
         id: VaultEntryId,
@@ -88,8 +84,8 @@ pub(crate) struct ContextMenuItem {
     pub(super) icon: ContextMenuIcon,
     pub(super) label: String,
     pub(crate) shortcut: Option<String>,
+    pub(super) has_chevron: bool,
     pub(super) style: ContextMenuItemStyle,
-    pub(super) inline_pin_reorder_for: Option<ClipItemId>,
     pub(super) action: ContextMenuAction,
 }
 
@@ -99,6 +95,7 @@ impl ContextMenuItem {
         icon: ContextMenuIcon,
         label: String,
         shortcut: Option<String>,
+        has_chevron: bool,
         style: ContextMenuItemStyle,
         action: ContextMenuAction,
     ) -> Self {
@@ -107,8 +104,8 @@ impl ContextMenuItem {
             icon,
             label,
             shortcut,
+            has_chevron,
             style,
-            inline_pin_reorder_for: None,
             action,
         }
     }
@@ -125,6 +122,7 @@ impl ContextMenuItem {
             icon,
             label,
             shortcut,
+            false,
             ContextMenuItemStyle::Standard,
             action,
         )
@@ -134,33 +132,16 @@ impl ContextMenuItem {
 #[derive(Debug, Clone)]
 pub(crate) enum ContextMenuSection {
     Header(String),
-    Group(Vec<ContextMenuItem>),
-    CleanPasteBlock { id: ClipItemId },
-    DangerItem(Box<ContextMenuItem>),
-}
-
-impl ContextMenuSection {
-    #[cfg(test)]
-    pub(crate) fn items(&self) -> &[ContextMenuItem] {
-        match self {
-            Self::Header(_) | Self::CleanPasteBlock { .. } => &[],
-            Self::Group(items) => items.as_slice(),
-            Self::DangerItem(item) => std::slice::from_ref(item.as_ref()),
-        }
-    }
+    Item(Box<ContextMenuItem>),
+    PinReorderRow { id: ClipItemId },
+    Divider,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltContextMenu {
     pub(crate) base_width: f32,
-    pub(crate) section_gap: f32,
     pub(crate) sections: Vec<ContextMenuSection>,
-}
-
-fn is_zh_locale() -> bool {
-    crate::i18n::current_locale()
-        .to_ascii_lowercase()
-        .starts_with("zh")
+    pub(crate) clean_source: Option<(ClipItemId, String)>,
 }
 
 fn action_badge(action: ShortcutAction) -> String {
@@ -171,10 +152,18 @@ impl HistoryPanel {
     /// Builds the context-menu specification for row `row_index`, if valid.
     pub(crate) fn build_context_menu_for_row(&self, row_index: usize) -> Option<BuiltContextMenu> {
         let row = self.rows.get(row_index)?;
-        Some(build_context_menu(row, self.can_jump_row_to_timeline(row)))
+        let selected_full_text = self
+            .selected_item
+            .as_ref()
+            .map(|it| (it.summary.id, it.full_text.as_str()));
+        Some(build_context_menu_with_source(
+            row,
+            self.can_jump_row_to_timeline(row),
+            selected_full_text,
+        ))
     }
 
-    /// Executes an action chosen from the external side-docked context-menu popup window.
+    /// Executes an action chosen from the external context-menu popup window.
     pub(crate) fn execute_external_context_action(
         &mut self,
         action: ContextMenuAction,
@@ -185,24 +174,27 @@ impl HistoryPanel {
     }
 }
 
-/// Renders the shared borderless `r=14 bg_window` context-menu card consumed by both the
-/// external side-docked popup window and headless layout tests.
+/// Renders the shared borderless `r=12 bg_window` context-menu card consumed by both the
+/// external popup window (with optional hover cascading submenu hooks) and headless tests.
 pub(crate) fn render_standalone_context_menu_card(
     built: &BuiltContextMenu,
+    clean_submenu_open: bool,
+    submenu_opens_left: bool,
     ui_scale: f32,
     palette: &ThemePalette,
     on_action: &ContextActionDispatch,
+    on_clean_submenu_hover: Option<&CleanSubmenuHoverCb>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut card = div()
         .id("context-menu-card")
         .debug_selector(|| "context-menu-card".to_owned())
-        .rounded(px(spx(ui_scale, 14.0)))
+        .rounded(px(spx(ui_scale, DsRadius::PANEL)))
         .bg(palette.bg_window)
-        .shadow(palette.modal_menu_shadows())
+        .shadow(palette.popover_shadows())
         .p(px(spx(ui_scale, CONTEXT_MENU_OUTER_PAD)))
         .flex()
         .flex_col()
-        .gap(px(spx(ui_scale, built.section_gap)))
+        .gap(px(spx(ui_scale, CONTEXT_MENU_ROW_GAP)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -217,41 +209,43 @@ pub(crate) fn render_standalone_context_menu_card(
                     div()
                         .w_full()
                         .h(px(spx(ui_scale, VAULT_MENU_HEADER_H)))
-                        .px(px(spx(ui_scale, 6.0)))
+                        .px(px(spx(ui_scale, 8.0)))
                         .flex()
                         .items_center()
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .font_weight(ui_weight_bold())
-                        .text_color(palette.text_muted)
+                        .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                        .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_placeholder)
                         .child(title),
                 );
             }
-            ContextMenuSection::Group(items) => {
-                let mut group_box = div()
-                    .w_full()
-                    .rounded(px(spx(ui_scale, 9.0)))
-                    .p(px(spx(ui_scale, CONTEXT_MENU_GROUP_PAD)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(spx(ui_scale, CONTEXT_MENU_ITEM_GAP)));
-                for item in items {
-                    group_box =
-                        group_box.child(render_ctx_menu_row(item, ui_scale, palette, on_action));
-                }
-                card = card.child(group_box);
-            }
-            ContextMenuSection::CleanPasteBlock { id } => {
-                card = card.child(render_clean_paste_block(
-                    id,
-                    is_zh_locale(),
+            ContextMenuSection::Item(item) => {
+                card = card.child(render_ctx_menu_row(
+                    *item,
+                    clean_submenu_open,
+                    submenu_opens_left,
                     ui_scale,
                     palette,
                     on_action,
+                    on_clean_submenu_hover,
                 ));
             }
-            ContextMenuSection::DangerItem(item) => {
-                card = card.child(render_ctx_menu_row(*item, ui_scale, palette, on_action));
+            ContextMenuSection::PinReorderRow { id } => {
+                card = card.child(render_pin_reorder_row(
+                    id,
+                    ui_scale,
+                    palette,
+                    on_action,
+                    on_clean_submenu_hover,
+                ));
+            }
+            ContextMenuSection::Divider => {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .h(px(spx(ui_scale, CONTEXT_MENU_DIVIDER_H)))
+                        .bg(palette.divider_subtle),
+                );
             }
         }
     }
@@ -265,83 +259,88 @@ fn render_menu_icon(icon: ContextMenuIcon, size_px: f32, color: gpui_kit::Hsla) 
     }
 }
 
-type MenuRowClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
-fn render_ctx_menu_row(
-    item: ContextMenuItem,
+fn render_pin_reorder_row(
+    pin_id: ClipItemId,
     ui_scale: f32,
     palette: &ThemePalette,
     on_action: &ContextActionDispatch,
+    on_clean_submenu_hover: Option<&CleanSubmenuHoverCb>,
 ) -> AnyElement {
-    let is_primary = item.style == ContextMenuItemStyle::PrimaryDefault;
-    let (base_bg, hover_bg, icon_fg, text_fg, weight, keycap_bg) = match item.style {
-        ContextMenuItemStyle::PrimaryDefault => (
-            palette.accent_blue_soft,
-            palette.bg_selected,
-            palette.accent_blue,
-            palette.accent_blue,
-            ui_weight_bold(),
-            palette.bg_selected_keycap,
-        ),
-        ContextMenuItemStyle::Standard => (
-            gpui_kit::transparent_black(),
-            palette.bg_hover,
-            palette.text_secondary,
-            palette.text_primary,
-            FontWeight::MEDIUM,
-            palette.bg_surface,
-        ),
-        ContextMenuItemStyle::Danger => (
-            palette.accent_red_soft.opacity(0.78),
-            palette.accent_red_soft,
-            palette.accent_red,
-            palette.accent_red,
-            ui_weight_bold(),
-            palette.bg_surface,
-        ),
+    let mk_reorder_chip = |chip_id: &'static str, symbol: &'static str, dir: PinMoveDirection| {
+        let cb_chip = Rc::clone(on_action);
+        div()
+            .id(chip_id)
+            .debug_selector(move || chip_id.to_owned())
+            .cursor_pointer()
+            .px(px(spx(ui_scale, 5.0)))
+            .py(px(spx(ui_scale, 2.0)))
+            .rounded(px(spx(ui_scale, DsRadius::KEYCAP)))
+            .bg(palette.bg_keycap)
+            .hover(|s| {
+                s.bg(palette.accent_blue_soft)
+                    .text_color(palette.accent_blue_ink)
+            })
+            .font_family(inter_font_family())
+            .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+            .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text_secondary)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                reset_blind_drag_click_guard();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, win, cx| {
+                cx.stop_propagation();
+                if !was_blind_drag_consumed() {
+                    cb_chip(
+                        ContextMenuAction::ClipMovePinned {
+                            id: pin_id,
+                            direction: dir,
+                        },
+                        win,
+                        cx,
+                    );
+                }
+            })
+            .child(symbol)
     };
 
-    let action = item.action;
-    let cb_main = Rc::clone(on_action);
-    let on_row_click: MenuRowClickHandler = Box::new(move |_, win, cx| {
-        cb_main(action.clone(), win, cx);
-    });
-
-    let right_accessory: Option<AnyElement> = if let Some(pin_id) = item.inline_pin_reorder_for {
-        let mk_reorder_chip =
-            |chip_id: &'static str, symbol: &'static str, dir: PinMoveDirection| {
-                let cb_chip = Rc::clone(on_action);
-                div()
-                    .id(chip_id)
-                    .cursor_pointer()
-                    .px(px(spx(ui_scale, 5.0)))
-                    .py(px(spx(ui_scale, 2.0)))
-                    .rounded(px(spx(ui_scale, 5.0)))
-                    .bg(palette.bg_surface)
-                    .hover(|s| {
-                        s.bg(palette.accent_blue_soft)
-                            .text_color(palette.accent_blue)
-                    })
-                    .font_family(inter_font_family())
-                    .text_size(px(spx(ui_scale, 9.0)))
-                    .line_height(px(spx(ui_scale, 11.0)))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.text_secondary)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, win, cx| {
-                        cx.stop_propagation();
-                        cb_chip(
-                            ContextMenuAction::ClipMovePinned {
-                                id: pin_id,
-                                direction: dir,
-                            },
-                            win,
-                            cx,
-                        );
-                    })
-                    .child(symbol)
-            };
-        Some(
+    let row = div()
+        .id("ctx-pin-reorder-row")
+        .debug_selector(|| "ctx-pin-reorder-row".to_owned())
+        .w_full()
+        .h(px(spx(ui_scale, CONTEXT_MENU_ITEM_H)))
+        .px(px(spx(ui_scale, 8.0)))
+        .rounded(px(spx(ui_scale, DsRadius::PILL)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 6.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(kit_icon(
+                    KitIcon::Pin,
+                    spx(ui_scale, 13.0),
+                    palette.accent_blue_ink,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                        .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(palette.text_secondary)
+                        .child(crate::t!("context_menu.pin_reorder").to_string()),
+                ),
+        )
+        .child(
             div()
                 .flex_shrink_0()
                 .flex()
@@ -349,44 +348,125 @@ fn render_ctx_menu_row(
                 .gap(px(spx(ui_scale, 3.0)))
                 .child(mk_reorder_chip("ctx-pin-up", "↑", PinMoveDirection::Up))
                 .child(mk_reorder_chip("ctx-pin-down", "↓", PinMoveDirection::Down))
-                .child(mk_reorder_chip("ctx-pin-first", "⤒", PinMoveDirection::Top))
-                .into_any_element(),
+                .child(mk_reorder_chip("ctx-pin-first", "⤒", PinMoveDirection::Top)),
+        );
+
+    if let Some(hover_cb) = on_clean_submenu_hover {
+        let cb = Rc::clone(hover_cb);
+        row.on_hover(move |hovered, win, cx| {
+            if *hovered {
+                cb(false, win, cx);
+            }
+        })
+        .into_any_element()
+    } else {
+        row.into_any_element()
+    }
+}
+
+type MenuRowClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+fn render_ctx_menu_row(
+    item: ContextMenuItem,
+    clean_submenu_open: bool,
+    submenu_opens_left: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_action: &ContextActionDispatch,
+    on_clean_submenu_hover: Option<&CleanSubmenuHoverCb>,
+) -> AnyElement {
+    let is_clean_trigger = matches!(item.action, ContextMenuAction::OpenTextCleanSubmenu);
+    let is_primary = item.style == ContextMenuItemStyle::PrimaryDefault;
+    let active_clean_row = is_clean_trigger && clean_submenu_open;
+    let (base_bg, hover_bg, icon_fg, text_fg, weight) = if active_clean_row {
+        (
+            palette.accent_blue_soft,
+            palette.accent_blue_soft,
+            palette.accent_blue_ink,
+            palette.accent_blue_ink,
+            FontWeight::MEDIUM,
         )
+    } else {
+        match item.style {
+            ContextMenuItemStyle::PrimaryDefault => (
+                palette.accent_blue_soft,
+                palette.bg_selected,
+                palette.accent_blue_ink,
+                palette.accent_blue_ink,
+                FontWeight::MEDIUM,
+            ),
+            ContextMenuItemStyle::Standard => (
+                gpui_kit::transparent_black(),
+                palette.bg_hover,
+                palette.text_secondary,
+                palette.text_primary,
+                FontWeight::NORMAL,
+            ),
+            ContextMenuItemStyle::Danger => (
+                gpui_kit::transparent_black(),
+                palette.accent_red_soft,
+                palette.accent_red_ink,
+                palette.accent_red_ink,
+                FontWeight::NORMAL,
+            ),
+        }
+    };
+
+    let action = item.action;
+    let cb_main = Rc::clone(on_action);
+    let on_row_click: MenuRowClickHandler = Box::new(move |_, win, cx| {
+        if !was_blind_drag_consumed() {
+            cb_main(action.clone(), win, cx);
+        }
+    });
+
+    let right_accessory: Option<AnyElement> = if item.has_chevron {
+        Some(kit_icon(
+            if submenu_opens_left {
+                KitIcon::ChevronLeft
+            } else {
+                KitIcon::ChevronRight
+            },
+            spx(ui_scale, 12.0),
+            if active_clean_row {
+                palette.accent_blue_ink
+            } else {
+                palette.text_placeholder
+            },
+        ))
     } else if is_primary && item.shortcut.as_deref() == Some("↵") {
         Some(enter_keycap_pill(KeycapTone::Selected, ui_scale, palette))
     } else {
         item.shortcut.map(|sc| {
-            div()
-                .flex_shrink_0()
-                .px(px(spx(ui_scale, 4.5)))
-                .py(px(spx(ui_scale, 1.0)))
-                .rounded(px(spx(ui_scale, 4.0)))
-                .bg(keycap_bg)
-                .font_family(inter_font_family())
-                .text_size(px(spx(ui_scale, 8.5)))
-                .line_height(px(spx(ui_scale, 11.0)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_muted)
-                .child(sc)
-                .into_any_element()
+            keycap_pill(
+                &sc,
+                KeycapTone::Default,
+                DsType::MICRO_PX,
+                ui_scale,
+                palette,
+            )
         })
     };
 
     let item_id = item.id;
-    div()
+    let row = div()
         .id(item_id)
         .debug_selector(move || item_id.to_owned())
         .cursor_pointer()
         .w_full()
         .h(px(spx(ui_scale, CONTEXT_MENU_ITEM_H)))
         .px(px(spx(ui_scale, 8.0)))
-        .rounded(px(spx(ui_scale, 7.0)))
+        .rounded(px(spx(ui_scale, DsRadius::PILL)))
         .bg(base_bg)
         .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(spx(ui_scale, 6.0)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(on_row_click)
         .child(
             div()
@@ -394,77 +474,122 @@ fn render_ctx_menu_row(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(spx(ui_scale, 7.0)))
-                .child(render_menu_icon(item.icon, spx(ui_scale, 12.5), icon_fg))
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(render_menu_icon(item.icon, spx(ui_scale, 13.0), icon_fg))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(spx(ui_scale, 10.5)))
-                        .line_height(px(spx(ui_scale, 14.0)))
+                        .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                        .line_height(px(spx(ui_scale, DsType::SUB_LH)))
                         .font_weight(weight)
                         .text_color(text_fg)
                         .truncate()
                         .child(item.label),
                 ),
         )
-        .when_some(right_accessory, |el, node| el.child(node))
+        .when_some(right_accessory, |el, node| el.child(node));
+
+    if let Some(hover_cb) = on_clean_submenu_hover {
+        let cb = Rc::clone(hover_cb);
+        row.on_hover(move |hovered, win, cx| {
+            if is_clean_trigger {
+                if *hovered {
+                    cb(true, win, cx);
+                }
+            } else if *hovered {
+                cb(false, win, cx);
+            }
+        })
         .into_any_element()
+    } else {
+        row.into_any_element()
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -> BuiltContextMenu {
-    let zh = is_zh_locale();
+    build_context_menu_with_source(row, allow_jump_to_timeline, None)
+}
+
+pub(crate) fn build_context_menu_with_source(
+    row: &RowEntry,
+    allow_jump_to_timeline: bool,
+    selected_full_text: Option<(ClipItemId, &str)>,
+) -> BuiltContextMenu {
     match row {
         RowEntry::Clip(summary) => {
             let id = summary.id;
             let ocr_text = summary.ocr_text.trim();
-            let is_text = matches!(summary.kind, ClipKind::Text | ClipKind::RichText);
+            let supports_text_clean = clip_supports_text_clean(summary.kind, summary.subtype);
 
-            let mut paste_group = vec![ContextMenuItem::new(
+            let mut sections = Vec::with_capacity(13);
+            sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                 "ctx-paste",
                 ContextMenuIcon::App(AppIcon::Paste),
                 crate::t!("footer.key_paste").to_string(),
                 Some(action_badge(ShortcutAction::PasteOrAutofill)),
+                false,
                 ContextMenuItemStyle::PrimaryDefault,
                 ContextMenuAction::ClipPaste { id, plain: false },
-            )];
-            if is_text {
-                paste_group.push(ContextMenuItem::standard(
-                    "ctx-paste-plain",
-                    ContextMenuIcon::App(AppIcon::Text),
-                    crate::t!("context_menu.paste_plain").to_string(),
-                    Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
-                    ContextMenuAction::ClipPaste { id, plain: true },
-                ));
+            ))));
+            if supports_text_clean {
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-paste-plain",
+                        ContextMenuIcon::App(AppIcon::Text),
+                        crate::t!("context_menu.paste_plain").to_string(),
+                        Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
+                        ContextMenuAction::ClipPaste { id, plain: true },
+                    ),
+                )));
             }
-            paste_group.push(ContextMenuItem::standard(
-                "ctx-copy-only",
-                ContextMenuIcon::App(AppIcon::Copy),
-                crate::t!("context_menu.copy_only").to_string(),
-                Some(action_badge(ShortcutAction::CopyOnly)),
-                ContextMenuAction::ClipCopyOnly(id),
-            ));
+            sections.push(ContextMenuSection::Item(Box::new(
+                ContextMenuItem::standard(
+                    "ctx-copy-only",
+                    ContextMenuIcon::App(AppIcon::Copy),
+                    crate::t!("context_menu.copy_only").to_string(),
+                    Some(action_badge(ShortcutAction::CopyOnly)),
+                    ContextMenuAction::ClipCopyOnly(id),
+                ),
+            )));
             if summary.kind == ClipKind::Files {
-                paste_group.push(ContextMenuItem::standard(
-                    "ctx-copy-paths",
-                    ContextMenuIcon::Kit(KitIcon::Folder),
-                    crate::t!("context_menu.copy_file_paths").to_string(),
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-copy-paths",
+                        ContextMenuIcon::Kit(KitIcon::Folder),
+                        crate::t!("context_menu.copy_file_paths").to_string(),
+                        None,
+                        ContextMenuAction::ClipCopyFilePaths(id),
+                    ),
+                )));
+            }
+            if !ocr_text.is_empty() {
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-copy-ocr",
+                        ContextMenuIcon::Kit(KitIcon::ScanText),
+                        crate::t!("context_menu.copy_ocr").to_string(),
+                        Some(action_badge(ShortcutAction::CopyOcrText)),
+                        ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
+                    ),
+                )));
+            }
+            if supports_text_clean {
+                sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+                    "ctx-open-clean-drilldown",
+                    ContextMenuIcon::App(AppIcon::Sparkles),
+                    crate::t!("context_menu.clean_and_transform").to_string(),
                     None,
-                    ContextMenuAction::ClipCopyFilePaths(id),
-                ));
+                    true,
+                    ContextMenuItemStyle::Standard,
+                    ContextMenuAction::OpenTextCleanSubmenu,
+                ))));
             }
 
-            let mut manage_group = Vec::with_capacity(5);
-            if allow_jump_to_timeline {
-                manage_group.push(ContextMenuItem::standard(
-                    "ctx-jump-timeline",
-                    ContextMenuIcon::App(AppIcon::Clock),
-                    crate::t!("context_menu.jump_to_timeline").to_string(),
-                    None,
-                    ContextMenuAction::ClipJumpToTimeline(id),
-                ));
-            }
-            manage_group.extend([
+            sections.push(ContextMenuSection::Divider);
+
+            sections.push(ContextMenuSection::Item(Box::new(
                 ContextMenuItem::standard(
                     "ctx-pin-screen",
                     ContextMenuIcon::App(AppIcon::PinScreen),
@@ -472,142 +597,107 @@ pub(crate) fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -
                     Some(action_badge(ShortcutAction::PinToScreen)),
                     ContextMenuAction::ClipPinToScreen(id),
                 ),
-                ContextMenuItem {
-                    id: "ctx-top-pin",
-                    icon: ContextMenuIcon::Kit(KitIcon::Pin),
-                    label: if summary.is_top_pinned() {
-                        if zh {
-                            "已固定顶部 · 排序".to_owned()
-                        } else {
-                            "Pinned · Reorder".to_owned()
-                        }
-                    } else {
-                        crate::t!("context_menu.pin_top").to_string()
-                    },
-                    shortcut: (!summary.is_top_pinned())
-                        .then(|| action_badge(ShortcutAction::ToggleTopPin)),
-                    style: ContextMenuItemStyle::Standard,
-                    inline_pin_reorder_for: summary.is_top_pinned().then_some(id),
-                    action: ContextMenuAction::ClipToggleTopPin {
-                        id,
-                        is_top_pinned: summary.is_top_pinned(),
-                    },
-                },
+            )));
+            sections.push(ContextMenuSection::Item(Box::new(
                 ContextMenuItem::standard(
-                    "ctx-favorite",
-                    ContextMenuIcon::Kit(if summary.is_pinned {
-                        KitIcon::StarFill
-                    } else {
-                        KitIcon::Star
-                    }),
-                    if summary.is_pinned {
-                        crate::t!("context_menu.unfavorite").to_string()
-                    } else {
-                        crate::t!("context_menu.favorite").to_string()
-                    },
-                    Some(action_badge(ShortcutAction::ToggleFavorite)),
-                    ContextMenuAction::ClipToggleFavorite(id),
-                ),
-            ]);
-            if !ocr_text.is_empty() {
-                manage_group.push(ContextMenuItem::standard(
-                    "ctx-copy-ocr",
-                    ContextMenuIcon::Kit(KitIcon::ScanText),
-                    crate::t!("context_menu.copy_ocr").to_string(),
-                    Some(action_badge(ShortcutAction::CopyOcrText)),
-                    ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
-                ));
-            }
-
-            let mut edit_group = Vec::with_capacity(2);
-            if is_text {
-                edit_group.push(ContextMenuItem::standard(
-                    "ctx-edit-content",
-                    ContextMenuIcon::App(AppIcon::Edit),
-                    crate::t!("context_menu.edit_content").to_string(),
-                    Some(action_badge(ShortcutAction::EditContentOrVault)),
-                    ContextMenuAction::ClipEditContent,
-                ));
-            } else {
-                edit_group.push(ContextMenuItem::standard(
-                    "ctx-alias",
-                    ContextMenuIcon::App(AppIcon::Edit),
-                    crate::t!("context_menu.edit_alias").to_string(),
-                    Some(action_badge(ShortcutAction::EditAlias)),
-                    ContextMenuAction::ClipEditAlias,
-                ));
-            }
-            edit_group.push(ContextMenuItem::standard(
-                "ctx-group",
-                ContextMenuIcon::Kit(KitIcon::Folder),
-                if is_text {
-                    if zh {
-                        "备注 / 分组 / #标签…".to_owned()
-                    } else {
-                        "Note, Group & #Tags…".to_owned()
-                    }
-                } else {
-                    format!(
-                        "{} / {}…",
-                        crate::t!("context_menu.assign_group"),
-                        crate::t!("tags.context_manage")
-                    )
-                },
-                Some(action_badge(ShortcutAction::MoveToGroup)),
-                ContextMenuAction::ClipAssignGroup,
-            ));
-
-            let mut sections = vec![ContextMenuSection::Group(paste_group)];
-            if is_text {
-                sections.push(ContextMenuSection::CleanPasteBlock { id });
-            }
-            sections.push(ContextMenuSection::Group(manage_group));
-            sections.push(ContextMenuSection::Group(edit_group));
-            sections.push(ContextMenuSection::DangerItem(Box::new(
-                ContextMenuItem::new(
-                    "ctx-del",
-                    ContextMenuIcon::Kit(KitIcon::Trash),
-                    crate::t!("context_menu.delete").to_string(),
-                    Some(action_badge(ShortcutAction::DeleteItem)),
-                    ContextMenuItemStyle::Danger,
-                    ContextMenuAction::ClipDelete(id),
+                    "ctx-group",
+                    ContextMenuIcon::Kit(KitIcon::Folder),
+                    crate::t!("context_menu.organize_item").to_string(),
+                    Some(action_badge(ShortcutAction::MoveToGroup)),
+                    ContextMenuAction::ClipAssignGroup,
                 ),
             )));
 
+            if summary.is_top_pinned() {
+                sections.push(ContextMenuSection::PinReorderRow { id });
+            }
+            if allow_jump_to_timeline {
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-jump-timeline",
+                        ContextMenuIcon::App(AppIcon::Clock),
+                        crate::t!("context_menu.jump_to_timeline").to_string(),
+                        None,
+                        ContextMenuAction::ClipJumpToTimeline(id),
+                    ),
+                )));
+            }
+
+            if supports_text_clean {
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-edit-content",
+                        ContextMenuIcon::App(AppIcon::Edit),
+                        crate::t!("context_menu.edit_content").to_string(),
+                        Some(action_badge(ShortcutAction::EditContentOrVault)),
+                        ContextMenuAction::ClipEditContent,
+                    ),
+                )));
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-open-external",
+                        ContextMenuIcon::App(AppIcon::External),
+                        crate::t!("context_menu.open_external").to_string(),
+                        None,
+                        ContextMenuAction::ClipOpenExternalEditor(id),
+                    ),
+                )));
+            } else {
+                sections.push(ContextMenuSection::Item(Box::new(
+                    ContextMenuItem::standard(
+                        "ctx-alias",
+                        ContextMenuIcon::App(AppIcon::Edit),
+                        crate::t!("context_menu.edit_alias").to_string(),
+                        Some(action_badge(ShortcutAction::EditAlias)),
+                        ContextMenuAction::ClipEditAlias,
+                    ),
+                )));
+            }
+
+            sections.push(ContextMenuSection::Divider);
+            sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+                "ctx-del",
+                ContextMenuIcon::Kit(KitIcon::Trash),
+                crate::t!("context_menu.delete").to_string(),
+                Some(action_badge(ShortcutAction::DeleteItem)),
+                false,
+                ContextMenuItemStyle::Danger,
+                ContextMenuAction::ClipDelete(id),
+            ))));
+
+            let clean_source = supports_text_clean.then(|| {
+                let raw = selected_full_text
+                    .filter(|(sid, txt)| *sid == id && !txt.is_empty())
+                    .map(|(_, txt)| txt)
+                    .unwrap_or(summary.preview_text.as_str());
+                let sample: String = raw.chars().take(240).collect();
+                (id, sample)
+            });
+
             BuiltContextMenu {
-                base_width: if is_text {
-                    TEXT_HISTORY_CONTEXT_MENU_WIDTH
-                } else {
-                    COMPACT_HISTORY_CONTEXT_MENU_WIDTH
-                },
-                section_gap: CONTEXT_MENU_SECTION_GAP,
+                base_width: HISTORY_CONTEXT_MENU_WIDTH,
                 sections,
+                clean_source,
             }
         }
-        RowEntry::Vault(entry) => {
-            let header = if zh {
-                "账号凭证右键菜单".to_owned()
-            } else {
-                "Credential Actions".to_owned()
-            };
-            let del_label = if zh {
-                "删除凭证".to_owned()
-            } else {
-                crate::t!("context_menu.delete").to_string()
-            };
-            let main_group = vec![
-                ContextMenuItem::new(
+        RowEntry::Vault(entry) => BuiltContextMenu {
+            base_width: VAULT_CONTEXT_MENU_WIDTH,
+            clean_source: None,
+            sections: vec![
+                ContextMenuSection::Header(crate::t!("context_menu.vault_header").to_string()),
+                ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                     "ctx-v-autofill",
                     ContextMenuIcon::App(AppIcon::Bolt),
                     crate::t!("context_menu.autofill").to_string(),
                     Some(action_badge(ShortcutAction::PasteOrAutofill)),
+                    false,
                     ContextMenuItemStyle::PrimaryDefault,
                     ContextMenuAction::VaultAutofill {
                         id: entry.id,
                         action: AutofillAction::FullSequence,
                     },
-                ),
-                ContextMenuItem::standard(
+                ))),
+                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                     "ctx-v-user",
                     ContextMenuIcon::Kit(KitIcon::User),
                     crate::t!("context_menu.paste_user").to_string(),
@@ -616,8 +706,8 @@ pub(crate) fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -
                         id: entry.id,
                         action: AutofillAction::UsernameOnly,
                     },
-                ),
-                ContextMenuItem::standard(
+                ))),
+                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                     "ctx-v-pass",
                     ContextMenuIcon::App(AppIcon::Key),
                     crate::t!("context_menu.paste_pass").to_string(),
@@ -626,33 +716,36 @@ pub(crate) fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -
                         id: entry.id,
                         action: AutofillAction::PasswordOnly,
                     },
-                ),
-                ContextMenuItem::standard(
+                ))),
+                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                     "ctx-v-edit",
                     ContextMenuIcon::App(AppIcon::Edit),
                     crate::t!("context_menu.edit_vault").to_string(),
                     Some(action_badge(ShortcutAction::EditContentOrVault)),
                     ContextMenuAction::VaultEdit(entry.clone()),
-                ),
-            ];
+                ))),
+                ContextMenuSection::Divider,
+                ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+                    "ctx-v-del",
+                    ContextMenuIcon::Kit(KitIcon::Trash),
+                    crate::t!("context_menu.delete_vault").to_string(),
+                    Some(action_badge(ShortcutAction::DeleteItem)),
+                    false,
+                    ContextMenuItemStyle::Danger,
+                    ContextMenuAction::VaultDelete(entry.id),
+                ))),
+            ],
+        },
+    }
+}
 
-            BuiltContextMenu {
-                base_width: VAULT_CONTEXT_MENU_WIDTH,
-                section_gap: VAULT_MENU_SECTION_GAP,
-                sections: vec![
-                    ContextMenuSection::Header(header),
-                    ContextMenuSection::Group(main_group),
-                    ContextMenuSection::DangerItem(Box::new(ContextMenuItem::new(
-                        "ctx-v-del",
-                        ContextMenuIcon::Kit(KitIcon::Trash),
-                        del_label,
-                        Some(action_badge(ShortcutAction::DeleteItem)),
-                        ContextMenuItemStyle::Danger,
-                        ContextMenuAction::VaultDelete(entry.id),
-                    ))),
-                ],
-            }
+fn section_height(sec: &ContextMenuSection, ui_scale: f32) -> f32 {
+    match sec {
+        ContextMenuSection::Header(_) => spx(ui_scale, VAULT_MENU_HEADER_H),
+        ContextMenuSection::Item(_) | ContextMenuSection::PinReorderRow { .. } => {
+            spx(ui_scale, CONTEXT_MENU_ITEM_H)
         }
+        ContextMenuSection::Divider => spx(ui_scale, CONTEXT_MENU_DIVIDER_H),
     }
 }
 
@@ -661,33 +754,13 @@ pub(crate) fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32
     if menu.sections.is_empty() {
         return outer_pad;
     }
-    let group_pad = spx(ui_scale, CONTEXT_MENU_GROUP_PAD) * 2.0;
-    let item_h = spx(ui_scale, CONTEXT_MENU_ITEM_H);
-    let item_gap = spx(ui_scale, CONTEXT_MENU_ITEM_GAP);
-    let sec_gap = spx(ui_scale, menu.section_gap);
-
+    let row_gap = spx(ui_scale, CONTEXT_MENU_ROW_GAP);
     let sections_h: f32 = menu
         .sections
         .iter()
-        .map(|sec| match sec {
-            ContextMenuSection::Header(_) => spx(ui_scale, VAULT_MENU_HEADER_H),
-            ContextMenuSection::Group(items) => {
-                if items.is_empty() {
-                    0.0
-                } else {
-                    group_pad
-                        + items.len() as f32 * item_h
-                        + items.len().saturating_sub(1) as f32 * item_gap
-                }
-            }
-            ContextMenuSection::CleanPasteBlock { .. } => {
-                compute_clean_transform_block_height(ui_scale)
-            }
-            ContextMenuSection::DangerItem(_) => item_h,
-        })
+        .map(|sec| section_height(sec, ui_scale))
         .sum();
-
-    outer_pad + sections_h + menu.sections.len().saturating_sub(1) as f32 * sec_gap
+    outer_pad + sections_h + menu.sections.len().saturating_sub(1) as f32 * row_gap
 }
 
 #[cfg(test)]
@@ -696,12 +769,17 @@ mod tests {
 
     use super::*;
 
-    fn sample_clip_summary(kind: ClipKind, ocr_text: &str, pinned_top: bool) -> Box<ClipRowMeta> {
+    fn sample_clip_summary(
+        kind: ClipKind,
+        subtype: SmartSubtype,
+        ocr_text: &str,
+        pinned_top: bool,
+    ) -> Box<ClipRowMeta> {
         Box::new(ClipRowMeta {
             id: ClipItemId(1),
             content_hash: "abc".to_owned(),
             kind,
-            subtype: SmartSubtype::Plain,
+            subtype,
             detected_lang: None,
             preview_text: "hello".to_owned(),
             alias: String::new(),
@@ -741,65 +819,101 @@ mod tests {
 
     fn has_item_id(menu: &BuiltContextMenu, target: &str) -> bool {
         menu.sections.iter().any(|sec| match sec {
-            ContextMenuSection::Group(items) => items.iter().any(|it| it.id == target),
-            ContextMenuSection::DangerItem(it) => it.id == target,
+            ContextMenuSection::Item(it) => it.id == target,
             _ => false,
         })
     }
 
     #[test]
-    fn context_menu_entries_match_grouped_history_and_vault_specs() {
-        let img_menu = build_context_menu(
-            &RowEntry::Clip(sample_clip_summary(ClipKind::Image, "", false)),
+    fn context_menu_uses_flat_horizontal_rows_without_duplicate_pin_or_favorite_tiles() {
+        let std_text = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(
+                ClipKind::Text,
+                SmartSubtype::Plain,
+                "",
+                false,
+            )),
             false,
         );
-        assert_eq!(img_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
-        // Image menu intelligently omits plain-text paste, text-clean strip, and timeline jump in unfiltered view.
-        assert!(!has_item_id(&img_menu, "ctx-paste-plain"));
-        assert!(!has_item_id(&img_menu, "ctx-jump-timeline"));
-        assert!(
-            !img_menu
-                .sections
-                .iter()
-                .any(|s| matches!(s, ContextMenuSection::CleanPasteBlock { .. }))
-        );
+        assert_eq!(std_text.base_width, 208.0);
+        // 9 rows (26px) + 2 dividers (1px) + 10 gaps (2px) + outer pad (12px) = 268px
+        assert_eq!(compute_context_menu_height(&std_text, 1.0), 268.0);
+        assert!(has_item_id(&std_text, "ctx-paste"));
+        assert!(has_item_id(&std_text, "ctx-paste-plain"));
+        assert!(has_item_id(&std_text, "ctx-copy-only"));
+        assert!(has_item_id(&std_text, "ctx-open-clean-drilldown"));
+        assert!(has_item_id(&std_text, "ctx-pin-screen"));
+        assert!(has_item_id(&std_text, "ctx-group"));
+        assert!(has_item_id(&std_text, "ctx-edit-content"));
+        assert!(has_item_id(&std_text, "ctx-open-external"));
+        assert!(has_item_id(&std_text, "ctx-del"));
+        // Inline row pin & favorite buttons are never duplicated in the context menu.
+        assert!(!has_item_id(&std_text, "ctx-top-pin"));
+        assert!(!has_item_id(&std_text, "ctx-favorite"));
+        assert!(std_text.clean_source.is_some());
+    }
 
-        let filtered_img_menu = build_context_menu(
-            &RowEntry::Clip(sample_clip_summary(ClipKind::Image, "", false)),
-            true,
+    #[test]
+    fn context_menu_omits_text_clean_for_colors_images_files_and_vault() {
+        let color_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(
+                ClipKind::Text,
+                SmartSubtype::Color,
+                "",
+                false,
+            )),
+            false,
         );
-        assert!(has_item_id(&filtered_img_menu, "ctx-jump-timeline"));
+        assert!(!has_item_id(&color_menu, "ctx-paste-plain"));
+        assert!(!has_item_id(&color_menu, "ctx-open-clean-drilldown"));
+        assert!(!has_item_id(&color_menu, "ctx-open-external"));
+        assert!(color_menu.clean_source.is_none());
+
+        let img_menu = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(
+                ClipKind::Image,
+                SmartSubtype::Plain,
+                "",
+                false,
+            )),
+            false,
+        );
+        assert!(!has_item_id(&img_menu, "ctx-paste-plain"));
+        assert!(!has_item_id(&img_menu, "ctx-open-clean-drilldown"));
+        assert!(!has_item_id(&img_menu, "ctx-jump-timeline"));
+        assert!(has_item_id(&img_menu, "ctx-pin-screen"));
+        assert!(has_item_id(&img_menu, "ctx-group"));
+        assert!(has_item_id(&img_menu, "ctx-alias"));
+        assert!(img_menu.clean_source.is_none());
 
         let file_menu = build_context_menu(
-            &RowEntry::Clip(sample_clip_summary(ClipKind::Files, "", false)),
+            &RowEntry::Clip(sample_clip_summary(
+                ClipKind::Files,
+                SmartSubtype::Plain,
+                "",
+                false,
+            )),
             false,
         );
-        assert_eq!(file_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
         assert!(has_item_id(&file_menu, "ctx-copy-paths"));
-        assert!(!has_item_id(&file_menu, "ctx-paste-plain"));
 
-        let text_menu = build_context_menu(
-            &RowEntry::Clip(sample_clip_summary(ClipKind::Text, "ocr snippet", true)),
+        let pinned_text = build_context_menu(
+            &RowEntry::Clip(sample_clip_summary(
+                ClipKind::Text,
+                SmartSubtype::Plain,
+                "ocr snippet",
+                true,
+            )),
             true,
         );
-        assert_eq!(text_menu.base_width, TEXT_HISTORY_CONTEXT_MENU_WIDTH);
+        assert!(has_item_id(&pinned_text, "ctx-jump-timeline"));
+        assert!(has_item_id(&pinned_text, "ctx-copy-ocr"));
         assert!(
-            text_menu
+            pinned_text
                 .sections
                 .iter()
-                .any(|s| matches!(s, ContextMenuSection::CleanPasteBlock { .. }))
+                .any(|s| matches!(s, ContextMenuSection::PinReorderRow { .. }))
         );
-        assert!(has_item_id(&text_menu, "ctx-jump-timeline"));
-        assert!(has_item_id(&text_menu, "ctx-edit-content"));
-        assert!(has_item_id(&text_menu, "ctx-copy-ocr"));
-        // Top-pinned item attaches inline reorder chips directly onto `ctx-top-pin`.
-        let top_pin_has_reorder = text_menu.sections.iter().any(|sec| match sec {
-            ContextMenuSection::Group(items) => items.iter().any(|it| {
-                it.id == "ctx-top-pin" && it.inline_pin_reorder_for == Some(ClipItemId(1))
-            }),
-            _ => false,
-        });
-        assert!(top_pin_has_reorder);
 
         let vault_menu = build_context_menu(&RowEntry::Vault(sample_vault_row()), true);
         assert_eq!(vault_menu.base_width, VAULT_CONTEXT_MENU_WIDTH);
@@ -811,8 +925,18 @@ mod tests {
     #[test]
     fn property_context_menu_height_is_positive_and_monotone_in_ui_scale() {
         let rows = [
-            RowEntry::Clip(sample_clip_summary(ClipKind::Text, "", false)),
-            RowEntry::Clip(sample_clip_summary(ClipKind::Image, "ocr", true)),
+            RowEntry::Clip(sample_clip_summary(
+                ClipKind::Text,
+                SmartSubtype::Plain,
+                "",
+                false,
+            )),
+            RowEntry::Clip(sample_clip_summary(
+                ClipKind::Image,
+                SmartSubtype::Plain,
+                "ocr",
+                true,
+            )),
             RowEntry::Vault(sample_vault_row()),
         ];
         for row in &rows {

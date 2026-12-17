@@ -505,7 +505,7 @@ impl HistoryPanel {
 
         let assigned_row: AnyElement = if assigned_tags.is_empty() {
             div()
-                .text_size(px(spx(ui_scale, 9.5)))
+                .text_size(px(spx(ui_scale, 10.0)))
                 .line_height(px(spx(ui_scale, 13.0)))
                 .text_color(palette.text_placeholder)
                 .child(crate::t!("tags.empty_hint").to_string())
@@ -526,16 +526,16 @@ impl HistoryPanel {
                         .id(SharedString::from(chip_id))
                         .debug_selector(move || chip_sel.clone())
                         .cursor_pointer()
-                        .px(px(spx(ui_scale, 7.5)))
-                        .py(px(spx(ui_scale, 3.0)))
-                        .rounded(px(spx(ui_scale, 6.0)))
+                        .px(px(spx(ui_scale, 6.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
                         .bg(palette.accent_blue_soft)
                         .hover(|s| s.opacity(0.84))
                         .font_family(inter_font_family())
-                        .text_size(px(spx(ui_scale, 9.5)))
+                        .text_size(px(spx(ui_scale, 10.0)))
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_blue)
+                        .text_color(palette.accent_blue_ink)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 this.remove_tag_from_item(target_item_id, &tag_name, cx);
@@ -549,14 +549,14 @@ impl HistoryPanel {
 
         let input_row = div()
             .w_full()
-            .h(px(spx(ui_scale, 28.0)))
-            .rounded(px(spx(ui_scale, 8.0)))
-            .bg(palette.bg_surface)
-            .pl(px(spx(ui_scale, 10.0)))
-            .pr(px(spx(ui_scale, 5.0)))
+            .h(px(spx(ui_scale, 26.0)))
+            .rounded(px(spx(ui_scale, 6.0)))
+            .bg(palette.bg_recessed)
+            .pl(px(spx(ui_scale, 8.0)))
+            .pr(px(spx(ui_scale, 4.0)))
             .flex()
             .items_center()
-            .gap(px(spx(ui_scale, 6.0)))
+            .gap(px(spx(ui_scale, 5.0)))
             .child(
                 div().flex_1().min_w_0().child(input_shield(
                     "tag-input-shield",
@@ -564,7 +564,7 @@ impl HistoryPanel {
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)
-                        .text_size(px(spx(ui_scale, 10.5)))
+                        .text_size(px(spx(ui_scale, 10.0)))
                         .into_any_element(),
                 )),
             )
@@ -574,15 +574,15 @@ impl HistoryPanel {
                     .debug_selector(|| "tag-add-btn".to_owned())
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .px(px(spx(ui_scale, 8.0)))
-                    .py(px(spx(ui_scale, 3.0)))
-                    .rounded(px(spx(ui_scale, 6.0)))
+                    .px(px(spx(ui_scale, 7.0)))
+                    .py(px(spx(ui_scale, 2.0)))
+                    .rounded(px(spx(ui_scale, 5.0)))
                     .bg(palette.bg_subcard)
                     .hover(|s| s.bg(palette.accent_blue_soft))
                     .text_size(px(spx(ui_scale, 9.5)))
                     .line_height(px(spx(ui_scale, 13.0)))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_blue)
+                    .text_color(palette.accent_blue_ink)
                     .on_click(cx.listener(|this, _, win, cx| {
                         if !was_blind_drag_consumed() {
                             this.commit_tag_input_add(win, cx);
@@ -607,7 +607,7 @@ impl HistoryPanel {
                 let chip_id = format!("existing-tag-toggle-{name}");
                 let chip_sel = chip_id.clone();
                 let label = if active {
-                    format!("● #{name}")
+                    format!("✓ #{name}")
                 } else {
                     format!("#{name}")
                 };
@@ -616,17 +616,17 @@ impl HistoryPanel {
                         .id(SharedString::from(chip_id))
                         .debug_selector(move || chip_sel.clone())
                         .cursor_pointer()
-                        .px(px(spx(ui_scale, 7.5)))
-                        .py(px(spx(ui_scale, 3.0)))
-                        .rounded(px(spx(ui_scale, 6.0)))
+                        .px(px(spx(ui_scale, 6.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
                         .bg(if active {
                             palette.accent_blue_soft
                         } else {
-                            palette.bg_surface
+                            palette.bg_subcard
                         })
                         .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
                         .font_family(inter_font_family())
-                        .text_size(px(spx(ui_scale, 9.5)))
+                        .text_size(px(spx(ui_scale, 10.0)))
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(if active {
                             FontWeight::MEDIUM
@@ -634,7 +634,7 @@ impl HistoryPanel {
                             FontWeight::NORMAL
                         })
                         .text_color(if active {
-                            palette.accent_blue
+                            palette.accent_blue_ink
                         } else {
                             palette.text_secondary
                         })
@@ -655,15 +655,15 @@ impl HistoryPanel {
                     .gap(px(spx(ui_scale, 4.0)))
                     .child(
                         div()
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .text_color(palette.text_muted)
+                            .text_size(px(spx(ui_scale, 9.0)))
+                            .line_height(px(spx(ui_scale, 12.0)))
+                            .text_color(palette.text_placeholder)
                             .child(crate::t!("tags.existing_hint").to_string()),
                     )
                     .child(
                         div()
                             .id("existing-tags-scroll")
-                            .max_h(px(spx(ui_scale, 58.0)))
+                            .max_h(px(spx(ui_scale, 54.0)))
                             .overflow_y_scroll()
                             .child(chips),
                     )
@@ -675,15 +675,20 @@ impl HistoryPanel {
             .id("modal-tag-editor-section")
             .debug_selector(|| "modal-tag-editor-section".to_owned())
             .w_full()
+            .rounded(px(spx(ui_scale, 8.0)))
+            .bg(palette.bg_surface)
+            .pt(px(spx(ui_scale, 6.0)))
+            .px(px(spx(ui_scale, 8.0)))
+            .pb(px(spx(ui_scale, 7.0)))
             .flex()
             .flex_col()
-            .gap(px(spx(ui_scale, 6.0)))
+            .gap(px(spx(ui_scale, 5.0)))
             .child(
                 div()
-                    .text_size(px(spx(ui_scale, 10.0)))
-                    .line_height(px(spx(ui_scale, 14.0)))
+                    .text_size(px(spx(ui_scale, 9.0)))
+                    .line_height(px(spx(ui_scale, 12.0)))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_muted)
+                    .text_color(palette.text_placeholder)
                     .child(crate::t!("tags.section_title").to_string()),
             )
             .child(assigned_row)

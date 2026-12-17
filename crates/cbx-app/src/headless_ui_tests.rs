@@ -819,19 +819,26 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     vcx.run_until_parked();
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
 
-    // 2. Render the real standalone external context-menu popup for the first text clip and verify
-    //    all 13 transform chips render cleanly.
+    // 2. Render the real standalone external context-menu popup for the first text clip, drill down
+    //    in-place into the shared 14-action text cleaning card, and verify every chip + back return.
     let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
     assert!(built_menu.is_some());
     if let Some(menu) = built_menu {
         let rt_popup = Rc::clone(&runtime);
-        let popup_handle = cx.open_window(size(px(300.0), px(520.0)), move |window, cx| {
+        let popup_handle = cx.open_window(size(px(560.0), px(360.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 crate::shell::context_popup::ExternalContextPopupView::new(
                     rt_popup,
                     menu,
+                    None,
+                    Rc::new(|_| {}),
                     Rc::new(|_| {}),
                     Rc::new(|| {}),
                     window,
@@ -842,15 +849,57 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         });
         let mut popup_vcx = VisualTestContext::from_window(popup_handle.into(), cx);
         redraw_headless(&mut popup_vcx);
+        for main_sel in [
+            "ctx-paste",
+            "ctx-paste-plain",
+            "ctx-copy-only",
+            "ctx-open-clean-drilldown",
+            "ctx-pin-screen",
+            "ctx-group",
+            "ctx-edit-content",
+            "ctx-open-external",
+            "ctx-del",
+        ] {
+            assert!(
+                popup_vcx.debug_bounds(main_sel).is_some(),
+                "expected external context-menu element `{main_sel}` to be rendered"
+            );
+        }
+        assert!(popup_vcx.debug_bounds("ctx-top-pin").is_none());
+        assert!(popup_vcx.debug_bounds("ctx-favorite").is_none());
+
+        // Hovering or clicking "Clean & Transform" opens the side-by-side 14-action submenu
+        // beside the main menu without replacing the main menu.
+        if let Some(trigger_bounds) = popup_vcx.debug_bounds("ctx-open-clean-drilldown") {
+            popup_vcx.simulate_mouse_move(trigger_bounds.center(), None, Modifiers::none());
+            popup_vcx.run_until_parked();
+            redraw_headless(&mut popup_vcx);
+        }
+        if popup_vcx.debug_bounds("shared-text-clean-card").is_none() {
+            click_debug_selector(
+                &mut popup_vcx,
+                "ctx-open-clean-drilldown",
+                Modifiers::none(),
+            );
+            redraw_headless(&mut popup_vcx);
+        }
+        assert!(
+            popup_vcx.debug_bounds("ctx-paste").is_some(),
+            "main menu must remain visible beside the cascading text-clean submenu"
+        );
         for chip_sel in [
+            "shared-text-clean-card",
+            "clean-mode-paste",
+            "clean-mode-copy",
             "ctx-clean-trim",
             "ctx-clean-single-line",
-            "ctx-clean-lower",
-            "ctx-clean-upper",
             "ctx-clean-merge-pdf",
             "ctx-clean-dedup-sort",
+            "ctx-clean-swap-slashes",
             "ctx-clean-escape-quotes",
             "ctx-clean-unescape-quotes",
+            "ctx-clean-lower",
+            "ctx-clean-upper",
             "ctx-case-camel",
             "ctx-case-pascal",
             "ctx-case-snake",
@@ -859,9 +908,16 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         ] {
             assert!(
                 popup_vcx.debug_bounds(chip_sel).is_some(),
-                "expected external context-menu transform chip `{chip_sel}` to be rendered"
+                "expected cascading text-clean chip `{chip_sel}` to be rendered"
             );
         }
+
+        // First Escape collapses the cascading submenu while leaving the main menu open.
+        popup_vcx.simulate_keystrokes("escape");
+        popup_vcx.run_until_parked();
+        redraw_headless(&mut popup_vcx);
+        assert!(popup_vcx.debug_bounds("shared-text-clean-card").is_none());
+        assert!(popup_vcx.debug_bounds("ctx-paste").is_some());
     }
 
     // Dismiss context menu, multi-select all 3 clips, and verify `[Queue Paste]` button in floating card.
@@ -1101,11 +1157,15 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     // 1. Word-explode UI chip has been retired in favor of direct mouse text selection inside the preview editor.
     assert!(vcx.debug_bounds("top-word-explode-chip").is_none());
 
-    // 2. Native Screen Magnifier Color Picker: capability gate, 9x9 grid injection, 1px arrow nudge & `#RRGGBB` ingestion.
+    // 2. Native Screen Magnifier Color Picker: capability gate inside the quick toolbox, 9x9 grid injection, 1px arrow nudge & `#RRGGBB` ingestion.
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     assert_eq!(
         vcx.debug_bounds("topbar-color-picker-btn").is_some(),
         runtime.platform.supports_screen_color_picker()
     );
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     let mut pixels = vec![RgbColor::new(0x1E, 0x29, 0x3B); 81];
     pixels[50] = RgbColor::new(0x10, 0xB9, 0x81);
     if let Some(grid) = ScreenPixelGrid::new(-1280, -360, DEFAULT_COLOR_PICKER_GRID_RADIUS, pixels)

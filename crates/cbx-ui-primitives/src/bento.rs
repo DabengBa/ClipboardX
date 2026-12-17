@@ -5,7 +5,7 @@
 //! window, account vault, and nine-page settings center so cross-view geometry and tokens
 //! stay strictly consistent.
 
-use cbx_model::{BadgeTone, LayoutSpec};
+use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString,
@@ -245,10 +245,10 @@ pub fn segmented_track_bar(
                         .font_weight(if active {
                             bold_weight
                         } else {
-                            FontWeight::MEDIUM
+                            FontWeight::NORMAL
                         })
                         .text_color(if active {
-                            palette.accent_blue
+                            palette.accent_blue_ink
                         } else {
                             palette.text_muted
                         })
@@ -321,7 +321,7 @@ pub enum KeycapTone {
     SolidBlue,
 }
 
-/// Compact `r=4` keyboard shortcut keycap badge rendered in `Inter` SemiBold.
+/// Compact `r=4` keyboard shortcut keycap badge rendered in `Inter`.
 pub fn keycap_pill(
     label: &str,
     tone: KeycapTone,
@@ -329,17 +329,33 @@ pub fn keycap_pill(
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
-    let (bg, fg) = match tone {
-        KeycapTone::Default => (palette.bg_keycap, palette.text_muted),
-        KeycapTone::Muted => (palette.bg_keycap_muted, palette.text_muted),
-        KeycapTone::Selected => (palette.bg_selected_keycap, palette.accent_blue),
-        KeycapTone::SolidBlue => (palette.accent_blue, palette.accent_on_primary),
+    let (bg, fg, weight) = match tone {
+        KeycapTone::Default => (
+            palette.bg_keycap,
+            palette.text_placeholder,
+            FontWeight::MEDIUM,
+        ),
+        KeycapTone::Muted => (
+            palette.bg_keycap_muted,
+            palette.text_placeholder,
+            FontWeight::MEDIUM,
+        ),
+        KeycapTone::Selected => (
+            palette.bg_selected_keycap,
+            palette.accent_blue_ink,
+            FontWeight::MEDIUM,
+        ),
+        KeycapTone::SolidBlue => (
+            palette.accent_blue,
+            palette.accent_on_primary,
+            FontWeight::SEMIBOLD,
+        ),
     };
     div()
-        .rounded(px(spx(ui_scale, 4.0)))
+        .rounded(px(spx(ui_scale, DsRadius::KEYCAP)))
         .bg(bg)
-        .py(px(spx(ui_scale, 1.5)))
-        .px(px(spx(ui_scale, 4.5)))
+        .py(px(spx(ui_scale, 2.0)))
+        .px(px(spx(ui_scale, 4.0)))
         .flex()
         .items_center()
         .justify_center()
@@ -347,10 +363,56 @@ pub fn keycap_pill(
         .font_family(inter_font_family())
         .text_size(px(spx(ui_scale, font_px)))
         .line_height(px(spx(ui_scale, font_px + 3.0)))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(weight)
         .text_color(fg)
         .child(label.to_owned())
         .into_any_element()
+}
+
+/// Inline `14px` type micro-tag (`r=4, px=4, 9/12 Medium`) placed at the start of a list row's
+/// secondary metadata line. Elevates from `bg_recessed` to `bg_subcard` when the row is active
+/// or hovered so the tag never blends into tinted row fills.
+pub fn micro_type_tag(
+    label: &str,
+    elevated: bool,
+    swatch: Option<Hsla>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> Div {
+    let bg = if elevated {
+        palette.bg_subcard
+    } else {
+        palette.bg_recessed
+    };
+    let is_ascii = label.is_ascii();
+    let tag = div()
+        .h(px(spx(ui_scale, 14.0)))
+        .px(px(spx(ui_scale, 4.0)))
+        .rounded(px(spx(ui_scale, DsRadius::KEYCAP)))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(spx(ui_scale, 3.0)))
+        .flex_shrink_0()
+        .when(is_ascii, |el| el.font_family(inter_font_family()))
+        .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+        .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_muted);
+
+    match swatch {
+        Some(color) => tag
+            .child(
+                div()
+                    .size(px(spx(ui_scale, 7.0)))
+                    .rounded_full()
+                    .bg(color)
+                    .flex_shrink_0(),
+            )
+            .child(label.to_owned()),
+        None => tag.child(label.to_owned()),
+    }
 }
 
 /// Vector `Icon/Enter` keycap badge (`19.5x15.0, r=4`) matching the active list-row
@@ -426,21 +488,24 @@ impl ActionDockTier {
     }
 }
 
-/// Primary `#2563EB` CTA button (`h=30, r=8`) inside an island Action Dock.
+/// Primary `#2563EB` CTA button (`h=26, r=7`) inside an island Action Dock.
 pub fn action_dock_primary_btn(
     id: impl Into<ElementId>,
     icon: Option<AppIcon>,
     label: &str,
     ui_scale: f32,
-    bold_weight: FontWeight,
+    _bold_weight: FontWeight,
     palette: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let eid: ElementId = id.into();
+    let debug_id = eid.to_string();
     div()
-        .id(id)
+        .id(eid)
+        .debug_selector(move || debug_id.clone())
         .cursor_pointer()
         .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
-        .px(px(spx(ui_scale, 12.0)))
+        .px(px(spx(ui_scale, 10.0)))
         .rounded(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_RADIUS)))
         .bg(palette.accent_blue)
         .hover(|s| s.opacity(0.92))
@@ -449,9 +514,9 @@ pub fn action_dock_primary_btn(
         .justify_center()
         .gap(px(spx(ui_scale, 5.0)))
         .flex_shrink_0()
-        .text_size(px(spx(ui_scale, 11.0)))
-        .line_height(px(spx(ui_scale, 15.0)))
-        .font_weight(bold_weight)
+        .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+        .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(palette.accent_on_primary)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             reset_blind_drag_click_guard();
@@ -463,13 +528,13 @@ pub fn action_dock_primary_btn(
             }
         })
         .when_some(icon, |el, ic| {
-            el.child(app_icon(ic, spx(ui_scale, 13.0), palette.accent_on_primary))
+            el.child(app_icon(ic, spx(ui_scale, 12.0), palette.accent_on_primary))
         })
         .child(label.to_owned())
         .into_any_element()
 }
 
-/// Secondary `#EFF2F7` (`bg_control_secondary`) labeled button (`h=30, r=8`) inside an Action Dock.
+/// Secondary card-elevated (`bg_subcard` + subtle pill shadow) labeled button (`h=26, r=7`) inside an Action Dock.
 pub fn action_dock_secondary_btn(
     id: impl Into<ElementId>,
     icon: Option<AnyElement>,
@@ -480,25 +545,30 @@ pub fn action_dock_secondary_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let (bg, fg) = if danger {
-        (palette.accent_red_soft, palette.accent_red)
+        (palette.accent_red_soft, palette.accent_red_ink)
     } else {
-        (palette.bg_control_secondary, palette.text_secondary)
+        (palette.bg_subcard, palette.text_secondary)
     };
+    let shadows = palette.segmented_pill_shadows();
+    let eid: ElementId = id.into();
+    let debug_id = eid.to_string();
     div()
-        .id(id)
+        .id(eid)
+        .debug_selector(move || debug_id.clone())
         .cursor_pointer()
         .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .px(px(spx(ui_scale, 10.0)))
         .rounded(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_RADIUS)))
         .bg(bg)
-        .hover(|s| s.opacity(0.86))
+        .when(!danger, |el| el.shadow(shadows))
+        .hover(|s| s.opacity(0.88))
         .flex()
         .items_center()
         .justify_center()
         .gap(px(spx(ui_scale, 5.0)))
         .flex_shrink_0()
-        .text_size(px(spx(ui_scale, 10.5)))
-        .line_height(px(spx(ui_scale, 14.0)))
+        .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+        .line_height(px(spx(ui_scale, DsType::SUB_LH)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -515,7 +585,51 @@ pub fn action_dock_secondary_btn(
         .into_any_element()
 }
 
-/// Square `30x30 r=8` `#EFF2F7` (or `#FEECEB` danger) icon button inside an Action Dock.
+/// Soft-blue accent button (`h=26, r=7, bg=accent_blue_soft, fg=accent_blue_ink`) inside an Action Dock,
+/// used for contextual workflows such as opening the text cleaning & transform popover.
+pub fn action_dock_soft_btn(
+    id: impl Into<ElementId>,
+    icon: Option<AnyElement>,
+    label: &str,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let eid: ElementId = id.into();
+    let debug_id = eid.to_string();
+    div()
+        .id(eid)
+        .debug_selector(move || debug_id.clone())
+        .cursor_pointer()
+        .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
+        .px(px(spx(ui_scale, 10.0)))
+        .rounded(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_RADIUS)))
+        .bg(palette.accent_blue_soft)
+        .hover(|s| s.opacity(0.88))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(spx(ui_scale, 5.0)))
+        .flex_shrink_0()
+        .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+        .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.accent_blue_ink)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .when_some(icon, |el, ic| el.child(ic))
+        .when(!label.is_empty(), |el| el.child(label.to_owned()))
+        .into_any_element()
+}
+
+/// Square `26x26 r=7` card-elevated (or tinted/danger) icon button inside an Action Dock.
 pub fn action_dock_icon_btn(
     id: impl Into<ElementId>,
     icon: AnyElement,
@@ -525,20 +639,26 @@ pub fn action_dock_icon_btn(
     palette: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let is_elevated_neutral = active_tint.is_none() && !danger;
     let bg = if let Some((abg, _)) = active_tint {
         abg
     } else if danger {
         palette.accent_red_soft
     } else {
-        palette.bg_control_secondary
+        palette.bg_subcard
     };
+    let shadows = palette.segmented_pill_shadows();
+    let eid: ElementId = id.into();
+    let debug_id = eid.to_string();
     div()
-        .id(id)
+        .id(eid)
+        .debug_selector(move || debug_id.clone())
         .cursor_pointer()
         .size(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .rounded(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_RADIUS)))
         .bg(bg)
-        .hover(|s| s.opacity(0.86))
+        .when(is_elevated_neutral, |el| el.shadow(shadows))
+        .hover(|s| s.opacity(0.88))
         .flex()
         .items_center()
         .justify_center()
@@ -570,44 +690,44 @@ pub struct SeamlessRowGeometry {
 }
 
 impl SeamlessRowGeometry {
-    /// Dual-pane main history list row (`w=316, h=46, r=8, p=[6,8,6,8], g=8, btn=18`).
+    /// Dual-pane main history list row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const DUAL_HISTORY: Self = Self {
         base_height: LayoutSpec::LIST_ROW_HEIGHT,
         radius: LayoutSpec::LIST_ROW_RADIUS,
         pad_top: 6.0,
         pad_right: 8.0,
         pad_bottom: 6.0,
-        pad_left: 8.0,
+        pad_left: 10.0,
         item_gap: 8.0,
         micro_btn_size: 18.0,
     };
 
-    /// Dual-pane account vault list row (`w=316, h=45, r=8, p=[6,8,6,8], g=8, btn=18`).
+    /// Dual-pane account vault list row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const DUAL_VAULT: Self = Self {
         base_height: LayoutSpec::LIST_ROW_VAULT_HEIGHT,
         ..Self::DUAL_HISTORY
     };
 
-    /// Slim quick-paste list row (`w=316, h=46, r=8, p=[6,8,6,8], g=8, btn=18`).
+    /// Slim quick-paste list row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const SLIM_QUICK_PASTE: Self = Self {
         base_height: LayoutSpec::LIST_ROW_SLIM_HEIGHT,
         ..Self::DUAL_HISTORY
     };
 
-    /// Slim account row (`w=316, h=46, r=8, p=[6,8,6,8], g=9, btn=20`).
+    /// Slim account row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const SLIM_ACCOUNT: Self = Self {
         base_height: LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
         ..Self::SLIM_QUICK_PASTE
     };
 
-    /// Compact single-line geek row (`h=31, r=7, p=[0,7,0,7], g=6, btn=18`).
+    /// Compact single-line geek row (`h=31, r=7, p=[0,8,0,10], g=6, btn=18`).
     pub const COMPACT_SINGLE_31: Self = Self {
         base_height: LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT,
         radius: LayoutSpec::LIST_ROW_COMPACT_RADIUS,
         pad_top: 0.0,
-        pad_right: 7.0,
+        pad_right: 8.0,
         pad_bottom: 0.0,
-        pad_left: 7.0,
+        pad_left: 10.0,
         item_gap: 6.0,
         micro_btn_size: 18.0,
     };
@@ -671,7 +791,7 @@ mod tests {
             ActionDockTier::Standard
         );
         assert_eq!(
-            ActionDockTier::from_right_pane_width(540.0, 1.0),
+            ActionDockTier::from_right_pane_width(500.0, 1.0),
             ActionDockTier::Wide
         );
         // Under 125% UiScale, thresholds scale proportionally.
@@ -684,8 +804,10 @@ mod tests {
     #[test]
     fn seamless_row_presets_match_exact_per_frame_heights() {
         assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.base_height, 46.0);
+        assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.pad_left, 10.0);
+        assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.pad_right, 8.0);
         assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.micro_btn_size, 18.0);
-        assert_eq!(SeamlessRowGeometry::DUAL_VAULT.base_height, 45.0);
+        assert_eq!(SeamlessRowGeometry::DUAL_VAULT.base_height, 46.0);
         assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.base_height, 46.0);
         assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.micro_btn_size, 18.0);
         assert_eq!(

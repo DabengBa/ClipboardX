@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use cbx_engine::{parse_data_image_uri, parse_query};
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, GroupId, VaultFilterTab, VaultRowMeta,
+    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
+    VaultRowMeta,
 };
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
@@ -149,52 +150,132 @@ pub(crate) fn resolve_display_preview(
     (raw, is_sensitive)
 }
 
-/// Builds the two-line row subtitle and reports whether query highlights may safely render over
-/// it without leaking redacted search snippets.
+/// Resolves the concise `14px` micro-tag label placed at the start of a clip row's metadata line.
+pub(crate) fn resolve_micro_type_tag_label(summary: &ClipRowMeta) -> String {
+    if summary.kind == ClipKind::Image {
+        let lower = summary.preview_text.to_ascii_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            return "JPG".to_owned();
+        }
+        if lower.ends_with(".gif") {
+            return "GIF".to_owned();
+        }
+        if lower.ends_with(".webp") {
+            return "WEBP".to_owned();
+        }
+        return "PNG".to_owned();
+    }
+    if summary.kind == ClipKind::Files {
+        return crate::t!("row_tag.file").into_owned();
+    }
+    match summary.subtype {
+        SmartSubtype::Url => "URL".to_owned(),
+        SmartSubtype::Color => crate::t!("row_tag.color").into_owned(),
+        SmartSubtype::Jwt => "JWT".to_owned(),
+        SmartSubtype::Timestamp => "TS".to_owned(),
+        SmartSubtype::Json => "JSON".to_owned(),
+        SmartSubtype::Code => {
+            if let Some(lang) = summary.detected_lang.as_deref() {
+                match lang.trim().to_ascii_lowercase().as_str() {
+                    "sh" | "bash" | "zsh" | "shell" | "powershell" | "ps1" | "cmd" | "bat" => {
+                        return "SH".to_owned();
+                    }
+                    "rust" | "rs" => return "RS".to_owned(),
+                    "typescript" | "ts" | "tsx" => return "TS".to_owned(),
+                    "javascript" | "js" | "jsx" => return "JS".to_owned(),
+                    "python" | "py" => return "PY".to_owned(),
+                    "go" | "golang" => return "GO".to_owned(),
+                    "sql" => return "SQL".to_owned(),
+                    "json" => return "JSON".to_owned(),
+                    "yaml" | "yml" => return "YAML".to_owned(),
+                    "toml" => return "TOML".to_owned(),
+                    "html" | "xml" => return "HTML".to_owned(),
+                    "css" | "scss" => return "CSS".to_owned(),
+                    "c" | "cpp" | "c++" => return "C++".to_owned(),
+                    "java" => return "JAVA".to_owned(),
+                    _ => {}
+                }
+            }
+            "CODE".to_owned()
+        }
+        SmartSubtype::Base64 => "B64".to_owned(),
+        SmartSubtype::Plain => crate::t!("row_tag.text").into_owned(),
+    }
+}
+
+/// Builds `(meta_body, rel_time, allow_highlights)` for the two-line row metadata bar:
+/// - `meta_body` holds deduplicated source / size / OCR / group details that truncate gracefully.
+/// - `rel_time` holds the compact relative timestamp pinned cleanly at the trailing edge.
+pub(crate) fn build_two_line_meta_parts(
+    summary: &ClipRowMeta,
+    group_label: Option<&str>,
+    mask_sensitive: bool,
+    is_sensitive_row: bool,
+) -> (String, String, bool) {
+    let source = summary.source_app_name.as_deref().unwrap_or("System");
+    let rel_time = format_relative_time(summary.updated_at_ms);
+
+    if let Some(snippet) = summary.match_snippet.as_deref() {
+        if !mask_sensitive {
+            return (format!("{source} · {snippet}"), rel_time, true);
+        }
+        if let Some(redacted) = cbx_engine::redact_preview_text(snippet) {
+            return (
+                format!("{source} · {}", redacted.masked_text),
+                rel_time,
+                false,
+            );
+        }
+        if !is_sensitive_row {
+            return (format!("{source} · {snippet}"), rel_time, true);
+        }
+    }
+
+    if summary.kind == ClipKind::Image {
+        let size_str = format_bytes(summary.byte_size);
+        let body = if !summary.ocr_text.trim().is_empty() {
+            format!("{size_str} · OCR")
+        } else {
+            size_str
+        };
+        return (body, rel_time, false);
+    }
+
+    if summary.kind == ClipKind::Files {
+        let body = if summary.byte_size > 0 {
+            format!("{} · {source}", format_bytes(summary.byte_size))
+        } else {
+            source.to_owned()
+        };
+        return (body, rel_time, false);
+    }
+
+    if let Some(gname) = group_label {
+        return (format!("{gname} · {source}"), rel_time, false);
+    }
+
+    (source.to_owned(), rel_time, false)
+}
+
+/// Builds the combined two-line row subtitle and reports whether query highlights may safely
+/// render over it without leaking redacted search snippets.
+#[cfg(test)]
 pub(crate) fn build_two_line_subtitle(
     summary: &ClipRowMeta,
     group_label: Option<&str>,
     mask_sensitive: bool,
     is_sensitive_row: bool,
 ) -> (String, bool) {
-    let source = summary.source_app_name.as_deref().unwrap_or("System");
-    if let Some(snippet) = summary.match_snippet.as_deref() {
-        if !mask_sensitive {
-            return (format!("{source} · {snippet}"), true);
-        }
-        if let Some(redacted) = cbx_engine::redact_preview_text(snippet) {
-            return (format!("{source} · {}", redacted.masked_text), false);
-        }
-        if !is_sensitive_row {
-            return (format!("{source} · {snippet}"), true);
-        }
-    }
-    let rel_time = format_relative_time(summary.updated_at_ms);
-    if summary.kind == ClipKind::Image {
-        let size_str = format_bytes(summary.byte_size);
-        let text = if !summary.ocr_text.trim().is_empty() {
-            format!(
-                "{rel_time} · {size_str} · {}",
-                crate::t!("preview.ocr_done_tag")
-            )
-        } else {
-            format!("{rel_time} · {size_str}")
-        };
-        return (text, false);
-    }
-    if summary.kind == ClipKind::Files {
-        return (
-            format!("{source} · {}", format_bytes(summary.byte_size)),
-            false,
-        );
-    }
-    if let Some(gname) = group_label {
-        return (format!("{rel_time} · {gname} · {source}"), false);
-    }
-    if let Some(lang) = summary.detected_lang.as_deref().filter(|s| !s.is_empty()) {
-        return (format!("{rel_time} · {lang} · {source}"), false);
-    }
-    (format!("{rel_time} · {source}"), false)
+    let (body, rel_time, allow_hl) =
+        build_two_line_meta_parts(summary, group_label, mask_sensitive, is_sensitive_row);
+    let combined = if body.is_empty() {
+        rel_time
+    } else if rel_time.is_empty() {
+        body
+    } else {
+        format!("{body} · {rel_time}")
+    };
+    (combined, allow_hl)
 }
 
 /// Determines which unfiltered timeline tab a clip item can jump to from the current view.

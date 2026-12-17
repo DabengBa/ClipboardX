@@ -1,49 +1,150 @@
-//! Compact borderless context-menu chip matrix exposing 13 one-click offline text cleaning
-//! and developer identifier case conversion actions (`CORE_CLEANING`, `EXTENDED_CLEANING`,
-//! and `DEVELOPER_NAMING`).
+//! Shared borderless 14-action text cleaning and identifier case conversion panel
+//! (`w=288 h=267 r=12 p=8 g=6`) reused identically between the dual-pane Action Dock
+//! clean popover and the cascading hover submenu beside the right-click context menu.
 
 use std::rc::Rc;
 
-use cbx_model::{ClipItemId, TextTransformKind};
-use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
+use cbx_engine::apply_text_transform;
+use cbx_model::{ClipItemId, ClipKind, DsRadius, DsType, SmartSubtype, TextTransformKind};
+use cbx_ui_primitives::{
+    AppIcon, ThemePalette, app_icon, mono_font_family, reset_blind_drag_click_guard, spx,
+    was_blind_drag_consumed,
+};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, FontWeight, MouseButton, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, FontWeight, MouseButton, Window, div, px};
 
-use crate::platform_bridge::ui_weight_bold;
-
-use super::ContextMenuAction;
+use super::preview::estimate_text_action_dock_height_unscaled;
+use super::shared_ui::dismissible_popover_backdrop;
+use super::{ContextMenuAction, HistoryPanel};
 
 pub(crate) type ContextActionDispatch = Rc<dyn Fn(ContextMenuAction, &mut Window, &mut App)>;
+pub(crate) type CleanModeToggleCb = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(crate) type CleanHoverKindCb = Rc<dyn Fn(Option<TextTransformKind>, &mut Window, &mut App)>;
 
-const CLEAN_BLOCK_PAD_Y: f32 = 5.0;
-const CLEAN_BLOCK_PAD_X: f32 = 6.5;
-const CLEAN_HEADER_H: f32 = 11.5;
-const CLEAN_HEADER_GAP: f32 = 4.5;
-const CLEAN_CHIP_H: f32 = 19.0;
-const CLEAN_ROW_GAP: f32 = 3.5;
-const CLEAN_CHIP_GAP: f32 = 3.0;
+pub(crate) const TEXT_CLEAN_CARD_WIDTH: f32 = 288.0;
+const TEXT_CLEAN_CARD_MIN_COMFORT_WIDTH: f32 = 252.0;
+const TEXT_CLEAN_OUTER_PAD: f32 = 8.0;
+const TEXT_CLEAN_SECTION_GAP: f32 = 6.0;
+const TEXT_CLEAN_HEAD_H: f32 = 20.0;
+const TEXT_CLEAN_GRP_PT: f32 = 5.0;
+const TEXT_CLEAN_GRP_PX: f32 = 8.0;
+const TEXT_CLEAN_GRP_PB: f32 = 6.0;
+const TEXT_CLEAN_GRP_GAP: f32 = 4.0;
+const TEXT_CLEAN_GRP_LABEL_H: f32 = 12.0;
+const TEXT_CLEAN_CHIP_H: f32 = 21.0;
+const TEXT_CLEAN_CHIP_GAP: f32 = 4.0;
+const TEXT_CLEAN_PREVIEW_H: f32 = 38.0;
+const DUAL_CLEAN_POPOVER_DOCK_AIR_GAP: f32 = 10.0;
+const LIVE_PREVIEW_SAMPLE_CHARS: usize = 240;
+const LIVE_PREVIEW_DISPLAY_CHARS: usize = 96;
 
-/// Exact unscaled logical height (`90.0px` at `100%` UI scale) of the 13-action clean & transform
-/// block, keeping even OCR-equipped text context menus (`406px`) within the `440px` panel height
-/// without flipping upward on top-row right-clicks (`y = 24px`).
-#[cfg(test)]
-const CONTEXT_MENU_CLEAN_BLOCK_H: f32 = CLEAN_BLOCK_PAD_Y * 2.0
-    + CLEAN_HEADER_H
-    + CLEAN_HEADER_GAP
-    + 3.0 * CLEAN_CHIP_H
-    + 2.0 * CLEAN_ROW_GAP;
-
-/// Computes the exact DPI-snapped logical height of the clean & transform block at `ui_scale`
-/// so context-menu bottom flip geometry matches rendered element bounds pixel-for-pixel.
-pub(super) fn compute_clean_transform_block_height(ui_scale: f32) -> f32 {
-    let pad_y = spx(ui_scale, CLEAN_BLOCK_PAD_Y) * 2.0;
-    let header_h = spx(ui_scale, CLEAN_HEADER_H);
-    let header_gap = spx(ui_scale, CLEAN_HEADER_GAP);
-    let rows_h = 3.0 * spx(ui_scale, CLEAN_CHIP_H) + 2.0 * spx(ui_scale, CLEAN_ROW_GAP);
-    pad_y + header_h + header_gap + rows_h
+/// Computed viewport-clamped placement of the dual-pane text cleaning popover inside the
+/// history panel root container.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DualPaneCleanPopoverLayout {
+    pub(crate) left: f32,
+    pub(crate) bottom: f32,
+    pub(crate) width: f32,
 }
 
-pub(super) const fn transform_chip_id(kind: TextTransformKind) -> &'static str {
+/// Computes the exact horizontal and vertical bounds for the dual-pane text cleaning popover so
+/// it stays inside the window/right-pane safe margins without right-edge clipping and floats with
+/// a crisp `10px` air gap above the bottom Action Dock (even if the dock wraps on narrow panes).
+pub(crate) fn compute_dual_pane_clean_popover_layout(
+    effective_win_w: f32,
+    left_list_width: f32,
+    body_px: f32,
+    body_gap: f32,
+    right_pane_width: f32,
+    ui_scale: f32,
+) -> DualPaneCleanPopoverLayout {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let full_w = spx(scale, TEXT_CLEAN_CARD_WIDTH);
+    let min_comfort_w = spx(scale, TEXT_CLEAN_CARD_MIN_COMFORT_WIDTH);
+    let edge_inset = spx(scale, 6.0);
+    let pane_inset = spx(scale, 8.0);
+
+    let win_min_left = body_px + edge_inset;
+    let win_max_right = (effective_win_w - body_px - edge_inset).max(win_min_left + 120.0);
+    let max_in_win = (win_max_right - win_min_left).max(120.0);
+
+    let right_pane_left = body_px + left_list_width + body_gap;
+    let right_pane_right = (right_pane_left + right_pane_width).min(effective_win_w - body_px);
+    let avail_in_right = right_pane_width - pane_inset * 2.0;
+
+    let width = if avail_in_right >= full_w {
+        full_w
+    } else {
+        avail_in_right.clamp(min_comfort_w, full_w)
+    }
+    .min(max_in_win);
+
+    let preferred_left = right_pane_left + spx(scale, 14.0);
+    let max_left = (right_pane_right - pane_inset - width)
+        .min(win_max_right - width)
+        .max(win_min_left);
+    let left = preferred_left.min(max_left).max(win_min_left);
+
+    let dock_h = estimate_text_action_dock_height_unscaled(right_pane_width, scale);
+    // Base stack beneath the Action Dock: `pb 9 + footer 18 + outer_gap 7 + island_pb 12 = 46px`.
+    let bottom = spx(scale, 46.0 + dock_h + DUAL_CLEAN_POPOVER_DOCK_AIR_GAP);
+
+    DualPaneCleanPopoverLayout {
+        left,
+        bottom,
+        width,
+    }
+}
+
+/// Returns `true` when a clip item supports offline text cleaning & case transforms.
+/// Excludes structured color tokens (`#FFFFFF`) whose actions live on the color swatch card.
+pub(crate) fn clip_supports_text_clean(kind: ClipKind, subtype: SmartSubtype) -> bool {
+    matches!(kind, ClipKind::Text | ClipKind::RichText) && subtype != SmartSubtype::Color
+}
+
+/// Callbacks driving interactive mode toggle, hover preview, and action dispatch
+/// inside the shared 14-action text cleaning card.
+pub(crate) struct SharedTextCleanCallbacks {
+    pub(crate) on_action: ContextActionDispatch,
+    pub(crate) on_toggle_copy_only: CleanModeToggleCb,
+    pub(crate) on_hover_kind: CleanHoverKindCb,
+}
+
+/// Visual state and source text snapshot rendered by [`render_shared_text_clean_card`].
+pub(crate) struct SharedTextCleanProps<'a> {
+    pub(crate) item_id: ClipItemId,
+    pub(crate) source_text: &'a str,
+    pub(crate) copy_only: bool,
+    pub(crate) hovered_kind: Option<TextTransformKind>,
+    pub(crate) ui_scale: f32,
+    /// Optional explicit logical card width for narrow dual-pane popovers (`None` uses `288px`).
+    pub(crate) width_override: Option<f32>,
+}
+
+/// Computes the exact DPI-snapped logical `(width, height)` (`288x267` at `100%` scale)
+/// of the shared 14-action text cleaning card so popups match rendered bounds pixel-for-pixel.
+pub(crate) fn compute_text_clean_card_size(ui_scale: f32) -> (f32, f32) {
+    let w = spx(ui_scale, TEXT_CLEAN_CARD_WIDTH);
+    let outer_pad = spx(ui_scale, TEXT_CLEAN_OUTER_PAD) * 2.0;
+    let head_h = spx(ui_scale, TEXT_CLEAN_HEAD_H);
+    let grp_base = spx(ui_scale, TEXT_CLEAN_GRP_PT)
+        + spx(ui_scale, TEXT_CLEAN_GRP_PB)
+        + spx(ui_scale, TEXT_CLEAN_GRP_LABEL_H);
+    let grp_gap = spx(ui_scale, TEXT_CLEAN_GRP_GAP);
+    let chip_h = spx(ui_scale, TEXT_CLEAN_CHIP_H);
+    let single_row_grp = grp_base + grp_gap + chip_h;
+    let two_row_grp = grp_base + grp_gap * 2.0 + chip_h * 2.0;
+    let preview_h = spx(ui_scale, TEXT_CLEAN_PREVIEW_H);
+    let gaps = spx(ui_scale, TEXT_CLEAN_SECTION_GAP) * 4.0;
+    let h = outer_pad + head_h + single_row_grp * 2.0 + two_row_grp + preview_h + gaps;
+    (w, h)
+}
+
+pub(crate) const fn transform_chip_id(kind: TextTransformKind) -> &'static str {
     match kind {
         TextTransformKind::Trim => "ctx-clean-trim",
         TextTransformKind::SingleLine => "ctx-clean-single-line",
@@ -51,6 +152,7 @@ pub(super) const fn transform_chip_id(kind: TextTransformKind) -> &'static str {
         TextTransformKind::Uppercase => "ctx-clean-upper",
         TextTransformKind::MergePdfLines => "ctx-clean-merge-pdf",
         TextTransformKind::DeduplicateSortLines => "ctx-clean-dedup-sort",
+        TextTransformKind::SwapSlashes => "ctx-clean-swap-slashes",
         TextTransformKind::EscapeQuotes => "ctx-clean-escape-quotes",
         TextTransformKind::UnescapeQuotes => "ctx-clean-unescape-quotes",
         TextTransformKind::CamelCase => "ctx-case-camel",
@@ -61,65 +163,108 @@ pub(super) const fn transform_chip_id(kind: TextTransformKind) -> &'static str {
     }
 }
 
-fn transform_chip_label(kind: TextTransformKind, zh: bool) -> String {
+pub(crate) fn transform_chip_label(kind: TextTransformKind) -> String {
     match kind {
-        TextTransformKind::Trim => {
-            if zh {
-                "去空白".to_owned()
-            } else {
-                "Trim".to_owned()
-            }
-        }
-        TextTransformKind::SingleLine => {
-            if zh {
-                "合并单行".to_owned()
-            } else {
-                "1-Line".to_owned()
-            }
-        }
-        TextTransformKind::Lowercase => {
-            if zh {
-                "转小写".to_owned()
-            } else {
-                "lower".to_owned()
-            }
-        }
-        TextTransformKind::Uppercase => {
-            if zh {
-                "转大写".to_owned()
-            } else {
-                "UPPER".to_owned()
-            }
-        }
         TextTransformKind::CamelCase => "camel".to_owned(),
         TextTransformKind::PascalCase => "Pascal".to_owned(),
         TextTransformKind::SnakeCase => "snake".to_owned(),
         TextTransformKind::KebabCase => "kebab".to_owned(),
-        TextTransformKind::ScreamingSnakeCase => "UPPER_".to_owned(),
+        TextTransformKind::ScreamingSnakeCase => "UPPER".to_owned(),
         other => crate::t!(other.i18n_key()).into_owned(),
     }
 }
 
+/// Computes a bounded single-line live preview string for the shared text-clean preview box.
+pub(crate) fn compute_live_preview_line(
+    source_text: &str,
+    hovered_kind: Option<TextTransformKind>,
+) -> String {
+    let sample: String = source_text
+        .chars()
+        .take(LIVE_PREVIEW_SAMPLE_CHARS)
+        .collect();
+    let raw = match hovered_kind {
+        Some(kind) => apply_text_transform(&sample, kind),
+        None => sample,
+    };
+    let mut single_line = String::with_capacity(raw.len().min(LIVE_PREVIEW_DISPLAY_CHARS * 2));
+    let mut chars_written = 0usize;
+    let mut prev_was_cr = false;
+    for ch in raw.chars() {
+        if chars_written >= LIVE_PREVIEW_DISPLAY_CHARS {
+            single_line.push('…');
+            break;
+        }
+        match ch {
+            '\r' => {
+                single_line.push('↵');
+                chars_written += 1;
+                prev_was_cr = true;
+            }
+            '\n' => {
+                if !prev_was_cr {
+                    single_line.push('↵');
+                    chars_written += 1;
+                }
+                prev_was_cr = false;
+            }
+            '\t' => {
+                single_line.push(' ');
+                chars_written += 1;
+                prev_was_cr = false;
+            }
+            other => {
+                single_line.push(other);
+                chars_written += 1;
+                prev_was_cr = false;
+            }
+        }
+    }
+    single_line
+}
+
 fn render_transform_chip_row(
-    id: ClipItemId,
+    props: &SharedTextCleanProps<'_>,
     kinds: &[TextTransformKind],
-    zh: bool,
     mono: bool,
-    ui_scale: f32,
+    compact_horizontal: bool,
     palette: &ThemePalette,
-    on_action: &ContextActionDispatch,
+    callbacks: &SharedTextCleanCallbacks,
 ) -> AnyElement {
+    let item_id = props.item_id;
+    let copy_only = props.copy_only;
+    let hovered_kind = props.hovered_kind;
+    let ui_scale = props.ui_scale;
+    let chip_gap = if compact_horizontal {
+        3.0
+    } else {
+        TEXT_CLEAN_CHIP_GAP
+    };
+    let chip_px = if compact_horizontal { 3.0 } else { 5.0 };
     let mut row = div()
         .w_full()
-        .h(px(spx(ui_scale, CLEAN_CHIP_H)))
+        .h(px(spx(ui_scale, TEXT_CLEAN_CHIP_H)))
         .flex()
         .items_center()
-        .gap(px(spx(ui_scale, CLEAN_CHIP_GAP)));
+        .gap(px(spx(ui_scale, chip_gap)));
 
     for &kind in kinds {
         let btn_id = transform_chip_id(kind);
-        let label = transform_chip_label(kind, zh);
-        let cb = Rc::clone(on_action);
+        let label = transform_chip_label(kind);
+        let is_hovered = hovered_kind == Some(kind);
+        let on_action = Rc::clone(&callbacks.on_action);
+        let on_hover = Rc::clone(&callbacks.on_hover_kind);
+        let base_bg = if is_hovered {
+            palette.accent_blue_soft
+        } else {
+            palette.bg_subcard
+        };
+        let base_fg = if is_hovered {
+            palette.accent_blue_ink
+        } else {
+            palette.text_secondary
+        };
+
         row = row.child(
             div()
                 .id(btn_id)
@@ -128,24 +273,46 @@ fn render_transform_chip_row(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .px(px(spx(ui_scale, 2.5)))
-                .rounded(px(spx(ui_scale, 5.5)))
-                .bg(palette.bg_subcard)
+                .px(px(spx(ui_scale, chip_px)))
+                .rounded(px(spx(ui_scale, DsRadius::PILL)))
+                .bg(base_bg)
                 .hover(|s| {
                     s.bg(palette.accent_blue_soft)
-                        .text_color(palette.accent_blue)
+                        .text_color(palette.accent_blue_ink)
                 })
                 .flex()
                 .items_center()
                 .justify_center()
                 .when(mono, |el| el.font_family(mono_font_family()))
-                .text_size(px(spx(ui_scale, if mono { 8.0 } else { 8.5 })))
-                .line_height(px(spx(ui_scale, 11.5)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_secondary)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                .font_weight(if is_hovered {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(base_fg)
+                .on_hover(move |hovered, win, cx| {
+                    if *hovered {
+                        on_hover(Some(kind), win, cx);
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    reset_blind_drag_click_guard();
+                    cx.stop_propagation();
+                })
                 .on_click(move |_, win, cx| {
-                    cb(ContextMenuAction::ClipCleanPaste { id, kind }, win, cx);
+                    if !was_blind_drag_consumed() {
+                        on_action(
+                            ContextMenuAction::ClipCleanTransform {
+                                id: item_id,
+                                kind,
+                                copy_only,
+                            },
+                            win,
+                            cx,
+                        );
+                    }
                 })
                 .child(div().truncate().child(label)),
         );
@@ -154,102 +321,436 @@ fn render_transform_chip_row(
     row.into_any_element()
 }
 
-/// Renders the three-row borderless text cleaning and developer identifier naming strip
-/// inside the right-click context menu of text/rich-text history entries.
-pub(crate) fn render_clean_paste_block(
-    id: ClipItemId,
-    zh: bool,
+fn render_group_card(
+    title: String,
+    rows: Vec<AnyElement>,
+    compact_horizontal: bool,
     ui_scale: f32,
     palette: &ThemePalette,
-    on_action: &ContextActionDispatch,
 ) -> AnyElement {
-    let bold = ui_weight_bold();
-    let clean_primary_title = if zh {
-        "文本清洗直贴"
+    let grp_px = if compact_horizontal {
+        6.0
     } else {
-        "Clean & Paste"
+        TEXT_CLEAN_GRP_PX
     };
-    let sub_hint = format!(
-        "{} · {}",
-        crate::t!("transform.section_clean_ext"),
-        crate::t!("transform.section_dev_case")
-    );
-    let total_h = compute_clean_transform_block_height(ui_scale);
-
-    div()
-        .id("ctx-clean-transform-block")
+    let mut card = div()
         .w_full()
-        .h(px(total_h))
-        .rounded(px(spx(ui_scale, 9.0)))
+        .rounded(px(spx(ui_scale, DsRadius::ROW)))
         .bg(palette.bg_surface)
-        .py(px(spx(ui_scale, CLEAN_BLOCK_PAD_Y)))
-        .px(px(spx(ui_scale, CLEAN_BLOCK_PAD_X)))
+        .pt(px(spx(ui_scale, TEXT_CLEAN_GRP_PT)))
+        .px(px(spx(ui_scale, grp_px)))
+        .pb(px(spx(ui_scale, TEXT_CLEAN_GRP_PB)))
         .flex()
         .flex_col()
-        .justify_between()
-        .gap(px(spx(ui_scale, CLEAN_HEADER_GAP)))
+        .gap(px(spx(ui_scale, TEXT_CLEAN_GRP_GAP)))
+        .child(
+            div()
+                .h(px(spx(ui_scale, TEXT_CLEAN_GRP_LABEL_H)))
+                .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_placeholder)
+                .truncate()
+                .child(title),
+        );
+    for row in rows {
+        card = card.child(row);
+    }
+    card.into_any_element()
+}
+
+/// Renders the shared borderless 14-action text cleaning and identifier naming card.
+pub(crate) fn render_shared_text_clean_card(
+    props: &SharedTextCleanProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &SharedTextCleanCallbacks,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let ui_scale = props.ui_scale;
+    let (default_w, card_h) = compute_text_clean_card_size(ui_scale);
+    let card_w = props.width_override.unwrap_or(default_w);
+    let compact_horizontal = card_w < spx(ui_scale, 274.0);
+
+    let left_header = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 5.0)))
+        .child(app_icon(
+            AppIcon::Sparkles,
+            spx(ui_scale, 13.0),
+            palette.accent_blue_ink,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(spx(ui_scale, DsType::BODY_PX)))
+                .line_height(px(spx(ui_scale, DsType::BODY_LH)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(crate::t!("transform.panel_title").to_string()),
+        );
+
+    let on_mode_paste = Rc::clone(&callbacks.on_toggle_copy_only);
+    let on_mode_copy = Rc::clone(&callbacks.on_toggle_copy_only);
+    let mode_toggle = div()
+        .id("clean-mode-toggle")
+        .flex_shrink_0()
+        .h(px(spx(ui_scale, TEXT_CLEAN_HEAD_H)))
+        .p(px(spx(ui_scale, 2.0)))
+        .rounded(px(spx(ui_scale, DsRadius::PILL)))
+        .bg(palette.bg_surface)
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 1.0)))
+        .child(
+            div()
+                .id("clean-mode-paste")
+                .debug_selector(|| "clean-mode-paste".to_owned())
+                .cursor_pointer()
+                .h(px(spx(ui_scale, 16.0)))
+                .px(px(spx(ui_scale, 7.0)))
+                .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+                .bg(if !props.copy_only {
+                    palette.bg_subcard
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(!props.copy_only, |el| {
+                    el.shadow(palette.segmented_pill_shadows())
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                .font_weight(if !props.copy_only {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if !props.copy_only {
+                    palette.accent_blue_ink
+                } else {
+                    palette.text_muted
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    reset_blind_drag_click_guard();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, win, cx| {
+                    if !was_blind_drag_consumed() {
+                        on_mode_paste(false, win, cx);
+                    }
+                })
+                .child(crate::t!("transform.mode_paste").to_string()),
+        )
+        .child(
+            div()
+                .id("clean-mode-copy")
+                .debug_selector(|| "clean-mode-copy".to_owned())
+                .cursor_pointer()
+                .h(px(spx(ui_scale, 16.0)))
+                .px(px(spx(ui_scale, 7.0)))
+                .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+                .bg(if props.copy_only {
+                    palette.bg_subcard
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(props.copy_only, |el| {
+                    el.shadow(palette.segmented_pill_shadows())
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                .font_weight(if props.copy_only {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if props.copy_only {
+                    palette.accent_blue_ink
+                } else {
+                    palette.text_muted
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    reset_blind_drag_click_guard();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, win, cx| {
+                    if !was_blind_drag_consumed() {
+                        on_mode_copy(true, win, cx);
+                    }
+                })
+                .child(crate::t!("transform.mode_copy").to_string()),
+        );
+
+    let symbol_row_top = &TextTransformKind::SYMBOL_AND_PATH[..3];
+    let symbol_row_bottom = &TextTransformKind::SYMBOL_AND_PATH[3..];
+
+    let grp_basic = render_group_card(
+        crate::t!("transform.group_basic").to_string(),
+        vec![render_transform_chip_row(
+            props,
+            TextTransformKind::BASIC_CLEANING,
+            false,
+            compact_horizontal,
+            palette,
+            callbacks,
+        )],
+        compact_horizontal,
+        ui_scale,
+        palette,
+    );
+
+    let grp_symbol_path = render_group_card(
+        crate::t!("transform.group_symbol_path").to_string(),
+        vec![
+            render_transform_chip_row(
+                props,
+                symbol_row_top,
+                false,
+                compact_horizontal,
+                palette,
+                callbacks,
+            ),
+            render_transform_chip_row(
+                props,
+                symbol_row_bottom,
+                false,
+                compact_horizontal,
+                palette,
+                callbacks,
+            ),
+        ],
+        compact_horizontal,
+        ui_scale,
+        palette,
+    );
+
+    let grp_dev_naming = render_group_card(
+        crate::t!("transform.group_dev_naming").to_string(),
+        vec![render_transform_chip_row(
+            props,
+            TextTransformKind::DEVELOPER_NAMING,
+            true,
+            compact_horizontal,
+            palette,
+            callbacks,
+        )],
+        compact_horizontal,
+        ui_scale,
+        palette,
+    );
+
+    let preview_title = match props.hovered_kind {
+        Some(kind) => crate::t!(
+            "transform.live_preview_active",
+            action = transform_chip_label(kind)
+        )
+        .to_string(),
+        None => crate::t!("transform.live_preview_idle").to_string(),
+    };
+    let mode_hint = if props.copy_only {
+        crate::t!("transform.click_to_copy").to_string()
+    } else {
+        crate::t!("transform.click_to_paste").to_string()
+    };
+    let preview_line = compute_live_preview_line(props.source_text, props.hovered_kind);
+
+    let live_preview_box = div()
+        .id("clean-live-preview-box")
+        .w_full()
+        .h(px(spx(ui_scale, TEXT_CLEAN_PREVIEW_H)))
+        .rounded(px(spx(ui_scale, DsRadius::ROW)))
+        .bg(palette.bg_recessed)
+        .py(px(spx(ui_scale, 5.0)))
+        .px(px(spx(ui_scale, 8.0)))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(spx(ui_scale, 2.0)))
         .child(
             div()
                 .w_full()
-                .h(px(spx(ui_scale, CLEAN_HEADER_H)))
+                .h(px(spx(ui_scale, 12.0)))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(spx(ui_scale, 4.0)))
+                .gap(px(spx(ui_scale, 6.0)))
                 .child(
                     div()
-                        .text_size(px(spx(ui_scale, 8.6)))
-                        .line_height(px(spx(ui_scale, CLEAN_HEADER_H)))
-                        .font_weight(bold)
-                        .text_color(palette.text_muted)
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .child(clean_primary_title),
+                        .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                        .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_blue_ink)
+                        .child(preview_title),
                 )
                 .child(
                     div()
-                        .text_size(px(spx(ui_scale, 7.8)))
-                        .line_height(px(spx(ui_scale, CLEAN_HEADER_H)))
+                        .flex_shrink_0()
+                        .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                        .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_placeholder)
-                        .truncate()
-                        .child(sub_hint),
+                        .child(mode_hint),
                 ),
         )
         .child(
             div()
                 .w_full()
+                .h(px(spx(ui_scale, 14.0)))
+                .font_family(mono_font_family())
+                .text_size(px(spx(ui_scale, DsType::MONO_CAPTION_PX)))
+                .line_height(px(spx(ui_scale, DsType::MONO_CAPTION_LH)))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(preview_line),
+        );
+
+    div()
+        .id("shared-text-clean-card")
+        .debug_selector(|| "shared-text-clean-card".to_owned())
+        .occlude()
+        .w(px(card_w))
+        .h(px(card_h))
+        .rounded(px(spx(ui_scale, DsRadius::PANEL)))
+        .bg(palette.bg_window)
+        .shadow(palette.popover_shadows())
+        .p(px(spx(ui_scale, TEXT_CLEAN_OUTER_PAD)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, TEXT_CLEAN_SECTION_GAP)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .w_full()
+                .h(px(spx(ui_scale, TEXT_CLEAN_HEAD_H)))
+                .px(px(spx(ui_scale, 2.0)))
                 .flex()
-                .flex_col()
-                .gap(px(spx(ui_scale, CLEAN_ROW_GAP)))
-                .child(render_transform_chip_row(
-                    id,
-                    TextTransformKind::CORE_CLEANING,
-                    zh,
-                    false,
-                    ui_scale,
-                    palette,
-                    on_action,
-                ))
-                .child(render_transform_chip_row(
-                    id,
-                    TextTransformKind::EXTENDED_CLEANING,
-                    zh,
-                    false,
-                    ui_scale,
-                    palette,
-                    on_action,
-                ))
-                .child(render_transform_chip_row(
-                    id,
-                    TextTransformKind::DEVELOPER_NAMING,
-                    zh,
-                    true,
-                    ui_scale,
-                    palette,
-                    on_action,
-                )),
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(left_header)
+                .child(mode_toggle),
         )
-        .into_any_element()
+        .child(grp_basic)
+        .child(grp_symbol_path)
+        .child(grp_dev_naming)
+        .child(live_preview_box)
+}
+
+impl HistoryPanel {
+    /// Renders the anchored dual-pane text cleaning popover strictly inside the window/right-pane
+    /// horizontal bounds and cleanly above the bottom Action Dock without covering dock controls.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popover placement binds slim state, live window/column geometry, scale, theme palette, and entity context"
+    )]
+    pub(super) fn render_text_clean_popover_overlay(
+        &self,
+        slim_visual: bool,
+        effective_win_w: f32,
+        left_list_width: f32,
+        body_px: f32,
+        body_gap: f32,
+        right_pane_width: f32,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if slim_visual || !self.text_clean_popover_open {
+            return None;
+        }
+        let item = self.selected_item.as_ref()?;
+        if !clip_supports_text_clean(item.summary.kind, item.summary.subtype) {
+            return None;
+        }
+
+        let source_text = if item.full_text.is_empty() {
+            item.summary.preview_text.as_str()
+        } else {
+            item.full_text.as_str()
+        };
+
+        let weak_act = cx.weak_entity();
+        let weak_mode = cx.weak_entity();
+        let weak_hover = cx.weak_entity();
+        let callbacks = SharedTextCleanCallbacks {
+            on_action: Rc::new(move |action, window, cx| {
+                let _ = weak_act.update(cx, |panel, cx| {
+                    panel.text_clean_popover_open = false;
+                    panel.text_clean_hovered_kind = None;
+                    panel.execute_context_menu_action(action, window, cx);
+                });
+            }),
+            on_toggle_copy_only: Rc::new(move |copy_only, _window, cx| {
+                let _ = weak_mode.update(cx, |panel, cx| {
+                    if panel.text_clean_copy_only != copy_only {
+                        panel.text_clean_copy_only = copy_only;
+                        cx.notify();
+                    }
+                });
+            }),
+            on_hover_kind: Rc::new(move |kind, _window, cx| {
+                let _ = weak_hover.update(cx, |panel, cx| {
+                    if panel.text_clean_hovered_kind != kind {
+                        panel.text_clean_hovered_kind = kind;
+                        cx.notify();
+                    }
+                });
+            }),
+        };
+
+        let layout = compute_dual_pane_clean_popover_layout(
+            effective_win_w,
+            left_list_width,
+            body_px,
+            body_gap,
+            right_pane_width,
+            ui_scale,
+        );
+        let card = render_shared_text_clean_card(
+            &SharedTextCleanProps {
+                item_id: item.summary.id,
+                source_text,
+                copy_only: self.text_clean_copy_only,
+                hovered_kind: self.text_clean_hovered_kind,
+                ui_scale,
+                width_override: Some(layout.width),
+            },
+            palette,
+            &callbacks,
+        )
+        .absolute()
+        .bottom(px(layout.bottom))
+        .left(px(layout.left));
+
+        Some(dismissible_popover_backdrop(
+            "text-clean-popover-backdrop",
+            card,
+            cx.listener(|this, _, _, cx| {
+                this.text_clean_popover_open = false;
+                this.text_clean_hovered_kind = None;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.text_clean_popover_open = false;
+                this.text_clean_hovered_kind = None;
+                cx.notify();
+            }),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -259,21 +760,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_transform_strip_covers_all_13_kinds_with_unique_ids_and_exact_budget() {
+    fn shared_text_clean_card_covers_all_14_kinds_with_exact_geometry() {
         let mut ids = BTreeSet::new();
-        let all_kinds: Vec<TextTransformKind> = TextTransformKind::CORE_CLEANING
+        let grouped: Vec<TextTransformKind> = TextTransformKind::BASIC_CLEANING
             .iter()
-            .chain(TextTransformKind::EXTENDED_CLEANING.iter())
+            .chain(TextTransformKind::SYMBOL_AND_PATH.iter())
             .chain(TextTransformKind::DEVELOPER_NAMING.iter())
             .copied()
             .collect();
-        assert_eq!(all_kinds.len(), 13);
-        for kind in all_kinds {
+        assert_eq!(grouped.len(), 14);
+        assert_eq!(grouped.len(), TextTransformKind::ALL.len());
+        for kind in grouped {
             assert!(ids.insert(transform_chip_id(kind)));
-            assert!(!transform_chip_label(kind, true).is_empty());
-            assert!(!transform_chip_label(kind, false).is_empty());
+            assert!(!transform_chip_label(kind).is_empty());
         }
-        assert_eq!(CONTEXT_MENU_CLEAN_BLOCK_H, 90.0);
-        assert_eq!(compute_clean_transform_block_height(1.0), 90.0);
+        assert_eq!(compute_text_clean_card_size(1.0), (288.0, 267.0));
+        assert!(!clip_supports_text_clean(
+            ClipKind::Text,
+            SmartSubtype::Color
+        ));
+        assert!(clip_supports_text_clean(
+            ClipKind::Text,
+            SmartSubtype::Plain
+        ));
+    }
+
+    #[test]
+    fn live_preview_applies_swap_slashes_and_collapses_newlines() {
+        let swapped = compute_live_preview_line(
+            r"C:\Users\Guo\ClipboardX\src\main.rs",
+            Some(TextTransformKind::SwapSlashes),
+        );
+        assert_eq!(swapped, "C:/Users/Guo/ClipboardX/src/main.rs");
+
+        let idle = compute_live_preview_line("line1\r\nline2", None);
+        assert_eq!(idle, "line1↵line2");
+    }
+
+    #[test]
+    fn counterexample_narrow_dual_pane_275px_clean_popover_never_clips_right_edge_or_dock() {
+        let win_w = 640.0;
+        let body_px = 10.0;
+        let left_w = 335.0;
+        let body_gap = 10.0;
+        let right_w = win_w - body_px * 2.0 - left_w - body_gap;
+        assert_eq!(right_w, 275.0);
+
+        let layout =
+            compute_dual_pane_clean_popover_layout(win_w, left_w, body_px, body_gap, right_w, 1.0);
+        assert!(layout.left >= body_px + 6.0);
+        assert!(
+            layout.left + layout.width <= win_w - body_px - 6.0,
+            "clean popover right edge {} overflowed window right margin: {layout:?}",
+            layout.left + layout.width
+        );
+        let dock_h = estimate_text_action_dock_height_unscaled(right_w, 1.0);
+        assert!(
+            layout.bottom >= 46.0 + dock_h + DUAL_CLEAN_POPOVER_DOCK_AIR_GAP - 0.1,
+            "clean popover must float cleanly above the {dock_h}px Action Dock with 10px breathing room: {layout:?}"
+        );
+    }
+
+    #[test]
+    fn property_dual_pane_clean_popover_stays_within_window_bounds_across_all_sizes_and_scales() {
+        for scale in [0.9_f32, 1.0, 1.15, 1.25, 1.5] {
+            let body_px = spx(scale, 10.0);
+            let body_gap = spx(scale, 10.0);
+            for win_w in (640..=1200).step_by(40) {
+                let win_w_f = win_w as f32;
+                for left_w in (260..=360).step_by(20) {
+                    let left_w_f =
+                        (left_w as f32 * scale).min(win_w_f - body_px * 2.0 - body_gap - 200.0);
+                    let right_w = (win_w_f - body_px * 2.0 - left_w_f - body_gap).max(200.0);
+                    let layout = compute_dual_pane_clean_popover_layout(
+                        win_w_f, left_w_f, body_px, body_gap, right_w, scale,
+                    );
+                    let margin = spx(scale, 6.0);
+                    assert!(
+                        layout.left >= body_px + margin - 0.5,
+                        "left {} breached left safe edge at win={win_w_f}, scale={scale}",
+                        layout.left
+                    );
+                    assert!(
+                        layout.left + layout.width <= win_w_f - body_px - margin + 0.5,
+                        "right {} breached window edge {} at win={win_w_f}, left={left_w_f}, right={right_w}, scale={scale}",
+                        layout.left + layout.width,
+                        win_w_f - body_px - margin
+                    );
+                    let min_dock_top = spx(
+                        scale,
+                        46.0 + estimate_text_action_dock_height_unscaled(right_w, scale),
+                    );
+                    assert!(
+                        layout.bottom >= min_dock_top + spx(scale, 8.0),
+                        "bottom {} overlapped Action Dock top {min_dock_top} at right={right_w}, scale={scale}",
+                        layout.bottom
+                    );
+                }
+            }
+        }
     }
 }

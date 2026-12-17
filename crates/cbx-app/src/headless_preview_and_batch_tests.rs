@@ -95,6 +95,9 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
     assert!(vcx.debug_bounds("preview-img-fit-box").is_some());
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
     assert!(vcx.debug_bounds("topbar-batch-manage-btn").is_some());
     vcx.update(|window, cx| {
@@ -102,9 +105,9 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert!(vcx.debug_bounds("topbar-queue-record-btn").is_none());
-    assert!(vcx.debug_bounds("topbar-color-picker-btn").is_none());
-    assert!(vcx.debug_bounds("topbar-lan-drop-btn").is_none());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
+    assert!(vcx.debug_bounds("btn-compact").is_some());
+    assert!(vcx.debug_bounds("btn-settings").is_none());
     assert!(vcx.debug_bounds("topbar-batch-manage-btn").is_none());
 
     runtime.update_config(|c| {
@@ -230,6 +233,8 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     let history = vcx.read(|cx| workspace.read(cx).test_history());
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 4);
 
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
     click_debug_selector(&mut vcx, "topbar-batch-manage-btn", Modifiers::none());
     redraw_headless(&mut vcx);
     assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));

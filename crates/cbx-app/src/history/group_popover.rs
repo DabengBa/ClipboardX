@@ -139,6 +139,7 @@ impl HistoryPanel {
         if self.group_popover.open {
             self.close_group_popover_and_restore_focus(window, cx);
         } else {
+            self.close_transient_overlays_for_open();
             self.group_popover.open = true;
             self.group_popover.mode = GroupPopoverMode::Browse;
             self.group_popover.error_message = None;

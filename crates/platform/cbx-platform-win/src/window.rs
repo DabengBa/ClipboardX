@@ -105,8 +105,8 @@ mod frame {
         LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-        WM_SETICON,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
+        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -150,6 +150,7 @@ mod frame {
 
     pub(super) fn reset_main_window() {
         set_no_activate_click_mode(false);
+        global_window_chrome().set_main_os_size_move_active(false);
         layered_curtain::hide_freeze_curtain();
         // Unregister only the active role binding; keep pending-destroy HWND entries in
         // `global_subclass_chain_table()` until `WM_NCDESTROY` finishes propagating to GPUI.
@@ -187,6 +188,11 @@ mod frame {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ENTERSIZEMOVE {
+            global_window_chrome().set_main_os_size_move_active(true);
+        } else if msg == WM_EXITSIZEMOVE || msg == WM_NCDESTROY {
+            global_window_chrome().set_main_os_size_move_active(false);
+        }
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
         }
@@ -284,6 +290,11 @@ mod frame {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ENTERSIZEMOVE {
+            global_window_chrome().set_main_os_size_move_active(true);
+        } else if msg == WM_EXITSIZEMOVE || msg == WM_NCDESTROY {
+            global_window_chrome().set_main_os_size_move_active(false);
+        }
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
         }

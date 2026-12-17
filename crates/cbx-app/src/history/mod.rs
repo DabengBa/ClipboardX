@@ -21,6 +21,7 @@ mod shared_ui;
 mod tag_editor;
 #[cfg(test)]
 mod test_hooks;
+mod toolbox_popover;
 mod topbar_tooltips;
 mod undo;
 
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, ListItemStyle,
-    SmartSubtype, VaultEntryId, VaultRowMeta,
+    SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
 use cbx_shell_fsm::{SearchFocusTrigger, should_focus_search_input};
@@ -191,20 +192,20 @@ fn compute_drawer_layout(
     ui_scale: f32,
 ) -> DrawerLayoutMetrics {
     let open = dt.open.clamp(0.0, 1.0);
-    let pad = spx(ui_scale, 10.0);
-    let dual_col_gap = spx(ui_scale, 10.0);
+    let pad_x = spx(ui_scale, 10.0);
+    let dual_col_gap = spx(ui_scale, cbx_model::LayoutSpec::DUAL_COLUMN_GAP);
 
-    let pad_top = pad;
-    let pad_bottom = pad;
-    let body_px = pad;
-    let outer_gap = spx(ui_scale, 7.0);
+    let pad_top = lerp_f32(spx(ui_scale, 9.0), spx(ui_scale, 10.0), open);
+    let pad_bottom = spx(ui_scale, 9.0);
+    let body_px = pad_x;
+    let outer_gap = lerp_f32(spx(ui_scale, 6.0), spx(ui_scale, 7.0), open);
     let body_gap = lerp_f32(0.0, dual_col_gap, open);
 
-    let slim_inner_w = (dt.slim_w - pad * 2.0).max(120.0);
+    let slim_inner_w = (dt.slim_w - pad_x * 2.0).max(120.0);
     let avail_w = (dt.current_w - body_px * 2.0).max(120.0);
     let left_w = lerp_f32(slim_inner_w, left_list_width, open).min(avail_w);
     let right_viewport_w = (avail_w - left_w - body_gap).max(0.0);
-    let target_right_w = (dt.dual_w - pad * 2.0 - left_list_width - dual_col_gap).max(160.0);
+    let target_right_w = (dt.dual_w - pad_x * 2.0 - left_list_width - dual_col_gap).max(160.0);
     let right_opacity = ((open - 0.10) / 0.72).clamp(0.0, 1.0);
     let right_slide_x = 0.0;
     let extra_chrome_opacity = ((open - 0.25) / 0.65).clamp(0.0, 1.0);
@@ -254,6 +255,10 @@ pub struct HistoryPanel {
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover: GroupPopoverState,
+    pub(super) toolbox_popover_open: bool,
+    pub(super) text_clean_popover_open: bool,
+    pub(super) text_clean_copy_only: bool,
+    pub(super) text_clean_hovered_kind: Option<TextTransformKind>,
     pub(super) confirm_clear_open: bool,
     pub(super) batch_manage_mode: bool,
     pub(super) batch_group_modal_open: bool,
@@ -428,6 +433,10 @@ impl HistoryPanel {
             color_picker: None,
             lan_drop: None,
             group_popover: GroupPopoverState::default(),
+            toolbox_popover_open: false,
+            text_clean_popover_open: false,
+            text_clean_copy_only: false,
+            text_clean_hovered_kind: None,
             confirm_clear_open: false,
             batch_manage_mode: false,
             batch_group_modal_open: false,
@@ -547,6 +556,8 @@ impl HistoryPanel {
     pub fn is_editing_inline(&self) -> bool {
         self.is_editing_inline_form()
             || self.is_group_popover_open()
+            || self.is_toolbox_popover_open()
+            || self.text_clean_popover_open
             || self.confirm_clear_open
             || self.batch_group_modal_open
             || self.is_color_picker_open()
@@ -573,6 +584,19 @@ impl HistoryPanel {
             || self.runtime.has_active_modal_dialog()
     }
 
+    /// Closes all transient popovers and any open external context menu before opening another
+    /// overlay surface or switching rows, enforcing strict single-overlay mutual exclusion.
+    pub(super) fn close_transient_overlays_for_open(&mut self) {
+        self.close_toolbox_popover();
+        self.close_group_popover();
+        self.text_clean_popover_open = false;
+        self.text_clean_hovered_kind = None;
+        if self.external_context_anchor_row.is_some() {
+            self.external_context_anchor_row = None;
+            (self.on_request)(PanelRequest::CloseExternalContextMenu);
+        }
+    }
+
     /// Closes transient overlay popovers, clears multi-selection when the panel is unpinned, and
     /// zeroizes any revealed vault secret when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -580,12 +604,17 @@ impl HistoryPanel {
         let stopped_lan_drop = self.stop_lan_drop_server();
         let had = stopped_lan_drop
             || self.is_group_popover_open()
+            || self.is_toolbox_popover_open()
+            || self.text_clean_popover_open
             || self.confirm_clear_open
             || (clear_batch && (self.batch_manage_mode || !self.multi_selection.is_empty()))
             || self.batch_group_modal_open
             || self.color_picker.is_some()
             || self.revealed_vault_secret.is_some();
         self.close_group_popover();
+        self.close_toolbox_popover();
+        self.text_clean_popover_open = false;
+        self.text_clean_hovered_kind = None;
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         if clear_batch {
@@ -816,14 +845,26 @@ impl HistoryPanel {
     pub(super) fn current_list_row_stride(&self, cfg: &cbx_model::AppConfig) -> f32 {
         let (base_h, base_gap) = if self.active_tab == FilterTab::Accounts {
             if self.is_slim {
-                (cbx_model::LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT, 3.0)
+                (
+                    cbx_model::LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
+                    cbx_model::LayoutSpec::LIST_ROW_VAULT_GAP,
+                )
             } else {
-                (cbx_model::LayoutSpec::LIST_ROW_VAULT_HEIGHT, 3.0)
+                (
+                    cbx_model::LayoutSpec::LIST_ROW_VAULT_HEIGHT,
+                    cbx_model::LayoutSpec::LIST_ROW_VAULT_GAP,
+                )
             }
         } else if self.is_slim {
-            (cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT, 2.0)
+            (
+                cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT,
+                cbx_model::LayoutSpec::LIST_ROW_GAP,
+            )
         } else {
-            (cbx_model::LayoutSpec::LIST_ROW_HEIGHT, 2.0)
+            (
+                cbx_model::LayoutSpec::LIST_ROW_HEIGHT,
+                cbx_model::LayoutSpec::LIST_ROW_GAP,
+            )
         };
         cfg.scaled_list_row_stride_for(base_h, base_gap)
     }
@@ -946,14 +987,24 @@ impl Render for HistoryPanel {
         let show_right = drawer_layout.map_or(!self.is_slim, |l| l.show_right_drawer);
         let show_slim_locked_vault = !show_right && slim_visual && is_accounts && !vault_unlocked;
 
-        let pad_top = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.pad_top);
-        let pad_bottom = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.pad_bottom);
-        let body_px = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.body_px);
-        let outer_gap = drawer_layout.map_or(spx(ui_scale, 7.0), |l| l.outer_gap);
-        let body_gap = drawer_layout
-            .map_or(if show_right { spx(ui_scale, 10.0) } else { 0.0 }, |l| {
-                l.body_gap
+        let pad_top = drawer_layout
+            .map_or(spx(ui_scale, if slim_visual { 9.0 } else { 10.0 }), |l| {
+                l.pad_top
             });
+        let pad_bottom = drawer_layout.map_or(spx(ui_scale, 9.0), |l| l.pad_bottom);
+        let body_px = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.body_px);
+        let outer_gap = drawer_layout
+            .map_or(spx(ui_scale, if slim_visual { 6.0 } else { 7.0 }), |l| {
+                l.outer_gap
+            });
+        let body_gap = drawer_layout.map_or(
+            if show_right {
+                spx(ui_scale, cbx_model::LayoutSpec::DUAL_COLUMN_GAP)
+            } else {
+                0.0
+            },
+            |l| l.body_gap,
+        );
 
         let raw_win_w =
             (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
@@ -1045,6 +1096,8 @@ impl Render for HistoryPanel {
             is_compact_single_line: cfg.list_item_style == ListItemStyle::CompactSingleLine,
             has_update_badge,
             ui_scale,
+            left_list_width: drawer_layout.map_or(left_list_width, |l| l.left_w),
+            body_gap,
         };
 
         let top_bar = self.render_top_bar(&chrome, cx);
@@ -1072,6 +1125,19 @@ impl Render for HistoryPanel {
         let lan_drop_modal = self.render_lan_drop_modal(ui_scale, &palette, cx);
         let group_popover_overlay =
             self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
+        let toolbox_popover_overlay =
+            self.render_toolbox_popover_overlay(slim_visual, ui_scale, &palette, cx);
+        let text_clean_popover_overlay = self.render_text_clean_popover_overlay(
+            slim_visual,
+            effective_win_w,
+            left_list_width,
+            body_px,
+            body_gap,
+            right_pane_width,
+            ui_scale,
+            &palette,
+            cx,
+        );
 
         let row_drag_listener = {
             let weak_move = cx.weak_entity();
@@ -1211,6 +1277,8 @@ impl Render for HistoryPanel {
             .when_some(color_picker_modal, |el, modal| el.child(modal))
             .when_some(lan_drop_modal, |el, modal| el.child(modal))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
+            .when_some(toolbox_popover_overlay, |el, overlay| el.child(overlay))
+            .when_some(text_clean_popover_overlay, |el, overlay| el.child(overlay))
     }
 }
 
@@ -1235,9 +1303,9 @@ mod tests {
 
     #[test]
     fn fluid_drawer_layout_matches_exact_slim_and_dual_endpoints_without_overflow() {
-        let left_list_w = 316.0;
-        let slim_w = 336.0;
-        let dual_w = 768.0;
+        let left_list_w = 280.0;
+        let slim_w = 300.0;
+        let dual_w = 732.0;
 
         let at_slim = compute_drawer_layout(
             DrawerTransitionVisual {
@@ -1250,16 +1318,16 @@ mod tests {
             1.0,
         );
         assert!(!at_slim.show_right_drawer);
-        assert_eq!(at_slim.pad_top, 10.0);
-        assert_eq!(at_slim.pad_bottom, 10.0);
+        assert_eq!(at_slim.pad_top, 9.0);
+        assert_eq!(at_slim.pad_bottom, 9.0);
         assert_eq!(at_slim.body_px, 10.0);
-        assert_eq!(at_slim.outer_gap, 7.0);
+        assert_eq!(at_slim.outer_gap, 6.0);
         assert_eq!(at_slim.body_gap, 0.0);
-        assert_eq!(at_slim.left_w, 316.0);
+        assert_eq!(at_slim.left_w, 280.0);
         assert_eq!(at_slim.right_viewport_w, 0.0);
         assert_eq!(at_slim.extra_chrome_opacity, 0.0);
 
-        let mid_w = 552.0;
+        let mid_w = 516.0;
         let at_mid = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 0.5,
@@ -1271,7 +1339,7 @@ mod tests {
             1.0,
         );
         assert!(at_mid.show_right_drawer);
-        assert_eq!(at_mid.left_w, 316.0);
+        assert_eq!(at_mid.left_w, 280.0);
         assert!(at_mid.right_opacity > 0.0 && at_mid.right_opacity < 1.0);
         let used = at_mid.body_px * 2.0 + at_mid.left_w + at_mid.body_gap + at_mid.right_viewport_w;
         assert!((used - mid_w).abs() < 0.01);
@@ -1288,7 +1356,7 @@ mod tests {
         );
         assert!(at_dual.show_right_drawer);
         assert_eq!(at_dual.pad_top, 10.0);
-        assert_eq!(at_dual.pad_bottom, 10.0);
+        assert_eq!(at_dual.pad_bottom, 9.0);
         assert_eq!(at_dual.body_px, 10.0);
         assert_eq!(at_dual.outer_gap, 7.0);
         assert_eq!(at_dual.body_gap, 10.0);

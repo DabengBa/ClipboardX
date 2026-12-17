@@ -37,7 +37,49 @@ use crate::platform_bridge::{
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, FluidDrawerSpec, ShellMorphAnim};
-use crate::shell::{ActivePage, AppWorkspaceView, ShellController};
+use crate::shell::{
+    ActivePage, AppWorkspaceView, FloatingStage, ShellController, USER_RESIZE_ARMED,
+};
+
+/// Returns `true` whenever the user is interactively resizing (or in a Win32 OS size/move modal
+/// loop on) the main floating panel. Every blur-collapse, hover-leave timer, and capsule morph
+/// entry point checks this invariant so resizing can never collapse the panel into a stretched
+/// oversized capsule.
+pub(crate) fn is_main_window_user_resizing() -> bool {
+    USER_RESIZE_ARMED.load(std::sync::atomic::Ordering::Acquire)
+        || cbx_model::global_window_chrome().is_main_os_size_move_active()
+}
+
+/// Pure render-time invariant detecting a torn state where `stage == MiniCapsuleIdle` while the
+/// window still holds a full-panel footprint (`> 160px`) outside any active morph or locked-shell
+/// transition, preventing a stretched full-window white oval capsule from ever being drawn.
+///
+/// Triggers whenever either the authoritative native OS visual rect exceeds `160px`, or the user
+/// is actively resizing while the GPUI viewport exceeds `160px`, while leaving headless virtual
+/// capsule tests (`os_visual_size == None && !user_resizing`) untouched.
+pub(crate) const fn should_guard_oversized_capsule_render(
+    stage: FloatingStage,
+    has_morph: bool,
+    has_locked_rect: bool,
+    pending_stage_transition: bool,
+    user_resizing: bool,
+    viewport_visual_size: (f32, f32),
+    os_visual_size: Option<(f32, f32)>,
+) -> bool {
+    if !matches!(stage, FloatingStage::MiniCapsuleIdle)
+        || has_morph
+        || has_locked_rect
+        || pending_stage_transition
+    {
+        return false;
+    }
+    if let Some((os_w, os_h)) = os_visual_size
+        && (os_w > 160.0 || os_h > 160.0)
+    {
+        return true;
+    }
+    user_resizing && (viewport_visual_size.0 > 160.0 || viewport_visual_size.1 > 160.0)
+}
 
 /// Advances a monotonic generation counter and returns a shared cell plus the newly minted token.
 pub(super) fn bump_effect_gen(cell: &Rc<Cell<u64>>) -> (Rc<Cell<u64>>, u64) {
@@ -228,6 +270,38 @@ pub(super) struct MainWindowPlacement {
     pub(super) phys_h: i32,
     pub(super) shadow_scale_and_radius: Option<(f32, f32)>,
     pub(super) keep_topmost: bool,
+    /// Stage minimum logical visual size restored immediately after applying the target bounds
+    /// so full-panel windows never linger at the `38x38` capsule floor.
+    pub(super) restore_min_visual_size: Option<(f32, f32)>,
+}
+
+/// Evaluates which halves of a deferred main-window effect task remain current under decoupled
+/// geometry (`bounds_gen`) and focus/z-order (`focus_gen`) generation tokens.
+pub(super) const fn evaluate_placement_task_steps(
+    bounds_matches: bool,
+    focus_matches: bool,
+    has_placement: bool,
+    has_action: bool,
+) -> (bool, bool) {
+    (has_placement && bounds_matches, has_action && focus_matches)
+}
+
+/// Returns `true` when the actual OS visual rect after showing the main window drifted from the
+/// requested physical dimensions by more than `4px` (for example after a cold-start DPI or show
+/// transition) and requires an immediate reconciliation `SetWindowPos`.
+pub(super) const fn needs_post_show_bounds_reconciliation(
+    target_w: i32,
+    target_h: i32,
+    actual_rect: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    match actual_rect {
+        Some((l, t, r, b)) => {
+            let actual_w = r.saturating_sub(l);
+            let actual_h = b.saturating_sub(t);
+            actual_w.abs_diff(target_w) > 4 || actual_h.abs_diff(target_h) > 4
+        }
+        None => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,27 +330,44 @@ pub(super) fn passive_panel_show_action(
 }
 
 /// Defers OS main-window visual bounds, foreground activation, or non-activating topmost changes
-/// outside active GPUI `App` borrows, cancelling any superseded in-flight placement task.
+/// outside active GPUI `App` borrows using decoupled `bounds_gen` and `focus_gen` tokens so
+/// focus/topmost updates (`placement == None`) can never cancel an in-flight cold-start placement.
 pub(super) fn schedule_main_window_placement(
-    gen_cell: &Rc<Cell<u64>>,
+    bounds_gen_cell: &Rc<Cell<u64>>,
+    focus_gen_cell: &Rc<Cell<u64>>,
     placement: Option<MainWindowPlacement>,
     action: Option<MainWindowShowAction>,
     cx: &mut App,
 ) {
-    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    let bounds_guard = placement.map(|_| bump_effect_gen(bounds_gen_cell));
+    let focus_guard = action.map(|_| bump_effect_gen(focus_gen_cell));
     cx.spawn(async move |_| {
-        if guard_cell.get() != token {
+        let bounds_matches = bounds_guard
+            .as_ref()
+            .is_some_and(|(cell, token)| cell.get() == *token);
+        let focus_matches = focus_guard
+            .as_ref()
+            .is_some_and(|(cell, token)| cell.get() == *token);
+        let (run_placement, run_action) = evaluate_placement_task_steps(
+            bounds_matches,
+            focus_matches,
+            placement.is_some(),
+            action.is_some(),
+        );
+        if !run_placement && !run_action {
             return;
         }
         let platform = global_platform_bundle();
-        if let Some(spec) = placement {
+        let mut applied_before_show = false;
+        if run_placement && let Some(spec) = placement {
+            platform.window_frame.remember_main_window();
             platform
                 .window_frame
                 .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
             if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
                 sync_native_shadow_region_scaled(target_scale, visual_radius);
             }
-            let _ = platform.window_frame.apply_main_window_visual_bounds(
+            applied_before_show = platform.window_frame.apply_main_window_visual_bounds(
                 spec.x,
                 spec.y,
                 spec.phys_w,
@@ -284,26 +375,56 @@ pub(super) fn schedule_main_window_placement(
                 Some(spec.keep_topmost),
             );
         }
-        match action {
-            Some(MainWindowShowAction::Activate { keep_topmost }) => {
+        if run_action {
+            match action {
+                Some(MainWindowShowAction::Activate { keep_topmost }) => {
+                    platform
+                        .window_frame
+                        .bring_main_window_to_front(keep_topmost);
+                }
+                Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
+                    platform
+                        .window_frame
+                        .show_main_window_passive_key(keep_topmost);
+                }
+                Some(MainWindowShowAction::ShowNoActivate { keep_topmost }) => {
+                    platform
+                        .window_frame
+                        .show_main_window_no_activate(keep_topmost);
+                }
+                Some(MainWindowShowAction::TopmostOnly(topmost)) => {
+                    platform.window_frame.set_main_window_topmost(topmost);
+                }
+                None => {}
+            }
+        }
+        if run_placement
+            && let Some(spec) = placement
+            && bounds_guard
+                .as_ref()
+                .is_some_and(|(cell, token)| cell.get() == *token)
+        {
+            platform.window_frame.remember_main_window();
+            let actual_rect = platform.window_frame.main_window_visual_rect();
+            if !applied_before_show
+                || needs_post_show_bounds_reconciliation(spec.phys_w, spec.phys_h, actual_rect)
+            {
+                if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
+                    sync_native_shadow_region_scaled(target_scale, visual_radius);
+                }
+                let _ = platform.window_frame.apply_main_window_visual_bounds(
+                    spec.x,
+                    spec.y,
+                    spec.phys_w,
+                    spec.phys_h,
+                    Some(spec.keep_topmost),
+                );
+            }
+            if let Some((min_w, min_h)) = spec.restore_min_visual_size {
                 platform
                     .window_frame
-                    .bring_main_window_to_front(keep_topmost);
+                    .set_main_window_min_visual_size(min_w, min_h);
             }
-            Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
-                platform
-                    .window_frame
-                    .show_main_window_passive_key(keep_topmost);
-            }
-            Some(MainWindowShowAction::ShowNoActivate { keep_topmost }) => {
-                platform
-                    .window_frame
-                    .show_main_window_no_activate(keep_topmost);
-            }
-            Some(MainWindowShowAction::TopmostOnly(topmost)) => {
-                platform.window_frame.set_main_window_topmost(topmost);
-            }
-            None => {}
         }
     })
     .detach();
@@ -508,12 +629,14 @@ pub(super) fn handle_worker_ui_events(
 /// `window.remove_window()` only on compositors (such as native Wayland) where client-driven
 /// unmap/remap is unsupported.
 pub(super) fn schedule_main_window_hide(
-    gen_cell: &Rc<Cell<u64>>,
+    bounds_gen_cell: &Rc<Cell<u64>>,
+    focus_gen_cell: &Rc<Cell<u64>>,
     weak_ctrl: Weak<RefCell<ShellController>>,
     fallback_handle: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
-    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    let (guard_cell, token) = bump_effect_gen(bounds_gen_cell);
+    let _ = bump_effect_gen(focus_gen_cell);
     cx.spawn(async move |cx| {
         if guard_cell.get() != token {
             return;
@@ -1225,147 +1348,5 @@ impl BlindDragTracker {
 }
 
 #[cfg(test)]
-mod tests {
-    use cbx_model::WindowPopupPosition;
-    use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH};
-
-    use super::*;
-
-    #[test]
-    fn monotonic_effect_generation_advances_and_invalidates_older_tokens() {
-        let cell = Rc::new(Cell::new(0));
-        let (c1, t1) = bump_effect_gen(&cell);
-        assert_eq!(t1, 1);
-        assert_eq!(c1.get(), 1);
-
-        let (c2, t2) = bump_effect_gen(&cell);
-        assert_eq!(t2, 2);
-        assert_ne!(c1.get(), t1);
-        assert_eq!(c2.get(), t2);
-    }
-
-    #[test]
-    fn logical_rect_and_gpui_bounds_roundtrip_cleanly() {
-        let rect = LogicalRect::new(-52.0, 128.5, 784.0, 524.0);
-        let bounds = logical_rect_to_bounds(rect);
-        let roundtrip = bounds_to_logical_rect(bounds);
-        assert_eq!(roundtrip, rect);
-    }
-
-    #[test]
-    fn initial_popup_and_tray_bounds_include_active_shadow_padding() {
-        let work = Some((0, 0, 2880, 1728));
-        let monitors = [(0, 0, 2880, 1728)];
-        let scale = 1.5;
-        let pad = window_shadow_margin() * 2.0;
-
-        let placement = resolve_popup_physical_placement(
-            TargetMonitorInput {
-                mode: WindowPopupPosition::AutoEdge,
-                cursor_pos: Some((1000, 800)),
-                cursor_work_area: work,
-                caret_rect: None,
-                caret_work_area: None,
-                remembered_origin: None,
-                fallback_work_area: work,
-                all_work_areas: &monitors,
-            },
-            680.0,
-            420.0,
-            |_| scale,
-        );
-        let popup = compute_initial_popup_window_bounds(placement);
-        assert!(popup.is_some());
-        if let Some(b) = popup {
-            assert_eq!(f32::from(b.size.width), 680.0 + pad);
-            assert_eq!(f32::from(b.size.height), 420.0 + pad);
-        }
-
-        let tray = compute_initial_tray_menu_bounds(2600, 1700, work, scale);
-        assert!(tray.is_some());
-        if let Some(tb) = tray {
-            assert_eq!(f32::from(tb.size.width), TRAY_MENU_WIDTH + pad);
-            assert_eq!(f32::from(tb.size.height), TRAY_MENU_HEIGHT + pad);
-        }
-    }
-
-    #[test]
-    fn remember_last_across_mixed_dpi_monitors_preserves_full_logical_bounds() {
-        let screen_a_200 = (0, 0, 3840, 2080);
-        let screen_b_100 = (3840, 0, 5760, 1040);
-        let monitors = [screen_a_200, screen_b_100];
-        let pad = window_shadow_margin() * 2.0;
-
-        let placement = resolve_popup_physical_placement(
-            TargetMonitorInput {
-                mode: WindowPopupPosition::RememberLast,
-                cursor_pos: Some((4500, 500)),
-                cursor_work_area: Some(screen_b_100),
-                caret_rect: None,
-                caret_work_area: None,
-                remembered_origin: Some((800, 400)),
-                fallback_work_area: Some(screen_b_100),
-                all_work_areas: &monitors,
-            },
-            336.0,
-            520.0,
-            |work| {
-                if work == Some(screen_a_200) { 2.0 } else { 1.0 }
-            },
-        );
-        assert_eq!(placement.scale, 2.0);
-        assert_eq!(placement.phys_w, 672);
-        assert_eq!(placement.phys_h, 1040);
-
-        let bounds = compute_initial_popup_window_bounds(placement);
-        assert!(bounds.is_some());
-        if let Some(b) = bounds {
-            assert_eq!(f32::from(b.size.width), 336.0 + pad);
-            assert_eq!(f32::from(b.size.height), 520.0 + pad);
-            assert_eq!(f32::from(b.origin.x), 400.0 - window_shadow_margin());
-            assert_eq!(f32::from(b.origin.y), 200.0 - window_shadow_margin());
-        }
-    }
-
-    #[test]
-    fn stage_min_visual_size_locks_slim_and_dual_while_freeing_capsule_morphs() {
-        use cbx_model::AppConfig;
-        assert_eq!(
-            AppWorkspaceView::stage_min_visual_size(true, true),
-            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
-        );
-        assert_eq!(
-            AppWorkspaceView::stage_min_visual_size(true, false),
-            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
-        );
-        assert_eq!(
-            AppWorkspaceView::stage_min_visual_size(false, false),
-            (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
-        );
-        assert_eq!(
-            AppWorkspaceView::stage_min_visual_size(false, true),
-            (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
-        );
-    }
-
-    #[test]
-    fn counterexample_passive_panel_show_action_respects_always_on_top_false() {
-        for from_hover in [false, true] {
-            for keep_topmost in [false, true] {
-                let action = passive_panel_show_action(keep_topmost, from_hover);
-                match action {
-                    MainWindowShowAction::ShowNoActivate {
-                        keep_topmost: actual,
-                    }
-                    | MainWindowShowAction::ShowPassiveKey {
-                        keep_topmost: actual,
-                    } => assert_eq!(
-                        actual, keep_topmost,
-                        "keep_topmost={keep_topmost}, from_hover={from_hover}"
-                    ),
-                    other => panic!("unexpected show action: {other:?}"),
-                }
-            }
-        }
-    }
-}
+#[path = "effect_executor_tests.rs"]
+mod tests;

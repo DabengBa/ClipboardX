@@ -142,6 +142,7 @@ pub struct ThemePalette {
     pub bg_keycap_muted: Hsla,
     pub bg_input: Hsla,
     pub bg_code: Hsla,
+    pub divider_subtle: Hsla,
     pub toggle_off: Hsla,
     pub scrollbar_track: Hsla,
     pub scrollbar_thumb: Hsla,
@@ -152,6 +153,7 @@ pub struct ThemePalette {
     pub text_placeholder: Hsla,
     pub accent_blue: Hsla,
     pub accent_blue_soft: Hsla,
+    pub accent_blue_ink: Hsla,
     pub accent_green: Hsla,
     pub accent_green_soft: Hsla,
     pub accent_green_ink: Hsla,
@@ -160,8 +162,10 @@ pub struct ThemePalette {
     pub accent_amber_ink: Hsla,
     pub accent_purple: Hsla,
     pub accent_purple_soft: Hsla,
+    pub accent_purple_ink: Hsla,
     pub accent_red: Hsla,
     pub accent_red_soft: Hsla,
+    pub accent_red_ink: Hsla,
     pub accent_on_primary: Hsla,
     pub shadow_primary_alpha: f32,
     pub shadow_tight_alpha: f32,
@@ -246,6 +250,7 @@ impl ThemePalette {
             bg_keycap_muted: hex_to_hsla(tokens.bg_keycap_muted, 1.0),
             bg_input: hex_to_hsla(tokens.bg_input, 1.0),
             bg_code: hex_to_hsla(tokens.bg_code, 1.0),
+            divider_subtle: hex_to_hsla(tokens.divider_subtle, 1.0),
             toggle_off: hex_to_hsla(tokens.toggle_off, 1.0),
             scrollbar_track: hex_to_hsla(tokens.scrollbar_track, 1.0),
             scrollbar_thumb: hex_to_hsla(tokens.scrollbar_thumb, 1.0),
@@ -256,6 +261,7 @@ impl ThemePalette {
             text_placeholder: hex_to_hsla(tokens.text_placeholder, 1.0),
             accent_blue: hex_to_hsla(tokens.accent_blue, 1.0),
             accent_blue_soft: hex_to_hsla(tokens.accent_blue_soft, 1.0),
+            accent_blue_ink: hex_to_hsla(tokens.accent_blue_ink, 1.0),
             accent_green: hex_to_hsla(tokens.accent_green, 1.0),
             accent_green_soft: hex_to_hsla(tokens.accent_green_soft, 1.0),
             accent_green_ink: hex_to_hsla(tokens.accent_green_ink, 1.0),
@@ -264,8 +270,10 @@ impl ThemePalette {
             accent_amber_ink: hex_to_hsla(tokens.accent_amber_ink, 1.0),
             accent_purple: hex_to_hsla(tokens.accent_purple, 1.0),
             accent_purple_soft: hex_to_hsla(tokens.accent_purple_soft, 1.0),
+            accent_purple_ink: hex_to_hsla(tokens.accent_purple_ink, 1.0),
             accent_red: hex_to_hsla(tokens.accent_red, 1.0),
             accent_red_soft: hex_to_hsla(tokens.accent_red_soft, 1.0),
+            accent_red_ink: hex_to_hsla(tokens.accent_red_ink, 1.0),
             accent_on_primary: hex_to_hsla(tokens.accent_on_primary, 1.0),
             shadow_primary_alpha: f32::from(tokens.shadow_primary_alpha) / 255.0,
             shadow_tight_alpha: f32::from(tokens.shadow_tight_alpha) / 255.0,
@@ -275,10 +283,10 @@ impl ThemePalette {
     /// Resolves `(background, foreground)` colors for a semantic [`BadgeTone`].
     pub fn badge_tone_colors(&self, tone: BadgeTone) -> (Hsla, Hsla) {
         match tone {
-            BadgeTone::Purple => (self.accent_purple_soft, self.accent_purple),
+            BadgeTone::Purple => (self.accent_purple_soft, self.accent_purple_ink),
             BadgeTone::Green => (self.accent_green_soft, self.accent_green_ink),
             BadgeTone::Amber => (self.accent_amber_soft, self.accent_amber_ink),
-            BadgeTone::Blue => (self.accent_blue_soft, self.accent_blue),
+            BadgeTone::Blue => (self.accent_blue_soft, self.accent_blue_ink),
             BadgeTone::Slate => (self.bg_keycap, self.text_secondary),
             BadgeTone::Ink => {
                 if self.is_dark {
@@ -293,7 +301,7 @@ impl ThemePalette {
                     )
                 }
             }
-            BadgeTone::Red => (self.accent_red_soft, self.accent_red),
+            BadgeTone::Red => (self.accent_red_soft, self.accent_red_ink),
         }
     }
 
@@ -419,6 +427,7 @@ impl ThemePalette {
             bg_keycap_muted: lerp_hsla(from.bg_keycap_muted, to.bg_keycap_muted, p),
             bg_input: lerp_hsla(from.bg_input, to.bg_input, p),
             bg_code: lerp_hsla(from.bg_code, to.bg_code, p),
+            divider_subtle: lerp_hsla(from.divider_subtle, to.divider_subtle, p),
             toggle_off: lerp_hsla(from.toggle_off, to.toggle_off, p),
             scrollbar_track: lerp_hsla(from.scrollbar_track, to.scrollbar_track, p),
             scrollbar_thumb: lerp_hsla(from.scrollbar_thumb, to.scrollbar_thumb, p),
@@ -429,6 +438,7 @@ impl ThemePalette {
             text_placeholder: lerp_hsla(from.text_placeholder, to.text_placeholder, p),
             accent_blue: lerp_hsla(from.accent_blue, to.accent_blue, p),
             accent_blue_soft: lerp_hsla(from.accent_blue_soft, to.accent_blue_soft, p),
+            accent_blue_ink: lerp_hsla(from.accent_blue_ink, to.accent_blue_ink, p),
             accent_green: lerp_hsla(from.accent_green, to.accent_green, p),
             accent_green_soft: lerp_hsla(from.accent_green_soft, to.accent_green_soft, p),
             accent_green_ink: lerp_hsla(from.accent_green_ink, to.accent_green_ink, p),
@@ -437,8 +447,10 @@ impl ThemePalette {
             accent_amber_ink: lerp_hsla(from.accent_amber_ink, to.accent_amber_ink, p),
             accent_purple: lerp_hsla(from.accent_purple, to.accent_purple, p),
             accent_purple_soft: lerp_hsla(from.accent_purple_soft, to.accent_purple_soft, p),
+            accent_purple_ink: lerp_hsla(from.accent_purple_ink, to.accent_purple_ink, p),
             accent_red: lerp_hsla(from.accent_red, to.accent_red, p),
             accent_red_soft: lerp_hsla(from.accent_red_soft, to.accent_red_soft, p),
+            accent_red_ink: lerp_hsla(from.accent_red_ink, to.accent_red_ink, p),
             accent_on_primary: lerp_hsla(from.accent_on_primary, to.accent_on_primary, p),
             shadow_primary_alpha: lerp_f32(from.shadow_primary_alpha, to.shadow_primary_alpha, p),
             shadow_tight_alpha: lerp_f32(from.shadow_tight_alpha, to.shadow_tight_alpha, p),

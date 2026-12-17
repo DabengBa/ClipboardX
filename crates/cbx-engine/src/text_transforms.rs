@@ -16,6 +16,7 @@ pub fn apply_text_transform(input: &str, kind: TextTransformKind) -> String {
         TextTransformKind::Uppercase => input.to_uppercase(),
         TextTransformKind::MergePdfLines => merge_pdf_hard_wrapped_lines(input),
         TextTransformKind::DeduplicateSortLines => deduplicate_and_sort_lines(input),
+        TextTransformKind::SwapSlashes => swap_path_slashes(input),
         TextTransformKind::EscapeQuotes => escape_string_quotes(input),
         TextTransformKind::UnescapeQuotes => unescape_string_quotes(input),
         TextTransformKind::CamelCase
@@ -100,6 +101,18 @@ pub fn deduplicate_and_sort_lines(input: &str) -> String {
         }
     }
     unique.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+/// Converts path separators bidirectionally: if `input` contains any backslash (`\`),
+/// converts all `\` to `/`; otherwise converts all `/` to `\`.
+pub fn swap_path_slashes(input: &str) -> String {
+    if input.contains('\\') {
+        input.replace('\\', "/")
+    } else if input.contains('/') {
+        input.replace('/', "\\")
+    } else {
+        input.to_owned()
+    }
 }
 
 /// Escapes backslashes, double quotes, tabs, and newlines as a valid string literal body.
@@ -312,6 +325,25 @@ mod tests {
             TextTransformKind::UnescapeQuotes,
         );
         assert_eq!(unescaped, "say \"hi\"\nnext\tline");
+
+        assert_eq!(
+            apply_text_transform(
+                r"C:\Users\Guo\ClipboardX\src\main.rs",
+                TextTransformKind::SwapSlashes
+            ),
+            "C:/Users/Guo/ClipboardX/src/main.rs"
+        );
+        assert_eq!(
+            apply_text_transform(
+                "C:/Users/Guo/ClipboardX/src/main.rs",
+                TextTransformKind::SwapSlashes
+            ),
+            r"C:\Users\Guo\ClipboardX\src\main.rs"
+        );
+        assert_eq!(
+            apply_text_transform("no-slashes-here", TextTransformKind::SwapSlashes),
+            "no-slashes-here"
+        );
     }
 
     proptest! {
@@ -320,6 +352,19 @@ mod tests {
             let escaped = escape_string_quotes(&s);
             let roundtripped = unescape_string_quotes(&format!("\"{escaped}\""));
             prop_assert_eq!(roundtripped, s);
+        }
+
+        #[test]
+        fn proptest_swap_slashes_is_involution_for_uniform_slash_paths(
+            parts in prop::collection::vec("[A-Za-z0-9_.-]{1,12}", 2..6),
+            use_backslash in any::<bool>(),
+        ) {
+            let sep = if use_backslash { "\\" } else { "/" };
+            let joined = parts.join(sep);
+            let once = swap_path_slashes(&joined);
+            let twice = swap_path_slashes(&once);
+            prop_assert_ne!(&once, &joined);
+            prop_assert_eq!(twice, joined);
         }
     }
 }

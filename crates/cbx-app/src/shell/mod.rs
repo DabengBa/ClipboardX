@@ -62,6 +62,10 @@ use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::tray_menu::TrayMenuCommand;
 
+pub(super) use effect_executor::{
+    is_main_window_user_resizing, should_guard_oversized_capsule_render,
+};
+
 /// Armed exclusively while the user is dragging one of the 8 border/corner resize handles so
 /// programmatic stage transitions never overwrite persisted custom panel dimensions.
 pub(super) static USER_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
@@ -97,6 +101,7 @@ pub(super) enum ShellAction {
     CapsuleExpandFull,
     WakeStandby,
     ContextPopupAction(crate::history::ContextMenuAction),
+    ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
     ContextPopupDismissed,
     ColorLoupeFinished(crate::shell::color_loupe::ColorLoupeOutcome),
 }
@@ -162,7 +167,8 @@ pub struct ShellController {
     pub(super) capsule_hidden_for_fullscreen: bool,
     pub(super) last_fullscreen_check_at: Option<Instant>,
     pub(super) last_applied_topmost: Option<bool>,
-    pub(super) window_placement_gen: Rc<Cell<u64>>,
+    pub(super) window_bounds_gen: Rc<Cell<u64>>,
+    pub(super) window_focus_gen: Rc<Cell<u64>>,
     pub(super) hover_op_gen: Rc<Cell<u64>>,
     pub(super) mouse_hold_fsm: MouseHoldTriggerFsm,
     pub(super) mouse_hold_epoch: Instant,
@@ -171,6 +177,21 @@ pub struct ShellController {
 }
 
 impl ShellController {
+    fn schedule_placement(
+        &self,
+        placement: Option<MainWindowPlacement>,
+        action: Option<MainWindowShowAction>,
+        cx: &mut App,
+    ) {
+        schedule_main_window_placement(
+            &self.window_bounds_gen,
+            &self.window_focus_gen,
+            placement,
+            action,
+            cx,
+        );
+    }
+
     /// Launches the background adaptive event pump and opens the initial floating panel
     /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
     pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
@@ -247,7 +268,8 @@ impl ShellController {
             capsule_hidden_for_fullscreen: false,
             last_fullscreen_check_at: None,
             last_applied_topmost: None,
-            window_placement_gen: Rc::new(Cell::new(0)),
+            window_bounds_gen: Rc::new(Cell::new(0)),
+            window_focus_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             mouse_hold_epoch: Instant::now(),
@@ -517,6 +539,13 @@ impl ShellController {
                         live_scale,
                         primary_logical,
                     );
+                    let target_is_dual =
+                        open_settings_immediately || currently_on_settings || !cfg.is_compact_mode;
+                    let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
+                        false,
+                        target_is_dual,
+                        cfg.effective_slim_width(),
+                    ));
                     let target_bounds =
                         placement
                             .visual_origin
@@ -530,23 +559,13 @@ impl ShellController {
                                     LayoutSpec::WINDOW_RADIUS,
                                 )),
                                 keep_topmost,
+                                restore_min_visual_size: restore_min,
                             });
-                    schedule_main_window_placement(
-                        &self.window_placement_gen,
-                        target_bounds,
-                        Some(show_act),
-                        cx,
-                    );
+                    self.schedule_placement(target_bounds, Some(show_act), cx);
                 } else if !was_capsule_standby {
-                    schedule_main_window_placement(
-                        &self.window_placement_gen,
-                        None,
-                        Some(show_act),
-                        cx,
-                    );
+                    self.schedule_placement(None, Some(show_act), cx);
                 } else {
-                    schedule_main_window_placement(
-                        &self.window_placement_gen,
+                    self.schedule_placement(
                         None,
                         Some(MainWindowShowAction::TopmostOnly(keep_topmost)),
                         cx,
@@ -810,6 +829,14 @@ impl ShellController {
                                 passive_panel_show_action(keep_topmost, false)
                             }
                         };
+                        let target_is_dual = latest_settings.is_some()
+                            || open_settings_immediately
+                            || !latest_cfg.is_compact_mode;
+                        let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
+                            false,
+                            target_is_dual,
+                            latest_cfg.effective_slim_width(),
+                        ));
                         let target_bounds = settled_placement.visual_origin.map(|(px_x, px_y)| {
                             MainWindowPlacement {
                                 x: px_x,
@@ -821,14 +848,10 @@ impl ShellController {
                                     LayoutSpec::WINDOW_RADIUS,
                                 )),
                                 keep_topmost,
+                                restore_min_visual_size: restore_min,
                             }
                         });
-                        schedule_main_window_placement(
-                            &shell.window_placement_gen,
-                            target_bounds,
-                            Some(show_act),
-                            cx,
-                        );
+                        shell.schedule_placement(target_bounds, Some(show_act), cx);
                         if settled_passive_key_hook {
                             shell.last_window_focused = false;
                             shell.awaiting_initial_focus = false;
@@ -985,14 +1008,16 @@ impl ShellController {
                 self.runtime.platform.window_frame.reset_main_window();
             }
         } else {
-            let _ = bump_effect_gen(&self.window_placement_gen);
+            let _ = bump_effect_gen(&self.window_bounds_gen);
+            let _ = bump_effect_gen(&self.window_focus_gen);
         }
         for image in full_images {
             release_gpu_image(image, None, cx);
         }
         if fallback_handle.is_some() {
             schedule_main_window_hide(
-                &self.window_placement_gen,
+                &self.window_bounds_gen,
+                &self.window_focus_gen,
                 self.weak_self.clone(),
                 fallback_handle,
                 cx,
@@ -1024,7 +1049,8 @@ impl ShellController {
 
     /// Permanently tears down the resident main window on application exit.
     fn destroy_main_window(&mut self, cx: &mut App) {
-        let _ = bump_effect_gen(&self.window_placement_gen);
+        let _ = bump_effect_gen(&self.window_bounds_gen);
+        let _ = bump_effect_gen(&self.window_focus_gen);
         self.main_window_opening = false;
         self.pending_open_standby = false;
         self.main_window_hidden = false;
@@ -1137,8 +1163,7 @@ impl ShellController {
                             pinned,
                         );
                         self.last_applied_topmost = Some(topmost);
-                        schedule_main_window_placement(
-                            &self.window_placement_gen,
+                        self.schedule_placement(
                             None,
                             Some(MainWindowShowAction::TopmostOnly(topmost)),
                             cx,
@@ -1177,6 +1202,13 @@ impl ShellController {
                             });
                         });
                     }
+                }
+                ShellAction::ContextPopupCardResized(card) => {
+                    self.context_hover_tracker.update_menu_card(
+                        card,
+                        self.runtime.platform.display.cursor_screen_pos(),
+                        Instant::now(),
+                    );
                 }
                 ShellAction::ContextPopupDismissed => {
                     self.close_external_context_menu(cx);
@@ -1374,8 +1406,7 @@ impl ShellController {
                         is_pinned,
                     );
                     self.last_applied_topmost = Some(topmost);
-                    schedule_main_window_placement(
-                        &self.window_placement_gen,
+                    self.schedule_placement(
                         None,
                         Some(MainWindowShowAction::TopmostOnly(topmost)),
                         cx,

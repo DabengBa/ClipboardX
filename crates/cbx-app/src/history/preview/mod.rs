@@ -1,6 +1,7 @@
 //! Right-pane smart preview island assembling precomputed content analysis,
 //! semantic smart cards, type-specific preview bodies, and the responsive Action Dock.
 
+mod action_dock;
 mod header_footer;
 pub mod media_file;
 pub mod semantic_cards;
@@ -27,7 +28,9 @@ use gpui_kit::{AnyElement, App, Entity, FontWeight, Pixels, Point, SharedString,
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
 
-use self::header_footer::{render_clean_action_bar, render_clean_top_meta};
+pub(crate) use self::action_dock::estimate_text_action_dock_height_unscaled;
+use self::action_dock::render_clean_action_bar;
+use self::header_footer::render_clean_top_meta;
 pub(crate) use self::media_file::{extract_file_paths_from_item, format_file_paths_for_copy};
 use self::media_file::{render_files_main, render_image_main};
 use self::semantic_cards::{
@@ -90,6 +93,7 @@ pub type PointAppAction = Rc<dyn Fn(Point<Pixels>, &mut App)>;
 pub type StringAction = Rc<dyn Fn(String)>;
 pub type SnippetCopyAction = Rc<dyn Fn(SharedString, String, &mut App)>;
 pub type SaveImageAction = Rc<dyn Fn(ClipItemId, &mut App)>;
+pub type ToggleTopPinAction = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
 
 /// Actions emitted from interactive buttons inside the right preview pane.
 #[derive(Clone)]
@@ -107,6 +111,7 @@ pub struct PreviewCallbacks {
     pub on_image_pan_end: AppAction,
     pub on_run_ocr: Rc<dyn Fn(ClipItemId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
+    pub on_toggle_top_pin: ToggleTopPinAction,
     pub on_pin_to_screen: Rc<dyn Fn(ClipItemId)>,
     pub on_jump_to_timeline: ClipWindowAction,
     pub on_edit_alias: WindowAction,
@@ -114,6 +119,7 @@ pub struct PreviewCallbacks {
     pub on_edit_content: WindowAction,
     pub on_restore_original: ClipWindowAction,
     pub on_open_external_editor: Rc<dyn Fn(ClipItemId)>,
+    pub on_toggle_text_clean: AppAction,
     pub on_delete: SaveImageAction,
     pub on_toggle_reveal_sensitive: AppAction,
 }
@@ -498,7 +504,7 @@ pub fn render_preview_card(
     };
 
     let bottom_actions = custom_bottom_dock
-        .unwrap_or_else(|| render_clean_action_bar(item, &props, palette, callbacks));
+        .unwrap_or_else(|| render_clean_action_bar(item, prep, &props, palette, callbacks));
     div()
         .size_full()
         .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
@@ -558,10 +564,10 @@ fn render_main_section(
                 item,
                 prep,
                 copied_badge,
+                props.mask_sensitive && !props.reveal_sensitive,
                 ui_scale,
                 palette,
                 &callbacks.on_copy_snippet,
-                &callbacks.on_open_url,
             ),
             SmartSubtype::Jwt => render_jwt_card(
                 prep,

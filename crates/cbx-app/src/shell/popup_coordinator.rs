@@ -192,7 +192,8 @@ impl ShellController {
                 self.main_window_hidden = false;
                 self.pending_open_standby = false;
                 schedule_main_window_placement(
-                    &self.window_placement_gen,
+                    &self.window_bounds_gen,
+                    &self.window_focus_gen,
                     capsule_bounds,
                     Some(MainWindowShowAction::ShowNoActivate { keep_topmost: true }),
                     cx,
@@ -417,7 +418,33 @@ impl ShellController {
         {
             self.hover_preview_pending = None;
             self.hover_preview_aim_deferred = false;
-            self.context_hovered_preview_req = req_opt.filter(|r| !r.immediate);
+            let next_hover = req_opt.filter(|r| !r.immediate);
+            self.context_hovered_preview_req = next_hover;
+            if let Some(req) = next_hover
+                && !self.context_popup_opening
+            {
+                let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+                let over_popup = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .is_cursor_over_tray_menu()
+                    .or_else(|| {
+                        self.context_hover_tracker
+                            .is_cursor_over_menu_card(cursor_pos)
+                    })
+                    .unwrap_or(false);
+                if let Some(cbx_shell_fsm::ExternalContextHoverAction::DismissAndPreviewRow {
+                    target_row,
+                }) = self.context_hover_tracker.observe_and_decide(
+                    Some(req.row_index),
+                    over_popup,
+                    cursor_pos,
+                    Instant::now(),
+                ) {
+                    self.dismiss_context_menu_and_switch_hover(target_row, cx);
+                }
+            }
             return;
         }
         match req_opt {

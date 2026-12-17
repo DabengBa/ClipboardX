@@ -491,6 +491,17 @@ impl HistoryPanel {
                     runtime_pin.notify_ui(UiEvent::HistoryUpdated);
                 }
             }),
+            on_toggle_top_pin: Rc::new({
+                let weak_top_pin = cx.weak_entity();
+                move |id, currently_pinned, cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_top_pin.update(cx, |panel, cx| {
+                        panel.toggle_top_pin_and_follow(id, currently_pinned, cx);
+                    });
+                }
+            }),
             on_pin_to_screen: Rc::new({
                 let on_req_pin_screen = Rc::clone(&self.on_request);
                 move |id| {
@@ -556,6 +567,20 @@ impl HistoryPanel {
                         return;
                     }
                     runtime_ext.open_in_external_editor(id);
+                }
+            }),
+            on_toggle_text_clean: Rc::new({
+                let weak_clean = cx.weak_entity();
+                move |cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_clean.update(cx, |panel, cx| {
+                        let will_open = !panel.text_clean_popover_open;
+                        panel.close_transient_overlays_for_open();
+                        panel.text_clean_popover_open = will_open;
+                        cx.notify();
+                    });
                 }
             }),
             on_delete: Rc::new(move |id, cx| {

@@ -97,7 +97,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if is_blind_dragging() {
+        if is_blind_dragging() || crate::shell::is_main_window_user_resizing() {
             return false;
         }
         let mut left_window = false;
@@ -179,6 +179,9 @@ impl AppWorkspaceView {
     /// Smoothly morphs the active floating panel directly into the floating liquid-glass
     /// mini-capsule (`38x58` vertical or `58x38` top-docked horizontal).
     pub fn enter_mini_capsule_idle(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if crate::shell::is_main_window_user_resizing() {
+            return;
+        }
         if self.stage == FloatingStage::MiniCapsuleIdle {
             if self.pending_stage_transition
                 || self.window_geom_task.is_some()
@@ -385,6 +388,7 @@ impl AppWorkspaceView {
                 phys_h,
                 shadow_scale_and_radius: Some((scale, CAPSULE_IDLE_RADIUS)),
                 keep_topmost: true,
+                restore_min_visual_size: Some((CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)),
             })
         } else {
             sync_native_shadow_region_scaled(fallback_scale, CAPSULE_IDLE_RADIUS);
@@ -407,6 +411,14 @@ impl AppWorkspaceView {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if crate::shell::is_main_window_user_resizing() {
+            let _ = self.cancel_pending_geometry();
+            self.stage = FloatingStage::FullPanel;
+            self.hover_expanded_panel = false;
+            self.sync_stage_min_visual_size(cx);
+            cx.notify();
+            return;
+        }
         let (capsule_w, capsule_h) = capsule_size;
         self.geom_gen = self.geom_gen.wrapping_add(1);
         let geom_token = self.geom_gen;
@@ -461,6 +473,14 @@ impl AppWorkspaceView {
                 let _ = win_handle.update(cx, |_, _, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
+                            return;
+                        }
+                        if crate::shell::is_main_window_user_resizing() {
+                            let _ = ws.cancel_pending_geometry();
+                            ws.stage = FloatingStage::FullPanel;
+                            ws.hover_expanded_panel = false;
+                            ws.sync_stage_min_visual_size(cx);
+                            cx.notify();
                             return;
                         }
                         still_valid = true;
@@ -565,6 +585,14 @@ impl AppWorkspaceView {
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
                     if ws.geom_gen != geom_token {
+                        return;
+                    }
+                    if crate::shell::is_main_window_user_resizing() {
+                        let _ = ws.cancel_pending_geometry();
+                        ws.stage = FloatingStage::FullPanel;
+                        ws.hover_expanded_panel = false;
+                        ws.sync_stage_min_visual_size(cx);
+                        cx.notify();
                         return;
                     }
                     still_valid = true;

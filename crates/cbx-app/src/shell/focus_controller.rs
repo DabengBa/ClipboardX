@@ -1,7 +1,6 @@
 //! Focus arbitration, caret-follow screen probing, blur-to-standby lifecycle, and
 //! progressive two-tier standby memory reclamation (`10s` light / `60s` deep).
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
@@ -37,7 +36,7 @@ use crate::shell::effect_executor::{
     MainWindowShowAction, bump_effect_gen, schedule_hover_popup_restore_main_focus,
     schedule_main_window_placement,
 };
-use crate::shell::{FloatingStage, ShellController, USER_RESIZE_ARMED};
+use crate::shell::{FloatingStage, ShellController};
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
 /// popup positioning is configured.
@@ -346,7 +345,8 @@ impl ShellController {
     /// drawables, `MetalAtlas`, and view hierarchy, then schedules a post-deallocation allocator
     /// trim once asynchronous native `close` / `autorelease` cleanup finishes.
     fn teardown_hidden_main_window_for_deep_idle(&mut self, cx: &mut App) {
-        let (guard_cell, token) = bump_effect_gen(&self.window_placement_gen);
+        let (guard_cell, token) = bump_effect_gen(&self.window_bounds_gen);
+        let _ = bump_effect_gen(&self.window_focus_gen);
         self.main_window_hidden = false;
         self.last_applied_topmost = None;
         if let Some((handle, _)) = self.active_window.take() {
@@ -494,7 +494,8 @@ impl ShellController {
         );
         self.last_applied_topmost = Some(keep_topmost);
         schedule_main_window_placement(
-            &self.window_placement_gen,
+            &self.window_bounds_gen,
+            &self.window_focus_gen,
             None,
             Some(MainWindowShowAction::Activate { keep_topmost }),
             cx,
@@ -850,7 +851,12 @@ impl ShellController {
 
         let mut left_window = false;
         let has_modal = self.runtime.has_active_modal_dialog();
-        let mut blur_exempt = on_settings || window_pinned || has_modal || context_popup_present;
+        let user_resizing = crate::shell::is_main_window_user_resizing();
+        if user_resizing {
+            self.blur_started_at = None;
+        }
+        let mut blur_exempt =
+            on_settings || window_pinned || has_modal || context_popup_present || user_resizing;
         let desired_topmost = resolve_visible_panel_topmost(on_settings, has_modal, window_pinned);
         if self.last_applied_topmost != Some(desired_topmost) {
             self.last_applied_topmost = Some(desired_topmost);
@@ -940,7 +946,7 @@ impl ShellController {
 
         let in_open_blur_suppress_window =
             self.suppress_blur_until.is_some_and(|until| now < until);
-        let resize_armed = USER_RESIZE_ARMED.load(Ordering::Acquire);
+        let resize_armed = crate::shell::is_main_window_user_resizing();
         let clicked_outside =
             !resize_armed && cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
         let passive_hook_supported = static_capabilities().supports_passive_overlay_key_hook();
@@ -984,7 +990,7 @@ impl ShellController {
             });
         }
 
-        if !any_mouse_down {
+        if !any_mouse_down && !cbx_model::global_window_chrome().is_main_os_size_move_active() {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
                     ws.commit_user_resize_if_armed(window, cx);

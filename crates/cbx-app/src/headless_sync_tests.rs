@@ -344,9 +344,12 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
     assert!(vcx.read(|cx| history.read(cx).test_lan_drop_session_info().is_none()));
     assert!(vcx.debug_bounds("lan-drop-modal").is_none());
-    assert!(vcx.debug_bounds("topbar-lan-drop-btn").is_some());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
 
-    // 2. Click topbar button to open LAN QR quick-drop modal on demand.
+    // 2. Open the quick toolbox and click LAN QR quick-drop on demand.
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
+    assert!(vcx.debug_bounds("topbar-lan-drop-btn").is_some());
     click_selector(&mut vcx, "topbar-lan-drop-btn");
     redraw(&mut vcx);
 
@@ -446,6 +449,8 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     );
 
     // 7. Re-open and dismiss with `Escape` key -> also immediately releases bound TCP port.
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
     click_selector(&mut vcx, "topbar-lan-drop-btn");
     redraw(&mut vcx);
     let esc_port = vcx
@@ -500,6 +505,8 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     }
 
     // 9. Verify hiding / collapsing workspace panel immediately stops any open LAN drop listener.
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
     click_selector(&mut vcx, "topbar-lan-drop-btn");
     redraw(&mut vcx);
     let hide_port = vcx

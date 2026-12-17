@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use cbx_engine::{compute_color_formats, parse_url_parts};
-use cbx_model::{ClipItem, ClipItemId};
+use cbx_model::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
     parse_hex_str_hsla, spx, was_blind_drag_consumed,
@@ -15,7 +15,7 @@ use gpui_kit::{AnyElement, App, FontWeight, Hsla, SharedString, StyledText, div,
 use crate::platform_bridge::ui_weight_bold;
 
 use super::text_code::tokens_to_highlights;
-use super::{PreparedPreview, PreviewCallbacks, SnippetCopyAction, StringAction};
+use super::{PreparedPreview, PreviewCallbacks, SnippetCopyAction};
 
 pub(super) fn is_zh_locale() -> bool {
     crate::i18n::current_locale()
@@ -77,7 +77,7 @@ pub(super) fn smart_card_primary_btn(
         .cursor_pointer()
         .h(px(spx(ui_scale, 26.0)))
         .px(px(spx(ui_scale, 10.0)))
-        .rounded(px(spx(ui_scale, 8.0)))
+        .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
         .bg(if active_copied {
             palette.accent_green
         } else {
@@ -115,7 +115,7 @@ pub(super) fn smart_card_secondary_btn(
         .cursor_pointer()
         .h(px(spx(ui_scale, 26.0)))
         .px(px(spx(ui_scale, 9.0)))
-        .rounded(px(spx(ui_scale, 8.0)))
+        .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
         .bg(if active_copied {
             palette.accent_green_soft
         } else {
@@ -413,17 +413,17 @@ fn format_url_preview_display(clean_url: &str) -> String {
     super::truncate_preview_block(clean_url, 80, 8_000)
 }
 
-/// Renders the URL component breakdown and tracking-parameter sanitizer card.
+/// Renders the lightweight URL preview card (`HostRow` + wrapped scrollable `UrlWell` +
+/// cool-gray `QueryParamsSection` rows with subtle amber `Cleaned` micro-chips).
 pub(super) fn render_url_card(
     item: &ClipItem,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    mask_sensitive_title: bool,
     ui_scale: f32,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
-    on_open_url: &StringAction,
 ) -> AnyElement {
-    let zh = is_zh_locale();
     let raw_url = item.full_text.trim().to_owned();
     let parsed = prep
         .url_parts
@@ -434,23 +434,15 @@ pub(super) fn render_url_card(
     } else {
         prep.url_clean.clone()
     };
-    let is_https = parsed.scheme.eq_ignore_ascii_case("https");
-    let stripped_count = prep.semantic.stripped_tracking_params.len();
     let has_params = !parsed.params.is_empty();
     let header_title = url_card_header_title(&parsed.host, &clean_url);
     let display_url = format_url_preview_display(&clean_url);
     let url_scroll_max_h = url_card_scroll_max_height(has_params, ui_scale);
-    let markdown_link = format!(
-        "[{}]({})",
-        if parsed.host.is_empty() {
-            "link"
-        } else {
-            parsed.host.as_str()
-        },
-        clean_url
-    );
+    let source_window_title = (!mask_sensitive_title)
+        .then_some(prep.source_window_title.as_deref())
+        .flatten();
 
-    let mut query_list = div().w_full().flex().flex_col().gap(px(spx(ui_scale, 4.0)));
+    let mut query_list = div().w_full().flex().flex_col().gap(px(spx(ui_scale, 5.0)));
     for (idx, (k, v)) in parsed.params.iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
         let v_copy = v.clone();
@@ -458,21 +450,22 @@ pub(super) fn render_url_card(
         let row_key_click = row_key.clone();
         let show_copied = copied_badge == Some(row_key.as_ref());
         let is_tracking = cbx_engine::is_tracking_query_key(k);
+
         query_list = query_list.child(
             div()
                 .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .h(px(spx(ui_scale, 22.0)))
                 .flex_shrink_0()
-                .rounded(px(spx(ui_scale, 7.0)))
+                .rounded(px(spx(ui_scale, DsRadius::PILL)))
                 .bg(if show_copied {
                     palette.accent_green_soft
                 } else {
-                    palette.bg_control_secondary
+                    palette.bg_surface
                 })
                 .hover(|s| s.opacity(0.88))
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 5.0)))
+                .px(px(spx(ui_scale, 8.0)))
                 .on_click(move |_, _, cx| cb(row_key_click.clone(), v_copy.clone(), cx))
                 .flex()
                 .items_center()
@@ -480,14 +473,15 @@ pub(super) fn render_url_card(
                 .gap(px(spx(ui_scale, 8.0)))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(spx(ui_scale, DsType::MONO_CAPTION_PX)))
+                        .line_height(px(spx(ui_scale, DsType::MONO_CAPTION_LH)))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(if is_tracking {
-                            palette.accent_amber_ink
+                            palette.text_muted
                         } else {
-                            palette.accent_blue
+                            palette.accent_blue_ink
                         })
                         .child(k.clone()),
                 )
@@ -495,113 +489,107 @@ pub(super) fn render_url_card(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .text_color(if show_copied {
-                            palette.accent_green_ink
-                        } else if is_tracking {
-                            palette.text_muted
-                        } else {
-                            palette.text_primary
-                        })
-                        .truncate()
-                        .text_right()
-                        .child(if show_copied {
-                            format!("{} ✓", crate::t!("preview.copied"))
-                        } else if is_tracking {
-                            if zh {
-                                format!("{v} · 追踪参数")
-                            } else {
-                                format!("{v} · tracking")
-                            }
-                        } else {
-                            v.clone()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(spx(ui_scale, 6.0)))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_family(mono_font_family())
+                                .text_size(px(spx(ui_scale, DsType::MONO_CAPTION_PX)))
+                                .line_height(px(spx(ui_scale, DsType::MONO_CAPTION_LH)))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(if show_copied {
+                                    palette.accent_green_ink
+                                } else if is_tracking {
+                                    palette.text_placeholder
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .truncate()
+                                .text_right()
+                                .child(if show_copied {
+                                    format!("{} ✓", crate::t!("preview.copied"))
+                                } else {
+                                    v.clone()
+                                }),
+                        )
+                        .when(is_tracking && !show_copied, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .h(px(spx(ui_scale, 14.0)))
+                                    .px(px(spx(ui_scale, 4.0)))
+                                    .rounded(px(spx(ui_scale, DsRadius::KEYCAP)))
+                                    .bg(palette.accent_amber_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                                    .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.accent_amber_ink)
+                                    .child(crate::t!("preview.url_param_cleaned").to_string()),
+                            )
                         }),
                 ),
         );
     }
 
-    let clean_copied = copied_badge == Some("url-btn-clean");
-    let md_copied = copied_badge == Some("url-btn-md");
-    let open_target = clean_url.clone();
-    let clean_for_btn = clean_url.clone();
-    let cb_open = Rc::clone(on_open_url);
-    let cb_clean = Rc::clone(on_copy_snippet);
-    let cb_md = Rc::clone(on_copy_snippet);
-
-    let card_title = if zh {
-        "URL 链接解析卡"
-    } else {
-        "URL Inspector Card"
-    };
-    let (badge_txt, badge_bg, badge_fg) = if is_https {
-        (
-            "HTTPS · SAFE",
-            palette.accent_green_soft,
-            palette.accent_green_ink,
-        )
-    } else {
-        ("HTTP · URL", palette.accent_blue_soft, palette.accent_blue)
-    };
-    let open_label = if zh {
-        "浏览器打开".to_owned()
-    } else {
-        crate::t!("url.open_browser").to_string()
-    };
-    let copy_clean_label = if clean_copied {
-        format!("{} ✓", crate::t!("preview.copied"))
-    } else if zh {
-        "复制纯链接".to_owned()
-    } else {
-        "Clean URL".to_owned()
-    };
-    let copy_md_label = if md_copied {
-        format!("{} ✓", crate::t!("preview.copied"))
-    } else {
-        "Markdown".to_owned()
-    };
-
-    let proto_tag = format!(
-        "{} {}",
-        if zh { "协议" } else { "Scheme" },
-        parsed.scheme.to_uppercase()
-    );
-
-    bento_subcard(12.0, 14.0, 9.0, 12.0, ui_scale, palette)
+    bento_subcard(12.0, 14.0, 10.0, DsRadius::CARD, ui_scale, palette)
         .id("preview-url-card")
         .debug_selector(|| "preview-url-card".to_owned())
         .h_full()
         .overflow_hidden()
-        .child(smart_card_header(
-            card_title, badge_txt, badge_bg, badge_fg, ui_scale, palette,
-        ))
+        // HostRow: 14/20 Bold blue ink host + optional muted window title
+        .child(
+            div()
+                .w_full()
+                .h(px(spx(ui_scale, 20.0)))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(spx(ui_scale, DsType::TITLE_PX)))
+                        .line_height(px(spx(ui_scale, DsType::TITLE_LH)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.accent_blue_ink)
+                        .truncate()
+                        .child(header_title),
+                )
+                .when_some(source_window_title, |row, win_title| {
+                    row.child(
+                        div()
+                            .id("preview-source-window-title")
+                            .debug_selector(|| "preview-source-window-title".to_owned())
+                            .max_w(px(spx(ui_scale, 150.0)))
+                            .flex_shrink_0()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_placeholder)
+                            .truncate()
+                            .child(win_title.to_owned()),
+                    )
+                }),
+        )
+        // UrlWell: recessed monospace wrapped URL container with bounded vertical scroll
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .when(has_params, |el| el.flex_shrink_0())
                 .when(!has_params, |el| el.flex_shrink(1.0).min_h_0())
-                .rounded(px(spx(ui_scale, 9.0)))
-                .bg(palette.bg_control_secondary)
+                .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
+                .bg(palette.bg_recessed)
                 .py(px(spx(ui_scale, 8.0)))
                 .px(px(spx(ui_scale, 10.0)))
-                .flex()
-                .flex_col()
-                .gap(px(spx(ui_scale, 4.0)))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 15.0)))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.accent_blue)
-                        .truncate()
-                        .child(header_title),
-                )
                 .child(
                     div()
                         .id("preview-url-full-scroll")
@@ -609,7 +597,6 @@ pub(super) fn render_url_card(
                         .w_full()
                         .min_w_0()
                         .min_h_0()
-                        .flex_shrink(1.0)
                         .max_h(px(url_scroll_max_h))
                         .overflow_y_scroll()
                         .child(
@@ -619,130 +606,46 @@ pub(super) fn render_url_card(
                                 .w_full()
                                 .min_w_0()
                                 .font_family(mono_font_family())
-                                .text_size(px(spx(ui_scale, 10.0)))
-                                .line_height(px(spx(ui_scale, 14.5)))
+                                .text_size(px(spx(ui_scale, DsType::MONO_CAPTION_PX)))
+                                .line_height(px(spx(ui_scale, DsType::MONO_CAPTION_LH)))
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(palette.text_secondary)
                                 .whitespace_normal()
                                 .child(display_url),
                         ),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(spx(ui_scale, 6.0)))
-                .child(
-                    div()
-                        .px(px(spx(ui_scale, 7.0)))
-                        .py(px(spx(ui_scale, 2.0)))
-                        .rounded(px(spx(ui_scale, 5.0)))
-                        .bg(if is_https {
-                            palette.accent_green_soft
-                        } else {
-                            palette.bg_control_secondary
-                        })
-                        .text_size(px(spx(ui_scale, 9.0)))
-                        .line_height(px(spx(ui_scale, 12.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_https {
-                            palette.accent_green_ink
-                        } else {
-                            palette.text_secondary
-                        })
-                        .child(proto_tag),
-                )
-                .when(stripped_count > 0, |row| {
-                    let clean_tag = if zh {
-                        "参数已净化".to_owned()
-                    } else {
-                        "Sanitized".to_owned()
-                    };
-                    let strip_tag =
-                        crate::t!("preview.semantic_tracking_stripped", count = stripped_count)
-                            .to_string();
-                    row.child(
-                        div()
-                            .px(px(spx(ui_scale, 7.0)))
-                            .py(px(spx(ui_scale, 2.0)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.accent_blue_soft)
-                            .text_size(px(spx(ui_scale, 9.0)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_blue)
-                            .child(clean_tag),
-                    )
-                    .child(
-                        div()
-                            .px(px(spx(ui_scale, 7.0)))
-                            .py(px(spx(ui_scale, 2.0)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.bg_control_secondary)
-                            .text_size(px(spx(ui_scale, 9.0)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .child(strip_tag),
-                    )
-                }),
-        )
-        .when(!parsed.params.is_empty(), |el| {
+        // QueryParamsSection: hint header + cool-gray rows
+        .when(has_params, |el| {
             el.child(
                 div()
-                    .id("preview-url-params-scroll")
-                    .debug_selector(|| "preview-url-params-scroll".to_owned())
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(query_list),
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(palette.text_placeholder)
+                            .child(crate::t!("preview.url_params_hint").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("preview-url-params-scroll")
+                            .debug_selector(|| "preview-url-params-scroll".to_owned())
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(query_list),
+                    ),
             )
         })
-        .when(parsed.params.is_empty(), |el| {
-            el.child(div().flex_1().min_h_0())
-        })
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(spx(ui_scale, 6.0)))
-                .child(smart_card_primary_btn(
-                    "url-btn-open",
-                    open_label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_| cb_open(open_target.clone()),
-                ))
-                .child(smart_card_secondary_btn(
-                    "url-btn-clean",
-                    copy_clean_label,
-                    clean_copied,
-                    ui_scale,
-                    palette,
-                    move |cx| {
-                        cb_clean(
-                            SharedString::from("url-btn-clean"),
-                            clean_for_btn.clone(),
-                            cx,
-                        )
-                    },
-                ))
-                .child(smart_card_secondary_btn(
-                    "url-btn-md",
-                    copy_md_label,
-                    md_copied,
-                    ui_scale,
-                    palette,
-                    move |cx| cb_md(SharedString::from("url-btn-md"), markdown_link.clone(), cx),
-                )),
-        )
         .into_any_element()
 }
 

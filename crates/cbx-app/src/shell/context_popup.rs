@@ -1,13 +1,14 @@
-//! Standalone borderless external context-menu popup window positioned outside the slim
-//! single-column panel, aligning its top edge with the right-clicked row start and flipping
-//! automatically between the right and left exterior sides according to available screen space.
+//! Standalone borderless external context-menu popup window anchored beside the triggering
+//! row (or beside the right Action Dock "More" button in dual-pane mode), supporting a
+//! hover-triggered cascading submenu for the shared 14-action text cleaning panel inside the
+//! same transparent overlay window for zero focus flicker across Windows, macOS, and Linux.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use cbx_model::{AppWindowRole, ScreenRect};
+use cbx_model::{AppWindowRole, ScreenRect, TextTransformKind, global_window_chrome};
 use cbx_shell_fsm::{
     ExternalContextHoverAction, ExternalContextMenuCloseInput, HoverCardRect, PanelFocusMode,
     should_close_external_context_menu,
@@ -20,9 +21,12 @@ use gpui_kit::{
 };
 
 use crate::focus_driver::focus_raw_handle;
-use crate::history::clean_transform_strip::ContextActionDispatch;
+use crate::history::clean_transform_strip::{
+    ContextActionDispatch, SharedTextCleanCallbacks, SharedTextCleanProps,
+    compute_text_clean_card_size, render_shared_text_clean_card,
+};
 use crate::history::overlays::{
-    BuiltContextMenu, ContextMenuAction, compute_context_menu_height,
+    BuiltContextMenu, CleanSubmenuHoverCb, ContextMenuAction, compute_context_menu_height,
     render_standalone_context_menu_card,
 };
 use crate::platform_bridge::{
@@ -33,18 +37,22 @@ use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
 use crate::shell::{ShellAction, ShellController};
 
-/// Logical horizontal gap separating the slim main panel outer edge and the external context menu.
+/// Logical horizontal gap separating the anchor edge and the external context menu.
 pub const EXTERNAL_CONTEXT_PANEL_GAP: f32 = 6.0;
 
+/// Logical horizontal gap between the main context menu and its hover cascading submenu.
+const CASCADING_SUBMENU_GAP: f32 = 6.0;
+
+/// Grace delay before closing the hover cascading submenu when moving off its trigger row.
+const SUBMENU_CLOSE_GRACE_MS: u64 = 150;
+
 /// Computes the physical visual `(x, y, placed_on_left)` origin for the external context menu:
-/// 1. Vertical axis (primary invariant): aligns the top of the menu card directly with `row_top_y`
-///    (the starting Y coordinate of the right-clicked row), clamping upward only if the bottom of
-///    the menu would overflow `work_area.3 - edge_margin`.
-/// 2. Horizontal axis (automatic side selection): places the menu to the right of `main_rect`
-///    (`main_rect.2 + gap`) whenever sufficient room exists; otherwise flips to the left exterior
-///    side (`main_rect.0 - gap - menu_w`), e.g. when the slim panel is docked along the right edge.
+/// 1. Vertical axis: aligns the top of the menu card directly with `row_top_y`, clamping upward
+///    only if the bottom of the menu would overflow `work_area.3 - edge_margin`.
+/// 2. Horizontal axis: places the menu to the right of `anchor_rect` (`anchor_rect.2 + gap`)
+///    whenever sufficient room exists; otherwise flips to the left exterior side.
 pub fn compute_external_context_menu_origin(
-    main_rect: ScreenRect,
+    anchor_rect: ScreenRect,
     row_top_y: i32,
     menu_w: i32,
     menu_h: i32,
@@ -62,10 +70,10 @@ pub fn compute_external_context_menu_origin(
     let min_y = work_area.1 + margin;
     let max_y = (work_area.3 - margin - h).max(min_y);
 
-    let right_candidate = main_rect.2 + g;
-    let left_candidate = main_rect.0 - g - w;
+    let right_candidate = anchor_rect.2 + g;
+    let left_candidate = anchor_rect.0 - g - w;
     let space_right = (work_area.2 - margin) - right_candidate;
-    let space_left = (main_rect.0 - g) - min_x;
+    let space_left = (anchor_rect.0 - g) - min_x;
 
     let (raw_x, placed_on_left) = if space_right >= w {
         (right_candidate, false)
@@ -80,7 +88,171 @@ pub fn compute_external_context_menu_origin(
     (vis_x, vis_y, placed_on_left)
 }
 
-/// Computes the logical visual `(width, height)` of the external context menu card at `ui_scale`.
+/// Physical layout geometry of the single transparent window hosting both the stationary main
+/// context menu and its hover cascading submenu slot.
+///
+/// On custom-shadow hosts (`window_shadow_margin() > 0.0`, i.e. Windows and macOS), the window is
+/// pre-allocated once at these union bounds so toggling the submenu performs zero window resizes
+/// or moves while `main_card` stays pixel-locked at `main_origin` and unused transparent pixels
+/// pass pointer hit-tests through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CascadingSubmenuLayout {
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
+    pub submenu_on_left: bool,
+    pub main_offset_x: i32,
+    pub main_offset_y: i32,
+    pub sub_offset_x: i32,
+    pub sub_offset_y: i32,
+    pub bridge_offset_x: i32,
+    pub bridge_offset_y: i32,
+    pub bridge_w: i32,
+    pub bridge_h: i32,
+}
+
+impl CascadingSubmenuLayout {
+    /// Returns the stationary physical screen rectangle occupied by the main context menu card.
+    pub const fn main_rect_screen(&self, mw: i32, mh: i32) -> ScreenRect {
+        let l = self.window_x + self.main_offset_x;
+        let t = self.window_y + self.main_offset_y;
+        (l, t, l + mw, t + mh)
+    }
+
+    /// Returns the combined physical screen rectangle covering the cascading submenu card and
+    /// its transparent hover corridor bridge to the main context menu.
+    pub fn submenu_and_bridge_rect_screen(&self, sw: i32, sh: i32) -> ScreenRect {
+        let sl = self.window_x + self.sub_offset_x;
+        let st = self.window_y + self.sub_offset_y;
+        let sr = sl + sw;
+        let sb = st + sh;
+        let bl = self.window_x + self.bridge_offset_x;
+        let bt = self.window_y + self.bridge_offset_y;
+        let br = bl + self.bridge_w;
+        let bb = bt + self.bridge_h;
+        (sl.min(bl), st.min(bt), sr.max(br), sb.max(bb))
+    }
+
+    /// Returns the exact physical hit-test rectangles active when the cascading submenu is
+    /// `submenu_open` (`true`: main card + submenu/bridge; `false`: main card only, passing
+    /// clicks through the empty transparent submenu slot).
+    pub fn hit_rects(
+        &self,
+        mw: i32,
+        mh: i32,
+        sw: i32,
+        sh: i32,
+        submenu_open: bool,
+    ) -> (ScreenRect, Option<ScreenRect>) {
+        let main = self.main_rect_screen(mw, mh);
+        let secondary = submenu_open.then(|| self.submenu_and_bridge_rect_screen(sw, sh));
+        (main, secondary)
+    }
+
+    /// Returns the [`HoverCardRect`] reported to `ExternalContextHoverTracker` for `submenu_open`.
+    pub fn hover_card_rect(
+        &self,
+        mw: i32,
+        mh: i32,
+        submenu_open: bool,
+        main_placed_on_left: bool,
+    ) -> HoverCardRect {
+        if submenu_open {
+            HoverCardRect::from_i32(
+                self.window_x,
+                self.window_y,
+                self.window_x + self.window_w,
+                self.window_y + self.window_h,
+                main_placed_on_left,
+            )
+        } else {
+            let (l, t, r, b) = self.main_rect_screen(mw, mh);
+            HoverCardRect::from_i32(l, t, r, b, main_placed_on_left)
+        }
+    }
+}
+
+/// Computes the combined transparent overlay frame hosting both the main menu (kept pinned at
+/// its exact screen origin `main_origin`) and the cascading submenu beside it.
+///
+/// When `prefer_left` is `true` (because the main context menu itself opened to the left of a
+/// right-docked panel), the submenu expands further left away from the main panel whenever room
+/// permits so it never overlaps the panel. When `prefer_left` is `false`, it prefers expanding
+/// further right and flips left only near the right monitor edge.
+pub fn compute_cascading_submenu_layout(
+    main_origin: (i32, i32),
+    main_size: (i32, i32),
+    sub_size: (i32, i32),
+    work_area: ScreenRect,
+    gap: i32,
+    edge_margin: i32,
+    prefer_left: bool,
+) -> CascadingSubmenuLayout {
+    let (mx, my) = main_origin;
+    let (mw, mh) = (main_size.0.max(1), main_size.1.max(1));
+    let (sw, sh) = (sub_size.0.max(1), sub_size.1.max(1));
+    let g = gap.max(0);
+    let margin = edge_margin.max(0);
+
+    let min_x = work_area.0 + margin;
+    let max_right = work_area.2 - margin;
+    let min_y = work_area.1 + margin;
+    let max_y = (work_area.3 - margin - sh).max(min_y);
+
+    let right_x = mx + mw + g;
+    let left_x = mx - g - sw;
+    let space_right = max_right - right_x;
+    let space_left = (mx - g) - min_x;
+
+    let (sub_x, submenu_on_left) = if prefer_left {
+        if space_left >= sw {
+            (left_x, true)
+        } else if space_right >= sw || space_right > space_left {
+            (right_x.min((max_right - sw).max(min_x)), false)
+        } else {
+            (left_x.max(min_x), true)
+        }
+    } else if space_right >= sw {
+        (right_x, false)
+    } else if space_left >= sw || space_left > space_right {
+        (left_x.max(min_x), true)
+    } else {
+        (right_x.min((max_right - sw).max(min_x)), false)
+    };
+
+    let sub_y = my.clamp(min_y, max_y);
+    let union_x = mx.min(sub_x);
+    let union_y = my.min(sub_y);
+    let union_right = (mx + mw).max(sub_x + sw);
+    let union_bottom = (my + mh).max(sub_y + sh);
+
+    let (bridge_l, bridge_r) = if submenu_on_left {
+        ((sub_x + sw).min(mx), (sub_x + sw).max(mx))
+    } else {
+        ((mx + mw).min(sub_x), (mx + mw).max(sub_x))
+    };
+    let bridge_t = union_y;
+    let bridge_b = union_bottom;
+
+    CascadingSubmenuLayout {
+        window_x: union_x,
+        window_y: union_y,
+        window_w: (union_right - union_x).max(1),
+        window_h: (union_bottom - union_y).max(1),
+        submenu_on_left,
+        main_offset_x: (mx - union_x).max(0),
+        main_offset_y: (my - union_y).max(0),
+        sub_offset_x: (sub_x - union_x).max(0),
+        sub_offset_y: (sub_y - union_y).max(0),
+        bridge_offset_x: (bridge_l - union_x).max(0),
+        bridge_offset_y: (bridge_t - union_y).max(0),
+        bridge_w: (bridge_r - bridge_l).max(0),
+        bridge_h: (bridge_b - bridge_t).max(0),
+    }
+}
+
+/// Computes the logical visual `(width, height)` of the main external context menu card at `ui_scale`.
 pub(crate) fn external_context_menu_visual_size(
     menu: &BuiltContextMenu,
     ui_scale: f32,
@@ -90,11 +262,35 @@ pub(crate) fn external_context_menu_visual_size(
     (w, h)
 }
 
-/// Standalone borderless popup window hosting the external right-click context menu.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopupPlacementAnchor {
+    main_origin_phys: (i32, i32),
+    main_size_phys: (i32, i32),
+    sub_size_phys: (i32, i32),
+    scale: f32,
+    main_placed_on_left: bool,
+    work_area: ScreenRect,
+    activate_popup: bool,
+    /// Pre-allocated fixed transparent canvas on custom-shadow platforms (Windows & macOS) so
+    /// hovering the cascading submenu toggles visibility in-place with zero OS resize or move.
+    fixed_canvas: Option<CascadingSubmenuLayout>,
+}
+
+/// Standalone borderless popup window hosting the external right-click context menu and its
+/// hover-triggered side-by-side cascading text-cleaning submenu.
 pub(crate) struct ExternalContextPopupView {
     runtime: Rc<AppRuntime>,
     menu: BuiltContextMenu,
+    clean_submenu_open: bool,
+    submenu_on_left: bool,
+    main_offset_y_log: f32,
+    sub_offset_y_log: f32,
+    clean_copy_only: bool,
+    clean_hovered_kind: Option<TextTransformKind>,
+    close_submenu_gen: u64,
+    placement: Option<PopupPlacementAnchor>,
     on_select: Rc<dyn Fn(ContextMenuAction)>,
+    on_card_resized: Rc<dyn Fn(HoverCardRect)>,
     on_dismiss: Rc<dyn Fn()>,
     focus_handle: FocusHandle,
 }
@@ -106,23 +302,190 @@ impl Focusable for ExternalContextPopupView {
 }
 
 impl ExternalContextPopupView {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "external context popup binds runtime, built menu, placement anchor, action/resize/dismiss callbacks, and GPUI window context"
+    )]
     pub(crate) fn new(
         runtime: Rc<AppRuntime>,
         menu: BuiltContextMenu,
+        placement: Option<PopupPlacementAnchor>,
         on_select: Rc<dyn Fn(ContextMenuAction)>,
+        on_card_resized: Rc<dyn Fn(HoverCardRect)>,
         on_dismiss: Rc<dyn Fn()>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
+        let initial_submenu_on_left = placement.is_some_and(|p| {
+            p.fixed_canvas
+                .map_or(p.main_placed_on_left, |fc| fc.submenu_on_left)
+        });
         Self {
             runtime,
             menu,
+            clean_submenu_open: false,
+            submenu_on_left: initial_submenu_on_left,
+            main_offset_y_log: 0.0,
+            sub_offset_y_log: 0.0,
+            clean_copy_only: false,
+            clean_hovered_kind: None,
+            close_submenu_gen: 0,
+            placement,
             on_select,
+            on_card_resized,
             on_dismiss,
             focus_handle,
         }
+    }
+
+    fn set_clean_submenu_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_submenu_gen = self.close_submenu_gen.wrapping_add(1);
+        if open && self.menu.clean_source.is_none() {
+            return;
+        }
+        if self.clean_submenu_open == open {
+            return;
+        }
+        self.clean_submenu_open = open;
+        if !open {
+            self.clean_hovered_kind = None;
+            self.main_offset_y_log = 0.0;
+            self.sub_offset_y_log = 0.0;
+        }
+
+        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let (main_w_log, main_h_log) = external_context_menu_visual_size(&self.menu, ui_scale);
+        let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);
+        let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
+        let shadow_margin = window_shadow_margin();
+        let pad_log = shadow_margin * 2.0;
+
+        if let Some(p) = self.placement {
+            // Fast path on Windows/macOS custom-shadow hosts: the transparent dual-slot canvas is
+            // already allocated at its exact final bounds, so toggling the submenu performs ZERO
+            // window resizes and ZERO `SetWindowPos` moves — completely eliminating jitter, width
+            // clipping, and panel-gap drift.
+            if let Some(fc) = p.fixed_canvas {
+                self.submenu_on_left = fc.submenu_on_left;
+                let (mw, mh) = p.main_size_phys;
+                let (sw, sh) = p.sub_size_phys;
+                global_window_chrome()
+                    .set_transient_popup_hit_rects_phys(Some(fc.hit_rects(mw, mh, sw, sh, open)));
+                (self.on_card_resized)(fc.hover_card_rect(mw, mh, open, p.main_placed_on_left));
+                cx.notify();
+                return;
+            }
+
+            let scale = window.scale_factor().max(0.5);
+            let mw_phys = (main_w_log * scale).round() as i32;
+            let mh_phys = (main_h_log * scale).round() as i32;
+            let pm = (shadow_margin * scale).round() as i32;
+
+            if open {
+                let sw_phys = (sub_w_log * scale).round() as i32;
+                let sh_phys = (sub_h_log * scale).round() as i32;
+                let pg = (gap_log * scale).round() as i32;
+                let pe = (8.0 * scale).round() as i32;
+                let layout = compute_cascading_submenu_layout(
+                    p.main_origin_phys,
+                    (mw_phys, mh_phys),
+                    (sw_phys, sh_phys),
+                    p.work_area,
+                    pg,
+                    pe,
+                    p.main_placed_on_left,
+                );
+                self.submenu_on_left = layout.submenu_on_left;
+                self.main_offset_y_log = layout.main_offset_y as f32 / scale;
+                self.sub_offset_y_log = layout.sub_offset_y as f32 / scale;
+
+                global_window_chrome().set_transient_popup_hit_rects_phys(Some(
+                    layout.hit_rects(mw_phys, mh_phys, sw_phys, sh_phys, true),
+                ));
+                (self.on_card_resized)(layout.hover_card_rect(
+                    mw_phys,
+                    mh_phys,
+                    true,
+                    p.main_placed_on_left,
+                ));
+                let activate = p.activate_popup;
+                cx.spawn(async move |_, _| {
+                    let _ = global_platform_bundle()
+                        .window_focus
+                        .place_transient_popup_exact(
+                            layout.window_x,
+                            layout.window_y,
+                            layout.window_w,
+                            layout.window_h,
+                            pm,
+                            activate,
+                            false,
+                        );
+                })
+                .detach();
+            } else {
+                let (mx, my) = p.main_origin_phys;
+                global_window_chrome().set_transient_popup_hit_rects_phys(Some((
+                    (mx, my, mx + mw_phys, my + mh_phys),
+                    None,
+                )));
+                (self.on_card_resized)(HoverCardRect::from_i32(
+                    mx,
+                    my,
+                    mx + mw_phys,
+                    my + mh_phys,
+                    p.main_placed_on_left,
+                ));
+                let activate = p.activate_popup;
+                cx.spawn(async move |_, _| {
+                    let _ = global_platform_bundle()
+                        .window_focus
+                        .place_transient_popup_exact(mx, my, mw_phys, mh_phys, pm, activate, false);
+                })
+                .detach();
+            }
+        } else if open {
+            self.submenu_on_left = false;
+            self.main_offset_y_log = 0.0;
+            self.sub_offset_y_log = 0.0;
+            let total_w = main_w_log + gap_log + sub_w_log;
+            let total_h = main_h_log.max(sub_h_log);
+            window.resize(size(px(total_w + pad_log), px(total_h + pad_log)));
+        } else {
+            window.resize(size(px(main_w_log + pad_log), px(main_h_log + pad_log)));
+        }
+
+        cx.notify();
+    }
+
+    fn schedule_close_submenu(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.clean_submenu_open {
+            return;
+        }
+        self.close_submenu_gen = self.close_submenu_gen.wrapping_add(1);
+        let token = self.close_submenu_gen;
+        let weak = cx.weak_entity();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SUBMENU_CLOSE_GRACE_MS))
+                .await;
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.close_submenu_gen == token && view.clean_submenu_open {
+                        view.set_clean_submenu_open(false, window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     fn handle_key_down(
@@ -131,7 +494,18 @@ impl ExternalContextPopupView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if ev.keystroke.key.as_str() == "escape" {
+        let key = ev.keystroke.key.as_str();
+        let back_arrow = if self.submenu_on_left {
+            "right"
+        } else {
+            "left"
+        };
+        if self.clean_submenu_open && (key == "escape" || key == back_arrow) {
+            self.set_clean_submenu_open(false, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" {
             (self.on_dismiss)();
             window.remove_window();
             cx.stop_propagation();
@@ -144,22 +518,182 @@ impl Render for ExternalContextPopupView {
         let cfg = self.runtime.snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let (vis_w, vis_h) = external_context_menu_visual_size(&self.menu, ui_scale);
+        let (main_w, main_h) = external_context_menu_visual_size(&self.menu, ui_scale);
+        let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
 
         let on_select = Rc::clone(&self.on_select);
-        let dispatch: ContextActionDispatch = Rc::new(move |action, win, _cx| {
+        let weak_click = cx.weak_entity();
+        let dispatch: ContextActionDispatch = Rc::new(move |action, win, cx| {
+            if matches!(action, ContextMenuAction::OpenTextCleanSubmenu) {
+                let _ = weak_click.update(cx, |view, cx| {
+                    view.set_clean_submenu_open(true, win, cx);
+                });
+                return;
+            }
             on_select(action);
             win.remove_window();
         });
 
+        let weak_hover_trigger = cx.weak_entity();
+        let on_clean_submenu_hover: CleanSubmenuHoverCb = Rc::new(move |enter_trigger, win, cx| {
+            let _ = weak_hover_trigger.update(cx, |view, cx| {
+                if enter_trigger {
+                    view.set_clean_submenu_open(true, win, cx);
+                } else {
+                    view.schedule_close_submenu(win, cx);
+                }
+            });
+        });
+
+        let fixed_canvas_anchor = self
+            .placement
+            .and_then(|p| p.fixed_canvas.map(|fc| (fc, p.scale.max(0.5))));
+
+        let main_card = render_standalone_context_menu_card(
+            &self.menu,
+            self.clean_submenu_open,
+            self.submenu_on_left,
+            ui_scale,
+            &palette,
+            &dispatch,
+            Some(&on_clean_submenu_hover),
+        )
+        .w(px(main_w))
+        .h(px(main_h))
+        .when(fixed_canvas_anchor.is_none(), |el| {
+            el.mt(px(self.main_offset_y_log))
+        })
+        .flex_shrink_0()
+        .font_family(ui_font_family());
+
+        let submenu_pair: Option<(
+            gpui_kit::Stateful<gpui_kit::Div>,
+            gpui_kit::Stateful<gpui_kit::Div>,
+        )> = if self.clean_submenu_open
+            && let Some((clip_id, source_text)) = self.menu.clean_source.as_ref()
+        {
+            let weak_mode = cx.weak_entity();
+            let weak_kind = cx.weak_entity();
+            let weak_keep_bridge = cx.weak_entity();
+            let weak_keep_card = cx.weak_entity();
+            let callbacks = SharedTextCleanCallbacks {
+                on_action: dispatch,
+                on_toggle_copy_only: Rc::new(move |copy_only, _win, cx| {
+                    let _ = weak_mode.update(cx, |view, cx| {
+                        if view.clean_copy_only != copy_only {
+                            view.clean_copy_only = copy_only;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_hover_kind: Rc::new(move |kind, _win, cx| {
+                    let _ = weak_kind.update(cx, |view, cx| {
+                        if view.clean_hovered_kind != kind {
+                            view.clean_hovered_kind = kind;
+                            cx.notify();
+                        }
+                    });
+                }),
+            };
+
+            // Transparent mouse corridor between the main menu and cascading submenu prevents
+            // accidental collapse during diagonal pointer transitions.
+            let bridge = div()
+                .id("ctx-clean-submenu-bridge")
+                .w(px(gap_log))
+                .h_full()
+                .flex_shrink_0()
+                .on_hover(move |hovered, _win, cx| {
+                    if *hovered {
+                        let _ = weak_keep_bridge.update(cx, |view, _| {
+                            view.close_submenu_gen = view.close_submenu_gen.wrapping_add(1);
+                        });
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            let sub_card = render_shared_text_clean_card(
+                &SharedTextCleanProps {
+                    item_id: *clip_id,
+                    source_text,
+                    copy_only: self.clean_copy_only,
+                    hovered_kind: self.clean_hovered_kind,
+                    ui_scale,
+                    width_override: None,
+                },
+                &palette,
+                &callbacks,
+            )
+            .when(fixed_canvas_anchor.is_none(), |el| {
+                el.mt(px(self.sub_offset_y_log))
+            })
+            .flex_shrink_0()
+            .font_family(ui_font_family())
+            .on_hover(move |hovered, _win, cx| {
+                if *hovered {
+                    let _ = weak_keep_card.update(cx, |view, _| {
+                        view.close_submenu_gen = view.close_submenu_gen.wrapping_add(1);
+                    });
+                }
+            });
+
+            Some((bridge, sub_card))
+        } else {
+            None
+        };
+
+        let content_row = if let Some((fc, scale)) = fixed_canvas_anchor {
+            let canvas_w = fc.window_w as f32 / scale;
+            let canvas_h = fc.window_h as f32 / scale;
+            let main_x = fc.main_offset_x as f32 / scale;
+            let main_y = fc.main_offset_y as f32 / scale;
+            let mut host = div()
+                .relative()
+                .w(px(canvas_w))
+                .h(px(canvas_h))
+                .child(main_card.absolute().left(px(main_x)).top(px(main_y)));
+            if let Some((bridge, sub_card)) = submenu_pair {
+                let sub_x = fc.sub_offset_x as f32 / scale;
+                let sub_y = fc.sub_offset_y as f32 / scale;
+                let br_x = fc.bridge_offset_x as f32 / scale;
+                let br_y = fc.bridge_offset_y as f32 / scale;
+                let br_w = (fc.bridge_w as f32 / scale).max(gap_log);
+                let br_h = (fc.bridge_h as f32 / scale).max(main_h);
+                host = host
+                    .child(
+                        bridge
+                            .absolute()
+                            .left(px(br_x))
+                            .top(px(br_y))
+                            .w(px(br_w))
+                            .h(px(br_h)),
+                    )
+                    .child(sub_card.absolute().left(px(sub_x)).top(px(sub_y)));
+            }
+            host
+        } else if let Some((bridge, sub_card)) = submenu_pair {
+            let bridge_wrap = div().h_full().flex_shrink_0().child(bridge);
+            if self.submenu_on_left {
+                div()
+                    .flex()
+                    .items_start()
+                    .child(sub_card)
+                    .child(bridge_wrap)
+                    .child(main_card)
+            } else {
+                div()
+                    .flex()
+                    .items_start()
+                    .child(main_card)
+                    .child(bridge_wrap)
+                    .child(sub_card)
+            }
+        } else {
+            div().flex().items_start().child(main_card)
+        };
+
         let dismiss_left = Rc::clone(&self.on_dismiss);
         let dismiss_right = Rc::clone(&self.on_dismiss);
-
-        let card = render_standalone_context_menu_card(&self.menu, ui_scale, &palette, &dispatch)
-            .w(px(vis_w))
-            .h(px(vis_h))
-            .font_family(ui_font_family());
-
         let shadow_margin = window_shadow_margin();
 
         div()
@@ -178,7 +712,7 @@ impl Render for ExternalContextPopupView {
             .size_full()
             .p(px(shadow_margin))
             .bg(gpui_kit::transparent_black())
-            .child(card)
+            .child(content_row)
     }
 }
 
@@ -196,11 +730,41 @@ impl ShellController {
                 });
             });
         }
+        global_window_chrome().set_transient_popup_hit_rects_phys(None);
         if let Some((handle, _)) = self.context_popup_window.take() {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
             self.runtime.platform.window_focus.reset_tray_popup_window();
+        }
+    }
+
+    pub(super) fn dismiss_context_menu_and_switch_hover(
+        &mut self,
+        target_row: usize,
+        cx: &mut App,
+    ) {
+        let was_non_activating = self.context_popup_non_activating;
+        self.close_external_context_menu(cx);
+        let mut next_req = None;
+        if let Some((_, ws_view)) = self.active_window.as_ref().cloned() {
+            ws_view.update(cx, |ws, cx| {
+                ws.history.update(cx, |h, cx| {
+                    next_req = h.apply_external_context_hover_switch(target_row, cx);
+                });
+            });
+        }
+        if !was_non_activating
+            && self
+                .runtime
+                .platform
+                .window_focus
+                .is_own_process_foreground()
+        {
+            schedule_hover_popup_restore_main_focus(&self.hover_op_gen, cx);
+        }
+        if let Some(req) = next_req {
+            self.show_hover_preview_now(req, cx);
         }
     }
 
@@ -213,7 +777,6 @@ impl ShellController {
         let had_visible_preview = self.hover_preview_visible;
         self.close_hover_preview(cx);
         if !had_visible_preview {
-            // Cancel any queued hover-focus-restore async task minted before this right-click.
             let _ = bump_effect_gen(&self.hover_op_gen);
         }
         self.close_tray_menu(cx);
@@ -249,8 +812,11 @@ impl ShellController {
         let cfg = self.runtime.snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let (vis_w_log, vis_h_log) = external_context_menu_visual_size(&built_menu, ui_scale);
+        let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);
+        let sub_gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
         let shadow_margin = window_shadow_margin();
         let pad_log = shadow_margin * 2.0;
+        let use_fixed_dual_slot_canvas = shadow_margin > 0.0 && built_menu.clean_source.is_some();
 
         let platform = Arc::clone(&self.runtime.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();
@@ -262,7 +828,10 @@ impl ShellController {
 
         let phys_vis_w = (vis_w_log * scale_est).round() as i32;
         let phys_vis_h = (vis_h_log * scale_est).round() as i32;
+        let phys_sub_w = (sub_w_log * scale_est).round() as i32;
+        let phys_sub_h = (sub_h_log * scale_est).round() as i32;
         let phys_gap = (EXTERNAL_CONTEXT_PANEL_GAP * scale_est).round() as i32;
+        let phys_sub_gap = (sub_gap_log * scale_est).round() as i32;
         let phys_edge_margin = (8.0 * scale_est).round() as i32;
 
         let initial_placement = match (main_rect_opt, work_area_opt) {
@@ -277,11 +846,22 @@ impl ShellController {
                     phys_gap,
                     phys_edge_margin,
                 );
-                Some((vx, vy, on_left))
+                let fixed_est = use_fixed_dual_slot_canvas.then(|| {
+                    compute_cascading_submenu_layout(
+                        (vx, vy),
+                        (phys_vis_w, phys_vis_h),
+                        (phys_sub_w, phys_sub_h),
+                        work_area,
+                        phys_sub_gap,
+                        phys_edge_margin,
+                        on_left,
+                    )
+                });
+                Some((vx, vy, on_left, fixed_est))
             }
             _ => None,
         };
-        let initial_menu_card = initial_placement.map(|(vx, vy, on_left)| {
+        let initial_menu_card = initial_placement.map(|(vx, vy, on_left, _)| {
             HoverCardRect::from_i32(vx, vy, vx + phys_vis_w, vy + phys_vis_h, on_left)
         });
         let initial_cursor = platform.display.cursor_screen_pos();
@@ -293,12 +873,22 @@ impl ShellController {
         );
         self.context_hovered_preview_req = None;
 
-        let bounds = if let Some((vx, vy, _)) = initial_placement {
-            let log_x = (vx as f32 / scale_est) - shadow_margin;
-            let log_y = (vy as f32 / scale_est) - shadow_margin;
+        let bounds = if let Some((vx, vy, _, fixed_est)) = initial_placement {
+            let (win_x, win_y, win_w_log, win_h_log) = if let Some(fc) = fixed_est {
+                (
+                    fc.window_x,
+                    fc.window_y,
+                    fc.window_w as f32 / scale_est,
+                    fc.window_h as f32 / scale_est,
+                )
+            } else {
+                (vx, vy, vis_w_log, vis_h_log)
+            };
+            let log_x = (win_x as f32 / scale_est) - shadow_margin;
+            let log_y = (win_y as f32 / scale_est) - shadow_margin;
             WindowBounds::Windowed(Bounds::new(
                 point(px(log_x), px(log_y)),
-                size(px(vis_w_log + pad_log), px(vis_h_log + pad_log)),
+                size(px(win_w_log + pad_log), px(win_h_log + pad_log)),
             ))
         } else {
             WindowBounds::centered(
@@ -327,8 +917,10 @@ impl ShellController {
         let (ctx_gen, ctx_token) = bump_effect_gen(&self.context_popup_gen);
         let runtime = Rc::clone(&self.runtime);
         let action_tx = self.action_tx.clone();
+        let resize_tx = self.action_tx.clone();
         let dismiss_tx = self.action_tx.clone();
         let wake_act = Rc::clone(&self.wake_drain);
+        let wake_resize = Rc::clone(&self.wake_drain);
         let wake_dis = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
 
@@ -342,36 +934,89 @@ impl ShellController {
             let scale = window.scale_factor().max(0.5);
             let pw = (vis_w_log * scale).round() as i32;
             let ph = (vis_h_log * scale).round() as i32;
+            let sw = (sub_w_log * scale).round() as i32;
+            let sh = (sub_h_log * scale).round() as i32;
             let pm = (shadow_margin * scale).round() as i32;
             let pg = (EXTERNAL_CONTEXT_PANEL_GAP * scale).round() as i32;
+            let psg = (sub_gap_log * scale).round() as i32;
             let pe = (8.0 * scale).round() as i32;
 
-            if let (Some(m_rect), Some(w_area)) = (main_rect_opt, work_area_opt) {
-                let r_top = m_rect.1 + (row_top_logical_y * scale).round() as i32;
-                let (vx, vy, on_left) =
-                    compute_external_context_menu_origin(m_rect, r_top, pw, ph, w_area, pg, pe);
-                exact_card_writer.set(Some(HoverCardRect::from_i32(
-                    vx,
-                    vy,
-                    vx + pw,
-                    vy + ph,
-                    on_left,
-                )));
-                cx.spawn(async move |_| {
-                    let _ = global_platform_bundle()
-                        .window_focus
-                        .place_transient_popup_exact(vx, vy, pw, ph, pm, activate_popup, false);
-                })
-                .detach();
-            }
+            let placement_anchor =
+                if let (Some(m_rect), Some(w_area)) = (main_rect_opt, work_area_opt) {
+                    let r_top = m_rect.1 + (row_top_logical_y * scale).round() as i32;
+                    let (vx, vy, on_left) =
+                        compute_external_context_menu_origin(m_rect, r_top, pw, ph, w_area, pg, pe);
+                    let fixed_canvas = use_fixed_dual_slot_canvas.then(|| {
+                        compute_cascading_submenu_layout(
+                            (vx, vy),
+                            (pw, ph),
+                            (sw, sh),
+                            w_area,
+                            psg,
+                            pe,
+                            on_left,
+                        )
+                    });
+                    let (place_x, place_y, place_w, place_h) = if let Some(fc) = fixed_canvas {
+                        global_window_chrome().set_transient_popup_hit_rects_phys(Some(
+                            fc.hit_rects(pw, ph, sw, sh, false),
+                        ));
+                        exact_card_writer.set(Some(fc.hover_card_rect(pw, ph, false, on_left)));
+                        (fc.window_x, fc.window_y, fc.window_w, fc.window_h)
+                    } else {
+                        global_window_chrome().set_transient_popup_hit_rects_phys(Some((
+                            (vx, vy, vx + pw, vy + ph),
+                            None,
+                        )));
+                        exact_card_writer.set(Some(HoverCardRect::from_i32(
+                            vx,
+                            vy,
+                            vx + pw,
+                            vy + ph,
+                            on_left,
+                        )));
+                        (vx, vy, pw, ph)
+                    };
+                    cx.spawn(async move |_| {
+                        let _ = global_platform_bundle()
+                            .window_focus
+                            .place_transient_popup_exact(
+                                place_x,
+                                place_y,
+                                place_w,
+                                place_h,
+                                pm,
+                                activate_popup,
+                                false,
+                            );
+                    })
+                    .detach();
+                    Some(PopupPlacementAnchor {
+                        main_origin_phys: (vx, vy),
+                        main_size_phys: (pw, ph),
+                        sub_size_phys: (sw, sh),
+                        scale,
+                        main_placed_on_left: on_left,
+                        work_area: w_area,
+                        activate_popup,
+                        fixed_canvas,
+                    })
+                } else {
+                    None
+                };
 
             let view = cx.new(|cx| {
                 ExternalContextPopupView::new(
                     runtime,
                     built_menu,
+                    placement_anchor,
                     Rc::new(move |act| {
                         let _ = action_tx.send(ShellAction::ContextPopupAction(act));
                         wake_act();
+                    }),
+                    Rc::new(move |card| {
+                        let _ = resize_tx.send(ShellAction::ContextPopupCardResized(card));
+                        wake_resize();
                     }),
                     Rc::new(move || {
                         let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed);
@@ -511,261 +1156,11 @@ impl ShellController {
             .context_hover_tracker
             .observe_and_decide(hovered_row, over_popup, cursor_pos, now)
         {
-            let was_non_activating = self.context_popup_non_activating;
-            self.close_external_context_menu(cx);
-            let mut next_req = None;
-            if let Some((_, ws_view)) = self.active_window.as_ref().cloned() {
-                ws_view.update(cx, |ws, cx| {
-                    ws.history.update(cx, |h, cx| {
-                        next_req = h.apply_external_context_hover_switch(target_row, cx);
-                    });
-                });
-            }
-            if !was_non_activating
-                && self
-                    .runtime
-                    .platform
-                    .window_focus
-                    .is_own_process_foreground()
-            {
-                schedule_hover_popup_restore_main_focus(&self.hover_op_gen, cx);
-            }
-            if let Some(req) = next_req {
-                self.show_hover_preview_now(req, cx);
-            }
+            self.dismiss_context_menu_and_switch_hover(target_row, cx);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn counterexample_right_docked_slim_panel_flips_context_menu_to_left_side_at_row_top() {
-        let work_area = (0, 0, 1920, 1040);
-        // Slim panel (width 336) docked near the right screen edge (`right = 1912`).
-        let main_rect = (1576, 120, 1912, 560);
-        let row_top_y = 216;
-        let (vis_x, vis_y, on_left) =
-            compute_external_context_menu_origin(main_rect, row_top_y, 262, 380, work_area, 6, 8);
-        assert!(
-            on_left,
-            "context menu must flip to the left side when right-edge space is insufficient"
-        );
-        assert_eq!(vis_x, 1576 - 6 - 262);
-        assert_eq!(
-            vis_y, row_top_y,
-            "context menu top must align directly with the hovered row start Y"
-        );
-    }
-
-    #[test]
-    fn property_external_context_menu_stays_outside_panel_and_inside_work_area() {
-        let mut seed: u64 = 0x5EED_C0DE_2026_1208;
-        let mut next_u32 = || -> u32 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed & 0xFFFF_FFFF) as u32
-        };
-
-        let work = (-1920, 0, 1920, 1080);
-        for _ in 0..256 {
-            let panel_w = 336;
-            let panel_x = work.0 + (next_u32() % ((work.2 - work.0 - panel_w) as u32)) as i32;
-            let panel_y = 40 + (next_u32() % 500) as i32;
-            let main_rect = (panel_x, panel_y, panel_x + panel_w, panel_y + 440);
-            let row_top_y = panel_y + 60 + (next_u32() % 360) as i32;
-            let menu_w = 206 + (next_u32() % 80) as i32;
-            let menu_h = 180 + (next_u32() % 260) as i32;
-
-            let (x, y, on_left) = compute_external_context_menu_origin(
-                main_rect, row_top_y, menu_w, menu_h, work, 6, 8,
-            );
-            assert!(x >= work.0 + 8 && x + menu_w <= work.2 - 8);
-            assert!(y >= work.1 + 8 && y + menu_h <= work.3 - 8);
-            if on_left {
-                assert!(x + menu_w <= main_rect.0 - 6);
-            } else {
-                assert!(x >= main_rect.2 + 6);
-            }
-            if row_top_y + menu_h <= work.3 - 8 && row_top_y >= work.1 + 8 {
-                assert_eq!(y, row_top_y);
-            }
-        }
-    }
-
-    #[test]
-    fn counterexample_non_activating_context_menu_stays_open_while_extension_popup_holds_focus() {
-        // Even after 800ms with `os_fg = false` and `popup_active = false`, a non-activating
-        // external context menu must remain open while the target browser extension popup is alive.
-        assert!(!should_close_external_context_menu(
-            ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(800),
-                non_activating: true,
-                transient_target_alive: true,
-                strict_os_fg: true,
-                os_fg: false,
-                popup_active: false,
-                main_active: false,
-                mouse_just_pressed: false,
-                cursor_over_popup: None,
-            }
-        ));
-        // Clicking outside the context menu after the open grace period immediately dismisses it.
-        assert!(should_close_external_context_menu(
-            ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(800),
-                non_activating: true,
-                transient_target_alive: true,
-                strict_os_fg: true,
-                os_fg: false,
-                popup_active: false,
-                main_active: false,
-                mouse_just_pressed: true,
-                cursor_over_popup: Some(false),
-            }
-        ));
-        // Target browser extension popup closing also dismisses the context menu after grace period
-        // when ClipboardX itself does not own foreground.
-        assert!(should_close_external_context_menu(
-            ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(400),
-                non_activating: true,
-                transient_target_alive: false,
-                strict_os_fg: true,
-                os_fg: false,
-                popup_active: false,
-                main_active: false,
-                mouse_just_pressed: false,
-                cursor_over_popup: None,
-            }
-        ));
-    }
-
-    #[test]
-    fn counterexample_slim_external_context_menu_stays_open_across_focus_polls_while_cursor_rests_on_main_panel()
-     {
-        use cbx_shell_fsm::{
-            ExternalContextHoverTracker, merge_panel_cursor_coverage,
-            should_restore_main_focus_from_hover_preview,
-        };
-
-        // 1. Focus controller must NEVER schedule `restore_main_focus_from_hover_preview` while an
-        //    external context menu is open/opening, even when cursor rests over the main panel and
-        //    no mouse button is down.
-        for hover_visible in [false, true] {
-            assert!(
-                !should_restore_main_focus_from_hover_preview(
-                    false,
-                    true,
-                    hover_visible,
-                    false,
-                    true,
-                    false,
-                    Some(true),
-                ),
-                "context_popup_active must block hover-preview focus restoration"
-            );
-        }
-        assert!(
-            !should_restore_main_focus_from_hover_preview(
-                false,
-                true,
-                false,
-                false,
-                false,
-                false,
-                Some(true),
-            ),
-            "hover-preview focus restoration must not run when no hover preview is visible"
-        );
-
-        // 2. Across repeated focus-poll ticks (0ms -> 2000ms) with pointer resting on the main
-        //    panel row (not inside popup, no new click), the external context menu stays open even
-        //    if the OS keeps/returns activation on the companion main panel (`main_active = true`,
-        //    `popup_active = false`, e.g. macOS NonactivatingPanel or Windows preview-hide focus).
-        for elapsed_ms in [0_u64, 16, 60, 120, 220, 300, 600, 2000] {
-            assert!(
-                !should_close_external_context_menu(ExternalContextMenuCloseInput {
-                    elapsed: Duration::from_millis(elapsed_ms),
-                    non_activating: false,
-                    transient_target_alive: false,
-                    strict_os_fg: true,
-                    os_fg: true,
-                    popup_active: false,
-                    main_active: true,
-                    mouse_just_pressed: false,
-                    cursor_over_popup: Some(false),
-                }),
-                "activating slim context menu must stay open at {elapsed_ms}ms while companion main panel holds focus"
-            );
-            // Non-activating mode when our own process became foreground on right-click also stays open.
-            assert!(
-                !should_close_external_context_menu(ExternalContextMenuCloseInput {
-                    elapsed: Duration::from_millis(elapsed_ms),
-                    non_activating: true,
-                    transient_target_alive: false,
-                    strict_os_fg: true,
-                    os_fg: true,
-                    popup_active: false,
-                    main_active: true,
-                    mouse_just_pressed: false,
-                    cursor_over_popup: Some(false),
-                }),
-                "non-activating slim context menu must not self-dismiss at {elapsed_ms}ms while ClipboardX owns foreground"
-            );
-        }
-
-        // 3. Opening right-click bounce within outside-click grace (<80ms) must not kill the popup.
-        assert!(!should_close_external_context_menu(
-            ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(30),
-                non_activating: true,
-                transient_target_alive: true,
-                strict_os_fg: true,
-                os_fg: true,
-                popup_active: false,
-                main_active: true,
-                mouse_just_pressed: true,
-                cursor_over_popup: Some(false),
-            }
-        ));
-
-        // 4. Genuine external app switch (`os_fg = false` & neither surface active) dismisses cleanly.
-        assert!(should_close_external_context_menu(
-            ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(300),
-                non_activating: false,
-                transient_target_alive: false,
-                strict_os_fg: true,
-                os_fg: false,
-                popup_active: false,
-                main_active: false,
-                mouse_just_pressed: false,
-                cursor_over_popup: None,
-            }
-        ));
-
-        // 5. Moving cursor onto the external context menu or across the 6px bridge gap keeps
-        //    `cursor_over_opt == Some(true)` so hover-expanded capsules never collapse mid-transit.
-        assert_eq!(
-            merge_panel_cursor_coverage(Some(false), false, true),
-            Some(true)
-        );
-        let mut tracker = ExternalContextHoverTracker::new();
-        let card = HoverCardRect::from_i32(1308, 216, 1570, 596, true);
-        tracker.open(0, Some(card), Some((1620, 240)), Instant::now());
-        assert_eq!(
-            tracker.is_cursor_over_menu_card(Some((1400, 300))),
-            Some(true)
-        );
-        assert!(
-            tracker.is_cursor_over_menu_or_bridge(Some((1573, 240)), 24.0),
-            "pointer crossing the 6px gap between main panel and left-docked context menu must remain protected"
-        );
-    }
-}
+#[path = "context_popup_tests.rs"]
+mod tests;

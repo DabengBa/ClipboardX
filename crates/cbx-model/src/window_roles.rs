@@ -397,7 +397,9 @@ pub struct WindowChromeMetrics {
     max_visual_h_logical_x100: AtomicI32,
     tray_shadow_margin_phys: AtomicI32,
     desired_capture_protection: AtomicBool,
+    main_os_size_move_active: AtomicBool,
     hover_card_rect_phys: Mutex<Option<ScreenRect>>,
+    transient_popup_hit_rects_phys: Mutex<Option<(ScreenRect, Option<ScreenRect>)>>,
 }
 
 impl Default for WindowChromeMetrics {
@@ -420,7 +422,9 @@ impl WindowChromeMetrics {
             max_visual_h_logical_x100: AtomicI32::new(140_000),
             tray_shadow_margin_phys: AtomicI32::new(0),
             desired_capture_protection: AtomicBool::new(false),
+            main_os_size_move_active: AtomicBool::new(false),
             hover_card_rect_phys: Mutex::new(None),
+            transient_popup_hit_rects_phys: Mutex::new(None),
         }
     }
 
@@ -590,6 +594,47 @@ impl WindowChromeMetrics {
 
     pub fn hover_card_rect_phys(&self) -> Option<ScreenRect> {
         self.hover_card_rect_phys.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// Marks whether the native OS interactive size/move modal loop (e.g. Win32
+    /// `WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`) is currently active on the main window.
+    pub fn set_main_os_size_move_active(&self, active: bool) {
+        self.main_os_size_move_active
+            .store(active, Ordering::Release);
+    }
+
+    /// Returns `true` while the OS owns an interactive main-window border resize or move loop.
+    pub fn is_main_os_size_move_active(&self) -> bool {
+        self.main_os_size_move_active.load(Ordering::Acquire)
+    }
+
+    /// Stores one or two authoritative physical screen rectangles that should accept pointer
+    /// hit-testing on the active transparent transient popup window (`TrayMenu` role), allowing
+    /// unused transparent slots and outer shadows to pass clicks through cleanly.
+    pub fn set_transient_popup_hit_rects_phys(
+        &self,
+        rects: Option<(ScreenRect, Option<ScreenRect>)>,
+    ) {
+        if let Ok(mut slot) = self.transient_popup_hit_rects_phys.lock() {
+            *slot = rects;
+        }
+    }
+
+    /// Returns the active transient popup interactive physical rectangles, if explicitly registered.
+    pub fn transient_popup_hit_rects_phys(&self) -> Option<(ScreenRect, Option<ScreenRect>)> {
+        self.transient_popup_hit_rects_phys
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+    }
+
+    /// Tests whether physical screen point `(x, y)` lies inside any registered transient popup
+    /// interactive rectangle. Returns `None` when no explicit hit rectangles are active so callers
+    /// fall back to the default window visual inset.
+    pub fn is_point_in_transient_popup_hit_rects(&self, x: i32, y: i32) -> Option<bool> {
+        let (primary, secondary) = self.transient_popup_hit_rects_phys()?;
+        let in_rect = |r: ScreenRect| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
+        Some(in_rect(primary) || secondary.is_some_and(in_rect))
     }
 }
 
@@ -986,5 +1031,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_main_os_size_move_and_transient_popup_hit_rects_roundtrip() {
+        let chrome = WindowChromeMetrics::new();
+        assert!(!chrome.is_main_os_size_move_active());
+        chrome.set_main_os_size_move_active(true);
+        assert!(chrome.is_main_os_size_move_active());
+        chrome.set_main_os_size_move_active(false);
+        assert!(!chrome.is_main_os_size_move_active());
+
+        assert_eq!(chrome.is_point_in_transient_popup_hit_rects(500, 250), None);
+        let main = (480, 200, 688, 468);
+        let sub = (186, 200, 480, 467);
+        chrome.set_transient_popup_hit_rects_phys(Some((main, None)));
+        // Main card is interactive while collapsed submenu slot passes through.
+        assert_eq!(
+            chrome.is_point_in_transient_popup_hit_rects(520, 260),
+            Some(true)
+        );
+        assert_eq!(
+            chrome.is_point_in_transient_popup_hit_rects(240, 260),
+            Some(false)
+        );
+
+        chrome.set_transient_popup_hit_rects_phys(Some((main, Some(sub))));
+        assert_eq!(
+            chrome.is_point_in_transient_popup_hit_rects(240, 260),
+            Some(true)
+        );
+        assert_eq!(
+            chrome.is_point_in_transient_popup_hit_rects(520, 260),
+            Some(true)
+        );
+        assert_eq!(
+            chrome.is_point_in_transient_popup_hit_rects(100, 260),
+            Some(false)
+        );
+
+        chrome.set_transient_popup_hit_rects_phys(None);
+        assert_eq!(chrome.is_point_in_transient_popup_hit_rects(520, 260), None);
     }
 }

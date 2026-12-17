@@ -282,7 +282,11 @@ impl AppWorkspaceView {
     }
 
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
-        if self.is_on_settings() || self.window_pinned || self.runtime.has_active_modal_dialog() {
+        if self.is_on_settings()
+            || self.window_pinned
+            || self.runtime.has_active_modal_dialog()
+            || crate::shell::is_main_window_user_resizing()
+        {
             return true;
         }
         self.history.read(cx).is_blur_exempt(cx)
@@ -314,8 +318,9 @@ impl AppWorkspaceView {
     }
 
     /// Computes the stage-aware minimum logical visual dimensions `(min_w, min_h)` enforced during
-    /// interactive OS window border resizing so dual-pane mode never narrows below `560px` and
-    /// bounces back on release, while capsule and morph transitions freely shrink down to `38x38`.
+    /// interactive OS window border resizing so dual-pane mode preserves a usable right preview
+    /// pane above `effective_slim_width + 260px` while capsule and morph transitions freely shrink
+    /// down to `38x38`.
     pub const fn stage_min_visual_size(
         is_capsule_or_morphing: bool,
         is_dual_or_settings: bool,
@@ -324,6 +329,31 @@ impl AppWorkspaceView {
             (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
         } else if is_dual_or_settings {
             (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        } else {
+            (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        }
+    }
+
+    /// Computes the stage-aware minimum logical visual dimensions incorporating the user's active
+    /// `effective_slim_width` so dual-pane mode never squeezes the right preview column into a
+    /// narrow slit even when the user widened their single-column list.
+    pub fn stage_min_visual_size_for_slim(
+        is_capsule_or_morphing: bool,
+        is_dual_or_settings: bool,
+        effective_slim_width: f32,
+    ) -> (f32, f32) {
+        if is_capsule_or_morphing {
+            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+        } else if is_dual_or_settings {
+            let safe_slim = if effective_slim_width.is_finite() {
+                AppConfig::clamp_slim_width(effective_slim_width)
+            } else {
+                LayoutSpec::WINDOW_SLIM_WIDTH
+            };
+            let min_dual = AppConfig::DUAL_WIDTH_MIN
+                .max((safe_slim + 260.0).round())
+                .min(AppConfig::DUAL_WIDTH_MAX);
+            (min_dual, AppConfig::WINDOW_HEIGHT_MIN)
         } else {
             (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
         }
@@ -344,7 +374,11 @@ impl AppWorkspaceView {
             self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
         let is_dual_or_settings =
             self.page == ActivePage::Settings || !self.history.read(cx).is_slim();
-        let desired = Self::stage_min_visual_size(is_capsule_or_morphing, is_dual_or_settings);
+        let desired = Self::stage_min_visual_size_for_slim(
+            is_capsule_or_morphing,
+            is_dual_or_settings,
+            self.slim_width(),
+        );
         if (desired.0 - self.last_synced_min_visual_size.0).abs() > 0.5
             || (desired.1 - self.last_synced_min_visual_size.1).abs() > 0.5
         {
@@ -552,6 +586,9 @@ impl AppWorkspaceView {
     /// Reads the resting viewport dimensions after a user border-resize drag completes,
     /// commits modified width and height independently for slim/dual modes, and disarms `USER_RESIZE_ARMED`.
     pub fn commit_user_resize_if_armed(&mut self, window: &Window, cx: &App) {
+        if cbx_model::global_window_chrome().is_main_os_size_move_active() {
+            return;
+        }
         if !USER_RESIZE_ARMED.swap(false, Ordering::AcqRel) {
             if let Some(h) = self.pending_height_persist.take() {
                 self.runtime.persist_window_height(Some(h));
@@ -679,6 +716,9 @@ impl AppWorkspaceView {
     }
 
     fn arm_delayed_capsule_collapse(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if crate::shell::is_main_window_user_resizing() {
+            return;
+        }
         let delay_ms = self.runtime.snapshot_config().capsule_collapse_delay_ms;
         let geom_token = self.geom_gen;
         let win_handle = window.window_handle();
@@ -690,7 +730,11 @@ impl AppWorkspaceView {
             }
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
-                    if ws.geom_gen != geom_token || ws.is_pointer_over || is_blind_dragging() {
+                    if ws.geom_gen != geom_token
+                        || ws.is_pointer_over
+                        || is_blind_dragging()
+                        || crate::shell::is_main_window_user_resizing()
+                    {
                         return;
                     }
                     if ws.stage == FloatingStage::FullPanel {
@@ -830,6 +874,46 @@ impl Render for AppWorkspaceView {
             }
         }
 
+        let pad2 = window_shadow_margin() * 2.0;
+        let live_visual_w = (f32::from(window.viewport_size().width) - pad2).max(0.0);
+        let live_visual_h = (f32::from(window.viewport_size().height) - pad2).max(0.0);
+        let user_resizing_now = crate::shell::is_main_window_user_resizing();
+        let os_visual_size = if self.stage == FloatingStage::MiniCapsuleIdle {
+            let scale = window.scale_factor().max(0.5);
+            self.runtime
+                .platform
+                .window_frame
+                .main_window_visual_rect()
+                .map(|(l, t, r, b)| {
+                    (
+                        r.saturating_sub(l) as f32 / scale,
+                        b.saturating_sub(t) as f32 / scale,
+                    )
+                })
+        } else {
+            None
+        };
+        if crate::shell::should_guard_oversized_capsule_render(
+            self.stage,
+            self.shell_morph.is_some(),
+            self.locked_shell_rect.is_some(),
+            self.pending_stage_transition,
+            user_resizing_now,
+            (live_visual_w, live_visual_h),
+            os_visual_size,
+        ) {
+            tracing::warn!(
+                visual_w = live_visual_w,
+                visual_h = live_visual_h,
+                "self-healing oversized MiniCapsuleIdle state back to FullPanel"
+            );
+            let _ = self.cancel_pending_geometry();
+            self.stage = FloatingStage::FullPanel;
+            self.hover_expanded_panel = false;
+            self.is_focused = true;
+            sync_native_shadow_region_scaled(window.scale_factor(), LayoutSpec::WINDOW_RADIUS);
+        }
+
         self.schedule_animation_frame(window, cx);
         self.sync_stage_min_visual_size(cx);
 
@@ -838,7 +922,7 @@ impl Render for AppWorkspaceView {
 
         if !is_capsule_mode
             && !self.is_morphing_or_locked()
-            && USER_RESIZE_ARMED.load(Ordering::Acquire)
+            && crate::shell::is_main_window_user_resizing()
         {
             let observed_h =
                 (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
@@ -1343,11 +1427,14 @@ fn resize_handle(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| {
-                this.hover_open_task = None;
-                this.capsule_collapse_task = None;
+                let _ = this.cancel_pending_geometry();
+                this.hover_expanded_panel = false;
+                this.is_focused = true;
                 this.hover_left_at = None;
+                this.sync_stage_min_visual_size(cx);
                 reset_blind_drag_click_guard();
                 USER_RESIZE_ARMED.store(true, Ordering::Release);
+                cbx_ui_primitives::request_active_input_promotion();
                 cx.stop_propagation();
                 start_borderless_window_resize(native_edge, gpui_edge, window);
             }),

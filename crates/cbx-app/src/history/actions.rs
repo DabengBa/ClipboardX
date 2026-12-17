@@ -259,8 +259,19 @@ impl HistoryPanel {
             ContextMenuAction::ClipCopyFilePaths(id) => {
                 self.copy_file_paths_for_clip(id, cx);
             }
-            ContextMenuAction::ClipCleanPaste { id, kind } => {
-                self.clean_paste_text_clip(id, kind, cx);
+            ContextMenuAction::OpenTextCleanSubmenu => {
+                if !self.is_slim {
+                    self.close_transient_overlays_for_open();
+                    self.text_clean_popover_open = true;
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::ClipCleanTransform {
+                id,
+                kind,
+                copy_only,
+            } => {
+                self.clean_transform_text_clip(id, kind, copy_only, cx);
             }
             ContextMenuAction::ClipPinToScreen(id) => {
                 (self.on_request)(PanelRequest::PinToScreen(id));
@@ -268,9 +279,6 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipJumpToTimeline(id) => {
                 let _ = self.jump_to_clip_in_timeline(id, window, cx);
-            }
-            ContextMenuAction::ClipToggleTopPin { id, is_top_pinned } => {
-                self.toggle_top_pin_and_follow(id, is_top_pinned, cx);
             }
             ContextMenuAction::ClipMovePinned { id, direction } => {
                 self.move_pinned_and_follow(id, direction, cx);
@@ -280,9 +288,6 @@ impl HistoryPanel {
                 let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
                 self.record_copied_feedback("ocr".to_owned(), cx);
             }
-            ContextMenuAction::ClipToggleFavorite(id) => {
-                self.toggle_favorite_and_notify(id, cx);
-            }
             ContextMenuAction::ClipEditAlias => {
                 self.begin_alias_edit(window, cx);
             }
@@ -291,6 +296,9 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipEditContent => {
                 self.begin_content_edit(window, cx);
+            }
+            ContextMenuAction::ClipOpenExternalEditor(id) => {
+                self.open_clip_in_external_editor(id, window, cx);
             }
             ContextMenuAction::ClipDelete(id) => {
                 self.delete_clip_with_undo(id, cx);
@@ -431,6 +439,16 @@ impl HistoryPanel {
             self.confirm_clear_open = false;
             self.scoped_clear_ids = None;
             self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+            cx.notify();
+            return true;
+        }
+        if self.close_toolbox_popover() {
+            cx.notify();
+            return true;
+        }
+        if self.text_clean_popover_open {
+            self.text_clean_popover_open = false;
+            self.text_clean_hovered_kind = None;
             cx.notify();
             return true;
         }

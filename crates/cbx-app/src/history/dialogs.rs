@@ -1,10 +1,13 @@
 //! Zero-border floating modals for note/group editing and unpinned history clear confirmation,
 //! plus the inline multi-line text/code content editor and PNG disk export dialog for [`HistoryPanel`].
 
-use cbx_model::{ClipItemId, ClipKind, ClipboardPayload, GroupId, SmartSubtype};
+use cbx_model::{
+    ClipItemId, ClipKind, ClipboardPayload, DsRadius, DsType, GroupId, ShortcutAction, SmartSubtype,
+};
 use cbx_ui_primitives::{
-    KitIcon, ThemePalette, input_shield, kit_icon, mono_font_family, settings_close_button, spx,
-    textarea_shield, was_blind_drag_consumed,
+    KeycapTone, KitIcon, ThemePalette, input_shield, keycap_pill, kit_icon, mono_font_family,
+    reset_blind_drag_click_guard, settings_close_button, spx, textarea_shield,
+    was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
@@ -14,16 +17,10 @@ use gpui_kit::{
 };
 
 use crate::focus_driver::{focus_text_input, focus_textarea};
-use crate::platform_bridge::ui_weight_bold;
+use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 
 use super::shared_ui::{centered_modal_overlay, floating_modal_card, modal_action_btn};
 use super::{HistoryPanel, PanelRequest, RowEntry};
-
-fn is_zh_locale() -> bool {
-    crate::i18n::current_locale()
-        .to_ascii_lowercase()
-        .starts_with("zh")
-}
 
 fn editor_toolbar_pill(
     id: &'static str,
@@ -64,34 +61,35 @@ fn modal_group_chip(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let display = if active {
-        format!("● {label}")
+        format!("✓ {label}")
     } else {
         label
     };
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(spx(ui_scale, 8.0)))
-        .py(px(spx(ui_scale, 3.5)))
-        .rounded(px(spx(ui_scale, 6.0)))
+        .px(px(spx(ui_scale, 6.0)))
+        .py(px(spx(ui_scale, 2.0)))
+        .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
         .bg(if active {
             palette.accent_blue_soft
         } else {
-            palette.bg_surface
+            palette.bg_subcard
         })
         .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-        .text_size(px(spx(ui_scale, 9.5)))
-        .line_height(px(spx(ui_scale, 13.0)))
+        .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+        .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
         })
         .text_color(if active {
-            palette.accent_blue
+            palette.accent_blue_ink
         } else {
             palette.text_secondary
         })
+        .on_mouse_down(MouseButton::Left, |_, _, _| reset_blind_drag_click_guard())
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -131,7 +129,7 @@ impl HistoryPanel {
             return;
         };
 
-        self.close_group_popover();
+        self.close_transient_overlays_for_open();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;
@@ -333,7 +331,7 @@ impl HistoryPanel {
             self.open_note_and_group_editor(true, window, cx);
             return;
         }
-        self.close_group_popover();
+        self.close_transient_overlays_for_open();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;
@@ -494,8 +492,8 @@ impl HistoryPanel {
         .detach();
     }
 
-    /// Renders the zero-border floating Note & Group modal (`w=404 r=14 bg_window p=[14,16] gap=9`)
-    /// with zero dark backdrop scrim.
+    /// Renders the zero-border floating Note, Group & #Tags organize popover
+    /// (`r=12 bg_window p=[10,12] gap=8`) with zero dark backdrop scrim.
     pub(super) fn render_note_and_group_modal(
         &self,
         ui_scale: f32,
@@ -503,7 +501,6 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let target_item_id = self.alias_editing_id.or(self.group_editing_id)?;
-        let zh = is_zh_locale();
 
         let current_gid = self
             .selected_item
@@ -517,28 +514,14 @@ impl HistoryPanel {
                 })
             });
 
-        let (modal_title, alias_label, group_label, save_label) = if zh {
-            (
-                "备注 · 分组 · #标签",
-                "备注别名（支持搜索与拼音匹配）",
-                "所属分组（右键标签可删除自定义分组）",
-                "保存备注 ↵",
-            )
-        } else {
-            (
-                "Note, Group & #Tags",
-                "Note / Alias (searchable)",
-                "Assigned Group (right-click to delete)",
-                "Save Note ↵",
-            )
-        };
+        let group_badge = ShortcutAction::MoveToGroup.menu_badge(primary_modifier_is_command());
 
         let mut group_chips = div()
             .w_full()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(spx(ui_scale, 6.0)))
+            .gap(px(spx(ui_scale, 5.0)))
             .child(modal_group_chip(
                 "group-chip-none".into(),
                 crate::t!("groups.ungrouped").to_string(),
@@ -573,173 +556,220 @@ impl HistoryPanel {
             );
         }
 
-        let card = floating_modal_card(
-            "note-group-modal-card",
-            404.0,
-            14.0,
-            16.0,
-            9.0,
-            ui_scale,
-            palette,
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 8.0)))
-                .child(
-                    div()
-                        .text_size(px(spx(ui_scale, 13.0)))
-                        .line_height(px(spx(ui_scale, 18.0)))
-                        .font_weight(ui_weight_bold())
-                        .text_color(palette.text_primary)
-                        .child(modal_title),
-                )
-                .child(settings_close_button(
-                    "note-group-close-btn",
-                    ui_scale,
-                    false,
-                    palette,
-                    cx.listener(|this, _, win, cx| {
-                        this.close_note_and_group_editor(win, cx);
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(spx(ui_scale, 5.0)))
-                .child(
-                    div()
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 14.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_muted)
-                        .child(alias_label),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(spx(ui_scale, 30.0)))
-                        .rounded(px(spx(ui_scale, 8.0)))
-                        .bg(palette.bg_surface)
-                        .px(px(spx(ui_scale, 10.0)))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div().flex_1().min_w_0().child(input_shield(
-                                "alias-input-shield",
-                                Input::new(&self.alias_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .focus_bordered(false)
-                                    .cleanable(true)
-                                    .text_size(px(spx(ui_scale, 11.0)))
-                                    .into_any_element(),
+        let card = div()
+            .id("note-group-modal-card")
+            .debug_selector(|| "note-group-modal-card".to_owned())
+            .occlude()
+            .w(px(spx(ui_scale, 312.0)))
+            .max_w_full()
+            .rounded(px(spx(ui_scale, DsRadius::PANEL)))
+            .bg(palette.bg_window)
+            .shadow(palette.popover_shadows())
+            .py(px(spx(ui_scale, 10.0)))
+            .px(px(spx(ui_scale, 12.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 8.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                            .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(crate::t!("organize.title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(ui_scale, 6.0)))
+                            .child(keycap_pill(
+                                group_badge,
+                                KeycapTone::Default,
+                                DsType::MICRO_PX,
+                                ui_scale,
+                                palette,
+                            ))
+                            .child(settings_close_button(
+                                "note-group-close-btn",
+                                ui_scale,
+                                false,
+                                palette,
+                                cx.listener(|this, _, win, cx| {
+                                    this.close_note_and_group_editor(win, cx);
+                                }),
                             )),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(spx(ui_scale, 6.0)))
-                .child(
-                    div()
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 14.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_muted)
-                        .child(group_label),
-                )
-                .child(
-                    div()
-                        .id("group-chips-scroll")
-                        .max_h(px(spx(ui_scale, 76.0)))
-                        .overflow_y_scroll()
-                        .child(group_chips),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(spx(ui_scale, 28.0)))
-                        .rounded(px(spx(ui_scale, 8.0)))
-                        .bg(palette.bg_surface)
-                        .pl(px(spx(ui_scale, 10.0)))
-                        .pr(px(spx(ui_scale, 5.0)))
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(ui_scale, 6.0)))
-                        .child(
-                            div().flex_1().min_w_0().child(input_shield(
-                                "group-input-shield",
-                                Input::new(&self.group_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .focus_bordered(false)
-                                    .text_size(px(spx(ui_scale, 10.5)))
-                                    .into_any_element(),
-                            )),
-                        )
-                        .child(editor_toolbar_pill(
-                            "group-create-btn",
-                            crate::t!("groups.new_btn").to_string(),
-                            palette.bg_subcard,
-                            palette.accent_blue,
-                            ui_scale,
-                            cx.listener(|this, _, win, cx| {
-                                this.commit_group_create(win, cx);
-                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(spx(ui_scale, 28.0)))
+                    .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
+                    .bg(palette.bg_recessed)
+                    .px(px(spx(ui_scale, 9.0)))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(input_shield(
+                            "alias-input-shield",
+                            Input::new(&self.alias_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .cleanable(true)
+                                .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                                .into_any_element(),
                         )),
-                ),
-        )
-        .child(self.render_modal_tag_editor_section(target_item_id, ui_scale, palette, cx))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(spx(ui_scale, 7.0)))
-                .child(modal_action_btn(
-                    "alias-cancel-btn",
-                    crate::t!("vault.cancel_btn").to_string(),
-                    27.0,
-                    12.0,
-                    10.5,
-                    palette.bg_surface,
-                    palette.text_secondary,
-                    FontWeight::MEDIUM,
-                    ui_scale,
-                    cx.listener(|this, _, win, cx| {
-                        this.close_note_and_group_editor(win, cx);
-                    }),
-                ))
-                .child(modal_action_btn(
-                    "alias-save-btn",
-                    save_label,
-                    27.0,
-                    13.0,
-                    10.5,
-                    palette.accent_blue,
-                    palette.accent_on_primary,
-                    ui_weight_bold(),
-                    ui_scale,
-                    cx.listener(|this, _, win, cx| {
-                        this.commit_alias_edit(win, cx);
-                    }),
-                )),
-        );
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(spx(ui_scale, DsRadius::ROW)))
+                    .bg(palette.bg_surface)
+                    .pt(px(spx(ui_scale, 6.0)))
+                    .px(px(spx(ui_scale, 8.0)))
+                    .pb(px(spx(ui_scale, 7.0)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                            .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_placeholder)
+                            .child(crate::t!("organize.group_label").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("group-chips-scroll")
+                            .max_h(px(spx(ui_scale, 64.0)))
+                            .overflow_y_scroll()
+                            .child(group_chips),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(spx(ui_scale, 26.0)))
+                            .rounded(px(spx(ui_scale, DsRadius::PILL)))
+                            .bg(palette.bg_recessed)
+                            .pl(px(spx(ui_scale, 8.0)))
+                            .pr(px(spx(ui_scale, 4.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(ui_scale, 5.0)))
+                            .child(
+                                div().flex_1().min_w_0().child(input_shield(
+                                    "group-input-shield",
+                                    Input::new(&self.group_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                                        .into_any_element(),
+                                )),
+                            )
+                            .child(editor_toolbar_pill(
+                                "group-create-btn",
+                                crate::t!("groups.new_btn").to_string(),
+                                palette.bg_subcard,
+                                palette.accent_blue_ink,
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.commit_group_create(win, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(self.render_modal_tag_editor_section(target_item_id, ui_scale, palette, cx))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(spx(ui_scale, 26.0)))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(
+                        div()
+                            .id("alias-cancel-btn")
+                            .debug_selector(|| "alias-cancel-btn".to_owned())
+                            .cursor_pointer()
+                            .h(px(spx(ui_scale, 26.0)))
+                            .px(px(spx(ui_scale, 10.0)))
+                            .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
+                            .bg(palette.bg_subcard)
+                            .shadow(palette.segmented_pill_shadows())
+                            .hover(|s| s.bg(palette.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                            .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.close_note_and_group_editor(win, cx);
+                                }
+                            }))
+                            .child(crate::t!("vault.cancel_btn").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("alias-save-btn")
+                            .debug_selector(|| "alias-save-btn".to_owned())
+                            .cursor_pointer()
+                            .h(px(spx(ui_scale, 26.0)))
+                            .px(px(spx(ui_scale, 10.0)))
+                            .rounded(px(spx(ui_scale, DsRadius::CONTROL)))
+                            .bg(palette.accent_blue)
+                            .hover(|s| s.opacity(0.9))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(spx(ui_scale, 5.0)))
+                            .text_size(px(spx(ui_scale, DsType::SUB_PX)))
+                            .line_height(px(spx(ui_scale, DsType::SUB_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_on_primary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.commit_alias_edit(win, cx);
+                                }
+                            }))
+                            .child(kit_icon(
+                                KitIcon::Check,
+                                spx(ui_scale, 12.0),
+                                palette.accent_on_primary,
+                            ))
+                            .child(crate::t!("organize.save_btn").to_string()),
+                    ),
+            );
 
         Some(centered_modal_overlay(
             "note-group-modal-backdrop",
-            12.0,
+            8.0,
             card,
             ui_scale,
             cx.listener(|this, _, win, cx| {
@@ -770,25 +800,19 @@ impl HistoryPanel {
         if !self.confirm_clear_open {
             return None;
         }
-        let zh = is_zh_locale();
         let (title_str, desc_str) = if let Some(scoped_ids) = self.scoped_clear_ids.as_ref() {
             (
                 crate::t!("multi_select.clear_scoped_title", count = scoped_ids.len()).to_string(),
                 crate::t!("multi_select.clear_scoped_desc").to_string(),
             )
-        } else if zh {
-            (
-                "确认清除普通剪贴板历史？".to_owned(),
-                "将清除未收藏、未置顶的普通历史条目并释放本地空间。已收藏项、自定义分组项及 vault.db 账号保险箱数据 100% 完整保留。".to_owned(),
-            )
         } else {
             (
-                "Clear Unpinned Clipboard History?".to_owned(),
-                "Removes unpinned regular history entries and reclaims disk space. Favorites, grouped items, and encrypted vault.db credentials remain untouched.".to_owned(),
+                crate::t!("organize.clear_unpinned_title").to_string(),
+                crate::t!("organize.clear_unpinned_desc").to_string(),
             )
         };
-        let cancel_str = if zh { "取消 (Esc)" } else { "Cancel (Esc)" };
-        let confirm_str = if zh { "确认清除" } else { "Clear History" };
+        let cancel_str = crate::t!("organize.cancel_esc").to_string();
+        let confirm_str = crate::t!("organize.confirm_clear_btn").to_string();
 
         let card = floating_modal_card(
             "confirm-clear-modal-card",

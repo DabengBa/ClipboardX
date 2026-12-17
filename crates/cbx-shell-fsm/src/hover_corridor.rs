@@ -16,8 +16,8 @@ pub const HOVER_SCRUB_COALESCE_MS: u64 = 28;
 pub const HOVER_BRIDGE_GRACE_MS: u64 = 140;
 
 /// Dwell threshold (milliseconds) on a different list row before an open external context menu
-/// automatically dismisses and hands over to that row's hover preview popup.
-pub const EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS: u64 = 200;
+/// automatically dismisses (`0ms` for instant dismissal on hovering any neighboring row).
+pub const EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS: u64 = 0;
 
 /// Progressive retry schedule (seconds) when tray icon registration fails during early OS login
 /// before the desktop notification area finishes initializing.
@@ -396,29 +396,12 @@ impl ExternalContextHoverTracker {
             return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
         };
 
-        if self.aim.should_defer_row_switch(cursor_pos, now) {
-            self.candidate_row = Some((other_row, now));
-            return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
-        }
-
-        match self.candidate_row {
-            Some((prev_row, entered_at)) if prev_row == other_row => {
-                if now.saturating_duration_since(entered_at)
-                    >= Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS)
-                {
-                    self.clear();
-                    Some(ExternalContextHoverAction::DismissAndPreviewRow {
-                        target_row: other_row,
-                    })
-                } else {
-                    Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row })
-                }
-            }
-            _ => {
-                self.candidate_row = Some((other_row, now));
-                Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row })
-            }
-        }
+        // Immediately dismiss the external context menu as soon as the pointer moves onto any
+        // neighboring list row outside the menu itself (zero dwell delay).
+        self.clear();
+        Some(ExternalContextHoverAction::DismissAndPreviewRow {
+            target_row: other_row,
+        })
     }
 }
 
@@ -837,75 +820,28 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_slim_context_menu_blocks_hover_preview_overlap_and_auto_dismisses_after_200ms_dwell_on_other_row()
+    fn counterexample_slim_context_menu_dismisses_immediately_on_hovering_other_row_with_zero_delay()
      {
         let t0 = Instant::now();
-        // Right-docked slim panel (`x = 1560..1900`), row 3 right-clicked at `(1620, 310)`,
-        // opening the external context menu on the left (`x = 1290..1554, y = 290..590`).
         let menu_rect = HoverCardRect::from_i32(1290, 290, 1554, 590, true);
         let mut tracker = ExternalContextHoverTracker::new();
         tracker.open(3, Some(menu_rect), Some((1620, 310)), t0);
         assert!(tracker.is_active());
         assert_eq!(tracker.anchor_row(), Some(3));
 
-        // 1. Diagonal sweep across rows 4, 5, and 6 toward the bottom "Delete" action of the menu:
-        //    even over 260ms total travel, diagonal corridor protection keeps the menu locked.
-        let diagonal_steps = [
-            (4usize, (1600, 345), 35u64),
-            (4usize, (1582, 378), 80u64),
-            (5usize, (1568, 412), 135u64),
-            (6usize, (1558, 448), 195u64),
-            (6usize, (1555, 476), 250u64),
-        ];
-        for (row, pos, dt_ms) in diagonal_steps {
-            let decision = tracker.observe_and_decide(
-                Some(row),
-                false,
-                Some(pos),
-                t0 + Duration::from_millis(dt_ms),
-            );
-            assert_eq!(
-                decision,
-                Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 }),
-                "diagonal travel step at {dt_ms}ms across row {row} must never prematurely dismiss menu"
-            );
-        }
-
-        // Entering the external menu clears any pending candidate dwell timer.
+        // 1. Staying on the anchor row or moving inside the menu card keeps the menu locked.
         assert_eq!(
-            tracker.observe_and_decide(
-                None,
-                true,
-                Some((1480, 520)),
-                t0 + Duration::from_millis(280)
-            ),
+            tracker.observe_and_decide(Some(3), false, Some((1610, 312)), t0),
+            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
+        );
+        assert_eq!(
+            tracker.observe_and_decide(None, true, Some((1480, 420)), t0),
             Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
         );
 
-        // 2. User moves back onto row 4 vertically and rests there to inspect row 4:
-        //    - Below 200ms (`199ms` dwell): menu stays locked and hover preview remains suppressed.
-        //    - At `>= 200ms` dwell: menu auto-dismisses and hands over directly to row 4 preview.
-        let enter_row4_at = t0 + Duration::from_millis(320);
+        // 2. Hovering onto any neighboring row immediately dismisses the context menu (`0ms` dwell).
         assert_eq!(
-            tracker.observe_and_decide(Some(4), false, Some((1640, 355)), enter_row4_at),
-            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
-        );
-        assert_eq!(
-            tracker.observe_and_decide(
-                Some(4),
-                false,
-                Some((1640, 356)),
-                enter_row4_at + Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS - 1),
-            ),
-            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
-        );
-        assert_eq!(
-            tracker.observe_and_decide(
-                Some(4),
-                false,
-                Some((1640, 356)),
-                enter_row4_at + Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS),
-            ),
+            tracker.observe_and_decide(Some(4), false, Some((1640, 355)), t0),
             Some(ExternalContextHoverAction::DismissAndPreviewRow { target_row: 4 })
         );
         assert!(!tracker.is_active());

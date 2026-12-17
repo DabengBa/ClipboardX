@@ -179,6 +179,7 @@ pub struct ThemeTokens {
     pub bg_keycap_muted: RgbHex,
     pub bg_input: RgbHex,
     pub bg_code: RgbHex,
+    pub divider_subtle: RgbHex,
     pub toggle_off: RgbHex,
     pub scrollbar_track: RgbHex,
     pub scrollbar_thumb: RgbHex,
@@ -189,6 +190,7 @@ pub struct ThemeTokens {
     pub text_placeholder: RgbHex,
     pub accent_blue: RgbHex,
     pub accent_blue_soft: RgbHex,
+    pub accent_blue_ink: RgbHex,
     pub accent_green: RgbHex,
     pub accent_green_soft: RgbHex,
     pub accent_green_ink: RgbHex,
@@ -197,8 +199,10 @@ pub struct ThemeTokens {
     pub accent_amber_ink: RgbHex,
     pub accent_purple: RgbHex,
     pub accent_purple_soft: RgbHex,
+    pub accent_purple_ink: RgbHex,
     pub accent_red: RgbHex,
     pub accent_red_soft: RgbHex,
+    pub accent_red_ink: RgbHex,
     pub accent_on_primary: RgbHex,
     pub shadow_primary_alpha: u8,
     pub shadow_tight_alpha: u8,
@@ -229,25 +233,28 @@ impl ThemeTokens {
                 self.bg_elevated = self.bg_control_secondary;
                 self.bg_code = self.bg_subcard;
                 self.bg_keycap = surface.mix(RgbHex(0xFFFFFF), 0.13);
-                self.bg_keycap_muted = surface.mix(RgbHex(0xFFFFFF), 0.085);
+                self.bg_keycap_muted = surface.mix(RgbHex(0xFFFFFF), 0.13);
+                self.divider_subtle = surface.mix(RgbHex(0xFFFFFF), 0.15);
                 self.toggle_off = surface.mix(RgbHex(0xFFFFFF), 0.22);
                 self.scrollbar_track = self.bg_recessed;
                 self.scrollbar_thumb = self.toggle_off;
-                self.text_primary = RgbHex(0xF1F5F9);
+                self.text_primary = RgbHex(0xF1F4F9);
                 self.text_secondary = RgbHex(0xCBD5E1);
                 self.text_tertiary = RgbHex(0x94A3B8);
-                self.text_muted = RgbHex(0x64748B);
-                self.text_placeholder = RgbHex(0x475569);
+                self.text_muted = RgbHex(0x94A3B8);
+                self.text_placeholder = RgbHex(0x64748B);
                 self.accent_green = RgbHex(0x22C55E);
                 self.accent_green_soft = surface.mix(self.accent_green, 0.20);
-                self.accent_green_ink = RgbHex(0x4ADE80);
+                self.accent_green_ink = RgbHex(0x86EFAC);
                 self.accent_amber = RgbHex(0xF59E0B);
                 self.accent_amber_soft = surface.mix(self.accent_amber, 0.20);
-                self.accent_amber_ink = RgbHex(0xFBBF24);
+                self.accent_amber_ink = RgbHex(0xFCD34D);
                 self.accent_purple = RgbHex(0xA78BFA);
                 self.accent_purple_soft = surface.mix(self.accent_purple, 0.22);
+                self.accent_purple_ink = RgbHex(0xDDD6FE);
                 self.accent_red = RgbHex(0xEF4444);
                 self.accent_red_soft = surface.mix(self.accent_red, 0.20);
+                self.accent_red_ink = RgbHex(0xFCA5A5);
                 self.shadow_primary_alpha = 102;
                 self.shadow_tight_alpha = 41;
             } else {
@@ -259,7 +266,7 @@ impl ThemeTokens {
                     win.mix(RgbHex(0xFFFFFF), 0.72)
                 };
                 let recessed = win.mix(RgbHex(0x0F172A), 0.045);
-                let hover = win.mix(RgbHex(0x0F172A), 0.078);
+                let hover = recessed;
                 let secondary = win.mix(RgbHex(0x0F172A), 0.068);
                 self.bg_window = win;
                 self.bg_surface = island;
@@ -270,26 +277,29 @@ impl ThemeTokens {
                 self.bg_control_secondary = secondary;
                 self.bg_elevated = secondary;
                 self.bg_code = subcard;
-                self.bg_keycap = win.mix(RgbHex(0x0F172A), 0.095);
-                self.bg_keycap_muted = win.mix(RgbHex(0x0F172A), 0.055);
+                self.bg_keycap = win.mix(RgbHex(0x0F172A), 0.055);
+                self.bg_keycap_muted = self.bg_keycap;
+                self.divider_subtle = RgbHex(0xCBD5E1);
                 self.toggle_off = RgbHex(0xCBD5E1);
                 self.scrollbar_track = self.bg_keycap;
                 self.scrollbar_thumb = self.toggle_off;
                 self.text_primary = RgbHex(0x0F172A);
-                self.text_secondary = RgbHex(0x334155);
+                self.text_secondary = RgbHex(0x475569);
                 self.text_tertiary = RgbHex(0x475569);
                 self.text_muted = RgbHex(0x64748B);
                 self.text_placeholder = RgbHex(0x94A3B8);
                 self.accent_green = RgbHex(0x16A34A);
                 self.accent_green_soft = win.mix(self.accent_green, 0.13);
                 self.accent_green_ink = RgbHex(0x15803D);
-                self.accent_amber = RgbHex(0xF59E0B);
+                self.accent_amber = RgbHex(0xD97706);
                 self.accent_amber_soft = win.mix(self.accent_amber, 0.15);
                 self.accent_amber_ink = RgbHex(0xB45309);
-                self.accent_purple = RgbHex(0x6D28D9);
+                self.accent_purple = RgbHex(0x7C3AED);
                 self.accent_purple_soft = win.mix(self.accent_purple, 0.12);
+                self.accent_purple_ink = RgbHex(0x6D28D9);
                 self.accent_red = RgbHex(0xDC2626);
                 self.accent_red_soft = win.mix(self.accent_red, 0.12);
+                self.accent_red_ink = RgbHex(0xB91C1C);
                 self.shadow_primary_alpha = 61;
                 self.shadow_tight_alpha = 26;
             }
@@ -302,6 +312,11 @@ impl ThemeTokens {
                 self.bg_window.mix(accent, 0.22)
             } else {
                 self.bg_window.mix(accent, 0.11)
+            };
+            self.accent_blue_ink = if is_dark {
+                accent.mix(RgbHex(0xFFFFFF), 0.45)
+            } else {
+                accent
             };
             self.bg_selected = if is_dark {
                 self.bg_surface.mix(accent, 0.22)
@@ -329,46 +344,50 @@ impl ThemeTokens {
 
 /// Color tokens for the default dark theme (`One Dark`), homologously mapped across L0..L3.
 pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0x14171D),
-    bg_surface: RgbHex(0x1B1F27),
-    bg_subcard: RgbHex(0x232833),
-    bg_recessed: RgbHex(0x1E232E),
+    bg_window: RgbHex(0x161920),
+    bg_surface: RgbHex(0x1D212B),
+    bg_subcard: RgbHex(0x222733),
+    bg_recessed: RgbHex(0x242936),
     bg_control_secondary: RgbHex(0x2B313E),
     bg_elevated: RgbHex(0x2B313E),
-    bg_hover: RgbHex(0x262D3B),
-    bg_selected: RgbHex(0x223452),
+    bg_hover: RgbHex(0x2A3140),
+    bg_selected: RgbHex(0x1E3356),
     bg_selected_keycap: RgbHex(0x2B436B),
-    bg_keycap: RgbHex(0x282E3B),
-    bg_keycap_muted: RgbHex(0x202530),
-    bg_input: RgbHex(0x1E232E),
-    bg_code: RgbHex(0x232833),
+    bg_keycap: RgbHex(0x2E3545),
+    bg_keycap_muted: RgbHex(0x2E3545),
+    bg_input: RgbHex(0x242936),
+    bg_code: RgbHex(0x222733),
+    divider_subtle: RgbHex(0x334155),
     toggle_off: RgbHex(0x394150),
-    scrollbar_track: RgbHex(0x1E232E),
+    scrollbar_track: RgbHex(0x242936),
     scrollbar_thumb: RgbHex(0x394150),
-    text_primary: RgbHex(0xF1F5F9),
+    text_primary: RgbHex(0xF1F4F9),
     text_secondary: RgbHex(0xCBD5E1),
     text_tertiary: RgbHex(0x94A3B8),
-    text_muted: RgbHex(0x64748B),
-    text_placeholder: RgbHex(0x475569),
+    text_muted: RgbHex(0x94A3B8),
+    text_placeholder: RgbHex(0x64748B),
     accent_blue: RgbHex(0x3B82F6),
-    accent_blue_soft: RgbHex(0x1B2F4D),
+    accent_blue_soft: RgbHex(0x1E3356),
+    accent_blue_ink: RgbHex(0x93C5FD),
     accent_green: RgbHex(0x22C55E),
-    accent_green_soft: RgbHex(0x122D21),
-    accent_green_ink: RgbHex(0x4ADE80),
+    accent_green_soft: RgbHex(0x143322),
+    accent_green_ink: RgbHex(0x86EFAC),
     accent_amber: RgbHex(0xF59E0B),
-    accent_amber_soft: RgbHex(0x312512),
-    accent_amber_ink: RgbHex(0xFBBF24),
+    accent_amber_soft: RgbHex(0x3B2A12),
+    accent_amber_ink: RgbHex(0xFCD34D),
     accent_purple: RgbHex(0xA78BFA),
-    accent_purple_soft: RgbHex(0x261E42),
+    accent_purple_soft: RgbHex(0x2B204A),
+    accent_purple_ink: RgbHex(0xDDD6FE),
     accent_red: RgbHex(0xEF4444),
-    accent_red_soft: RgbHex(0x36191D),
+    accent_red_soft: RgbHex(0x3D191B),
+    accent_red_ink: RgbHex(0xFCA5A5),
     accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 102,
     shadow_tight_alpha: 41,
 };
 
-/// Color tokens for the primary light theme (`Main V2 Light`):
-/// `L0=#FFFFFF` outer shell + `L1=#F5F7FB` cool-gray island + `L2=#FFFFFF` Bento subcards / `#F3F6FA` hover + `L3=#E8F1FF` selection.
+/// Color tokens for the primary light theme (`Minimal Light`):
+/// `L0=#FFFFFF` outer shell + `L1=#F5F7FB` cool-gray island + `L2=#FFFFFF` Bento subcards / `#F3F6FA` recessed & hover + `L3=#E8F1FF` selection.
 pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     bg_window: RgbHex(0xFFFFFF),
     bg_surface: RgbHex(0xF5F7FB),
@@ -376,33 +395,37 @@ pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0xF3F6FA),
     bg_control_secondary: RgbHex(0xEFF2F7),
     bg_elevated: RgbHex(0xEFF2F7),
-    bg_hover: RgbHex(0xE8EEF6),
+    bg_hover: RgbHex(0xF3F6FA),
     bg_selected: RgbHex(0xE8F1FF),
     bg_selected_keycap: RgbHex(0xD6E6FF),
-    bg_keycap: RgbHex(0xE5EAF2),
+    bg_keycap: RgbHex(0xF1F5F9),
     bg_keycap_muted: RgbHex(0xF1F5F9),
     bg_input: RgbHex(0xF3F6FA),
     bg_code: RgbHex(0xFFFFFF),
+    divider_subtle: RgbHex(0xCBD5E1),
     toggle_off: RgbHex(0xCBD5E1),
     scrollbar_track: RgbHex(0xE5EAF2),
     scrollbar_thumb: RgbHex(0xCBD5E1),
     text_primary: RgbHex(0x0F172A),
-    text_secondary: RgbHex(0x334155),
+    text_secondary: RgbHex(0x475569),
     text_tertiary: RgbHex(0x475569),
     text_muted: RgbHex(0x64748B),
     text_placeholder: RgbHex(0x94A3B8),
     accent_blue: RgbHex(0x2563EB),
-    accent_blue_soft: RgbHex(0xE7F0FF),
+    accent_blue_soft: RgbHex(0xE8F1FF),
+    accent_blue_ink: RgbHex(0x2563EB),
     accent_green: RgbHex(0x16A34A),
     accent_green_soft: RgbHex(0xE6F7ED),
     accent_green_ink: RgbHex(0x15803D),
-    accent_amber: RgbHex(0xF59E0B),
+    accent_amber: RgbHex(0xD97706),
     accent_amber_soft: RgbHex(0xFEF3DC),
     accent_amber_ink: RgbHex(0xB45309),
-    accent_purple: RgbHex(0x6D28D9),
+    accent_purple: RgbHex(0x7C3AED),
     accent_purple_soft: RgbHex(0xF1EAFF),
+    accent_purple_ink: RgbHex(0x6D28D9),
     accent_red: RgbHex(0xDC2626),
     accent_red_soft: RgbHex(0xFEECEB),
+    accent_red_ink: RgbHex(0xB91C1C),
     accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 61,
     shadow_tight_alpha: 26,
@@ -420,19 +443,21 @@ pub const CATPPUCCIN_MOCHA_TOKENS: ThemeTokens = ThemeTokens {
     bg_selected: RgbHex(0x363A59),
     bg_selected_keycap: RgbHex(0x454A70),
     bg_keycap: RgbHex(0x36394E),
-    bg_keycap_muted: RgbHex(0x2B2E42),
+    bg_keycap_muted: RgbHex(0x36394E),
     bg_input: RgbHex(0x282B3E),
     bg_code: RgbHex(0x313244),
+    divider_subtle: RgbHex(0x45475A),
     toggle_off: RgbHex(0x45475A),
     scrollbar_track: RgbHex(0x282B3E),
     scrollbar_thumb: RgbHex(0x45475A),
     text_primary: RgbHex(0xCDD6F4),
     text_secondary: RgbHex(0xBAC2DE),
     text_tertiary: RgbHex(0xA6ADC8),
-    text_muted: RgbHex(0x6C7086),
-    text_placeholder: RgbHex(0x585B70),
+    text_muted: RgbHex(0x9399B2),
+    text_placeholder: RgbHex(0x6C7086),
     accent_blue: RgbHex(0x89B4FA),
     accent_blue_soft: RgbHex(0x2A324B),
+    accent_blue_ink: RgbHex(0xB4D0FB),
     accent_green: RgbHex(0xA6E3A1),
     accent_green_soft: RgbHex(0x23382C),
     accent_green_ink: RgbHex(0xA6E3A1),
@@ -441,8 +466,10 @@ pub const CATPPUCCIN_MOCHA_TOKENS: ThemeTokens = ThemeTokens {
     accent_amber_ink: RgbHex(0xF9E2AF),
     accent_purple: RgbHex(0xCBA6F7),
     accent_purple_soft: RgbHex(0x352B49),
+    accent_purple_ink: RgbHex(0xDFC7FA),
     accent_red: RgbHex(0xF38BA8),
     accent_red_soft: RgbHex(0x3E2635),
+    accent_red_ink: RgbHex(0xF7B0C4),
     accent_on_primary: RgbHex(0x11111B),
     shadow_primary_alpha: 102,
     shadow_tight_alpha: 41,
@@ -456,13 +483,14 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0xEFF1F6),
     bg_control_secondary: RgbHex(0xE6E9F0),
     bg_elevated: RgbHex(0xE6E9F0),
-    bg_hover: RgbHex(0xE3E8F2),
+    bg_hover: RgbHex(0xEFF1F6),
     bg_selected: RgbHex(0xE4ECFE),
     bg_selected_keycap: RgbHex(0xD2E0FD),
-    bg_keycap: RgbHex(0xE2E5EE),
+    bg_keycap: RgbHex(0xECEEF4),
     bg_keycap_muted: RgbHex(0xECEEF4),
     bg_input: RgbHex(0xEFF1F6),
     bg_code: RgbHex(0xFFFFFF),
+    divider_subtle: RgbHex(0xCCD0DA),
     toggle_off: RgbHex(0xBCC0CC),
     scrollbar_track: RgbHex(0xE2E5EE),
     scrollbar_thumb: RgbHex(0xBCC0CC),
@@ -473,6 +501,7 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     text_placeholder: RgbHex(0x9CA0B0),
     accent_blue: RgbHex(0x1E66F5),
     accent_blue_soft: RgbHex(0xDCE6FD),
+    accent_blue_ink: RgbHex(0x1E66F5),
     accent_green: RgbHex(0x40A02B),
     accent_green_soft: RgbHex(0xDDF4D9),
     accent_green_ink: RgbHex(0x2D7A1E),
@@ -481,24 +510,63 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     accent_amber_ink: RgbHex(0xAD6B0E),
     accent_purple: RgbHex(0x8839EF),
     accent_purple_soft: RgbHex(0xEDE0FD),
+    accent_purple_ink: RgbHex(0x7226D8),
     accent_red: RgbHex(0xD20F39),
     accent_red_soft: RgbHex(0xFADCE3),
+    accent_red_ink: RgbHex(0xB10C30),
     accent_on_primary: RgbHex(0xFFFFFF),
     shadow_primary_alpha: 71,
     shadow_tight_alpha: 34,
 };
 
+/// Integer typography ladder shared across every panel, card, list row, and popover.
+pub struct DsType;
+
+impl DsType {
+    pub const DISPLAY_PX: f32 = 18.0;
+    pub const DISPLAY_LH: f32 = 24.0;
+    pub const TITLE_PX: f32 = 14.0;
+    pub const TITLE_LH: f32 = 20.0;
+    pub const BODY_PX: f32 = 12.0;
+    pub const BODY_LH: f32 = 16.0;
+    pub const MONO_BODY_PX: f32 = 11.0;
+    pub const MONO_BODY_LH: f32 = 16.0;
+    pub const SUB_PX: f32 = 11.0;
+    pub const SUB_LH: f32 = 16.0;
+    pub const CAPTION_PX: f32 = 10.0;
+    pub const CAPTION_LH: f32 = 13.0;
+    pub const MONO_CAPTION_PX: f32 = 10.0;
+    pub const MONO_CAPTION_LH: f32 = 14.0;
+    pub const MICRO_PX: f32 = 9.0;
+    pub const MICRO_LH: f32 = 12.0;
+}
+
+/// Integer corner-radius ladder for zero-border tonal containers and controls.
+pub struct DsRadius;
+
+impl DsRadius {
+    pub const KEYCAP: f32 = 4.0;
+    pub const MICRO_BTN: f32 = 5.0;
+    pub const PILL: f32 = 6.0;
+    pub const CONTROL: f32 = 7.0;
+    pub const ROW: f32 = 8.0;
+    pub const CARD: f32 = 10.0;
+    pub const PANEL: f32 = 12.0;
+    pub const WINDOW: f32 = 16.0;
+}
+
 /// Shared pixel dimensions and timing constants for the desktop UI.
 pub struct LayoutSpec;
 
 impl LayoutSpec {
-    pub const WINDOW_DUAL_WIDTH: f32 = 768.0;
-    pub const WINDOW_DUAL_MIN_WIDTH: f32 = 688.0;
-    pub const WINDOW_SLIM_WIDTH: f32 = 336.0;
-    pub const WINDOW_SLIM_MIN_WIDTH: f32 = 320.0;
+    pub const WINDOW_DUAL_WIDTH: f32 = 732.0;
+    pub const WINDOW_DUAL_MIN_WIDTH: f32 = 640.0;
+    pub const WINDOW_SLIM_WIDTH: f32 = 300.0;
+    pub const WINDOW_SLIM_MIN_WIDTH: f32 = 288.0;
     pub const WINDOW_HEIGHT: f32 = 440.0;
-    pub const WINDOW_RADIUS: f32 = 16.0;
+    pub const WINDOW_RADIUS: f32 = DsRadius::WINDOW;
 
+    pub const POPOVER_RADIUS: f32 = DsRadius::PANEL;
     pub const MODAL_RADIUS: f32 = 14.0;
     pub const STICKER_RADIUS: f32 = 13.0;
     pub const STICKER_SLOT_RADIUS: f32 = 9.0;
@@ -510,41 +578,42 @@ impl LayoutSpec {
     pub const FOOTER_HEIGHT: f32 = 18.0;
     pub const FOOTER_SLIM_HEIGHT: f32 = 18.0;
 
-    pub const LEFT_LIST_WIDTH: f32 = 316.0;
-    pub const VAULT_LEFT_LIST_WIDTH: f32 = 316.0;
+    pub const LEFT_LIST_WIDTH: f32 = 280.0;
+    pub const VAULT_LEFT_LIST_WIDTH: f32 = 280.0;
+    pub const DUAL_COLUMN_GAP: f32 = 10.0;
     pub const RIGHT_PREVIEW_WIDTH: f32 = 422.0;
     pub const VAULT_RIGHT_DETAIL_WIDTH: f32 = 422.0;
-    pub const RIGHT_SURFACE_RADIUS: f32 = 12.0;
-    pub const SUBCARD_RADIUS: f32 = 10.0;
+    pub const RIGHT_SURFACE_RADIUS: f32 = DsRadius::PANEL;
+    pub const SUBCARD_RADIUS: f32 = DsRadius::CARD;
 
     pub const LIST_ROW_HEIGHT: f32 = 46.0;
-    pub const LIST_ROW_VAULT_HEIGHT: f32 = 45.0;
+    pub const LIST_ROW_VAULT_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_SLIM_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_SLIM_ACCOUNT_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_COMPACT_SINGLE_HEIGHT: f32 = 31.0;
     pub const LIST_ROW_GAP: f32 = 2.0;
-    pub const LIST_ROW_VAULT_GAP: f32 = 3.0;
+    pub const LIST_ROW_VAULT_GAP: f32 = 2.0;
     pub const LIST_ROW_COMPACT_GAP: f32 = 2.5;
     pub const IMAGE_ROW_HEIGHT: f32 = 46.0;
     pub const IMAGE_THUMB_HEIGHT: f32 = 26.0;
-    pub const LIST_ROW_RADIUS: f32 = 8.0;
-    pub const LIST_ROW_COMPACT_RADIUS: f32 = 7.0;
+    pub const LIST_ROW_RADIUS: f32 = DsRadius::ROW;
+    pub const LIST_ROW_COMPACT_RADIUS: f32 = DsRadius::CONTROL;
     pub const TYPE_BADGE_SIZE: f32 = 26.0;
-    pub const TYPE_BADGE_RADIUS: f32 = 7.0;
+    pub const TYPE_BADGE_RADIUS: f32 = DsRadius::CONTROL;
 
     pub const SETTINGS_NAV_WIDTH: f32 = 168.0;
-    pub const SETTINGS_CARD_RADIUS: f32 = 10.0;
+    pub const SETTINGS_CARD_RADIUS: f32 = DsRadius::CARD;
     pub const SETTINGS_CLOSE_BTN_SIZE: f32 = 26.0;
-    pub const SETTINGS_CLOSE_BTN_RADIUS: f32 = 7.0;
+    pub const SETTINGS_CLOSE_BTN_RADIUS: f32 = DsRadius::CONTROL;
 
     pub const TOGGLE_WIDTH: f32 = 30.0;
     pub const TOGGLE_HEIGHT: f32 = 17.0;
     pub const TOGGLE_KNOB_SIZE: f32 = 13.0;
 
-    pub const ACTION_DOCK_HEIGHT: f32 = 30.0;
-    pub const ACTION_DOCK_RADIUS: f32 = 8.0;
-    pub const ACTION_DOCK_TIER_COMPACT_MAX: f32 = 380.0;
-    pub const ACTION_DOCK_TIER_WIDE_MIN: f32 = 520.0;
+    pub const ACTION_DOCK_HEIGHT: f32 = 26.0;
+    pub const ACTION_DOCK_RADIUS: f32 = DsRadius::CONTROL;
+    pub const ACTION_DOCK_TIER_COMPACT_MAX: f32 = 372.0;
+    pub const ACTION_DOCK_TIER_WIDE_MIN: f32 = 500.0;
 
     pub const COLLAPSE_DURATION_MS: u64 = 180;
 }

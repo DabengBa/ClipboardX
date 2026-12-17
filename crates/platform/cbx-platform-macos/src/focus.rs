@@ -780,6 +780,7 @@ mod macos_impl {
         fn reset_tray_popup_window(&self) {
             global_window_roles().unregister(WindowRole::TrayMenu);
             global_window_chrome().set_tray_shadow_margin_phys(0);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
         }
 
         fn configure_transient_popup_window(
@@ -791,6 +792,7 @@ mod macos_impl {
             phys_shadow_margin: i32,
         ) {
             global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
             let _pool = AutoreleasePool::new();
             let Some(work) =
                 monitor_work_area_at_phys(phys_anchor_x, phys_anchor_y).or_else(|| {
@@ -1011,6 +1013,11 @@ mod macos_impl {
                 if !msg_bool0(win, sel(c"isVisible")) {
                     return Some(false);
                 }
+                if let Some(hit) =
+                    global_window_chrome().is_point_in_transient_popup_hit_rects(cx, cy)
+                {
+                    return Some(hit);
+                }
                 let outer = window_frame_rect_phys(win);
                 let margin = global_window_chrome().tray_shadow_margin_phys();
                 let inner = inset_rect_by_margin(outer, margin);
@@ -1070,6 +1077,7 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
     fn reset_tray_popup_window(&self) {
         cbx_model::global_window_roles().unregister(cbx_model::WindowRole::TrayMenu);
         cbx_model::global_window_chrome().set_tray_shadow_margin_phys(0);
+        cbx_model::global_window_chrome().set_transient_popup_hit_rects_phys(None);
     }
 
     fn configure_transient_popup_window(

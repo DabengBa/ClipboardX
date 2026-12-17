@@ -39,9 +39,9 @@ mod imp {
         ThreadInputAttachGuard, apply_capture_protection_to_hwnd,
         compute_visual_rect_for_main_hwnd, corner_radius_for_hwnd, forward_to_original_wndproc,
         install_wndproc_subclass, is_hwnd_live, is_layered_window, is_no_activate_click_mode,
-        is_substantial_visible_hwnd, monitor_work_area_at_point, monitor_work_area_for_window,
-        non_client_size_delta, resize_hit_slop_for_hwnd, resolve_registered_main_hwnd,
-        shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
+        is_substantial_hidden_popup_hwnd, is_substantial_visible_hwnd, monitor_work_area_at_point,
+        monitor_work_area_for_window, non_client_size_delta, resize_hit_slop_for_hwnd,
+        resolve_registered_main_hwnd, shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
     static TRANSIENT_POPUP_NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
@@ -59,6 +59,15 @@ mod imp {
             && (TRANSIENT_POPUP_NO_ACTIVATE.load(Ordering::Acquire) || is_no_activate_click_mode())
         {
             return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_NCHITTEST {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(hit) = global_window_chrome().is_point_in_transient_popup_hit_rects(sx, sy)
+                && !hit
+            {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
         }
         // SAFETY: Forwards the message to the original toolkit `WNDPROC` and retires on `WM_NCDESTROY`.
         unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
@@ -109,7 +118,8 @@ mod imp {
             struct PopupFinder {
                 self_pid: u32,
                 target_role: WindowRole,
-                found: usize,
+                found_visible: usize,
+                found_hidden: usize,
             }
             unsafe extern "system" fn enum_popup(h: HWND, lp: LPARAM) -> BOOL {
                 // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
@@ -123,27 +133,35 @@ mod imp {
                 unsafe {
                     GetWindowThreadProcessId(h, Some(&mut pid));
                 }
-                if pid == f.self_pid
-                    && !is_layered_window(h)
-                    && is_substantial_visible_hwnd(h).is_some()
-                {
-                    f.found = raw;
-                    return BOOL(0);
+                if pid == f.self_pid && !is_layered_window(h) {
+                    if is_substantial_visible_hwnd(h).is_some() {
+                        f.found_visible = raw;
+                        return BOOL(0);
+                    }
+                    if f.found_hidden == 0 && is_substantial_hidden_popup_hwnd(h).is_some() {
+                        f.found_hidden = raw;
+                    }
                 }
                 BOOL(1)
             }
             let mut finder = PopupFinder {
                 self_pid,
                 target_role,
-                found: 0,
+                found_visible: 0,
+                found_hidden: 0,
             };
             let _ = EnumWindows(
                 Some(enum_popup),
                 LPARAM(&mut finder as *mut PopupFinder as isize),
             );
-            if finder.found != 0 {
-                roles.register(target_role, finder.found);
-                Some(HWND(finder.found as *mut core::ffi::c_void))
+            let found = if finder.found_visible != 0 {
+                finder.found_visible
+            } else {
+                finder.found_hidden
+            };
+            if found != 0 {
+                roles.register(target_role, found);
+                Some(HWND(found as *mut core::ffi::c_void))
             } else {
                 None
             }
@@ -157,6 +175,7 @@ mod imp {
     pub(crate) fn reset_tray_popup_window() {
         global_window_roles().unregister(WindowRole::TrayMenu);
         global_window_chrome().set_tray_shadow_margin_phys(0);
+        global_window_chrome().set_transient_popup_hit_rects_phys(None);
     }
 
     /// Promotes a transient tray popup to the OS foreground even when opened from the taskbar.
@@ -201,7 +220,10 @@ mod imp {
         // and promotes the popup to the foreground.
         unsafe {
             TRANSIENT_POPUP_NO_ACTIVATE.store(false, Ordering::Release);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
             suppress_dwm_frame_and_shadow(hwnd);
+            let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
+            install_wndproc_subclass(hwnd, wrapper_addr);
             if global_window_chrome().desired_capture_protection() {
                 let _ = apply_capture_protection_to_hwnd(hwnd, true);
             }
@@ -260,10 +282,8 @@ mod imp {
         unsafe {
             TRANSIENT_POPUP_NO_ACTIVATE.store(!activate, Ordering::Release);
             suppress_dwm_frame_and_shadow(hwnd);
-            if !activate {
-                let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
-                install_wndproc_subclass(hwnd, wrapper_addr);
-            }
+            let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
+            install_wndproc_subclass(hwnd, wrapper_addr);
             let effective_exclude = super::effective_popup_capture_exclusion(
                 exclude_from_capture,
                 global_window_chrome().desired_capture_protection(),
@@ -611,17 +631,23 @@ mod imp {
             }
             let mut pt = POINT::default();
             let mut rect = RECT::default();
-            if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                let shadow_pad = global_window_chrome().tray_shadow_margin_phys().max(0);
-                let (nc_w, nc_h) = non_client_size_delta(hwnd);
-                let left = rect.left + shadow_pad;
-                let top = rect.top + shadow_pad;
-                let right = rect.right - shadow_pad - nc_w;
-                let bottom = rect.bottom - shadow_pad - nc_h;
-                Some(pt.x >= left && pt.x < right && pt.y >= top && pt.y < bottom)
-            } else {
-                None
+            if GetCursorPos(&mut pt).is_ok() {
+                if let Some(hit) =
+                    global_window_chrome().is_point_in_transient_popup_hit_rects(pt.x, pt.y)
+                {
+                    return Some(hit);
+                }
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    let shadow_pad = global_window_chrome().tray_shadow_margin_phys().max(0);
+                    let (nc_w, nc_h) = non_client_size_delta(hwnd);
+                    let left = rect.left + shadow_pad;
+                    let top = rect.top + shadow_pad;
+                    let right = rect.right - shadow_pad - nc_w;
+                    let bottom = rect.bottom - shadow_pad - nc_h;
+                    return Some(pt.x >= left && pt.x < right && pt.y >= top && pt.y < bottom);
+                }
             }
+            None
         }
     }
 
