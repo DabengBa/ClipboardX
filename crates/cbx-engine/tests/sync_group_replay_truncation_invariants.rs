@@ -758,9 +758,10 @@ mod crash_recovery {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
+    use std::{io, process::Stdio};
 
     use cbx_engine::{EngineQueueLimits, WebDavSyncOptions};
     use zeroize::Zeroizing;
@@ -771,9 +772,21 @@ mod crash_recovery {
     const CHILD_URL_ENV: &str = "CBX_REPLAY_CRASH_URL";
     const CHILD_BUDGET_ENV: &str = "CBX_REPLAY_CRASH_BUDGET";
 
+    #[derive(Debug, Clone)]
+    struct ServerDiagnostic {
+        allowed_disconnect: bool,
+        expected_disconnect_kind: bool,
+        kind: io::ErrorKind,
+        raw_os_error: Option<i32>,
+        message: String,
+    }
+
     struct LoopbackWebDav {
         endpoint_url: String,
         stop: Arc<AtomicBool>,
+        allow_expected_disconnect: Arc<AtomicBool>,
+        active_connections: Arc<AtomicUsize>,
+        diagnostics: Arc<Mutex<Vec<ServerDiagnostic>>>,
         handle: Option<JoinHandle<()>>,
     }
 
@@ -784,6 +797,12 @@ mod crash_recovery {
             listener.set_nonblocking(true)?;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let allow_expected_disconnect = Arc::new(AtomicBool::new(false));
+            let allow_expected_disconnect_bg = Arc::clone(&allow_expected_disconnect);
+            let active_connections = Arc::new(AtomicUsize::new(0));
+            let active_connections_bg = Arc::clone(&active_connections);
+            let diagnostics = Arc::new(Mutex::new(Vec::new()));
+            let diagnostics_bg = Arc::clone(&diagnostics);
             let files: DavFileMap = Arc::new(Mutex::new(BTreeMap::new()));
             let files_bg = Arc::clone(&files);
 
@@ -792,12 +811,46 @@ mod crash_recovery {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = handle_dav_request(&mut stream, &files_bg, &mut next_etag);
+                            active_connections_bg.fetch_add(1, Ordering::AcqRel);
+                            if let Err(err) =
+                                handle_dav_request(&mut stream, &files_bg, &mut next_etag)
+                            {
+                                let expected_disconnect = matches!(
+                                    err.kind(),
+                                    io::ErrorKind::BrokenPipe
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::NotConnected
+                                ) || err.raw_os_error() == Some(10053);
+                                let allowed_disconnect = expected_disconnect
+                                    && allow_expected_disconnect_bg.load(Ordering::Acquire);
+                                if let Ok(mut entries) = diagnostics_bg.lock() {
+                                    entries.push(ServerDiagnostic {
+                                        allowed_disconnect,
+                                        expected_disconnect_kind: expected_disconnect,
+                                        kind: err.kind(),
+                                        raw_os_error: err.raw_os_error(),
+                                        message: err.to_string(),
+                                    });
+                                }
+                            }
+                            active_connections_bg.fetch_sub(1, Ordering::AcqRel);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            if let Ok(mut entries) = diagnostics_bg.lock() {
+                                entries.push(ServerDiagnostic {
+                                    allowed_disconnect: false,
+                                    expected_disconnect_kind: false,
+                                    kind: err.kind(),
+                                    raw_os_error: err.raw_os_error(),
+                                    message: format!("accept failed: {err}"),
+                                });
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -805,8 +858,71 @@ mod crash_recovery {
             Ok(Self {
                 endpoint_url: format!("http://127.0.0.1:{}/dav", addr.port()),
                 stop,
+                allow_expected_disconnect,
+                active_connections,
+                diagnostics,
                 handle: Some(handle),
             })
+        }
+
+        fn wait_for_idle(&self, timeout: Duration) -> std::io::Result<()> {
+            let deadline = std::time::Instant::now() + timeout;
+            while self.active_connections.load(Ordering::Acquire) != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "loopback WebDAV still has {} active connection(s)",
+                            self.active_connections.load(Ordering::Acquire)
+                        ),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }
+
+        fn set_allow_expected_disconnect(&self, allowed: bool) {
+            self.allow_expected_disconnect
+                .store(allowed, Ordering::Release);
+        }
+
+        fn diagnostics(&self) -> Vec<ServerDiagnostic> {
+            self.diagnostics
+                .lock()
+                .map(|entries| entries.clone())
+                .unwrap_or_else(|_| {
+                    vec![ServerDiagnostic {
+                        allowed_disconnect: false,
+                        expected_disconnect_kind: false,
+                        kind: io::ErrorKind::Other,
+                        raw_os_error: None,
+                        message: "diagnostics lock poisoned".to_owned(),
+                    }]
+                })
+        }
+
+        fn unexpected_diagnostics(&self) -> Vec<ServerDiagnostic> {
+            self.diagnostics()
+                .into_iter()
+                .filter(|entry| !entry.allowed_disconnect)
+                .collect()
+        }
+
+        fn diagnostics_summary(&self) -> Vec<String> {
+            self.diagnostics()
+                .into_iter()
+                .map(|entry| {
+                    format!(
+                        "allowed_disconnect={} expected_disconnect_kind={} kind={:?} raw_os_error={:?} message={}",
+                        entry.allowed_disconnect,
+                        entry.expected_disconnect_kind,
+                        entry.kind,
+                        entry.raw_os_error,
+                        entry.message
+                    )
+                })
+                .collect()
         }
     }
 
@@ -869,7 +985,9 @@ mod crash_recovery {
 
         match method {
             "MKCOL" => {
-                stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")?;
+                stream.write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )?;
             }
             "PUT" => {
                 *next_etag += 1;
@@ -878,7 +996,7 @@ mod crash_recovery {
                     guard.insert(norm_path, (body.to_vec(), etag));
                 }
                 let resp = format!(
-                    "HTTP/1.1 201 Created\r\nETag: \"e{etag}\"\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 201 Created\r\nETag: \"e{etag}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 stream.write_all(resp.as_bytes())?;
             }
@@ -889,12 +1007,12 @@ mod crash_recovery {
                         let etag_hdr = format!("\"e{etag}\"");
                         if if_none_match.as_deref() == Some(etag_hdr.as_str()) {
                             let resp = format!(
-                                "HTTP/1.1 304 Not Modified\r\nETag: {etag_hdr}\r\nContent-Length: 0\r\n\r\n"
+                                "HTTP/1.1 304 Not Modified\r\nETag: {etag_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             stream.write_all(resp.as_bytes())?;
                         } else {
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nETag: {etag_hdr}\r\nContent-Length: {}\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nETag: {etag_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 data.len()
                             );
                             stream.write_all(resp.as_bytes())?;
@@ -902,7 +1020,9 @@ mod crash_recovery {
                         }
                     }
                     None => {
-                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+                        stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )?;
                     }
                 }
             }
@@ -910,7 +1030,9 @@ mod crash_recovery {
                 if let Ok(mut guard) = files.lock() {
                     guard.remove(&norm_path);
                 }
-                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?;
+                stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )?;
             }
             "PROPFIND" => {
                 let prefix = format!("{norm_path}/");
@@ -934,7 +1056,7 @@ mod crash_recovery {
                 }
                 xml.push_str("</d:multistatus>");
                 let resp = format!(
-                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     xml.len(),
                     xml
                 );
@@ -942,10 +1064,37 @@ mod crash_recovery {
             }
             _ => {
                 stream
-                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")?;
+                    .write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )?;
             }
         }
         Ok(())
+    }
+
+    fn ensure_no_unexpected_server_errors(dav: &LoopbackWebDav, context: &str) -> TestResult {
+        let unexpected = dav.unexpected_diagnostics();
+        if unexpected.is_empty() {
+            return Ok(());
+        }
+        let unexpected_summary = unexpected
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "allowed_disconnect={} expected_disconnect_kind={} kind={:?} raw_os_error={:?} message={}",
+                    entry.allowed_disconnect,
+                    entry.expected_disconnect_kind,
+                    entry.kind,
+                    entry.raw_os_error,
+                    entry.message
+                )
+            })
+            .collect::<Vec<_>>();
+        Err(format!(
+            "unexpected loopback WebDAV diagnostics during {context}: {unexpected_summary:?}; all_diagnostics={:?}",
+            dav.diagnostics_summary()
+        )
+        .into())
     }
 
     #[test]
@@ -1006,6 +1155,8 @@ mod crash_recovery {
             TEST_PASSPHRASE,
             1_700_000_070_000,
         )?;
+        dav.wait_for_idle(Duration::from_secs(5))?;
+        ensure_no_unexpected_server_errors(&dav, "control synchronization")?;
         let expected_groups = sorted_group_names(&store_ctrl)?;
         let expected_clocks = read_group_clocks(&dir_ctrl.path().join("history.db"))?;
 
@@ -1027,6 +1178,8 @@ mod crash_recovery {
             }
 
             let marker_file = dir_victim.path().join("fault_hit.marker");
+            let child_stderr_path = dir_victim.path().join("child.stderr.log");
+            let child_stderr_file = std::fs::File::create(&child_stderr_path)?;
             let mut child = std::process::Command::new(&exe)
             .arg("--exact")
             .arg("crash_recovery::real_child_process_crash_recovery_across_replay_commit_boundaries")
@@ -1036,24 +1189,52 @@ mod crash_recovery {
             .env(CHILD_BUDGET_ENV, budget.to_string())
             .env(cbx_config::fault_point::ENV_FAULT_STAGE, fault_name)
             .env(cbx_config::fault_point::ENV_FAULT_READY_FILE, &marker_file)
+            .stderr(Stdio::from(child_stderr_file))
             .spawn()?;
 
             // Wait for the child to actually hit the exact fault boundary, then kill it hard.
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let mut premature_status = None;
             while !marker_file.exists() && std::time::Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    premature_status = Some(status);
+                    break;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
             let reached = marker_file.exists();
-            let _ = child.kill();
+            if reached && premature_status.is_none() {
+                dav.set_allow_expected_disconnect(true);
+                let _ = child.kill();
+            }
             let status = child.wait()?;
-            assert!(reached, "child never reached fault boundary {fault_name}");
+            let child_exit_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or_default();
+            let child_stderr = std::fs::read_to_string(&child_stderr_path)
+                .unwrap_or_else(|err| format!("<unable to read child stderr: {err}>"));
+            if !reached {
+                return Err(format!(
+                    "child never reached fault boundary {fault_name}, status={status}, premature_status={premature_status:?}, child_stderr={child_stderr:?}, server_diagnostics={:?}",
+                    dav.diagnostics_summary()
+                )
+                .into());
+            }
             eprintln!(
-                "fault boundary={fault_name} exit={status} marker={}",
+                "fault boundary={fault_name} exit={status} child_exit_at_ms={child_exit_at_ms} marker={}",
                 std::fs::read_to_string(&marker_file)?.trim()
             );
             assert!(
                 !status.success(),
                 "killed child at {fault_name} must exit abnormally"
+            );
+            dav.wait_for_idle(Duration::from_secs(5))?;
+            dav.set_allow_expected_disconnect(false);
+            ensure_no_unexpected_server_errors(&dav, fault_name)?;
+            eprintln!(
+                "fault boundary={fault_name} server_diagnostics={:?} child_stderr={child_stderr:?}",
+                dav.diagnostics_summary()
             );
 
             // Cold restart recovery pass 1 & pass 2 (plus completion passes under tight budget).
@@ -1126,6 +1307,7 @@ mod crash_recovery {
                 expected_clocks,
                 "{fault_name}: recovered group_sync_clocks must match wide-budget control"
             );
+            ensure_no_unexpected_server_errors(&dav, &format!("final recovery for {fault_name}"))?;
         }
 
         Ok(())
