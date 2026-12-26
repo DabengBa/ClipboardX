@@ -19,10 +19,10 @@ pub fn global_platform_bundle() -> &'static Arc<PlatformBundle> {
 }
 
 use cbx_domain::{
-    AppPasteFormatMode, AppPasteRule, AutofillAction, ClipboardEventHandler, ClipboardPayload,
-    ClipboardWatchMode, ClipboardWriteBatch, ClipboardXError, DesktopCompanionBridgeStatus,
-    ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError, ScreenPixelGrid,
-    SimulatedKey, VaultEntry, VaultSecretDetail,
+    AppPasteFormatMode, AppPasteRule, AutofillAction, CapabilitySet, ClipboardEventHandler,
+    ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, ClipboardXError,
+    DesktopCompanionBridgeStatus, ForegroundWindowToken, OsKind, PlatformCapabilities,
+    PlatformError, ScreenPixelGrid, SimulatedKey, VaultEntry, VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 
@@ -300,6 +300,11 @@ impl PlatformBundle {
         caps
     }
 
+    /// Reads the current sensitive input capability without prompting or using stale facts.
+    pub fn probe_sensitive_input(&self, target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        self.input.probe_sensitive_input(target)
+    }
+
     /// Creates an RAII guard around an atomic main-window transition.
     pub fn enter_atomic_window_transition(
         &self,
@@ -391,6 +396,29 @@ impl PlatformBundle {
     /// Clears the OS clipboard under self-write suppression.
     pub fn clear_clipboard(&self) -> Result<(), PlatformError> {
         self.clipboard.clear(&self.suppressor)
+    }
+
+    fn send_ordinary_paste(
+        &self,
+        shortcut: PasteShortcut,
+        verified_target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError> {
+        self.input.send_native_ordinary_paste(shortcut, &|send| {
+            if self.clipboard.has_confidential_marker() {
+                return Err(PlatformError::input_simulation(
+                    "simulated paste cannot dispatch confidential clipboard contents; paste manually",
+                ));
+            }
+            if let Some(target) = verified_target
+                && !self.window_focus.is_foreground_window(target)
+            {
+                return Err(PlatformError::window("target foreground window changed before paste"));
+            }
+            if self.system.is_secure_event_input_enabled() {
+                return Err(PlatformError::SecureInputBlocked);
+            }
+            send()
+        })
     }
 
     /// Resolves the foreground application display name or identifier for terminal paste routing.
@@ -603,6 +631,11 @@ impl PlatformBundle {
         // Re-verify the intended autofill target after the modifier-release wait and before
         // injecting any keystroke; a focus change during the wait must abort, not misdirect.
         if let Some(target) = target {
+            require_vault_autofill_plan(
+                self.probe_sensitive_input(Some(target)),
+                Some(target),
+                false,
+            )?;
             self.verify_target_immediately_before_injection(&caps, target)?;
         }
 
@@ -611,6 +644,9 @@ impl PlatformBundle {
         }
 
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
+        if target.is_none() {
+            return self.send_ordinary_paste(shortcut, None);
+        }
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(
@@ -735,16 +771,6 @@ impl PlatformBundle {
             }
         }
 
-        if caps.foreground_window_capture && !self.window_focus.is_foreground_window(target) {
-            tracing::warn!(
-                target_token = target.0,
-                "foreground window changed while waiting for modifiers to release; aborting paste"
-            );
-            return Err(PlatformError::window(
-                "target foreground window changed before paste".to_owned(),
-            ));
-        }
-
         if self.system.is_secure_event_input_enabled() {
             tracing::warn!(
                 target_token = target.0,
@@ -754,12 +780,7 @@ impl PlatformBundle {
         }
 
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
-        match self.input.send_native_paste_with_shortcut(shortcut) {
-            Some(res) => res,
-            None => Err(PlatformError::unsupported(
-                "native OS paste backend unavailable".to_owned(),
-            )),
-        }
+        self.send_ordinary_paste(shortcut, caps.foreground_window_capture.then_some(target))
     }
 
     /// Executes vault credential autofill using zeroizing [`VaultSecretDetail`].
@@ -807,6 +828,11 @@ impl PlatformBundle {
         caps: &PlatformCapabilities,
         target: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
+        if !caps.foreground_window_capture {
+            return Err(PlatformError::window(
+                "the current desktop session cannot verify the vault autofill target",
+            ));
+        }
         verify_foreground_active(
             self.window_focus.as_ref(),
             caps,
@@ -821,8 +847,8 @@ impl PlatformBundle {
 }
 
 impl AutofillTargetDriver for PlatformBundle {
-    fn capabilities(&self) -> PlatformCapabilities {
-        self.capabilities()
+    fn probe_sensitive_input(&self, target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        self.probe_sensitive_input(target)
     }
 
     fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
@@ -854,6 +880,11 @@ impl AutofillTargetDriver for PlatformBundle {
         target: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
+        if !caps.foreground_window_capture {
+            return Err(PlatformError::window(
+                "the current desktop session cannot verify the vault autofill target",
+            ));
+        }
         self.window_focus.restore_foreground_window(target)?;
         wait_until_own_focus_released(
             self.window_focus.as_ref(),
@@ -887,6 +918,7 @@ impl AutofillTargetDriver for PlatformBundle {
         &self,
         target: Option<ForegroundWindowToken>,
     ) -> Result<(), PlatformError> {
+        require_vault_autofill_plan(self.probe_sensitive_input(target), target, false)?;
         let caps = self.capabilities();
         let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
         // Inside, after the modifier-release wait and immediately before injection, the bundle
@@ -899,6 +931,8 @@ impl AutofillTargetDriver for PlatformBundle {
         key: SimulatedKey,
         target: Option<ForegroundWindowToken>,
     ) -> Result<(), PlatformError> {
+        let target =
+            require_vault_autofill_plan(self.probe_sensitive_input(target), target, false)?.target;
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             return Err(PlatformError::AccessibilityPermissionDenied);
@@ -923,9 +957,12 @@ impl AutofillTargetDriver for PlatformBundle {
                 "ClipboardX panel regained foreground focus; aborting key tap".to_owned(),
             ));
         }
-        if let Some(target) = target {
-            self.verify_target_immediately_before_injection(&caps, target)?;
-        }
+        require_vault_autofill_plan(
+            self.probe_sensitive_input(Some(target)),
+            Some(target),
+            false,
+        )?;
+        self.verify_target_immediately_before_injection(&caps, target)?;
         if self.system.is_secure_event_input_enabled() {
             return Err(PlatformError::SecureInputBlocked);
         }

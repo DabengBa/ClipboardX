@@ -3,10 +3,16 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
+#[cfg(target_os = "linux")]
+use cbx_domain::{
+    CapabilitySet, ForegroundWindowToken, InputCapabilitySource, RuntimeCapabilityState,
+};
 use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(test)]
 use cbx_platform_shared::GlobalHotkeyDispatchSlot;
 pub use cbx_platform_shared::HotkeyDispatchGenerationGuard;
+#[cfg(target_os = "linux")]
+use cbx_platform_shared::should_use_linux_wayland_backends_from_process;
 use cbx_platform_shared::{
     ChordKey, GlobalHotkeySlots, HeldModifierKeys, HotkeyRegistrationIssueCallback,
     HotkeySubscription, InputBackend, PasteShortcut, plan_modifier_aware_paste_steps,
@@ -671,6 +677,23 @@ impl InputBackend for LinuxX11InputBackend {
 
     fn is_accessibility_trusted(&self) -> bool {
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        if should_use_linux_wayland_backends_from_process() {
+            return CapabilitySet::sensitive_input(
+                RuntimeCapabilityState::Unsupported,
+                InputCapabilitySource::WaylandTargetVerification,
+            );
+        }
+        let state = match crate::ffi::x11::probe_x11_and_xtest(true) {
+            (true, true) => RuntimeCapabilityState::Supported,
+            (true, false) => RuntimeCapabilityState::Unsupported,
+            // The combined probe does not expose separate display connection errors.
+            (false, _) => RuntimeCapabilityState::Unknown,
+        };
+        CapabilitySet::sensitive_input(state, InputCapabilitySource::X11Xtest)
     }
 
     fn send_native_paste_with_shortcut(

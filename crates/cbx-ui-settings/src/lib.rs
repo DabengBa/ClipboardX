@@ -12,6 +12,7 @@ mod hotkeys;
 mod ocr;
 mod ports;
 mod privacy;
+mod refresh;
 mod release_notes;
 mod release_notes_md;
 #[path = "settings_render.rs"]
@@ -391,16 +392,6 @@ impl SettingsView {
         focus_raw_handle(&self.focus_handle, window, cx);
     }
 
-    /// Refreshes disk and capability metrics for the currently active tab outside animation frames.
-    pub fn refresh_active_tab_metrics(&mut self) {
-        self.refresh_tab_metrics(self.active_tab);
-    }
-
-    /// Lightweight refresh of the persisted latest WebDAV sync summary (zero disk tree scan).
-    pub fn refresh_last_sync_status(&mut self) {
-        self.sync.cached_last_status = self.ports.sync().load_last_webdav_sync_status();
-    }
-
     /// Displays a transient floating notification pill anchored at the bottom of the Settings
     /// content viewport so action confirmations remain immediately visible regardless of scroll position.
     pub(crate) fn show_feedback_toast(
@@ -479,35 +470,6 @@ impl SettingsView {
         self.select_tab(SettingsTab::AboutUpdates, cx);
         self.release_notes_expanded = true;
         cx.notify();
-    }
-
-    pub(crate) fn refresh_tab_metrics(&mut self, tab: SettingsTab) {
-        self.cached_capabilities = self.ports.shell().capabilities();
-        match tab {
-            SettingsTab::StorageBackup => {
-                self.storage.cached_total_count = self
-                    .ports
-                    .maintenance()
-                    .maintenance_status()
-                    .total_clip_count;
-                self.storage.cached_usage = self.ports.data().storage_breakdown();
-                self.storage.cached_ditto_path = self.ports.data().default_ditto_db_path();
-                self.sync.cached_last_status = self.ports.sync().load_last_webdav_sync_status();
-            }
-            SettingsTab::OcrPlugins => {
-                self.cached_ocr_plugins = self.ports.ocr().list_ocr_plugins();
-            }
-            SettingsTab::AboutUpdates => {
-                self.cached_update_strategy = self.ports.updates().self_update_strategy();
-            }
-            SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
-                self.privacy.running_apps = self.ports.desktop().list_running_desktop_apps();
-            }
-            SettingsTab::WindowSticker
-            | SettingsTab::Hotkeys
-            | SettingsTab::AppearanceTheme
-            | SettingsTab::AccountVault => {}
-        }
     }
 
     /// Updates the rendered theme palette smoothly during theme cross-fade animations.

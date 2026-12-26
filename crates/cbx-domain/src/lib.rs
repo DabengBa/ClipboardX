@@ -43,11 +43,12 @@ pub use base64::{
     decode_base64_bytes, decode_base64_strict, decode_base64_utf8, encode_base64_standard,
 };
 pub use capabilities::{
-    CUSTOM_SHADOW_MARGIN_LOGICAL, CapabilityBlockReason, CapabilityDegradeReason, CapabilityState,
-    ClipboardAccessPermission, ClipboardWatchMode, CompanionBridgeInstallReport,
-    DesktopCompanionBridgeStatus, DisplaySession, HoverPopupSurfaceStrategy, OsKind,
-    PlatformCapabilities, RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, SecretStorePolicy,
-    SelfUpdateStrategy, current_release_platform_key, release_platform_key_for,
+    CUSTOM_SHADOW_MARGIN_LOGICAL, CapabilityBlockReason, CapabilityDegradeReason, CapabilitySet,
+    CapabilityState, ClipboardAccessPermission, ClipboardWatchMode, CompanionBridgeInstallReport,
+    DesktopCompanionBridgeStatus, DisplaySession, HoverPopupSurfaceStrategy, InputCapabilitySource,
+    OsKind, PlatformCapabilities, RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, RuntimeCapabilityState,
+    SecretStorePolicy, SelfUpdateStrategy, ShellPolicy, VaultAutofillBlock, VaultAutofillPlan,
+    current_release_platform_key, release_platform_key_for,
 };
 pub use clip::{
     BadgeTone, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
@@ -147,7 +148,10 @@ pub use tooling::{
     WordExplodeJoinMode, WordExplodeMode, WordTokenKind,
 };
 pub use totp::{TotpSnapshot, evaluate_totp_at, has_valid_totp_secret};
-pub use window_roles::{WAYLAND_DESKTOP_APP_ID, WindowRole};
+pub use window_roles::{
+    OVERLAY_CARD_SHADOW_MARGIN, WAYLAND_DESKTOP_APP_ID, WindowDecoration, WindowLayer, WindowRole,
+    WindowSpec,
+};
 pub use workflow::{
     AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, MouseTriggerButton, TextTransformKind,
 };

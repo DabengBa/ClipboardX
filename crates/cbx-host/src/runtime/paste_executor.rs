@@ -24,16 +24,15 @@ pub use crate::host::quick_paste::{
 
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
-use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 
 pub(super) struct VaultAutofillRequest {
     pub(super) engine: CoreEngineActor,
     pub(super) platform: Arc<PlatformBundle>,
-    pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
     pub(super) id: VaultEntryId,
     pub(super) token: Option<ForegroundWindowToken>,
     pub(super) action: AutofillAction,
     pub(super) restore: bool,
+    pub(super) session: PasteSessionGuard,
     pub(super) sound_on_paste: bool,
     pub(super) toast_slot: PendingToastSlot,
     pub(super) ui_tx: Sender<UiEvent>,
@@ -168,11 +167,11 @@ impl PasteExecutor {
         let VaultAutofillRequest {
             engine,
             platform,
-            confidential_scrubber,
             id,
             token,
             action,
             restore,
+            session,
             sound_on_paste,
             toast_slot,
             ui_tx,
@@ -182,6 +181,9 @@ impl PasteExecutor {
         let ui_tx_on_err = ui_tx.clone();
         let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
         if let Err(err) = self.enqueue(move || {
+            if !session.still_current("vault autofill") {
+                return;
+            }
             let secret = match engine.load_vault_secret(id) {
                 Ok(secret) => secret,
                 Err(err) => {
@@ -196,31 +198,31 @@ impl PasteExecutor {
                     return;
                 }
             };
-            let degraded_password_copy = !platform.capabilities().auto_paste
-                && matches!(
-                    action,
-                    AutofillAction::FullSequence | AutofillAction::PasswordOnly
-                );
+            if !session.still_current("vault autofill") {
+                return;
+            }
             match platform.autofill_secret(token, &secret, action, restore) {
                 Ok(()) => {
                     if sound_on_paste {
                         platform.system.play_sound_cue(SoundCue::PasteDispatched);
                     }
-                    if degraded_password_copy {
-                        confidential_scrubber
-                            .arm(&secret.password, platform.clipboard.sequence_number());
-                    }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "vault autofill failed");
-                    let msg = if let ClipboardXError::Platform(ref perr) = err {
-                        toast_message_for_platform_error(perr).unwrap_or_else(|| {
-                            cbx_config::t!("vault.autofill_failed_toast", error = perr.to_string())
+                    let msg = match err {
+                        ClipboardXError::Platform(PlatformError::ElevatedTargetBlocked) => {
+                            cbx_config::t!("vault.autofill_elevated_target").into_owned()
+                        }
+                        ClipboardXError::Platform(PlatformError::SecureInputBlocked) => {
+                            cbx_config::t!("vault.autofill_secure_input").into_owned()
+                        }
+                        ClipboardXError::Platform(PlatformError::AccessibilityPermissionDenied) => {
+                            cbx_config::t!("vault.autofill_accessibility_required").into_owned()
+                        }
+                        err => {
+                            cbx_config::t!("vault.autofill_failed_toast", error = err.to_string())
                                 .into_owned()
-                        })
-                    } else {
-                        cbx_config::t!("vault.autofill_failed_toast", error = err.to_string())
-                            .into_owned()
+                        }
                     };
                     push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
                 }
@@ -737,6 +739,10 @@ impl AppRuntime {
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
         let cfg = self.snapshot_config();
         let restore = cfg.portable.restore_clipboard_after_autofill;
+        let session = PasteSessionGuard {
+            current: Arc::clone(&self.ui.input_session),
+            requested: self.ui.input_session.load(Ordering::Acquire),
+        };
         let token = self.current_foreground_target();
         self.dispatch.dispatch_vault_autofill(
             id,
@@ -744,6 +750,7 @@ impl AppRuntime {
             action,
             restore,
             cfg.portable.sound_on_paste,
+            session,
         );
     }
     /// Executes an out-of-panel `1..=9` history slot paste via the shared zero-GUI pipeline.

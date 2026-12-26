@@ -4,22 +4,23 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbx_domain::{
-    ActiveWindowInfo, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
-    ForegroundWindowToken, HotkeyEventKind, HoverPopupPlacement, NativeTrayLabels,
-    PlatformCapabilities, PlatformError, ScreenPoint, ScreenRect, SimulatedKey, WindowResizeEdge,
+    ActiveWindowInfo, CapabilitySet, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
+    ForegroundWindowToken, HotkeyEventKind, HoverPopupPlacement, InputCapabilitySource,
+    NativeTrayLabels, PlatformCapabilities, PlatformError, RuntimeCapabilityState, ScreenPoint,
+    ScreenRect, SimulatedKey, WindowResizeEdge,
 };
 use cbx_domain::{NativeDragData, NativeDragOutcome};
 use cbx_platform::{
     AutofillTargetDriver, CaptureGate, ClipboardBackend, ClipboardWatchSubscription,
     DesktopBackend, DisplayBackend, DragBackend, ForegroundWindowProbe,
-    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, PasteShortcut,
-    PlatformBackends, PlatformBundle, SelfWriteSuppressor, ShutdownFlushHook, ShutdownHookGuard,
-    SystemBackend, TrayController, WindowFocusBackend, WindowFrameBackend,
+    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, OrdinaryPasteDispatch,
+    PasteShortcut, PlatformBackends, PlatformBundle, SelfWriteSuppressor, ShutdownFlushHook,
+    ShutdownHookGuard, SystemBackend, TrayController, WindowFocusBackend, WindowFrameBackend,
 };
 
 struct MockState {
@@ -29,6 +30,9 @@ struct MockState {
     own_focus_checks: Mutex<VecDeque<bool>>,
     foreground_checks: Mutex<VecDeque<bool>>,
     modifier_checks: Mutex<VecDeque<bool>>,
+    input_facts: Mutex<VecDeque<CapabilitySet>>,
+    confidential_clipboard: AtomicBool,
+    mark_clipboard_during_paste_preparation: AtomicBool,
     secure_input_checks: Mutex<VecDeque<bool>>,
     events: Mutex<Vec<String>>,
     key_taps: Mutex<Vec<SimulatedKey>>,
@@ -46,6 +50,9 @@ impl MockState {
             own_focus_checks: Mutex::new(VecDeque::new()),
             foreground_checks: Mutex::new(VecDeque::from([true, true, true])),
             modifier_checks: Mutex::new(VecDeque::new()),
+            input_facts: Mutex::new(VecDeque::new()),
+            confidential_clipboard: AtomicBool::new(false),
+            mark_clipboard_during_paste_preparation: AtomicBool::new(false),
             secure_input_checks: Mutex::new(VecDeque::new()),
             events: Mutex::new(Vec::new()),
             key_taps: Mutex::new(Vec::new()),
@@ -190,7 +197,7 @@ impl ClipboardBackend for MockBackend {
         None
     }
     fn has_confidential_marker(&self) -> bool {
-        false
+        self.0.confidential_clipboard.load(Ordering::Acquire)
     }
     fn native_png_format_name(&self) -> &'static str {
         "PNG"
@@ -203,9 +210,11 @@ impl ClipboardBackend for MockBackend {
         _: &ClipboardPayload,
         _: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
+        self.0.record("write_clipboard");
         Ok(())
     }
     fn clear(&self, _: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+        self.0.record("clear_clipboard");
         Ok(())
     }
     fn start_watcher(
@@ -245,6 +254,34 @@ impl InputBackend for MockBackend {
     fn is_accessibility_trusted(&self) -> bool {
         self.0.caps.accessibility_granted
     }
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        self.0.record("probe_input");
+        self.0
+            .input_facts
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| {
+                if self.0.caps.session.is_wayland() {
+                    CapabilitySet::sensitive_input(
+                        RuntimeCapabilityState::Unsupported,
+                        InputCapabilitySource::WaylandTargetVerification,
+                    )
+                } else if self.0.caps.os_kind().is_macos() {
+                    let state = if self.0.caps.accessibility_granted {
+                        RuntimeCapabilityState::Supported
+                    } else {
+                        RuntimeCapabilityState::PermissionRequired
+                    };
+                    CapabilitySet::sensitive_input(state, InputCapabilitySource::MacOsAccessibility)
+                } else {
+                    CapabilitySet::sensitive_input(
+                        RuntimeCapabilityState::Supported,
+                        InputCapabilitySource::WindowsInputDesktop,
+                    )
+                }
+            })
+    }
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
@@ -254,6 +291,23 @@ impl InputBackend for MockBackend {
             guard.push(shortcut);
         }
         Some(Ok(()))
+    }
+    fn send_native_ordinary_paste(
+        &self,
+        shortcut: PasteShortcut,
+        dispatch: &OrdinaryPasteDispatch<'_>,
+    ) -> Result<(), PlatformError> {
+        if self
+            .0
+            .mark_clipboard_during_paste_preparation
+            .load(Ordering::Acquire)
+        {
+            self.0.confidential_clipboard.store(true, Ordering::Release);
+        }
+        dispatch(&mut || {
+            self.send_native_paste_with_shortcut(shortcut)
+                .ok_or_else(|| PlatformError::unsupported("test native paste unavailable"))?
+        })
     }
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>> {
         self.0.record("key_tap");
@@ -337,6 +391,141 @@ fn bundle_from(state: Arc<MockState>) -> PlatformBundle {
 }
 
 #[test]
+fn live_permission_is_rechecked_before_target_restore_and_after_modifier_wait() {
+    let state = MockState::new(PlatformCapabilities::macos_cocoa(true));
+    let bundle = bundle_from(Arc::clone(&state));
+    let target = Some(ForegroundWindowToken(99));
+    let secret = cbx_domain::VaultEntry {
+        id: cbx_domain::VaultEntryId(2),
+        title: "Test account".to_owned(),
+        username: "demo-user".to_owned(),
+        password: "demo-password".to_owned(),
+        login_url: String::new(),
+        category: cbx_domain::VaultCategory::Common,
+        totp_secret: String::new(),
+        note: String::new(),
+        auto_submit: false,
+        pinyin_index: String::new(),
+        updated_at_ms: 0,
+    }
+    .to_secret_detail();
+    let action = cbx_domain::AutofillAction::PasswordOnly;
+    let fact =
+        |status| CapabilitySet::sensitive_input(status, InputCapabilitySource::MacOsAccessibility);
+    let set_facts = |facts| {
+        *state.input_facts.lock().expect("test input facts") = facts;
+        state.events.lock().expect("test events").clear();
+    };
+
+    for blocked in [
+        CapabilitySet::unprobed(),
+        fact(RuntimeCapabilityState::Denied),
+        fact(RuntimeCapabilityState::Failed),
+        CapabilitySet::sensitive_input(
+            RuntimeCapabilityState::Unsupported,
+            InputCapabilitySource::WaylandTargetVerification,
+        ),
+    ] {
+        set_facts(VecDeque::from([blocked]));
+        assert!(
+            bundle
+                .autofill_secret(target, &secret, action, false)
+                .is_err()
+        );
+        assert_eq!(*state.events.lock().expect("test events"), ["probe_input"]);
+    }
+    set_facts(VecDeque::new());
+    assert!(
+        bundle
+            .autofill_secret(None, &secret, action, false)
+            .is_err()
+    );
+    assert_eq!(*state.events.lock().expect("test events"), ["probe_input"]);
+
+    let granted = fact(RuntimeCapabilityState::Supported);
+    set_facts(VecDeque::from([granted; 4]));
+    assert!(
+        bundle
+            .autofill_secret(target, &secret, action, false)
+            .is_ok()
+    );
+    assert_eq!(state.pastes.lock().expect("test pastes").len(), 1);
+
+    let revoked = fact(RuntimeCapabilityState::Denied);
+    set_facts(VecDeque::from([granted, granted, granted, revoked]));
+    *state.modifier_checks.lock().expect("test modifiers") = VecDeque::from([true, false]);
+    assert!(
+        bundle
+            .autofill_secret(target, &secret, action, false)
+            .is_err()
+    );
+    {
+        let events = state.events.lock().expect("test events");
+        let last_poll = events.iter().rposition(|event| event == "poll_modifiers");
+        let last_probe = events.iter().rposition(|event| event == "probe_input");
+        assert!(matches!((last_poll, last_probe), (Some(poll), Some(probe)) if poll < probe));
+        assert!(events.iter().any(|event| event == "clear_clipboard"));
+        assert!(!events.iter().any(|event| event == "paste"));
+    }
+    assert_eq!(state.pastes.lock().expect("test pastes").len(), 1);
+
+    set_facts(VecDeque::from([granted; 4]));
+    assert!(
+        bundle
+            .autofill_secret(target, &secret, action, false)
+            .is_ok()
+    );
+    assert_eq!(state.pastes.lock().expect("test pastes").len(), 2);
+}
+
+#[test]
+fn ordinary_targetless_paste_attests_clipboard_again_after_backend_preparation() {
+    let state = MockState::new(
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
+            .with_wayland_portal_auto_paste(true),
+    );
+    let bundle = bundle_from(Arc::clone(&state));
+    let shortcut = PasteShortcut::PrimaryV;
+
+    state.confidential_clipboard.store(true, Ordering::Release);
+    assert!(bundle.simulate_paste_with_shortcut(shortcut).is_err());
+
+    // An external ordinary copy replaces the sensitive one without using the platform facade.
+    state.confidential_clipboard.store(false, Ordering::Release);
+    assert!(bundle.simulate_paste_with_shortcut(shortcut).is_ok());
+    state.pastes.lock().expect("test pastes").clear();
+
+    state
+        .mark_clipboard_during_paste_preparation
+        .store(true, Ordering::Release);
+    assert!(bundle.simulate_paste_with_shortcut(shortcut).is_err());
+    assert!(state.pastes.lock().expect("test pastes").is_empty());
+
+    state
+        .mark_clipboard_during_paste_preparation
+        .store(false, Ordering::Release);
+    state.confidential_clipboard.store(false, Ordering::Release);
+    assert!(bundle.simulate_paste_with_shortcut(shortcut).is_ok());
+    assert_eq!(*state.pastes.lock().expect("test pastes"), [shortcut]);
+}
+
+#[test]
+fn ordinary_targeted_paste_refuses_marked_clipboard_contents() {
+    let state = MockState::new(PlatformCapabilities::windows_desktop());
+    let bundle = bundle_from(Arc::clone(&state));
+    let target = ForegroundWindowToken(77);
+    state.confidential_clipboard.store(true, Ordering::Release);
+    assert!(bundle.verify_and_paste(target).is_err());
+    assert!(state.pastes.lock().expect("test pastes").is_empty());
+    state.confidential_clipboard.store(false, Ordering::Release);
+    assert!(bundle.verify_and_paste(target).is_ok());
+    assert_eq!(
+        *state.pastes.lock().expect("test pastes"),
+        [PasteShortcut::PrimaryV]
+    );
+}
+
+#[test]
 fn counterexample_autofill_key_tap_waits_for_modifiers_release_and_rechecks_secure_input() {
     // 1. User triggered autofill with a chord leaving `Shift` briefly held; `simulate_key_tap`
     //    must wait until modifiers release before emitting `Tab` (preventing `Shift+Tab`).
@@ -345,7 +534,10 @@ fn counterexample_autofill_key_tap_waits_for_modifiers_release_and_rechecks_secu
         *q = VecDeque::from([true, true, false]);
     }
     let bundle = bundle_from(Arc::clone(&state));
-    assert_eq!(bundle.simulate_key_tap(SimulatedKey::Tab, None), Ok(()));
+    assert_eq!(
+        bundle.simulate_key_tap(SimulatedKey::Tab, Some(ForegroundWindowToken(99))),
+        Ok(())
+    );
     assert!(state.modifier_polls.load(Ordering::Acquire) >= 3);
     let events = state.events.lock().map(|g| g.clone()).unwrap_or_default();
     let last_poll = events.iter().rposition(|e| e == "poll_modifiers");
@@ -366,7 +558,7 @@ fn counterexample_autofill_key_tap_waits_for_modifiers_release_and_rechecks_secu
     }
     let sec_bundle = bundle_from(Arc::clone(&sec_state));
     assert_eq!(
-        sec_bundle.simulate_key_tap(SimulatedKey::Enter, None),
+        sec_bundle.simulate_key_tap(SimulatedKey::Enter, Some(ForegroundWindowToken(99))),
         Err(PlatformError::SecureInputBlocked)
     );
     assert!(
@@ -402,7 +594,10 @@ fn counterexample_autofill_target_restore_waits_for_own_focus_release_and_applie
         .extra_modifier_wait_ms;
     assert!(expected_extra >= 40);
     let started = Instant::now();
-    assert_eq!(rdp_bundle.simulate_paste_for_foreground(None), Ok(()));
+    assert_eq!(
+        rdp_bundle.simulate_paste_for_foreground(Some(ForegroundWindowToken(99))),
+        Ok(())
+    );
     assert!(
         started.elapsed() >= Duration::from_millis(expected_extra.saturating_sub(10)),
         "autofill paste skipped QuirkEngine extra_modifier_wait_ms ({expected_extra}ms)"
@@ -459,7 +654,7 @@ fn property_autofill_paste_and_key_tap_enforce_identical_permission_and_security
             ),
             false,
             Err(PlatformError::unsupported(
-                "Wayland session blocks synthetic input".to_owned(),
+                "vault autofill unavailable (Unsupported, WaylandTargetVerification); use the vault copy action to paste manually",
             )),
         ),
     ];
@@ -471,14 +666,20 @@ fn property_autofill_paste_and_key_tap_enforce_identical_permission_and_security
                 *q = VecDeque::from([true; 32]);
             }
             let bundle = bundle_from(Arc::clone(&state));
-            assert_eq!(bundle.simulate_key_tap(key, None), expected);
+            assert_eq!(
+                bundle.simulate_key_tap(key, Some(ForegroundWindowToken(99))),
+                expected
+            );
 
             let paste_state = MockState::new(caps.clone());
             if secure_input && let Ok(mut q) = paste_state.secure_input_checks.lock() {
                 *q = VecDeque::from([true; 32]);
             }
             let paste_bundle = bundle_from(Arc::clone(&paste_state));
-            assert_eq!(paste_bundle.simulate_paste_for_foreground(None), expected);
+            assert_eq!(
+                paste_bundle.simulate_paste_for_foreground(Some(ForegroundWindowToken(99))),
+                expected
+            );
         }
     }
 }
@@ -510,7 +711,7 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
     }
     let paste_bundle = bundle_from(Arc::clone(&paste_state));
     assert!(matches!(
-        paste_bundle.simulate_paste_for_foreground(None),
+        paste_bundle.simulate_paste_for_foreground(Some(ForegroundWindowToken(99))),
         Err(PlatformError::Window(_))
     ));
     assert!(
@@ -527,7 +728,7 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
     }
     let key_bundle = bundle_from(Arc::clone(&key_state));
     assert!(matches!(
-        key_bundle.simulate_key_tap(SimulatedKey::Tab, None),
+        key_bundle.simulate_key_tap(SimulatedKey::Tab, Some(ForegroundWindowToken(99))),
         Err(PlatformError::Window(_))
     ));
     assert!(

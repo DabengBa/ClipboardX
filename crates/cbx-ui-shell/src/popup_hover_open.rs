@@ -10,10 +10,7 @@ use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     HoverPopupLayoutInput, compute_hover_card_screen_rect, estimate_hover_popup_on_left,
 };
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
-    point, px, size,
-};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, point, px, size};
 
 use crate::ShellController;
 use crate::effect_executor::{bump_effect_gen, compute_logical_popup_bounds};
@@ -21,8 +18,7 @@ use crate::hover_preview::{
     HOVER_CARD_GAP, HoverCardGeometry, HoverPreviewPopupView, HoverPreviewSpec,
 };
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_popup_window_role, mount_borderless_window_root,
-    resolve_window_role_app_id,
+    bind_gpui_popup_window_role, mount_borderless_window_root, window_options_for_role,
 };
 use cbx_ui_history::{HoverPreviewContent, HoverPreviewRequest};
 
@@ -190,21 +186,9 @@ impl ShellController {
         let platform = Arc::clone(&self.ports.platform);
         let (bounds, initial_on_left) = resolve_initial_hover_preview_bounds(&req, &ctx, cx);
         let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::HoverPreview),
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                inactive_frame_interval: None,
-                ..Default::default()
-            },
-            compositor,
-        );
+        let mut options =
+            window_options_for_role(WindowRole::HoverPreview, bounds, false, compositor);
+        options.inactive_frame_interval = None;
 
         let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
         let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =

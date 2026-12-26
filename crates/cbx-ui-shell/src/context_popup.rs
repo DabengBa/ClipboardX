@@ -16,16 +16,15 @@ use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Render, Subscription, Window, WindowBounds, WindowKind, WindowOptions, div, point,
-    px, size,
+    MouseButton, Render, Subscription, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 
 use crate::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
 use crate::{ShellAction, ShellController};
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_popup_window_role, global_platform_bundle,
-    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
+    bind_gpui_popup_window_role, global_platform_bundle, mount_borderless_window_root,
+    window_options_for_role, window_shadow_margin,
 };
 use cbx_ui_core::view_ports::ContextMenuPort;
 use cbx_ui_history::clean_transform_strip::{
@@ -912,20 +911,8 @@ impl ShellController {
         };
 
         let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::ContextPopup),
-                focus: activate_popup,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
+        let options =
+            window_options_for_role(WindowRole::ContextPopup, bounds, activate_popup, compositor);
 
         let (ctx_gen, ctx_token) = bump_effect_gen(&self.context_popup_gen);
         self.launch_external_context_popup(

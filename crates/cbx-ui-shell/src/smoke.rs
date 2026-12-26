@@ -17,8 +17,8 @@ use cbx_host::launch;
 use cbx_host::runtime::AppRuntime;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_frame_window_role, main_panel_window_kind,
-    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
+    bind_gpui_frame_window_role, mount_borderless_window_root, window_options_for_role,
+    window_shadow_margin,
 };
 use cbx_ui_primitives::{ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
 use gpui_kit::{
@@ -188,23 +188,20 @@ pub fn smoke_test_event() -> CapturedClipboardEvent {
 
 /// Builds the borderless main window options used by both smoke-test window lifecycles.
 pub fn smoke_window_options(compositor: &str) -> WindowOptions {
-    apply_borderless_window_chrome(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(32.0), px(32.0)),
-                size(px(680.0), px(420.0)),
-            ))),
-            app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
-            focus: false,
-            show: true,
-            kind: main_panel_window_kind(),
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
-        },
+    let mut options = window_options_for_role(
+        WindowRole::Main,
+        WindowBounds::Windowed(Bounds::new(
+            point(px(32.0), px(32.0)),
+            size(px(680.0), px(420.0)),
+        )),
+        false,
         compositor,
-    )
+    );
+    // Smoke windows stay passive and fixed while exercising the role's native presentation.
+    options.focus = false;
+    options.is_movable = false;
+    options.is_resizable = false;
+    options
 }
 
 type SmokeFinish = Rc<dyn Fn(&mut App)>;

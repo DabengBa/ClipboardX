@@ -133,6 +133,7 @@ impl SettingsView {
             false,
         )
         .id("capability-accessibility-hint")
+        .debug_selector(|| "capability-accessibility-hint".to_owned())
         .cursor_pointer()
         .hover(|st| st.opacity(0.86))
         .on_mouse_down(MouseButton::Left, |_, _, _| {
@@ -451,7 +452,7 @@ impl SettingsView {
                     s,
                     cx.listener(|this, _, _, cx| {
                         let res = this.ports.desktop().install_desktop_companion_bridge();
-                        this.cached_capabilities = this.ports.shell().capabilities();
+                        this.refresh_platform_capabilities(cx);
                         match res {
                             Ok(report) => {
                                 let toast = if report.status_after.is_active() {
@@ -500,7 +501,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    this.cached_capabilities = this.ports.shell().capabilities();
+                    this.refresh_platform_capabilities(cx);
                     this.show_feedback_toast(
                         cbx_config::t!("settings.about.companion_bridge_toast_rechecked")
                             .into_owned(),

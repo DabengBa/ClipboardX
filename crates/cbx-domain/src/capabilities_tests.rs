@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn vault_autofill_policy_requires_known_support_and_a_destination() {
+    let target = ForegroundWindowToken(5);
+    for source in [
+        InputCapabilitySource::WindowsInputDesktop,
+        InputCapabilitySource::MacOsAccessibility,
+        InputCapabilitySource::X11Xtest,
+    ] {
+        for unsupported in [
+            RuntimeCapabilityState::PermissionRequired,
+            RuntimeCapabilityState::Denied,
+            RuntimeCapabilityState::TemporarilyUnavailable,
+            RuntimeCapabilityState::Unsupported,
+            RuntimeCapabilityState::Unknown,
+            RuntimeCapabilityState::Failed,
+        ] {
+            let facts = CapabilitySet::sensitive_input(unsupported, source);
+            assert_eq!(
+                ShellPolicy::vault_autofill(facts, Some(target), true),
+                Err(VaultAutofillBlock::InputUnavailable(facts)),
+            );
+        }
+
+        let facts = CapabilitySet::sensitive_input(RuntimeCapabilityState::Supported, source);
+        assert_eq!(
+            ShellPolicy::vault_autofill(facts, None, true),
+            Err(VaultAutofillBlock::MissingTarget),
+        );
+        for restore_clipboard in [false, true] {
+            assert_eq!(
+                ShellPolicy::vault_autofill(facts, Some(target), restore_clipboard),
+                Ok(VaultAutofillPlan {
+                    target,
+                    restore_clipboard
+                }),
+            );
+        }
+    }
+    for source in [
+        InputCapabilitySource::Unprobed,
+        InputCapabilitySource::WaylandTargetVerification,
+    ] {
+        let facts = CapabilitySet::sensitive_input(RuntimeCapabilityState::Supported, source);
+        assert_eq!(
+            ShellPolicy::vault_autofill(facts, Some(target), false),
+            Err(VaultAutofillBlock::InputUnavailable(facts)),
+        );
+    }
+}
+
+#[test]
 fn display_session_maps_os_protocol_and_labels() {
     assert_eq!(DisplaySession::WindowsWin32.os_kind(), OsKind::Windows);
     assert_eq!(DisplaySession::MacOsCocoa.os_kind(), OsKind::MacOs);

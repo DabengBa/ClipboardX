@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, HoverPopupPlacement,
-    SmartSubtype,
+    SmartSubtype, WindowSpec,
 };
 use cbx_ui_primitives::{
     MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32,
@@ -49,6 +49,27 @@ pub use self::spec::{
     hover_content_is_image, hover_zoom_percent, hover_zoom_ui_scale,
     resolve_hover_zoom_steps_for_content,
 };
+
+/// Converts measured logical preview geometry to native pixels once, at the target display scale.
+pub(super) fn hover_popup_placement(
+    geometry: HoverCardGeometry,
+    (canvas_w, canvas_h): (f32, f32),
+    shadow_margin: f32,
+    row_center_y: i32,
+    scale: f32,
+) -> HoverPopupPlacement {
+    let physical = |logical| WindowSpec::physical_length(logical, scale);
+    HoverPopupPlacement {
+        phys_canvas_w: physical(canvas_w),
+        phys_canvas_h: physical(canvas_h),
+        phys_card_w: physical(geometry.card_w),
+        phys_card_h: physical(geometry.card_h),
+        phys_card_radius: physical(geometry.card_radius),
+        phys_shadow_margin: physical(shadow_margin),
+        phys_row_center_y: row_center_y,
+        gap_phys: physical(HOVER_CARD_GAP),
+    }
+}
 
 /// Minimum cursor travel (physical pixels) required to release a post-wheel-zoom guard causally.
 const HOVER_RESIZE_POINTER_DEADZONE_PX: f32 = 6.0;
@@ -301,16 +322,13 @@ impl HoverPreviewPopupView {
             HOVER_POPUP_CANVAS_WIDTH,
             HOVER_POPUP_CANVAS_HEIGHT,
         );
-        let placement = HoverPopupPlacement {
-            phys_canvas_w: (canvas_w * scale).round() as i32,
-            phys_canvas_h: (canvas_h * scale).round() as i32,
-            phys_card_w: (geom.card_w * scale).round() as i32,
-            phys_card_h: (geom.card_h * scale).round() as i32,
-            phys_card_radius: (geom.card_radius * scale).round() as i32,
-            phys_shadow_margin: (hover_popup_shadow_margin() * scale).round() as i32,
-            phys_row_center_y: self.spec.anchor_row_center_y,
-            gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
-        };
+        let placement = hover_popup_placement(
+            geom,
+            (canvas_w, canvas_h),
+            hover_popup_shadow_margin(),
+            self.spec.anchor_row_center_y,
+            scale,
+        );
         schedule_hover_popup_position(&self.hover_op_gen, placement, cx);
     }
 

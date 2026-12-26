@@ -8,19 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{
-    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
-    WindowBlurBehavior, WindowRole,
+    AppConfig, ClipItemId, ClipKind, SmartSubtype, TrayAction, WindowBlurBehavior, WindowRole,
 };
 use cbx_platform_shared::{FullscreenChange, NativeWindowHandle};
 use cbx_shell_fsm::{
     FullscreenCapsuleAction, HOVER_BRIDGE_GRACE_MS, HoverBridgeAction, HoverPopupLayoutInput,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
-use cbx_ui_primitives::is_blind_dragging;
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
-    point, px, size,
-};
+use cbx_ui_primitives::{UiScale, is_blind_dragging};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, point, px, size};
 
 use crate::effect_executor::{
     MainWindowShowAction, PlacementSettled, bump_effect_gen, compute_initial_tray_menu_bounds,
@@ -28,8 +24,8 @@ use crate::effect_executor::{
     schedule_transient_tray_popup_config,
 };
 use crate::hover_preview::{
-    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-    compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
+    HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, compute_spec_geometry_for_scale,
+    hover_popup_placement, resolve_hover_zoom_steps_for_content,
 };
 use crate::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
@@ -44,9 +40,9 @@ use cbx_config::t;
 use cbx_ipc::host::UiEvent;
 use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
-    extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
-    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
+    bind_gpui_frame_window_role, bind_gpui_popup_window_role, extract_native_window_handle,
+    hover_popup_canvas_size, hover_popup_shadow_margin, mount_borderless_window_root,
+    window_options_for_role, window_shadow_margin,
 };
 use cbx_ui_history::HoverPreviewRequest;
 use cbx_ui_history::preview::PreparedPreview;
@@ -711,7 +707,7 @@ impl ShellController {
             cfg.window.hover_image_zoom_steps,
             cfg.window.hover_text_zoom_steps,
         );
-        let global_ui_scale = cfg.ui_scale_factor();
+        let global_ui_scale = UiScale::from_config(&cfg).factor();
         let geom = compute_spec_geometry_for_scale(&content, global_ui_scale, active_zoom_steps);
         let platform = Arc::clone(&self.ports.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();
@@ -731,16 +727,13 @@ impl ShellController {
             HOVER_POPUP_CANVAS_HEIGHT,
         );
         let hover_shadow = hover_popup_shadow_margin();
-        let placement = HoverPopupPlacement {
-            phys_canvas_w: (canvas_w * scale).round() as i32,
-            phys_canvas_h: (canvas_h * scale).round() as i32,
-            phys_card_w: (geom.card_w * scale).round() as i32,
-            phys_card_h: (geom.card_h * scale).round() as i32,
-            phys_card_radius: (geom.card_radius * scale).round() as i32,
-            phys_shadow_margin: (hover_shadow * scale).round() as i32,
-            phys_row_center_y: row_center_y,
-            gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
-        };
+        let placement = hover_popup_placement(
+            geom,
+            (canvas_w, canvas_h),
+            hover_shadow,
+            row_center_y,
+            scale,
+        );
         let layout_input = HoverPopupLayoutInput::from(placement);
 
         let pad = hover_shadow * 2.0;
@@ -788,20 +781,7 @@ impl ShellController {
                     WindowBounds::centered(None, size(px(menu_w + pad), px(menu_h + pad)), cx)
                 });
         let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
+        let options = window_options_for_role(WindowRole::TrayMenu, bounds, true, compositor);
 
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let tray_port: Rc<dyn cbx_ui_core::view_ports::TrayMenuPort> =
@@ -970,20 +950,8 @@ impl ShellController {
         };
 
         let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(cascaded_bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
+        let options =
+            window_options_for_role(WindowRole::PinSticker, cascaded_bounds, true, compositor);
 
         let payload = PinStickerPayload {
             sticker_id,

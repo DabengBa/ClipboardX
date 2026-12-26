@@ -125,8 +125,9 @@ impl SettingsView {
                 auto_paste_usable && cfg.portable.paste_mode == PasteActionMode::AutoPaste,
                 Rc::new(cx.listener({
                     let rt = rt_paste.clone();
-                    move |_, _, _, cx| {
-                        if auto_paste_usable {
+                    move |this, _, _, cx| {
+                        this.refresh_platform_capabilities(cx);
+                        if this.cached_capabilities.auto_paste_state().is_usable() {
                             rt.config().update_config(|c| {
                                 c.portable.paste_mode = PasteActionMode::AutoPaste
                             });

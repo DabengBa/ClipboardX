@@ -18,7 +18,7 @@ use cbx_shell_fsm::{
     PanelFocusMode, SearchFocusTrigger, ShellInput, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::ensure_embedded_fonts_registered;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, px, size};
 
 use crate::capsule::CAPSULE_IDLE_WIDTH;
 use crate::effect_executor::{
@@ -29,9 +29,9 @@ use crate::effect_executor::{
 use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
 use crate::{AppWorkspaceView, ShellController, build_main_window_placement};
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_frame_window_role, effective_blur_behavior,
-    is_panel_initially_focused, main_panel_window_kind, mount_borderless_window_root,
-    resolve_window_role_app_id, static_capabilities, window_shadow_margin,
+    bind_gpui_frame_window_role, effective_blur_behavior, is_panel_initially_focused,
+    mount_borderless_window_root, static_capabilities, window_options_for_role,
+    window_shadow_margin,
 };
 
 /// Call-site parameters describing which panel state the summon requested.
@@ -389,27 +389,17 @@ impl ShellController {
                 )
             });
         let compositor = cx.compositor_name();
-        let request_toolkit_focus = initial_focus_mode == PanelFocusMode::ActiveInput
-            || !caps.supports_non_activating_panel_summon();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
-                focus: request_toolkit_focus,
-                show: true,
-                kind: main_panel_window_kind(),
-                is_movable: true,
-                is_resizable: true,
-                is_minimizable: false,
-                inactive_frame_interval: None,
-                window_min_size: Some(size(
-                    px(CAPSULE_IDLE_WIDTH + pad),
-                    px(CAPSULE_IDLE_WIDTH + pad),
-                )),
-                ..Default::default()
-            },
+        let mut options = window_options_for_role(
+            WindowRole::Main,
+            bounds,
+            initial_focus_mode == PanelFocusMode::ActiveInput,
             compositor,
         );
+        options.inactive_frame_interval = None;
+        options.window_min_size = Some(size(
+            px(CAPSULE_IDLE_WIDTH + pad),
+            px(CAPSULE_IDLE_WIDTH + pad),
+        ));
 
         let workspace_ports = self.ports.workspace.clone();
         let images = Rc::clone(&self.images);

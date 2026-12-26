@@ -3,7 +3,10 @@
 
 use cbx_domain::HotkeyCaptureSubscription;
 #[cfg(target_os = "windows")]
-use cbx_domain::PassivePanelKeyEvent;
+use cbx_domain::{
+    CapabilitySet, ForegroundWindowToken, InputCapabilitySource, PassivePanelKeyEvent,
+    RuntimeCapabilityState,
+};
 use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
@@ -245,6 +248,14 @@ impl InputBackend for WinInputBackend {
 
     fn is_accessibility_trusted(&self) -> bool {
         true
+    }
+
+    fn probe_sensitive_input(&self, target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        let state = target.map_or(
+            RuntimeCapabilityState::Unknown,
+            crate::ffi::input_access::probe_sensitive_input,
+        );
+        CapabilitySet::sensitive_input(state, InputCapabilitySource::WindowsInputDesktop)
     }
 
     fn send_native_paste_with_shortcut(

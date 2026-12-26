@@ -4,16 +4,17 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_domain::{
-    AutofillAction, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch, ClipboardXError,
-    ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
-    VaultSecretDetail,
+    AutofillAction, CapabilitySet, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
+    ClipboardXError, ForegroundWindowToken, InputCapabilitySource, PlatformError,
+    RuntimeCapabilityState, ShellPolicy, SimulatedKey, VaultAutofillBlock, VaultAutofillPlan,
+    VaultEntry, VaultSecretDetail,
 };
 
 use super::gate::SelfWriteSuppressor;
 
 /// Minimal host capability surface required to execute an account vault autofill sequence.
 pub trait AutofillTargetDriver {
-    fn capabilities(&self) -> PlatformCapabilities;
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet;
     fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError>;
     /// Reads a multi-format snapshot preserving any OS-native confidential marker metadata.
     fn read_clipboard_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
@@ -56,10 +57,36 @@ pub trait AutofillTargetDriver {
     ) -> Result<(), PlatformError>;
 }
 
+/// Evaluates the current input facts and maps denied actions to an actionable error.
+pub fn require_vault_autofill_plan(
+    facts: CapabilitySet,
+    target: Option<ForegroundWindowToken>,
+    restore_clipboard: bool,
+) -> Result<VaultAutofillPlan, PlatformError> {
+    ShellPolicy::vault_autofill(facts, target, restore_clipboard).map_err(|blocked| match blocked {
+        VaultAutofillBlock::MissingTarget => PlatformError::window(
+            "vault autofill requires a foreground target; use the vault copy action to paste manually",
+        ),
+        VaultAutofillBlock::InputUnavailable(facts) => {
+            let detail = format!(
+                "vault autofill unavailable ({:?}, {:?}); use the vault copy action to paste manually",
+                facts.sensitive_input, facts.input_source
+            );
+            match (facts.input_source, facts.sensitive_input) {
+                (InputCapabilitySource::MacOsAccessibility, RuntimeCapabilityState::PermissionRequired | RuntimeCapabilityState::Denied) => {
+                    PlatformError::AccessibilityPermissionDenied
+                }
+                (_, RuntimeCapabilityState::Unsupported) => PlatformError::unsupported(detail),
+                _ => PlatformError::input_simulation(detail),
+            }
+        }
+    })
+}
+
 /// RAII guard that snapshots the full OS clipboard before credential autofill, silences
 /// self-capture during credential writes, and restores the exact prior clipboard (or forcibly
 /// clears plaintext secrets) on scope exit so secret strings never persist.
-pub struct ClipboardRestoreGuard<'a> {
+struct ClipboardRestoreGuard<'a> {
     driver: &'a dyn AutofillTargetDriver,
     suppressor: &'a SelfWriteSuppressor,
     previous_batch: Option<ClipboardWriteBatch>,
@@ -68,19 +95,10 @@ pub struct ClipboardRestoreGuard<'a> {
 }
 
 impl<'a> ClipboardRestoreGuard<'a> {
-    pub fn enter(
+    fn enter(
         driver: &'a dyn AutofillTargetDriver,
         suppressor: &'a SelfWriteSuppressor,
         restore_enabled: bool,
-    ) -> Self {
-        Self::enter_with_secret_tracking(driver, suppressor, restore_enabled, false)
-    }
-
-    pub fn enter_with_secret_tracking(
-        driver: &'a dyn AutofillTargetDriver,
-        suppressor: &'a SelfWriteSuppressor,
-        restore_enabled: bool,
-        wrote_sensitive_secret: bool,
     ) -> Self {
         let previous_batch = if restore_enabled {
             driver.read_clipboard_batch_snapshot().ok().flatten()
@@ -93,7 +111,7 @@ impl<'a> ClipboardRestoreGuard<'a> {
             suppressor,
             previous_batch,
             restore_enabled,
-            wrote_sensitive_secret,
+            wrote_sensitive_secret: false,
         }
     }
 }
@@ -127,7 +145,7 @@ fn clear_clipboard_bounded(driver: &dyn AutofillTargetDriver) {
 
 impl Drop for ClipboardRestoreGuard<'_> {
     fn drop(&mut self) {
-        if !self.restore_enabled && !self.wrote_sensitive_secret {
+        if !self.wrote_sensitive_secret {
             return;
         }
         thread::sleep(Duration::from_millis(150));
@@ -148,7 +166,7 @@ impl Drop for ClipboardRestoreGuard<'_> {
                     clear_clipboard_bounded(self.driver);
                 }
             }
-        } else if self.wrote_sensitive_secret {
+        } else {
             clear_clipboard_bounded(self.driver);
         }
     }
@@ -156,13 +174,9 @@ impl Drop for ClipboardRestoreGuard<'_> {
 
 fn verify_target_still_focused(
     driver: &dyn AutofillTargetDriver,
-    foreground: Option<ForegroundWindowToken>,
-    can_verify: bool,
+    target: ForegroundWindowToken,
 ) -> Result<(), ClipboardXError> {
-    if can_verify
-        && let Some(target) = foreground
-        && !driver.is_foreground_window(target)
-    {
+    if !driver.is_foreground_window(target) {
         tracing::warn!(
             target_token = target.0,
             "foreground window changed mid-autofill; aborting remaining keystrokes"
@@ -175,8 +189,7 @@ fn verify_target_still_focused(
     Ok(())
 }
 
-/// Executes credential autofill using zeroizing [`VaultSecretDetail`] under
-/// [`ClipboardRestoreGuard`] protection.
+/// Executes credential autofill using zeroizing [`VaultSecretDetail`] with guarded clipboard cleanup.
 pub fn execute_secret_autofill(
     driver: &dyn AutofillTargetDriver,
     suppressor: &SelfWriteSuppressor,
@@ -185,71 +198,60 @@ pub fn execute_secret_autofill(
     action: AutofillAction,
     restore_clipboard: bool,
 ) -> Result<(), ClipboardXError> {
-    let caps = driver.capabilities();
-    if !caps.auto_paste {
-        suppressor.suppress_all_for(Duration::from_millis(800));
-        match action {
-            AutofillAction::UsernameOnly => {
-                driver.write_confidential_text(&secret.username)?;
-            }
-            AutofillAction::FullSequence | AutofillAction::PasswordOnly => {
-                driver.write_confidential_text(&secret.password)?;
-            }
-        }
-        return Ok(());
-    }
-
-    let wrote_sensitive_secret = matches!(
-        action,
-        AutofillAction::FullSequence | AutofillAction::PasswordOnly
-    );
-    let _guard = ClipboardRestoreGuard::enter_with_secret_tracking(
-        driver,
-        suppressor,
+    let plan = require_vault_autofill_plan(
+        driver.probe_sensitive_input(foreground),
+        foreground,
         restore_clipboard,
-        wrote_sensitive_secret,
-    );
-
-    if let Some(target) = foreground {
-        driver.restore_and_verify_autofill_target(target)?;
-    }
-
-    let can_verify = caps.foreground_window_capture;
+    )?;
+    driver.restore_and_verify_autofill_target(plan.target)?;
+    let mut guard = ClipboardRestoreGuard::enter(driver, suppressor, plan.restore_clipboard);
+    require_vault_autofill_plan(
+        driver.probe_sensitive_input(foreground),
+        foreground,
+        restore_clipboard,
+    )?;
+    // An OS write may partially complete even when it reports an error.
+    guard.wrote_sensitive_secret = true;
 
     match action {
         AutofillAction::UsernameOnly => {
             driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
-            verify_target_still_focused(driver, foreground, can_verify)?;
+            verify_target_still_focused(driver, plan.target)?;
             driver.simulate_paste_for_foreground(foreground)?;
         }
         AutofillAction::PasswordOnly => {
             suppressor.suppress_all_for(Duration::from_millis(1200));
             driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
-            verify_target_still_focused(driver, foreground, can_verify)?;
+            verify_target_still_focused(driver, plan.target)?;
             driver.simulate_paste_for_foreground(foreground)?;
         }
         AutofillAction::FullSequence => {
             driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
-            verify_target_still_focused(driver, foreground, can_verify)?;
+            verify_target_still_focused(driver, plan.target)?;
             driver.simulate_paste_for_foreground(foreground)?;
 
             thread::sleep(Duration::from_millis(85));
-            verify_target_still_focused(driver, foreground, can_verify)?;
+            verify_target_still_focused(driver, plan.target)?;
             driver.simulate_key_tap(SimulatedKey::Tab, foreground)?;
             thread::sleep(Duration::from_millis(65));
 
+            require_vault_autofill_plan(
+                driver.probe_sensitive_input(foreground),
+                foreground,
+                restore_clipboard,
+            )?;
             suppressor.suppress_all_for(Duration::from_millis(1200));
             driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
-            verify_target_still_focused(driver, foreground, can_verify)?;
+            verify_target_still_focused(driver, plan.target)?;
             driver.simulate_paste_for_foreground(foreground)?;
 
             if secret.auto_submit {
                 thread::sleep(Duration::from_millis(80));
-                verify_target_still_focused(driver, foreground, can_verify)?;
+                verify_target_still_focused(driver, plan.target)?;
                 driver.simulate_key_tap(SimulatedKey::Enter, foreground)?;
             }
         }
@@ -283,14 +285,21 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use cbx_domain::{ClipboardWatchMode, VaultEntryId};
+    use cbx_domain::VaultEntryId;
 
     use super::*;
+
+    fn supported_input() -> CapabilitySet {
+        CapabilitySet::sensitive_input(
+            RuntimeCapabilityState::Supported,
+            InputCapabilitySource::WindowsInputDesktop,
+        )
+    }
 
     struct FakeDriver {
         clipboard: Mutex<Option<ClipboardPayload>>,
         ops: Mutex<Vec<String>>,
-        caps: PlatformCapabilities,
+        facts: CapabilitySet,
         foreground_checks: Mutex<VecDeque<bool>>,
         default_foreground_match: bool,
         fail_write_matching: Option<String>,
@@ -302,7 +311,7 @@ mod tests {
             Self {
                 clipboard: Mutex::new(initial),
                 ops: Mutex::new(Vec::new()),
-                caps: PlatformCapabilities::windows_desktop(),
+                facts: supported_input(),
                 foreground_checks: Mutex::new(VecDeque::new()),
                 default_foreground_match: true,
                 fail_write_matching: None,
@@ -317,8 +326,8 @@ mod tests {
             self
         }
 
-        fn with_caps(mut self, caps: PlatformCapabilities) -> Self {
-            self.caps = caps;
+        fn with_facts(mut self, facts: CapabilitySet) -> Self {
+            self.facts = facts;
             self
         }
 
@@ -339,8 +348,8 @@ mod tests {
     }
 
     impl AutofillTargetDriver for FakeDriver {
-        fn capabilities(&self) -> PlatformCapabilities {
-            self.caps.clone()
+        fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+            self.facts
         }
 
         fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
@@ -569,7 +578,7 @@ mod tests {
             execute_account_autofill(
                 &no_restore_secret,
                 &suppressor_no_restore,
-                None,
+                Some(ForegroundWindowToken(55)),
                 &sample_entry(false),
                 AutofillAction::PasswordOnly,
                 false,
@@ -583,156 +592,84 @@ mod tests {
     }
 
     #[test]
-    fn autofill_degrades_to_copy_only_when_auto_paste_is_unavailable() {
-        let driver = FakeDriver::new(None).with_caps(PlatformCapabilities::linux_wayland(
-            false,
-            ClipboardWatchMode::WaylandDataControlPolling,
-        ));
-        let suppressor = SelfWriteSuppressor::new();
-        assert!(
-            execute_account_autofill(
-                &driver,
-                &suppressor,
-                Some(ForegroundWindowToken(99)),
-                &sample_entry(true),
-                AutofillAction::FullSequence,
-                true,
-            )
-            .is_ok()
-        );
-        let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(ops, vec!["write_confidential:s3cr3t-password"]);
-    }
-
-    #[test]
-    fn autofill_never_writes_password_through_unmarked_standard_clipboard() {
-        for auto_paste in [true, false] {
-            for action in [AutofillAction::PasswordOnly, AutofillAction::FullSequence] {
-                let caps = if auto_paste {
-                    PlatformCapabilities::windows_desktop()
-                } else {
-                    PlatformCapabilities::linux_wayland(
-                        false,
-                        ClipboardWatchMode::WaylandDataControlPolling,
-                    )
-                };
-                let driver = FakeDriver::new(Some(ClipboardPayload::Text {
-                    plain: "ordinary-user-clip".to_owned(),
-                }))
-                .with_caps(caps);
-                let suppressor = SelfWriteSuppressor::new();
-                let entry = sample_entry(false);
-                assert!(
-                    execute_account_autofill(
-                        &driver,
-                        &suppressor,
-                        Some(ForegroundWindowToken(7)),
-                        &entry,
-                        action,
-                        true,
-                    )
-                    .is_ok()
-                );
-                let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
-                assert!(
-                    ops.iter()
-                        .any(|op| op == "write_confidential:s3cr3t-password"),
-                    "password must always use confidential clipboard channel (auto_paste={auto_paste}, action={action:?}): {ops:?}"
-                );
-                assert!(
-                    !ops.iter().any(|op| op == "write:s3cr3t-password"),
-                    "password must never be written via standard unmarked clipboard (auto_paste={auto_paste}, action={action:?}): {ops:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn counterexample_degraded_username_only_autofill_uses_confidential_channel() {
-        let driver = FakeDriver::new(Some(ClipboardPayload::Text {
-            plain: "prior-item".to_owned(),
-        }))
-        .with_caps(PlatformCapabilities::linux_wayland(
-            false,
-            ClipboardWatchMode::WaylandDataControlEventStream,
-        ));
-        let suppressor = SelfWriteSuppressor::new();
-        let entry = sample_entry(false);
-
-        assert!(
-            execute_account_autofill(
-                &driver,
-                &suppressor,
-                Some(ForegroundWindowToken(42)),
-                &entry,
-                AutofillAction::UsernameOnly,
-                true,
-            )
-            .is_ok()
-        );
-        let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(ops, vec!["write_confidential:dev@clipboardx.io"]);
-    }
-
-    #[test]
-    fn property_autofill_all_credential_writes_use_confidential_channel_across_modes_and_actions() {
-        for auto_paste in [true, false] {
+    fn autofill_denial_never_writes_credential_fields_or_changes_focus() {
+        for facts in [
+            CapabilitySet::unprobed(),
+            CapabilitySet::sensitive_input(
+                RuntimeCapabilityState::Unsupported,
+                InputCapabilitySource::WaylandTargetVerification,
+            ),
+            CapabilitySet::sensitive_input(
+                RuntimeCapabilityState::Denied,
+                InputCapabilitySource::MacOsAccessibility,
+            ),
+        ] {
             for action in [
                 AutofillAction::UsernameOnly,
                 AutofillAction::PasswordOnly,
                 AutofillAction::FullSequence,
             ] {
-                for restore_clipboard in [true, false] {
-                    let caps = if auto_paste {
-                        PlatformCapabilities::windows_desktop()
-                    } else {
-                        PlatformCapabilities::linux_wayland(
-                            false,
-                            ClipboardWatchMode::WaylandDataControlPolling,
-                        )
-                    };
-                    let driver = FakeDriver::new(Some(ClipboardPayload::Text {
-                        plain: "ordinary-user-clip".to_owned(),
-                    }))
-                    .with_caps(caps);
-                    let suppressor = SelfWriteSuppressor::new();
-                    let entry = sample_entry(false);
-                    assert!(
-                        execute_account_autofill(
-                            &driver,
-                            &suppressor,
-                            Some(ForegroundWindowToken(7)),
-                            &entry,
-                            action,
-                            restore_clipboard,
-                        )
-                        .is_ok()
-                    );
-                    let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
-                    let expected_user_conf = format!("write_confidential:{}", entry.username);
-                    let expected_pass_conf = format!("write_confidential:{}", entry.password);
-                    let forbidden_user_plain = format!("write:{}", entry.username);
-                    let forbidden_pass_plain = format!("write:{}", entry.password);
+                let driver = FakeDriver::new(None).with_facts(facts);
+                assert!(
+                    execute_account_autofill(
+                        &driver,
+                        &SelfWriteSuppressor::new(),
+                        Some(ForegroundWindowToken(7)),
+                        &sample_entry(true),
+                        action,
+                        true,
+                    )
+                    .is_err()
+                );
+                assert!(driver.ops.lock().is_ok_and(|ops| ops.is_empty()));
+            }
+        }
+    }
 
-                    assert!(
-                        !ops.iter()
-                            .any(|op| op == &forbidden_user_plain || op == &forbidden_pass_plain),
-                        "vault credentials must never be written via unmarked standard clipboard (auto_paste={auto_paste}, action={action:?}, restore={restore_clipboard}): {ops:?}"
-                    );
-                    match (auto_paste, action) {
-                        (_, AutofillAction::UsernameOnly) => {
-                            assert!(ops.contains(&expected_user_conf));
-                        }
-                        (_, AutofillAction::PasswordOnly)
-                        | (false, AutofillAction::FullSequence) => {
-                            assert!(ops.contains(&expected_pass_conf));
-                        }
-                        (true, AutofillAction::FullSequence) => {
-                            assert!(ops.contains(&expected_user_conf));
-                            assert!(ops.contains(&expected_pass_conf));
-                        }
-                    }
-                }
+    #[test]
+    fn property_autofill_all_credential_writes_use_confidential_channel_across_modes_and_actions() {
+        for action in [
+            AutofillAction::UsernameOnly,
+            AutofillAction::PasswordOnly,
+            AutofillAction::FullSequence,
+        ] {
+            for restore_clipboard in [true, false] {
+                let driver = FakeDriver::new(Some(ClipboardPayload::Text {
+                    plain: "ordinary-user-clip".to_owned(),
+                }));
+                let entry = sample_entry(false);
+                assert!(
+                    execute_account_autofill(
+                        &driver,
+                        &SelfWriteSuppressor::new(),
+                        Some(ForegroundWindowToken(7)),
+                        &entry,
+                        action,
+                        restore_clipboard,
+                    )
+                    .is_ok()
+                );
+                let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+                let expected_user_conf = format!("write_confidential:{}", entry.username);
+                let expected_pass_conf = format!("write_confidential:{}", entry.password);
+                let forbidden_user_plain = format!("write:{}", entry.username);
+                let forbidden_pass_plain = format!("write:{}", entry.password);
+                assert!(!ops.contains(&forbidden_user_plain));
+                assert!(!ops.contains(&forbidden_pass_plain));
+                assert_eq!(
+                    ops.contains(&expected_user_conf),
+                    action != AutofillAction::PasswordOnly
+                );
+                assert_eq!(
+                    ops.contains(&expected_pass_conf),
+                    action != AutofillAction::UsernameOnly
+                );
+                assert_eq!(
+                    driver.read_clipboard_snapshot().ok().flatten(),
+                    restore_clipboard.then(|| ClipboardPayload::Text {
+                        plain: "ordinary-user-clip".to_owned(),
+                    }),
+                );
             }
         }
     }
@@ -744,8 +681,8 @@ mod tests {
     }
 
     impl AutofillTargetDriver for ConfidentialSnapshotDriver {
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::windows_desktop()
+        fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+            supported_input()
         }
 
         fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {

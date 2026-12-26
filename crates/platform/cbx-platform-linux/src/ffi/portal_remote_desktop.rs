@@ -130,7 +130,7 @@ pub fn write_portal_restore_token_at(path: &Path, token: &str) -> io::Result<()>
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux_imp::{send_wayland_portal_eis_steps, send_wayland_portal_paste_shortcut};
+pub(crate) use linux_imp::send_wayland_portal_paste_shortcut;
 
 #[cfg(target_os = "linux")]
 mod linux_imp {
@@ -140,12 +140,12 @@ mod linux_imp {
     use std::time::Duration;
 
     use cbx_domain::PlatformError;
-    use cbx_platform_shared::PasteShortcut;
+    use cbx_platform_shared::{OrdinaryPasteDispatch, PasteShortcut};
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     use crate::ffi::dbus::has_live_dbus_session_bus;
-    use crate::ffi::eis::{EisKeyStep, EisKeyboardSession, eis_paste_steps_with_v_keycode};
+    use crate::ffi::eis::{EisKeyboardSession, eis_paste_steps_with_v_keycode};
     use crate::ffi::portal::{
         CREATE_SESSION_TIMEOUT, PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REQUEST_IFACE,
         PORTAL_SESSION_IFACE, close_portal_object_best_effort, extract_session_handle,
@@ -451,35 +451,11 @@ mod linux_imp {
         })
     }
 
-    pub(crate) fn send_wayland_portal_eis_steps(steps: &[EisKeyStep]) -> Result<(), PlatformError> {
-        let mut guard = CACHED_REMOTE_DESKTOP_EIS.lock().map_err(|_| {
-            PlatformError::input_simulation("Wayland EIS session mutex poisoned".to_owned())
-        })?;
-
-        if let Some(active) = guard.as_mut() {
-            if active
-                .eis
-                .pump_unix_pending_events()
-                .and_then(|()| active.eis.send_key_steps(steps))
-                .is_ok()
-            {
-                return Ok(());
-            }
-            *guard = None;
-        }
-
-        let mut fresh = establish_remote_desktop_eis(true)?;
-        fresh.eis.send_key_steps(steps).map_err(|err| {
-            PlatformError::input_simulation(format!("Wayland EIS key injection failed: {err}"))
-        })?;
-        *guard = Some(fresh);
-        Ok(())
-    }
-
     /// Sends a layout-aware Wayland paste chord (`Ctrl+V` or `Ctrl+Shift+V`) using the active
     /// `ei_keyboard.keymap`'s resolved `'v'` evdev keycode when available.
     pub(crate) fn send_wayland_portal_paste_shortcut(
         shortcut: PasteShortcut,
+        dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         let mut guard = CACHED_REMOTE_DESKTOP_EIS.lock().map_err(|_| {
             PlatformError::input_simulation("Wayland EIS session mutex poisoned".to_owned())
@@ -489,8 +465,17 @@ mod linux_imp {
             if active.eis.pump_unix_pending_events().is_ok() {
                 let steps =
                     eis_paste_steps_with_v_keycode(shortcut, active.eis.resolved_v_keycode());
-                if active.eis.send_key_steps(&steps).is_ok() {
-                    return Ok(());
+                let mut attempted = false;
+                let result = dispatch(&mut || {
+                    attempted = true;
+                    active.eis.send_key_steps(&steps).map_err(|err| {
+                        PlatformError::input_simulation(format!(
+                            "Wayland EIS key injection failed: {err}"
+                        ))
+                    })
+                });
+                if result.is_ok() || !attempted {
+                    return result;
                 }
             }
             *guard = None;
@@ -498,11 +483,18 @@ mod linux_imp {
 
         let mut fresh = establish_remote_desktop_eis(true)?;
         let steps = eis_paste_steps_with_v_keycode(shortcut, fresh.eis.resolved_v_keycode());
-        fresh.eis.send_key_steps(&steps).map_err(|err| {
-            PlatformError::input_simulation(format!("Wayland EIS key injection failed: {err}"))
-        })?;
-        *guard = Some(fresh);
-        Ok(())
+        let mut attempted = false;
+        let result = dispatch(&mut || {
+            attempted = true;
+            fresh.eis.send_key_steps(&steps).map_err(|err| {
+                PlatformError::input_simulation(format!("Wayland EIS key injection failed: {err}"))
+            })
+        });
+        // Retain a negotiated session when clipboard authorization alone refused dispatch.
+        if result.is_ok() || !attempted {
+            *guard = Some(fresh);
+        }
+        result
     }
 }
 

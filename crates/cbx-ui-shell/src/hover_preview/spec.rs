@@ -682,6 +682,27 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_preview_applies_ui_scale_and_fractional_display_scale_once_each() {
+        let item = dummy_clip_item(ClipKind::Image, SmartSubtype::Plain, "");
+        let content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&item)),
+            item: Rc::new(item),
+            image: None,
+            image_orig_dims: (96, 160),
+        };
+        let base = compute_spec_geometry(&content);
+        let ui_scale = cbx_ui_primitives::UiScale::from_percent(150);
+        let geom = compute_spec_geometry_for_scale(&content, ui_scale.factor(), 0);
+        let placement =
+            super::super::hover_popup_placement(geom, (geom.card_w, geom.card_h), 0.0, 310, 1.5);
+        assert_eq!(base.card_w, 96.0);
+        assert_eq!(geom.card_w, 144.0);
+        assert_eq!(placement.phys_card_w, 216);
+        assert_eq!(placement.phys_canvas_w, placement.phys_card_w);
+        assert_eq!(placement.phys_row_center_y, 310);
+    }
+
+    #[test]
     fn counterexample_long_unbroken_url_expands_hover_card_height_within_bounds() {
         let short_item = dummy_clip_item(
             ClipKind::Text,

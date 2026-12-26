@@ -23,6 +23,91 @@ use crate::headless_decoupled_fakes_support::{build_fake_bundles, sample_clip_su
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView};
 use crate::{ActivePage, AppWorkspaceView, ShellController};
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
+#[gpui_kit::test]
+fn counterexample_visible_settings_refresh_after_permission_changes(cx: &mut TestAppContext) {
+    struct OtherWindow;
+    impl Render for OtherWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    let capabilities = cbx_domain::PlatformCapabilities::macos_cocoa;
+    *fake.capabilities.borrow_mut() = capabilities(false);
+    let workspace_view = Rc::new(RefCell::new(None));
+    let view_slot = Rc::clone(&workspace_view);
+    let workspace = cx.open_window(size(px(820.0), px(580.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            AppWorkspaceView::new_standalone_with_ports(ports.workspace, ports.platform, window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.open_settings(Some(SettingsTab::AboutUpdates), window, cx);
+        });
+        *view_slot.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let other = cx.open_window(size(px(200.0), px(120.0)), |_, _| OtherWindow);
+    let mut workspace_context = VisualTestContext::from_window(workspace.into(), cx);
+    let draw = |context: &mut VisualTestContext| {
+        context.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        context
+            .debug_bounds("capability-accessibility-hint")
+            .is_some()
+    };
+    assert!(draw(&mut workspace_context));
+    for granted in [true, false, true] {
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .expect("activate second window");
+        cx.run_until_parked();
+        *fake.capabilities.borrow_mut() = capabilities(granted);
+        workspace_context.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(draw(&mut workspace_context), !granted);
+    }
+    *fake.capabilities.borrow_mut() = capabilities(false);
+    let display = gpui_kit::DisplayId::new(44);
+    cx.simulate_display_added(display, None);
+    cx.run_until_parked();
+    assert!(draw(&mut workspace_context));
+    *fake.capabilities.borrow_mut() = capabilities(true);
+    cx.simulate_display_removed(display);
+    cx.run_until_parked();
+    assert!(!draw(&mut workspace_context));
+
+    let view = workspace_view.borrow().clone().expect("workspace view");
+    let cached_settings = cx
+        .read(|cx| view.read(cx).settings.clone())
+        .expect("settings view");
+    workspace_context.update(|window, cx| {
+        view.update(cx, |view, cx| view.exit_settings(window, cx));
+    });
+    other
+        .update(cx, |_, window, _| window.activate_window())
+        .expect("activate second window");
+    cx.run_until_parked();
+    *fake.capabilities.borrow_mut() = capabilities(false);
+    workspace_context.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    workspace_context.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert_eq!(view.page, ActivePage::History);
+            view.open_settings(None, window, cx);
+            assert_eq!(view.settings.as_ref(), Some(&cached_settings));
+        });
+    });
+    assert!(draw(&mut workspace_context));
+}
+
 #[gpui_kit::test]
 fn fake_tray_menu_and_color_loupe_views_construct_and_render_without_runtime(
     cx: &mut TestAppContext,

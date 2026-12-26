@@ -8,22 +8,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cbx_domain::{
-    DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenRect, WindowRole,
+    DEFAULT_COLOR_PICKER_GRID_RADIUS, OVERLAY_CARD_SHADOW_MARGIN, RgbColor, ScreenPixelGrid,
+    ScreenRect, WindowRole,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, BoxShadow, Context, CursorStyle, Entity, FocusHandle,
     Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, Render, Rgba, SharedString, Task,
-    Window, WindowBounds, WindowKind, WindowOptions, div, point, px, rgb, size,
+    Window, WindowBounds, WindowOptions, div, point, px, rgb, size,
 };
 
 use crate::effect_executor::bump_effect_gen;
 use crate::{ShellAction, ShellController};
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
-    apply_borderless_window_chrome, bind_gpui_popup_window_role, capture_protection_supported,
-    global_platform_bundle, mount_borderless_window_root, resolve_window_role_app_id,
+    bind_gpui_popup_window_role, capture_protection_supported, global_platform_bundle,
+    mount_borderless_window_root, window_options_for_role,
 };
 use cbx_ui_core::view_ports::ColorLoupePort;
 use cbx_ui_history::color_picker::shift_static_pixel_grid;
@@ -38,7 +39,7 @@ pub const COLOR_LOUPE_VISUAL_WIDTH: f32 = 128.0;
 pub const COLOR_LOUPE_VISUAL_HEIGHT: f32 = 162.0;
 
 /// Compact outer transparent margin around the loupe popup window.
-pub const COLOR_LOUPE_SHADOW_MARGIN: f32 = 10.0;
+pub const COLOR_LOUPE_SHADOW_MARGIN: f32 = OVERLAY_CARD_SHADOW_MARGIN;
 
 /// Logical center of the circular magnifier lens inside the visual canvas.
 pub const COLOR_LOUPE_CENTER_LOGICAL_X: f32 = COLOR_LOUPE_VISUAL_WIDTH * 0.5;
@@ -643,20 +644,7 @@ fn build_color_loupe_window_options(
         ),
     ));
 
-    apply_borderless_window_chrome(
-        WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(compositor, WindowRole::ColorLoupe),
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            ..Default::default()
-        },
-        compositor,
-    )
+    window_options_for_role(WindowRole::ColorLoupe, bounds, true, compositor)
 }
 
 impl ShellController {

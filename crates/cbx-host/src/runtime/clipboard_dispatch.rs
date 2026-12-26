@@ -110,17 +110,18 @@ impl ClipboardDispatch {
         action: AutofillAction,
         restore_clipboard: bool,
         sound_on_paste: bool,
+        session: super::paste_executor::PasteSessionGuard,
     ) {
         self.paste_executor
             .enqueue_vault_autofill(VaultAutofillRequest {
                 engine: self.engine.clone(),
                 platform: Arc::clone(&self.platform),
-                confidential_scrubber: self.confidential_scrubber.clone(),
                 id,
                 token: target,
                 action,
                 restore: restore_clipboard,
                 sound_on_paste,
+                session,
                 toast_slot: Arc::clone(&self.pending_toast),
                 ui_tx: self.ui_tx.clone(),
                 ui_wakeup: Arc::clone(&self.ui_wakeup),

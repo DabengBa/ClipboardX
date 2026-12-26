@@ -3,14 +3,13 @@
 //! platform branching (`.is_wayland()` / `.is_x11()` / `OsKind::` match) in `cbx-app` and
 //! `cbx-shell-fsm`, SAFETY comments, and three-OS packaging/sandbox verification gates.
 
-use std::collections::BTreeSet;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::{
-    collect_rs_files, extract_referenced_segments_after_prefix, is_axioms_test_file,
-    parse_workspace_members, strip_production_code, strip_rust_comments_and_strings,
-    workspace_root,
+    collect_rs_files, is_axioms_test_file, parse_workspace_members, strip_production_code,
+    strip_rust_comments_and_strings, strip_rust_comments_for_scan, workspace_root,
 };
 
 /// Matches a `target_os` conditional once every whitespace character has been removed, so
@@ -56,193 +55,649 @@ fn is_unsafe_keyword_followed_by(code: &str, predicate: impl Fn(&str) -> bool) -
     false
 }
 
-/// Collects every source file of the fault-domain module `name` under `parent`: the single
-/// file `name.rs` and/or every file below the directory `name/`. A domain may grow from a
-/// single file into a directory module without changing its isolation rules.
-fn fault_domain_module_files(parent: &Path, name: &str) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let single = parent.join(format!("{name}.rs"));
-    if single.is_file() {
-        files.push(single);
+const EIGHT_DOMAINS: &[&str] = &[
+    "clipboard",
+    "desktop",
+    "display",
+    "drag",
+    "focus",
+    "input",
+    "system",
+    "window",
+];
+const LINUX_GROUPS: &[(&str, &[&str])] = &[
+    ("common", &["desktop", "display", "system"]),
+    ("x11", &["clipboard", "drag", "focus", "input", "window"]),
+    (
+        "wayland",
+        &["clipboard", "input_drag", "watch_supervisor", "window"],
+    ),
+];
+
+fn linux_owner(module: &str) -> &str {
+    if module == "watch_supervisor" {
+        "clipboard"
+    } else {
+        module
     }
-    collect_rs_files(&parent.join(name), &mut files);
-    files
 }
 
-#[test]
-fn platform_fault_domain_modules_have_zero_lateral_sibling_references() {
-    let root = workspace_root();
-    let eight_domains = [
-        "clipboard",
-        "desktop",
-        "display",
-        "drag",
-        "focus",
-        "input",
-        "system",
-        "window",
-    ];
-    let domain_set: BTreeSet<&str> = eight_domains.into_iter().collect();
-
-    for (os_crate, self_crate_prefix) in [
-        ("crates/platform/cbx-platform-win", "cbx_platform_win::"),
-        ("crates/platform/cbx-platform-macos", "cbx_platform_macos::"),
-    ] {
-        let src_dir = root.join(os_crate).join("src");
-        for domain in eight_domains {
-            let files = fault_domain_module_files(&src_dir, domain);
-            assert!(
-                !files.is_empty(),
-                "expected fault-domain module `{domain}` missing under {:?}",
-                src_dir
-            );
-            for file in files {
-                let code =
-                    strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-                for prefix in ["crate::", "super::", self_crate_prefix] {
-                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                        if seg.as_str() != domain && domain_set.contains(seg.as_str()) {
-                            panic!(
-                                "lateral sibling reference forbidden: {:?} references sibling capability `{seg}` via `{prefix}`",
-                                file
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut ffi_files = Vec::new();
-        collect_rs_files(&src_dir.join("ffi"), &mut ffi_files);
-        assert!(
-            !ffi_files.is_empty(),
-            "`{os_crate}/src/ffi` must contain shared low-level FFI modules"
+fn forbidden_reference(os: &str, from: &[&str], to: &[&str]) -> Option<&'static str> {
+    let ([source, ..], [target, ..]) = (from, to) else {
+        return None;
+    };
+    if os != "linux" {
+        return (EIGHT_DOMAINS.contains(target) && source != target).then_some(
+            if *source == "ffi" {
+                "upward dependency"
+            } else {
+                "lateral sibling reference"
+            },
         );
-        for ffi_file in ffi_files {
-            let code =
-                strip_rust_comments_and_strings(&fs::read_to_string(&ffi_file).unwrap_or_default());
-            for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
-                assert!(
-                    !domain_set.contains(seg.as_str()),
-                    "upward dependency forbidden: FFI file {:?} must not reference capability module `{seg}`",
-                    ffi_file
-                );
+    }
+    let is_group = |name: &str| LINUX_GROUPS.iter().any(|(group, _)| *group == name);
+    if !is_group(target) {
+        return None;
+    }
+    if *source == "ffi" {
+        return Some("upward dependency");
+    }
+    if source != target && is_group(source) {
+        return Some("cross-layer Linux reference");
+    }
+    let ([_, source_module, ..], [_, target_module, ..]) = (from, to) else {
+        return None;
+    };
+    let domains = LINUX_GROUPS.iter().find(|(group, _)| group == source)?.1;
+    (domains.contains(target_module) && linux_owner(source_module) != linux_owner(target_module))
+        .then_some("lateral Linux sibling reference")
+}
+
+// Keep literals opaque so a string cannot introduce a module or a reference. A path
+// attribute is the only place where the scanner opens a string token.
+fn platform_tokens(mut code: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    while !code.is_empty() {
+        code = code.trim_start();
+        let Some(first) = code.chars().next() else {
+            break;
+        };
+        let len = if code.starts_with("::") {
+            2
+        } else if let Some(raw) = code.strip_prefix('r').filter(|s| s.starts_with(['#', '"'])) {
+            let hashes = raw.bytes().take_while(|b| *b == b'#').count();
+            if let Some(body) = raw[hashes..].strip_prefix('"') {
+                let close = format!("\"{}", "#".repeat(hashes));
+                body.find(&close)
+                    .map_or(code.len(), |pos| 2 + hashes + pos + close.len())
+            } else if hashes == 1 {
+                2 + raw[1..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count()
+            } else {
+                1
+            }
+        } else if first == '"' {
+            let mut escaped = false;
+            code[1..]
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        return Some(i + 2);
+                    }
+                    None
+                })
+                .unwrap_or(code.len())
+        } else if first == '\'' {
+            // Rust character literals and lifetimes share the opening character.
+            let mut rest = code[1..].chars();
+            match rest.next() {
+                Some('\\') => {
+                    let mut escaped = true;
+                    code[2..]
+                        .char_indices()
+                        .find_map(|(i, ch)| {
+                            if escaped {
+                                escaped = false;
+                            } else if ch == '\'' {
+                                return Some(i + 3);
+                            }
+                            None
+                        })
+                        .unwrap_or(1)
+                }
+                Some(ch) if rest.next() == Some('\'') => 2 + ch.len_utf8(),
+                _ => 1,
+            }
+        } else if crate::is_ident_char(first) {
+            code.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count()
+        } else {
+            first.len_utf8()
+        };
+        let token = &code[..len];
+        let token = token
+            .strip_prefix("r#")
+            .filter(|ident| {
+                !ident.is_empty()
+                    && ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            .unwrap_or(token);
+        tokens.push(token);
+        code = &code[len..];
+    }
+    tokens
+}
+
+fn platform_path_literal(token: &str) -> Option<&str> {
+    if let Some(raw) = token.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|b| *b == b'#').count();
+        return raw.get(hashes + 1..raw.len().checked_sub(hashes + 1)?);
+    }
+    token.strip_prefix('"')?.strip_suffix('"')
+}
+
+// Expand nested use groups while preserving the full path to each imported member.
+fn platform_reference_paths<'a>(
+    tokens: &mut &'a [&'a str],
+    path: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&[&str]),
+) {
+    let base = path.len();
+    match *tokens {
+        ["{", "}", rest @ ..] => {
+            *tokens = rest;
+            visit(path);
+        }
+        ["{", rest @ ..] => {
+            *tokens = rest;
+            loop {
+                platform_reference_paths(tokens, path, visit);
+                if let ["as", _, rest @ ..] = *tokens {
+                    *tokens = rest;
+                }
+                match *tokens {
+                    [",", rest @ ..] => *tokens = rest,
+                    ["}", rest @ ..] => {
+                        *tokens = rest;
+                        break;
+                    }
+                    _ => break,
+                }
             }
         }
+        [first, rest @ ..]
+            if first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            path.push(first);
+            *tokens = rest;
+            if let ["::", rest @ ..] = *tokens {
+                *tokens = rest;
+                platform_reference_paths(tokens, path, visit);
+            } else {
+                visit(path);
+            }
+        }
+        ["*", rest @ ..] => {
+            *tokens = rest;
+            visit(path);
+        }
+        // A turbofish ends the module path without terminating the expression.
+        ["<", ..] => visit(path),
+        _ => {}
+    }
+    path.truncate(base);
+}
+
+struct PlatformScan {
+    os: &'static str,
+    visited: BTreeMap<PathBuf, BTreeSet<String>>,
+    active: BTreeSet<PathBuf>,
+    modules: BTreeSet<String>,
+    violations: Vec<String>,
+}
+
+impl PlatformScan {
+    fn file(&mut self, file: &Path, module: &str, explicit_path: bool) -> io::Result<()> {
+        let identity = file.canonicalize().map_err(|err| source_error(file, err))?;
+        let modules = self.visited.entry(identity.clone()).or_default();
+        if !modules.insert(module.to_owned()) {
+            return Ok(());
+        }
+        if !self.active.insert(identity.clone()) {
+            return Err(source_error(file, "cyclic module declaration"));
+        }
+        let code = fs::read_to_string(file).map_err(|err| source_error(file, err))?;
+        let code = strip_rust_comments_for_scan(&code);
+        let dir = file
+            .parent()
+            .ok_or_else(|| source_error(file, "missing source directory"))?;
+        let layout_dir = if explicit_path || file.ends_with("lib.rs") || file.ends_with("mod.rs") {
+            dir.to_path_buf()
+        } else {
+            file.with_extension("")
+        };
+        let tokens = platform_tokens(&code);
+        let result = self.source(
+            &mut tokens.as_slice(),
+            file,
+            module,
+            dir,
+            &layout_dir,
+            false,
+        );
+        self.active.remove(&identity);
+        result
     }
 
-    let linux_src = root.join("crates/platform/cbx-platform-linux/src");
-    let linux_groups: &[(&str, &[&str], &[&str])] = &[
-        (
-            "common",
-            &["desktop", "display", "system"],
-            &["x11", "wayland"],
-        ),
-        (
-            "x11",
-            &["clipboard", "drag", "focus", "input", "window"],
-            &["common", "wayland"],
-        ),
-        (
-            "wayland",
-            &["clipboard", "input_drag", "window"],
-            &["common", "x11"],
-        ),
-    ];
-
-    for &(group_name, members, forbidden_top_groups) in linux_groups {
-        let member_set: BTreeSet<&str> = members.iter().copied().collect();
-        for &module_name in members {
-            let files = fault_domain_module_files(&linux_src.join(group_name), module_name);
-            assert!(
-                !files.is_empty(),
-                "expected Linux fault-domain module `{group_name}::{module_name}` missing"
-            );
-            for file in files {
-                let code =
-                    strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-
-                for forbidden_group in forbidden_top_groups {
-                    for prefix in ["crate::", "cbx_platform_linux::"] {
-                        for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                            assert_ne!(
-                                seg.as_str(),
-                                *forbidden_group,
-                                "cross-layer Linux reference forbidden: {:?} must not reference `{prefix}{forbidden_group}`",
-                                file
-                            );
+    fn source<'a>(
+        &mut self,
+        tokens: &mut &'a [&'a str],
+        file: &Path,
+        module: &str,
+        path_dir: &Path,
+        layout_dir: &Path,
+        inline: bool,
+    ) -> io::Result<()> {
+        self.modules.insert(module.to_owned());
+        let from: Vec<_> = module.split("::").filter(|s| !s.is_empty()).collect();
+        let self_crate = format!("cbx_platform_{}", self.os);
+        let mut depth = 0usize;
+        let mut explicit = None;
+        while let [token, rest @ ..] = *tokens {
+            *tokens = rest;
+            match (*token, rest) {
+                ("#", ["[", "path", "=", literal, "]", after @ ..]) => {
+                    explicit = Some(
+                        platform_path_literal(literal)
+                            .ok_or_else(|| source_error(file, "invalid module path literal"))?,
+                    );
+                    *tokens = after;
+                }
+                ("mod", [name, "{", after @ ..]) => {
+                    *tokens = after;
+                    let child = [module, name]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let child_dir = explicit
+                        .take()
+                        .map_or_else(|| layout_dir.join(name), |path| path_dir.join(path));
+                    self.source(tokens, file, &child, &child_dir, &child_dir, true)?;
+                }
+                ("mod", [name, ";", after @ ..]) => {
+                    *tokens = after;
+                    let child = [module, name]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if let Some(path) = explicit.take() {
+                        self.file(&path_dir.join(path), &child, true)?;
+                    } else {
+                        let single = layout_dir.join(format!("{name}.rs"));
+                        let directory = layout_dir.join(name).join("mod.rs");
+                        if single.is_file() || directory.is_file() {
+                            self.file(
+                                if single.is_file() {
+                                    &single
+                                } else {
+                                    &directory
+                                },
+                                &child,
+                                false,
+                            )?;
                         }
                     }
                 }
-
-                let group_prefix = format!("crate::{group_name}::");
-                let ext_group_prefix = format!("cbx_platform_linux::{group_name}::");
-                for prefix in [group_prefix.as_str(), ext_group_prefix.as_str(), "super::"] {
-                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                        if seg.as_str() != module_name && member_set.contains(seg.as_str()) {
-                            panic!(
-                                "lateral Linux sibling reference forbidden: {:?} references sibling `{seg}` via `{prefix}`",
-                                file
-                            );
+                ("{", _) => depth += 1,
+                ("}", _) if depth == 0 && inline => break,
+                ("}", _) => depth = depth.saturating_sub(1),
+                (root, ["::", tail @ ..])
+                    if matches!(root, "crate" | "super") || root == self_crate =>
+                {
+                    *tokens = tail;
+                    platform_reference_paths(tokens, &mut vec![root], &mut |path| {
+                        let to = if root == "super" {
+                            let up = path.iter().take_while(|s| **s == "super").count();
+                            let Some(ancestors) = from.len().checked_sub(up) else {
+                                return;
+                            };
+                            [&from[..ancestors], &path[up..]].concat()
+                        } else {
+                            path[1..].to_vec()
+                        };
+                        if let Some(reason) = forbidden_reference(self.os, &from, &to) {
+                            self.violations.push(format!(
+                                "{file:?}: {reason} forbidden: `{module}` references `{}`",
+                                to.join("::")
+                            ));
                         }
-                    }
+                    });
                 }
+                (";", _) => explicit = None,
+                _ => {}
             }
         }
+        Ok(())
+    }
+}
+
+fn source_error(file: &Path, err: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{file:?}: {err}"))
+}
+
+fn platform_isolation_scan(src: &Path, os: &'static str) -> io::Result<PlatformScan> {
+    let mut scan = PlatformScan {
+        os,
+        visited: BTreeMap::new(),
+        active: BTreeSet::new(),
+        modules: BTreeSet::new(),
+        violations: Vec::new(),
+    };
+    scan.file(&src.join("lib.rs"), "", false)?;
+    // Retain the directory scan for source files that have no module declaration.
+    // Declared modules use their logical owner even when their filename differs.
+    for domain in platform_domains(os) {
+        let dir = src.join(domain.replace("::", "/"));
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        let flat = dir.with_extension("rs");
+        if flat.is_file() {
+            files.push(flat);
+        }
+        for file in files {
+            let identity = file
+                .canonicalize()
+                .map_err(|err| source_error(&file, err))?;
+            if scan.visited.contains_key(&identity) {
+                continue;
+            }
+            let module = file
+                .strip_prefix(src)
+                .map_err(|err| source_error(&file, err))?;
+            let module = if module.ends_with("mod.rs") {
+                module
+                    .parent()
+                    .ok_or_else(|| source_error(&file, "missing module directory"))?
+                    .to_path_buf()
+            } else {
+                module.with_extension("")
+            };
+            let module = module
+                .iter()
+                .map(|part| {
+                    part.to_str()
+                        .ok_or_else(|| source_error(&file, "non-UTF-8 module name"))
+                })
+                .collect::<io::Result<Vec<_>>>()?
+                .join("::");
+            scan.file(&file, &module, false)?;
+        }
+    }
+    Ok(scan)
+}
+
+fn platform_domains(os: &str) -> impl Iterator<Item = String> {
+    let domains: Vec<_> = if os == "linux" {
+        LINUX_GROUPS
+            .iter()
+            .flat_map(|(group, members)| members.iter().map(move |name| format!("{group}::{name}")))
+            .collect()
+    } else {
+        EIGHT_DOMAINS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    };
+    domains.into_iter().chain(["ffi".to_owned()])
+}
+
+#[test]
+fn platform_fault_domain_modules_have_zero_lateral_sibling_references() -> io::Result<()> {
+    let root = workspace_root();
+    for os in ["win", "macos", "linux"] {
+        let src = root.join(format!("crates/platform/cbx-platform-{os}/src"));
+        let scan = platform_isolation_scan(&src, os)?;
+        for domain in platform_domains(os) {
+            assert!(
+                scan.modules.contains(&domain),
+                "{src:?}: expected module `{domain}` missing"
+            );
+        }
+        assert!(scan.violations.is_empty(), "{}", scan.violations.join("\n"));
+    }
+    Ok(())
+}
+
+struct PlatformFixture(PathBuf);
+
+impl PlatformFixture {
+    fn new(os: &str, files: &[(&str, &str)]) -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!(
+            "cbx-platform-isolation-{os}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root)?;
+        let fixture = Self(root);
+        for (file, contents) in files {
+            fixture.write(file, contents)?;
+        }
+        Ok(fixture)
     }
 
-    let mut linux_ffi_files = Vec::new();
-    collect_rs_files(&linux_src.join("ffi"), &mut linux_ffi_files);
-    assert!(
-        !linux_ffi_files.is_empty(),
-        "`cbx-platform-linux/src/ffi` must contain shared X11/D-Bus/Wayland FFI modules"
-    );
-    for ffi_file in linux_ffi_files {
-        let code =
-            strip_rust_comments_and_strings(&fs::read_to_string(&ffi_file).unwrap_or_default());
-        for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
+    fn write(&self, file: &str, contents: &str) -> io::Result<()> {
+        let file = self.0.join(file);
+        let parent = file
+            .parent()
+            .ok_or_else(|| source_error(&file, "missing fixture parent"))?;
+        fs::create_dir_all(parent)?;
+        fs::write(file, contents)
+    }
+
+    fn check(&self, os: &'static str, expected: Option<(&str, &str)>) -> io::Result<()> {
+        let results = platform_isolation_scan(&self.0, os)?;
+        if let Some((file, target)) = expected {
+            assert_eq!(results.violations.len(), 1, "{:?}", results.violations);
+            let diagnostic = &results.violations[0];
+            let filename = Path::new(file)
+                .file_name()
+                .ok_or_else(|| source_error(Path::new(file), "missing fixture file name"))?
+                .to_string_lossy();
+            assert!(diagnostic.contains(filename.as_ref()), "{diagnostic}");
             assert!(
-                !matches!(seg.as_str(), "common" | "x11" | "wayland"),
-                "upward dependency forbidden: Linux FFI file {:?} must not reference `crate::{seg}`",
-                ffi_file
+                diagnostic.contains(&format!("references `{target}`")),
+                "{diagnostic}"
             );
+        } else {
+            assert!(results.violations.is_empty(), "{:?}", results.violations);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PlatformFixture {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            eprintln!("cannot remove platform fixture {:?}: {err}", self.0);
         }
     }
 }
 
 #[test]
-fn counterexample_fault_domain_collector_covers_single_file_and_directory_modules() {
-    let base = std::env::temp_dir().join(format!("cbx-fault-domain-{}", std::process::id()));
-    let nested = base.join("focus").join("hooks");
-    assert!(fs::create_dir_all(&nested).is_ok());
-    for (rel, body) in [
-        ("clipboard.rs", "pub fn read() {}"),
-        ("focus.rs", "mod hooks;"),
-        ("focus/hooks/mod.rs", "use crate::clipboard::read;"),
-    ] {
-        assert!(fs::write(base.join(rel), body).is_ok());
-    }
+fn windows_isolation_checks_flat_children_and_nested_directory_modules() -> io::Result<()> {
+    let fixture = PlatformFixture::new(
+        "win",
+        &[
+            ("lib.rs", "mod clipboard; mod focus; mod ffi;"),
+            ("clipboard.rs", ""),
+            (
+                "focus.rs",
+                r##"// #[path = "missing.rs"] mod fake;
+            const EXAMPLE: &str = r#"#[path = "missing.rs"] mod fake; use crate::clipboard;"#;
+            #[path =
+                "focus_foreground_watch.rs"
+            ]
+            mod foreground_watch;
+            mod hooks;"##,
+            ),
+            (
+                "focus_foreground_watch.rs",
+                "use crate::ffi::read; use super::hooks;",
+            ),
+            ("focus/hooks/mod.rs", "use crate::focus::foreground_watch;"),
+            ("focus/hooks/unlisted.rs", ""),
+            ("ffi/mod.rs", "mod native; pub(crate) fn read() {}"),
+            ("ffi/native.rs", ""),
+        ],
+    )?;
+    fixture.check("win", None)?;
 
-    let clipboard = fault_domain_module_files(&base, "clipboard");
-    assert_eq!(clipboard, vec![base.join("clipboard.rs")]);
-    let focus = fault_domain_module_files(&base, "focus");
-    assert_eq!(
-        focus.len(),
-        2,
-        "single file plus nested directory files: {focus:?}"
-    );
-    let lateral = focus.iter().any(|file| {
-        let code = strip_rust_comments_and_strings(&fs::read_to_string(file).unwrap_or_default());
-        extract_referenced_segments_after_prefix(&code, "crate::").contains("clipboard")
-    });
-    assert!(
-        lateral,
-        "a lateral reference inside a nested domain file must be visible"
-    );
-    assert!(fault_domain_module_files(&base, "window").is_empty());
-    assert!(fs::remove_dir_all(&base).is_ok());
+    for (file, forbidden, target) in [
+        (
+            "focus_foreground_watch.rs",
+            "use super::super::clipboard;",
+            "clipboard",
+        ),
+        (
+            "focus/hooks/mod.rs",
+            "use crate::{ffi, clipboard};",
+            "clipboard",
+        ),
+        (
+            "focus/hooks/mod.rs",
+            "fn r() { crate::clipboard::read::<u8>(); }",
+            "clipboard::read",
+        ),
+        (
+            "focus/hooks/unlisted.rs",
+            "use crate::clipboard;",
+            "clipboard",
+        ),
+        (
+            "ffi/native.rs",
+            "use super::super::{r#clipboard};",
+            "clipboard",
+        ),
+    ] {
+        let original = fs::read_to_string(fixture.0.join(file))?;
+        fixture.write(file, forbidden)?;
+        fixture.check("win", Some((file, target)))?;
+        fixture.write(file, &original)?;
+    }
+    Ok(())
 }
 
+#[test]
+fn macos_isolation_checks_transitive_flat_children_and_self_crate_paths() -> io::Result<()> {
+    let fixture = PlatformFixture::new(
+        "macos",
+        &[
+            (
+                "lib.rs",
+                "extern crate self as cbx_platform_macos; mod focus; mod input; mod ffi;",
+            ),
+            ("focus.rs", ""),
+            (
+                "input.rs",
+                r##"#[path = r#"input_key_watch.rs"#] mod keys;"##,
+            ),
+            (
+                "input_key_watch.rs",
+                r#"#[path = "input_key_watch_leaf.rs"] mod leaf;"#,
+            ),
+            (
+                "input_key_watch_leaf.rs",
+                "use super::super::keys; use crate::ffi::native;",
+            ),
+            ("ffi/mod.rs", "pub(crate) mod native;"),
+            ("ffi/native.rs", ""),
+        ],
+    )?;
+    fixture.check("macos", None)?;
+    fixture.write(
+        "input_key_watch_leaf.rs",
+        "use cbx_platform_macos :: {focus};",
+    )?;
+    fixture.check("macos", Some(("input_key_watch_leaf.rs", "focus")))?;
+    Ok(())
+}
+
+#[test]
+fn linux_isolation_checks_wayland_clipboard_helper_and_grouped_paths() -> io::Result<()> {
+    let fixture = PlatformFixture::new(
+        "linux",
+        &[
+            ("lib.rs", "mod wayland; mod x11; mod ffi;"),
+            (
+                "wayland/mod.rs",
+                "mod clipboard; mod watch_supervisor; mod window;",
+            ),
+            ("wayland/clipboard.rs", "use super::watch_supervisor;"),
+            (
+                "wayland/watch_supervisor.rs",
+                "use crate::{wayland::clipboard, ffi::x11};",
+            ),
+            ("wayland/window.rs", ""),
+            ("x11/mod.rs", "mod clipboard;"),
+            ("x11/clipboard.rs", ""),
+            ("ffi/mod.rs", "pub(crate) mod x11; mod x11_clipboard;"),
+            ("ffi/x11.rs", ""),
+            ("ffi/x11_clipboard.rs", "use super::x11;"),
+        ],
+    )?;
+    fixture.check("linux", None)?;
+
+    for (file, forbidden, target) in [
+        (
+            "wayland/watch_supervisor.rs",
+            "use crate::{wayland::{clipboard, window}};",
+            "wayland::window",
+        ),
+        (
+            "wayland/watch_supervisor.rs",
+            "use super::super::{x11::{clipboard}};",
+            "x11::clipboard",
+        ),
+        (
+            "wayland/mod.rs",
+            "mod clipboard; mod watch_supervisor; mod window; use super::x11;",
+            "x11",
+        ),
+        (
+            "wayland/window.rs",
+            "use super::watch_supervisor;",
+            "wayland::watch_supervisor",
+        ),
+        (
+            "ffi/x11_clipboard.rs",
+            "mod inner { use super::super::super::{x11}; }",
+            "x11",
+        ),
+        (
+            "ffi/x11_clipboard.rs",
+            "use cbx_platform_linux::{wayland::window};",
+            "wayland::window",
+        ),
+    ] {
+        let original = fs::read_to_string(fixture.0.join(file))?;
+        fixture.write(file, forbidden)?;
+        fixture.check("linux", Some((file, target)))?;
+        fixture.write(file, &original)?;
+    }
+    Ok(())
+}
 #[test]
 fn unsafe_code_strictly_quarantined_to_three_os_platform_crates() {
     let root = workspace_root();

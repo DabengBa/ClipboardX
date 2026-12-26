@@ -945,7 +945,7 @@ impl AppWorkspaceView {
         if self.page == ActivePage::Settings {
             if let Some(settings_view) = &self.settings {
                 settings_view.update(cx, |s, cx| match target {
-                    SettingsOpenTarget::Default => {}
+                    SettingsOpenTarget::Default => s.refresh_platform_capabilities(cx),
                     SettingsOpenTarget::Tab(tab) => s.select_tab(tab, cx),
                     SettingsOpenTarget::ReleaseNotesExpanded => s.open_release_notes_expanded(cx),
                 });

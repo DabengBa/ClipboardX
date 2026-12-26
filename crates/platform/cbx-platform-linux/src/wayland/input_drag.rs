@@ -8,11 +8,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::{
+    CapabilitySet, ForegroundWindowToken, HotkeyEventKind, InputCapabilitySource,
+    MouseTriggerButton, PlatformError, RuntimeCapabilityState, SimulatedKey,
+};
 use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use cbx_platform_shared::{
     DragBackend, GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
-    HotkeySubscription, InputBackend, PasteShortcut, validate_global_hotkey_slots,
+    HotkeySubscription, InputBackend, OrdinaryPasteDispatch, PasteShortcut,
+    validate_global_hotkey_slots,
 };
 
 pub use crate::ffi::eis::{
@@ -147,31 +151,44 @@ impl InputBackend for LinuxWaylandInputBackend {
         true
     }
 
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        // Portal access does not provide a verifiable foreground target.
+        CapabilitySet::sensitive_input(
+            RuntimeCapabilityState::Unsupported,
+            InputCapabilitySource::WaylandTargetVerification,
+        )
+    }
+
     fn send_native_paste_with_shortcut(
         &self,
-        shortcut: PasteShortcut,
+        _shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
-        #[cfg(target_os = "linux")]
-        if self.portal_enabled {
-            return Some(
-                crate::ffi::portal_remote_desktop::send_wayland_portal_paste_shortcut(shortcut),
-            );
-        }
-        let _ = shortcut;
+        // Only the checked ordinary paste path may use a targetless portal session.
         Some(Err(PlatformError::unsupported(
-            "Wayland compositor blocks unauthorized global synthetic paste".to_owned(),
+            "Wayland cannot verify a target for native paste",
         )))
     }
 
-    fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+    fn send_native_ordinary_paste(
+        &self,
+        shortcut: PasteShortcut,
+        dispatch: &OrdinaryPasteDispatch<'_>,
+    ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
-            let steps = crate::ffi::eis::eis_key_tap_steps(key);
-            return Some(crate::ffi::portal_remote_desktop::send_wayland_portal_eis_steps(&steps));
+            return crate::ffi::portal_remote_desktop::send_wayland_portal_paste_shortcut(
+                shortcut, dispatch,
+            );
         }
-        let _ = key;
+        let _ = (shortcut, dispatch);
+        Err(PlatformError::unsupported(
+            "Wayland compositor blocks unauthorized global synthetic paste",
+        ))
+    }
+
+    fn send_native_key_tap(&self, _key: SimulatedKey) -> Option<Result<(), PlatformError>> {
         Some(Err(PlatformError::unsupported(
-            "Wayland compositor blocks unauthorized global synthetic key taps".to_owned(),
+            "Wayland cannot verify the target of a synthetic key tap",
         )))
     }
 

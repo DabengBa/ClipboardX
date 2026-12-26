@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_domain::{
-    AppConfig, HotkeyEventKind, MouseTriggerButton, OsKind, PassivePanelKeyEvent, PlatformError,
-    QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
+    AppConfig, CapabilitySet, ForegroundWindowToken, HotkeyEventKind, MouseTriggerButton, OsKind,
+    PassivePanelKeyEvent, PlatformError, QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
@@ -284,6 +284,10 @@ impl Drop for HotkeyDispatchGenerationGuard<'_> {
     }
 }
 
+/// Runs a prepared ordinary paste while checking that its clipboard contents may be injected.
+pub type OrdinaryPasteDispatch<'a> =
+    dyn Fn(&mut dyn FnMut() -> Result<(), PlatformError>) -> Result<(), PlatformError> + 'a;
+
 /// Platform backend contract for physical input queries, synthetic paste, and global hotkeys.
 pub trait InputBackend: Send + Sync {
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool;
@@ -296,6 +300,12 @@ pub trait InputBackend: Send + Sync {
     }
     fn is_accessibility_trusted(&self) -> bool;
 
+    /// Observes whether the backend can inject credentials into a verifiable target. Must not
+    /// request authorization, create a portal session, or use a previous observation.
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        CapabilitySet::unprobed()
+    }
+
     fn send_native_paste(&self) -> Option<Result<(), PlatformError>> {
         self.send_native_paste_with_shortcut(PasteShortcut::PrimaryV)
     }
@@ -304,6 +314,18 @@ pub trait InputBackend: Send + Sync {
         &self,
         shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>>;
+
+    /// Dispatches ordinary paste close to the OS send, after preparation or permission waits.
+    fn send_native_ordinary_paste(
+        &self,
+        shortcut: PasteShortcut,
+        dispatch: &OrdinaryPasteDispatch<'_>,
+    ) -> Result<(), PlatformError> {
+        dispatch(&mut || {
+            self.send_native_paste_with_shortcut(shortcut)
+                .ok_or_else(|| PlatformError::unsupported("native OS paste backend unavailable"))?
+        })
+    }
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>>;
 

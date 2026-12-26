@@ -22,7 +22,8 @@ use cbx_domain::{
 };
 
 pub use autofill::{
-    AutofillTargetDriver, ClipboardRestoreGuard, execute_account_autofill, execute_secret_autofill,
+    AutofillTargetDriver, execute_account_autofill, execute_secret_autofill,
+    require_vault_autofill_plan,
 };
 pub use corruption::{
     AtomicClipboardTextSnapshot, AtomicTextResolution, AtomicTextSnapshotResult,

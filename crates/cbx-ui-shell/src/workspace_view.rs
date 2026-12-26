@@ -112,6 +112,7 @@ pub struct AppWorkspaceView {
     pub(super) page_transition: Option<PageTransition>,
     /// Reports own-window keyboard focus changes to the shell's input session.
     _activation_observer: Subscription,
+    _display_observer: Subscription,
     /// Tells the shell that view or history state the focus policy reads may have changed.
     _focus_fact_observers: [Subscription; 2],
 }
@@ -143,8 +144,21 @@ impl AppWorkspaceView {
         });
 
         let focus_sink = Rc::clone(&on_action);
-        let activation_observer = cx.observe_window_activation(window, move |_, window, _| {
-            focus_sink(ShellAction::OwnFocusChanged(window.is_window_active()));
+        let activation_observer =
+            cx.observe_window_activation(window, move |workspace, window, cx| {
+                let active = window.is_window_active();
+                if active {
+                    workspace.refresh_visible_settings_capabilities(cx);
+                }
+                focus_sink(ShellAction::OwnFocusChanged(active));
+            });
+        let entity = cx.weak_entity();
+        let display_observer = cx.observe_displays(move |_, cx| {
+            if let Some(workspace) = entity.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.refresh_visible_settings_capabilities(cx);
+                });
+            }
         });
         let focus_fact_observers = [
             cx.observe_self(|this, _| (this.on_action)(ShellAction::FocusFactsChanged)),
@@ -209,7 +223,16 @@ impl AppWorkspaceView {
             theme_transition: None,
             page_transition: None,
             _activation_observer: activation_observer,
+            _display_observer: display_observer,
             _focus_fact_observers: focus_fact_observers,
+        }
+    }
+
+    fn refresh_visible_settings_capabilities(&self, cx: &mut App) {
+        if self.page == ActivePage::Settings
+            && let Some(settings) = &self.settings
+        {
+            settings.update(cx, |view, cx| view.refresh_platform_capabilities(cx));
         }
     }
 

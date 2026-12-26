@@ -8,6 +8,96 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ForegroundWindowToken;
+
+/// Runtime status of an individual platform capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCapabilityState {
+    Supported,
+    PermissionRequired,
+    Denied,
+    TemporarilyUnavailable,
+    Unsupported,
+    Unknown,
+    Failed,
+}
+
+/// Origin of a runtime input capability observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputCapabilitySource {
+    Unprobed,
+    WindowsInputDesktop,
+    MacOsAccessibility,
+    X11Xtest,
+    WaylandTargetVerification,
+}
+
+/// Facts observed by the active platform backend for the credential input route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapabilitySet {
+    pub sensitive_input: RuntimeCapabilityState,
+    pub input_source: InputCapabilitySource,
+}
+
+impl CapabilitySet {
+    pub const fn sensitive_input(
+        state: RuntimeCapabilityState,
+        source: InputCapabilitySource,
+    ) -> Self {
+        Self {
+            sensitive_input: state,
+            input_source: source,
+        }
+    }
+
+    pub const fn unprobed() -> Self {
+        Self::sensitive_input(
+            RuntimeCapabilityState::Unknown,
+            InputCapabilitySource::Unprobed,
+        )
+    }
+}
+
+/// A target-bound credential action authorized by current platform facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultAutofillPlan {
+    pub target: ForegroundWindowToken,
+    pub restore_clipboard: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultAutofillBlock {
+    InputUnavailable(CapabilitySet),
+    MissingTarget,
+}
+
+/// Converts platform facts and explicit user settings into permitted shell actions.
+pub struct ShellPolicy;
+
+impl ShellPolicy {
+    pub const fn vault_autofill(
+        facts: CapabilitySet,
+        target: Option<ForegroundWindowToken>,
+        restore_clipboard: bool,
+    ) -> Result<VaultAutofillPlan, VaultAutofillBlock> {
+        let Some(target) = target else {
+            return Err(VaultAutofillBlock::MissingTarget);
+        };
+        if !matches!(facts.sensitive_input, RuntimeCapabilityState::Supported)
+            || matches!(
+                facts.input_source,
+                InputCapabilitySource::Unprobed | InputCapabilitySource::WaylandTargetVerification
+            )
+        {
+            return Err(VaultAutofillBlock::InputUnavailable(facts));
+        }
+        Ok(VaultAutofillPlan {
+            target,
+            restore_clipboard,
+        })
+    }
+}
+
 /// Logical shadow expansion margin reserved around transparent custom-shadow windows (Windows / macOS).
 pub const CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 14.0;
 

@@ -11,6 +11,7 @@
    - 门面 `lib.rs` 及 `cbx-shell-fsm`、`cbx-platform-shared` 均禁止 `pub use <module>::*;` 通配重导出（由 `crates/cbx-domain/tests/axioms/refactor_guardrails.rs` A2 公理强制）。
    - 领域错误（`crates/cbx-domain/src/error.rs`）带诊断信息的变体统一携带 `ErrorDetail { ErrorCode, message }`，禁止新增裸 `String` 载荷变体（A1 公理强制）。
    - `cbx-domain` 仅保留便携领域类型（含 `WindowRole` 与 `WAYLAND_DESKTOP_APP_ID`）；OS 原生窗口句柄 `NativeWindowHandle`、按键注入来源分类 `KeyInjectionKind` 与 Wayland `app_id` 解析策略 `wayland_window_app_id()` 归属 `cbx-platform-shared::window_identity`。
+   - `CapabilitySet` 记录凭据注入能力的运行时状态与来源。独立的 `ShellPolicy` 只允许具有当前支持证据与目标令牌的凭据填充，并按用户设置安排剪贴板恢复。其他状态停止填充。手动复制由单独的保险箱操作发起。
 2. **跨端共享层（`crates/platform/cbx-platform-shared`）**
    - 承载 8 大正交能力 Trait 与跨端共享算法：`window_frame`、`window_identity`、`window_focus`、`display`、`clipboard`、`input`、`drag`、`desktop`、`system` & `audio_cue`。
    - 可选单平台扩展 Trait（`WinVTakeover`、`AtomicCurtainOps`）提供诚实默认实现，避免 Wayland 等受限后端堆砌空壳样板。
@@ -20,6 +21,8 @@
    - 同端共享 FFI 仅放在唯一的 `src/ffi/`；各故障域模块（单文件或同名目录）仅允许依赖 `crate::ffi`、`cbx_platform_shared` 与 `cbx_domain`，**严禁兄弟故障域横向互引**（Linux 同时禁止 `common`/`x11`/`wayland` 跨组互引），`src/ffi/` 严禁反向引用能力文件。
 4. **纯安全门面层（`crates/platform/cbx-platform`）**
    - 全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包并编排跨能力协同（`PlatformBundle`）的模块。
+   - 通过 `InputBackend::probe_sensitive_input` 按需重查凭据注入能力。初次填充和每次派发前以实时证据判断，并在修饰键等待结束后核对目标窗口与安全输入。Windows 核对输入桌面与目标进程完整性级别，macOS 无提示查询辅助功能，X11 实测 XTEST，Wayland 因无可核验的目标而拒绝自动填充。
+   - 普通粘贴派发前检查当前系统剪贴板的保密标记。普通 Wayland 粘贴仍可使用 RemoteDesktop/EIS，并在门户准备完成后、发送按键前执行此检查。
 
 ---
 

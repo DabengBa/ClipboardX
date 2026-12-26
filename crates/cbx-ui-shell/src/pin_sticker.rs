@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_content::{decode_base64_bytes, parse_data_image_uri};
-use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
+use cbx_domain::{
+    ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, OVERLAY_CARD_SHADOW_MARGIN,
+    SmartSubtype,
+};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
 };
@@ -28,7 +31,7 @@ use cbx_ui_core::view_ports::PinStickerPort;
 use cbx_ui_history::preview::PreparedPreview;
 
 /// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
-pub const PIN_WINDOW_MARGIN: f32 = 10.0;
+pub const PIN_WINDOW_MARGIN: f32 = OVERLAY_CARD_SHADOW_MARGIN;
 
 /// Outer corner radius of borderless desktop pin stickers (`13.0px`).
 pub const PIN_CARD_RADIUS: f32 = LayoutSpec::STICKER_RADIUS;

@@ -8,6 +8,10 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use cbx_domain::{
+    CapabilitySet, ForegroundWindowToken, InputCapabilitySource, RuntimeCapabilityState,
+};
 use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
@@ -439,6 +443,16 @@ impl InputBackend for MacosInputBackend {
 
     fn is_accessibility_trusted(&self) -> bool {
         ax_cg::is_accessibility_trusted()
+    }
+
+    fn probe_sensitive_input(&self, _target: Option<ForegroundWindowToken>) -> CapabilitySet {
+        // AXIsProcessTrusted does not distinguish a missing grant from a revoked grant.
+        let state = if ax_cg::is_accessibility_trusted() {
+            RuntimeCapabilityState::Supported
+        } else {
+            RuntimeCapabilityState::PermissionRequired
+        };
+        CapabilitySet::sensitive_input(state, InputCapabilitySource::MacOsAccessibility)
     }
 
     fn request_accessibility_permission_prompt(&self) -> bool {

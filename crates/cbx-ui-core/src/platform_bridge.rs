@@ -6,21 +6,21 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use cbx_domain::{
-    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge, WindowRole,
+    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowDecoration, WindowLayer,
+    WindowResizeEdge, WindowRole,
 };
 pub use cbx_platform::{PlatformBundle, global_platform_bundle};
 use cbx_platform_shared::{NativeWindowHandle, wayland_window_app_id};
 use cbx_shell_fsm::{
-    hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
-    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
-    should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
-    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
-    uses_wayland_client_decorations,
+    hover_popup_canvas_size_for, is_panel_initially_focused_for, platform_meta_key_label_for,
+    primary_shortcut_modifier_label_for, should_remember_window_on_launch_for,
+    should_use_toolkit_window_move_for_blind_drag, uses_custom_hover_popup_shadow_for,
+    uses_fixed_hover_popup_canvas_for, uses_wayland_client_decorations,
 };
 use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
 use gpui_kit::{
     AnyView, App, AppContext, Corners, Entity, FontWeight, ResizeEdge, Window,
-    WindowBackgroundAppearance, WindowDecorations, WindowKind, WindowOptions, px,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -61,12 +61,12 @@ pub fn supports_trusted_vault_keyring() -> bool {
 
 /// Returns the outer transparent shadow expansion margin in logical pixels around custom-shadow windows.
 pub fn window_shadow_margin() -> f32 {
-    static_capabilities().custom_shadow_margin_logical
+    WindowRole::Main.shadow_margin(static_capabilities())
 }
 
 /// Returns the outer transparent shadow margin for the hover preview popup window.
 pub fn hover_popup_shadow_margin() -> f32 {
-    hover_popup_shadow_margin_for(static_capabilities())
+    WindowRole::HoverPreview.shadow_margin(static_capabilities())
 }
 
 /// Returns whether the hover preview popup uses a fixed maximum-size canvas.
@@ -129,15 +129,6 @@ pub fn uses_strict_os_foreground_focus() -> bool {
     static_capabilities().strict_os_foreground_focus
 }
 
-/// Resolves the `WindowOptions::app_id` for a specific [`WindowRole`] on native Wayland.
-pub fn resolve_window_role_app_id(compositor_name: &str, role: WindowRole) -> Option<String> {
-    if role == WindowRole::Main {
-        resolve_main_panel_app_id(compositor_name)
-    } else {
-        wayland_window_app_id(compositor_name, role)
-    }
-}
-
 /// Configures a short-lived background helper child process via [`SystemBackend`] without `target_os`.
 pub fn configure_background_child_command(cmd: &mut Command) {
     global_platform_bundle()
@@ -148,25 +139,6 @@ pub fn configure_background_child_command(cmd: &mut Command) {
 /// Returns the heading font weight appropriate for the active OS rasterizer.
 pub fn ui_weight_bold() -> FontWeight {
     ui_weight_bold_for(prefer_semibold_for_ui_bold())
-}
-
-/// Resolves the GPUI [`WindowKind`] for the main floating panel.
-///
-/// Linux X11 uses WM-managed [`WindowKind::Floating`] (paired with Motif borderless hints and
-/// EWMH utility/skip-taskbar states) so window managers natively track `_NET_ACTIVE_WINDOW`,
-/// drive 8-edge `_NET_WM_MOVERESIZE`, and keep IME and fullscreen stacking intact. Windows,
-/// macOS, and Wayland keep [`WindowKind::PopUp`].
-pub fn main_panel_window_kind_for(caps: &PlatformCapabilities) -> WindowKind {
-    if caps.uses_floating_main_panel_window() {
-        WindowKind::Floating
-    } else {
-        WindowKind::PopUp
-    }
-}
-
-/// Returns the GPUI [`WindowKind`] for the active platform's main floating panel.
-pub fn main_panel_window_kind() -> WindowKind {
-    main_panel_window_kind_for(static_capabilities())
 }
 
 /// Extracts the OS-native window/view handle directly from a live GPUI [`Window`] via
@@ -237,26 +209,54 @@ pub fn start_sticker_window_drag(window: &mut Window) {
     }
 }
 
-/// Resolves `WindowOptions::window_decorations` for borderless transparent GPUI windows.
-///
-/// On native Wayland, keeping `WindowDecorations::Client` throughout the window's lifetime both
-/// keeps `is_transparent()` continuously `true` (avoiding redundant Vulkan/Wgpu pipeline rebuilds)
-/// and ensures compositors supporting `xdg-decoration-unstable-v1` (KDE KWin, Hyprland, Sway)
-/// never attach server-side titlebars or window frames. X11, Windows, and macOS leave `None`.
-pub fn resolve_initial_borderless_decorations(compositor_name: &str) -> Option<WindowDecorations> {
-    uses_wayland_client_decorations(compositor_name).then_some(WindowDecorations::Client)
-}
-
-/// Applies shared borderless transparent chrome options (`titlebar = None`,
-/// `WindowBackgroundAppearance::Transparent`, and persistent Wayland `WindowDecorations::Client`).
-pub fn apply_borderless_window_chrome(
-    mut options: WindowOptions,
+/// Converts a shell role's presentation policy into options for GPUI window creation.
+pub fn window_options_for_role(
+    role: WindowRole,
+    bounds: WindowBounds,
+    active_input: bool,
     compositor_name: &str,
 ) -> WindowOptions {
-    options.titlebar = None;
-    options.window_background = WindowBackgroundAppearance::Transparent;
-    options.window_decorations = resolve_initial_borderless_decorations(compositor_name);
-    options
+    window_options_for(
+        role,
+        bounds,
+        active_input,
+        compositor_name,
+        static_capabilities(),
+    )
+}
+
+fn window_options_for(
+    role: WindowRole,
+    bounds: WindowBounds,
+    active_input: bool,
+    compositor_name: &str,
+    caps: &PlatformCapabilities,
+) -> WindowOptions {
+    let spec = role.spec(
+        caps,
+        uses_wayland_client_decorations(compositor_name),
+        active_input,
+    );
+    WindowOptions {
+        window_bounds: Some(bounds),
+        app_id: wayland_window_app_id(compositor_name, role),
+        focus: spec.activate,
+        show: true,
+        kind: match spec.layer {
+            WindowLayer::Popup => WindowKind::PopUp,
+            WindowLayer::ManagedFloating => WindowKind::Floating,
+        },
+        is_movable: spec.movable,
+        is_resizable: spec.resizable,
+        is_minimizable: false,
+        titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: match spec.decoration {
+            WindowDecoration::Borderless => None,
+            WindowDecoration::ClientDrawn => Some(WindowDecorations::Client),
+        },
+        ..Default::default()
+    }
 }
 
 /// Mounts `view` inside ClipboardX's unified [`BorderlessWindowRoot`] with zero client inset and
@@ -287,59 +287,85 @@ mod tests {
     }
 
     #[test]
-    fn borderless_chrome_avoids_wayland_opaque_bounce_without_affecting_other_backends() {
-        assert_eq!(
-            resolve_initial_borderless_decorations("Wayland"),
-            Some(WindowDecorations::Client)
-        );
-        for other in ["X11", "headless", ""] {
-            assert_eq!(resolve_initial_borderless_decorations(other), None);
-        }
-
-        let wayland_opts = apply_borderless_window_chrome(
-            WindowOptions {
-                kind: gpui_kit::WindowKind::PopUp,
-                ..Default::default()
-            },
-            "Wayland",
-        );
-        assert_eq!(
-            wayland_opts.window_decorations,
-            Some(WindowDecorations::Client)
-        );
-        assert_eq!(
-            wayland_opts.window_background,
-            WindowBackgroundAppearance::Transparent
-        );
-        assert!(wayland_opts.titlebar.is_none());
-        assert_eq!(wayland_opts.kind, gpui_kit::WindowKind::PopUp);
-
-        let x11_opts = apply_borderless_window_chrome(WindowOptions::default(), "X11");
-        assert_eq!(x11_opts.window_decorations, None);
-        assert_eq!(
-            main_panel_window_kind_for(&PlatformCapabilities::linux_x11()),
-            WindowKind::Floating
-        );
-        assert_eq!(
-            main_panel_window_kind_for(&PlatformCapabilities::windows_desktop()),
-            WindowKind::PopUp
-        );
-        assert_eq!(
-            main_panel_window_kind_for(&PlatformCapabilities::macos_cocoa(false)),
-            WindowKind::PopUp
-        );
-        assert_eq!(
-            main_panel_window_kind_for(&PlatformCapabilities::linux_wayland(
+    fn counterexample_window_roles_keep_layer_focus_and_chrome_across_sessions() {
+        let bounds = WindowBounds::Windowed(gpui_kit::Bounds::new(
+            gpui_kit::point(px(100.0), px(100.0)),
+            gpui_kit::size(px(400.0), px(280.0)),
+        ));
+        for (compositor, caps, main_kind, main_focus) in [
+            (
+                "",
+                PlatformCapabilities::windows_desktop(),
+                WindowKind::PopUp,
                 false,
-                cbx_domain::ClipboardWatchMode::EventDriven,
-            )),
-            WindowKind::PopUp
-        );
-        assert_eq!(
-            x11_opts.window_background,
-            WindowBackgroundAppearance::Transparent
-        );
-        assert!(x11_opts.titlebar.is_none());
+            ),
+            (
+                "",
+                PlatformCapabilities::macos_cocoa(false),
+                WindowKind::PopUp,
+                false,
+            ),
+            (
+                "X11",
+                PlatformCapabilities::linux_x11(),
+                WindowKind::Floating,
+                true,
+            ),
+            (
+                "Wayland",
+                PlatformCapabilities::linux_wayland(
+                    false,
+                    cbx_domain::ClipboardWatchMode::EventDriven,
+                ),
+                WindowKind::PopUp,
+                true,
+            ),
+        ] {
+            for (role, focus, movable, resizable) in [
+                (WindowRole::Main, main_focus, true, true),
+                (WindowRole::HoverPreview, false, false, false),
+                (WindowRole::TrayMenu, true, false, false),
+                (WindowRole::ContextPopup, false, false, false),
+                (WindowRole::ColorLoupe, true, false, false),
+                (WindowRole::PinSticker, true, true, false),
+                (WindowRole::FreezeCurtain, false, false, false),
+            ] {
+                let options = window_options_for(role, bounds, false, compositor, &caps);
+                let wayland = compositor == "Wayland";
+                assert_eq!(options.window_bounds, Some(bounds));
+                assert_eq!(
+                    options.app_id.as_deref(),
+                    wayland.then_some(cbx_domain::WAYLAND_DESKTOP_APP_ID)
+                );
+                assert_eq!(
+                    options.window_decorations,
+                    wayland.then_some(WindowDecorations::Client)
+                );
+                assert_eq!(
+                    options.window_background,
+                    WindowBackgroundAppearance::Transparent
+                );
+                assert!(options.titlebar.is_none());
+                let kind = if role == WindowRole::Main {
+                    &main_kind
+                } else {
+                    &WindowKind::PopUp
+                };
+                assert_eq!(&options.kind, kind);
+                assert_eq!(options.focus, focus);
+                assert_eq!(options.is_movable, movable);
+                assert_eq!(options.is_resizable, resizable);
+                assert!(!options.is_minimizable);
+            }
+            assert!(window_options_for(WindowRole::Main, bounds, true, compositor, &caps).focus);
+            assert!(
+                window_options_for(WindowRole::ContextPopup, bounds, true, compositor, &caps).focus
+            );
+            assert!(
+                !window_options_for(WindowRole::HoverPreview, bounds, true, compositor, &caps)
+                    .focus
+            );
+        }
     }
 
     #[cfg_attr(
