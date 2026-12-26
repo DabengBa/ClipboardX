@@ -28,12 +28,16 @@ use rusqlite::params;
 use crate::cas_audit_directory::{
     AuditDirectory, AuditDirectoryEntry, DirectoryIdentity, directory_path_bytes,
 };
+#[path = "cas_audit_metrics.rs"]
+mod cas_audit_metrics;
 use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::HistoryStore;
 use crate::pending_blob_gc::StorageFaultStage;
+use cas_audit_metrics::AuditMetrics;
 
 const DEFAULT_AUDIT_PENDING_GRACE: Duration = Duration::from_secs(600);
+const SLICE_TIME_RESERVE: Duration = Duration::from_millis(5);
 const REF_BLOOM_WORDS: usize = 8_192; // Fixed 64 KiB bitset (524,288 bits) independent of DB row count.
 const REF_BLOOM_BITS: usize = REF_BLOOM_WORDS * 64;
 const REF_ROW_BASE_BYTES: u64 = 16;
@@ -169,6 +173,9 @@ pub struct SegmentedCasAuditReport {
     pub orphan_candidates_retry_exhausted: usize,
     pub max_slice_duration_ms: u64,
     pub max_lock_hold_ms: u64,
+    pub max_candidate_prepare_ms: u64,
+    pub max_candidate_recheck_ms: u64,
+    pub max_candidate_unlink_ms: u64,
     pub scanned_ref_rows: usize,
     pub cancelled: bool,
     pub references_complete: bool,
@@ -283,9 +290,18 @@ pub struct SegmentedCasAuditJob {
     slices_executed: usize,
     max_slice_entries: usize,
     max_slice_bytes: u64,
-    max_slice_duration_ms: u64,
-    max_lock_hold_ms: u64,
+    metrics: AuditMetrics,
     root_mismatch_aborted: bool,
+}
+
+fn slice_time_exhausted(start: Instant, budget: Duration) -> bool {
+    let reserve_nanos = budget.as_nanos() / 10;
+    let reserve = Duration::from_nanos(
+        u64::try_from(reserve_nanos)
+            .unwrap_or(u64::MAX)
+            .min(SLICE_TIME_RESERVE.as_nanos() as u64),
+    );
+    start.elapsed() >= budget.saturating_sub(reserve)
 }
 
 impl SegmentedCasAuditJob {
@@ -330,8 +346,7 @@ impl SegmentedCasAuditJob {
             slices_executed: 0,
             max_slice_entries: 0,
             max_slice_bytes: 0,
-            max_slice_duration_ms: 0,
-            max_lock_hold_ms: 0,
+            metrics: AuditMetrics::default(),
             root_mismatch_aborted: false,
         }
     }
@@ -385,8 +400,11 @@ impl SegmentedCasAuditJob {
             scanned_shard_entries: self.scanned_shard_entries,
             max_orphan_candidates: self.max_orphan_candidates,
             orphan_candidates_retry_exhausted: self.orphan_candidates_retry_exhausted,
-            max_slice_duration_ms: self.max_slice_duration_ms,
-            max_lock_hold_ms: self.max_lock_hold_ms,
+            max_slice_duration_ms: self.metrics.max_slice_duration_ms,
+            max_lock_hold_ms: self.metrics.max_lock_hold_ms,
+            max_candidate_prepare_ms: self.metrics.max_candidate_prepare_ms,
+            max_candidate_recheck_ms: self.metrics.max_candidate_recheck_ms,
+            max_candidate_unlink_ms: self.metrics.max_candidate_unlink_ms,
             scanned_ref_rows: self.ref_cursor.scanned_rows_total,
             cancelled,
             references_complete: self.references_complete,
@@ -399,7 +417,12 @@ impl SegmentedCasAuditJob {
         if matches!(self.stage, AuditStage::Done) {
             return CasAuditStepOutcome::Completed(self.build_report(false));
         }
+        let slice_start = Instant::now();
+        let mut slice_entries = 0usize;
+        let mut slice_bytes = 0u64;
+        let mut slice_max_lock_ms = 0u64;
         if self.cancel.is_cancelled() {
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
             self.finish_directory_scan();
             return CasAuditStepOutcome::Cancelled(self.build_report(true));
         }
@@ -407,19 +430,27 @@ impl SegmentedCasAuditJob {
             self.root_mismatch_aborted = true;
             self.report.skipped_redirected_entries += 1;
             self.report.skipped_unprotected_orphan_scan = true;
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
             self.finish_directory_scan();
             return CasAuditStepOutcome::Failed(self.build_report(false));
         }
 
-        let slice_start = Instant::now();
-        let mut slice_entries = 0usize;
-        let mut slice_bytes = 0u64;
-        let mut slice_max_lock_ms = 0u64;
-
+        let work_budget = match self.stage {
+            AuditStage::CollectReferences => self.budget,
+            AuditStage::AuditPending => CasAuditBudget {
+                max_entries_per_slice: self.budget.max_entries_per_slice.min(8),
+                ..self.budget
+            },
+            AuditStage::ScanShardEntries => CasAuditBudget {
+                max_entries_per_slice: self.budget.max_entries_per_slice.min(4),
+                ..self.budget
+            },
+            AuditStage::Done => self.budget,
+        };
         let budget_exhausted = |entries: usize, bytes: u64, start: Instant, b: CasAuditBudget| {
             entries >= b.max_entries_per_slice.max(1)
                 || bytes >= b.max_bytes_per_slice.max(1)
-                || start.elapsed() >= b.max_slice_duration
+                || slice_time_exhausted(start, b.max_slice_duration)
         };
 
         match self.stage {
@@ -454,7 +485,7 @@ impl SegmentedCasAuditJob {
                 }
             }
             AuditStage::AuditPending | AuditStage::ScanShardEntries => {
-                while !budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
+                while !budget_exhausted(slice_entries, slice_bytes, slice_start, work_budget) {
                     if self.cancel.is_cancelled() || !self.verify_root_unchanged() {
                         break;
                     }
@@ -480,20 +511,27 @@ impl SegmentedCasAuditJob {
             AuditStage::Done => {}
         }
 
-        let slice_duration_ms =
-            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
         if self.cancel.is_cancelled() {
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
             self.finish_directory_scan();
             CasAuditStepOutcome::Cancelled(self.build_report(true))
         } else if !self.verify_root_unchanged() {
             self.root_mismatch_aborted = true;
             self.report.skipped_redirected_entries += 1;
             self.report.skipped_unprotected_orphan_scan = true;
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
             self.finish_directory_scan();
             CasAuditStepOutcome::Failed(self.build_report(false))
         } else if matches!(self.stage, AuditStage::Done) {
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
             CasAuditStepOutcome::Completed(self.build_report(false))
         } else {
+            let slice_duration_ms = self.record_slice_metrics(
+                slice_entries,
+                slice_bytes,
+                slice_start,
+                slice_max_lock_ms,
+            );
             CasAuditStepOutcome::Continue {
                 slice_entries,
                 slice_bytes,
@@ -683,13 +721,10 @@ impl SegmentedCasAuditJob {
         start: Instant,
         lock_ms: u64,
     ) -> u64 {
-        let dur_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.slices_executed += 1;
         self.max_slice_entries = self.max_slice_entries.max(entries);
         self.max_slice_bytes = self.max_slice_bytes.max(bytes);
-        self.max_slice_duration_ms = self.max_slice_duration_ms.max(dur_ms);
-        self.max_lock_hold_ms = self.max_lock_hold_ms.max(lock_ms);
-        dur_ms
+        self.metrics.record_slice(start, lock_ms)
     }
 
     /// Advances cursor-paginated reference scanning across `clip_items` and `item_formats` within
@@ -718,7 +753,7 @@ impl SegmentedCasAuditJob {
                 if self.cancel.is_cancelled()
                     || *slice_entries >= max_entries
                     || *slice_bytes >= max_bytes
-                    || slice_start.elapsed() >= max_dur
+                    || slice_time_exhausted(slice_start, max_dur)
                     || lock_t0.elapsed() >= max_lock
                 {
                     break;
@@ -767,7 +802,7 @@ impl SegmentedCasAuditJob {
                         if self.cancel.is_cancelled()
                             || *slice_entries >= max_entries
                             || *slice_bytes >= max_bytes
-                            || slice_start.elapsed() >= max_dur
+                            || slice_time_exhausted(slice_start, max_dur)
                             || lock_t0.elapsed() >= max_lock
                         {
                             budget_stopped = true;
@@ -818,7 +853,7 @@ impl SegmentedCasAuditJob {
                         if self.cancel.is_cancelled()
                             || *slice_entries >= max_entries
                             || *slice_bytes >= max_bytes
-                            || slice_start.elapsed() >= max_dur
+                            || slice_time_exhausted(slice_start, max_dur)
                             || lock_t0.elapsed() >= max_lock
                         {
                             budget_stopped = true;
@@ -1110,10 +1145,8 @@ impl SegmentedCasAuditJob {
         let Some(hash) = path.file_stem().and_then(|stem| stem.to_str()) else {
             return 0;
         };
-        let lock_started = Instant::now();
         self.max_orphan_candidates = 1;
-        let retry = self.reclaim_single_candidate(shard, path, hash, lock_started);
-        let lock_ms = u64::try_from(lock_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (retry, lock_ms) = self.reclaim_single_candidate(shard, path, hash);
         if retry {
             if attempts < self.budget.max_retries {
                 self.max_deferred_path_bytes =
@@ -1129,29 +1162,18 @@ impl SegmentedCasAuditJob {
         lock_ms
     }
 
-    /// Returns true when the candidate needs another slice due to lock contention or elapsed time.
+    /// Returns whether the candidate needs another slice and the peak exclusive-lock hold time.
     fn reclaim_single_candidate(
         &mut self,
         shard: &OpenAuditDirectory,
         path: &Path,
         hash: &str,
-        lock_t0: Instant,
-    ) -> bool {
-        let _shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(hash) {
-            Ok(Some(lease)) => lease,
-            Ok(None) => {
-                self.report.skipped_read_leased_blobs += 1;
-                return false;
-            }
-            Err(_) => {
-                self.report.io_errors += 1;
-                return false;
-            }
-        };
-
+    ) -> (bool, u64) {
+        let candidate_started = Instant::now();
+        let mut max_lock_ms = 0u64;
         if !self.pending_unchanged() {
             self.invalidate_pending(true);
-            return false;
+            return (false, 0);
         }
         if self
             .store
@@ -1159,23 +1181,50 @@ impl SegmentedCasAuditJob {
             .is_blob_pending_with_grace(hash, self.pending_grace)
         {
             self.report.skipped_pending_blobs += 1;
-            return false;
+            return (false, 0);
         }
         if self.store.blobs().is_blob_read_leased(hash) {
             self.report.skipped_read_leased_blobs += 1;
-            return false;
+            return (false, 0);
         }
         if self.cancel.is_cancelled() {
-            return false;
+            return (false, 0);
         }
+
+        // Fault hooks and other potentially blocking work must run outside the shard lock.
+        // The candidate is revalidated after acquiring the lock before unlinking.
         if self
             .store
             .check_fault_stage(StorageFaultStage::BeforeGcUnlink)
             .is_err()
         {
             self.report.io_errors += 1;
-            return false;
+            return (false, max_lock_ms);
         }
+        self.metrics
+            .record_candidate_prepare(candidate_started.elapsed());
+        if candidate_started.elapsed() >= self.budget.max_lock_hold {
+            return (true, max_lock_ms);
+        }
+
+        let lock_t0 = Instant::now();
+        let shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(hash) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                self.report.skipped_active_writers += 1;
+                return (false, max_lock_ms);
+            }
+            Err(_) => {
+                self.report.io_errors += 1;
+                return (false, max_lock_ms);
+            }
+        };
+        if lock_t0.elapsed() >= self.budget.max_lock_hold {
+            drop(shard_ex_lease);
+            max_lock_ms = max_lock_ms.max(lock_t0.elapsed().as_millis() as u64);
+            return (true, max_lock_ms);
+        }
+        let recheck_started = Instant::now();
         if self.cancel.is_cancelled()
             || !self.verify_root_unchanged()
             || !shard.is_unchanged(&self.blobs_canon)
@@ -1191,11 +1240,23 @@ impl SegmentedCasAuditJob {
                 .blobs()
                 .is_blob_pending_with_grace(hash, self.pending_grace)
         {
-            return false;
+            drop(shard_ex_lease);
+            max_lock_ms = max_lock_ms.max(lock_t0.elapsed().as_millis() as u64);
+            self.metrics
+                .record_candidate_recheck(recheck_started.elapsed());
+            return (false, max_lock_ms);
         }
-        if lock_t0.elapsed() >= self.budget.max_lock_hold {
-            return true;
+        if self.store.blobs().is_blob_read_leased(hash) {
+            self.report.skipped_read_leased_blobs += 1;
+            drop(shard_ex_lease);
+            max_lock_ms = max_lock_ms.max(lock_t0.elapsed().as_millis() as u64);
+            self.metrics
+                .record_candidate_recheck(recheck_started.elapsed());
+            return (false, max_lock_ms);
         }
+        self.metrics
+            .record_candidate_recheck(recheck_started.elapsed());
+
         let unlink = (|| -> Result<bool, StorageError> {
             let Some(conn) = self.store.try_lock_conn()? else {
                 return Ok(true);
@@ -1213,18 +1274,23 @@ impl SegmentedCasAuditJob {
             if lock_t0.elapsed() >= self.budget.max_lock_hold {
                 return Ok(true);
             }
+            let unlink_started = Instant::now();
             match fs::remove_file(path) {
                 Ok(()) => self.report.removed_orphan_blobs += 1,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => self.report.io_errors += 1,
             }
+            self.metrics
+                .record_candidate_unlink(unlink_started.elapsed());
             Ok(false)
         })();
+        drop(shard_ex_lease);
+        max_lock_ms = max_lock_ms.max(lock_t0.elapsed().as_millis() as u64);
         match unlink {
-            Ok(retry) => retry,
+            Ok(retry) => (retry, max_lock_ms),
             Err(_) => {
                 self.report.io_errors += 1;
-                false
+                (false, max_lock_ms)
             }
         }
     }

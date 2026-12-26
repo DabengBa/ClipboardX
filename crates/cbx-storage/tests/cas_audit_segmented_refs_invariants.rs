@@ -105,8 +105,14 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
         CasAuditCancelHandle::new(canon),
     );
     let start = Instant::now();
+    let mut actual_slice_count = 0usize;
+    let mut max_actual_slice_duration = Duration::ZERO;
     let report = loop {
-        match job.step_slice() {
+        let slice_started = Instant::now();
+        let outcome = job.step_slice();
+        actual_slice_count += 1;
+        max_actual_slice_duration = max_actual_slice_duration.max(slice_started.elapsed());
+        match outcome {
             CasAuditStepOutcome::Continue {
                 slice_entries,
                 slice_bytes,
@@ -128,6 +134,13 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert_eq!(report.cas_report.removed_orphan_blobs, count);
     assert_eq!(report.max_orphan_candidates, 1);
     assert_eq!(report.orphan_candidates_retry_exhausted, 0);
+    println!(
+        "[DIR-AUDIT-TIME] files_per_stage={count} slices={actual_slice_count} max_actual_slice_ms={}",
+        max_actual_slice_duration.as_secs_f64() * 1000.0
+    );
+    assert!(max_actual_slice_duration <= budget.max_slice_duration);
+    assert!(report.max_slice_duration_ms <= 50);
+    assert!(report.max_lock_hold_ms <= 20);
     if count == 17 {
         assert!(
             report.max_deferred_path_bytes > 0,
@@ -138,6 +151,52 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert_eq!(report.logical_file_bytes, (count * 2) as u64);
     assert_eq!(fs::read_dir(&pending_dir)?.count(), count);
     assert_eq!(fs::read_dir(&shard_dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn directory_audit_actual_time_budget_without_fault_injection() -> TestResult {
+    let dir = TempDirGuard::new("directory_budget_no_injection")?;
+    let blobs_dir = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let shard_dir = blobs_dir.join("bd");
+    fs::create_dir_all(&shard_dir)?;
+    for i in 0..17 {
+        fs::write(shard_dir.join(format!("bd{i:062x}.blob")), b"1")?;
+    }
+
+    let budget = tight_budget();
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir,
+        canon.clone(),
+        Duration::ZERO,
+        budget,
+        CasAuditCancelHandle::new(canon),
+    );
+    let mut actual_slice_count = 0usize;
+    let mut max_actual_slice_duration = Duration::ZERO;
+    let report = loop {
+        let slice_started = Instant::now();
+        let outcome = job.step_slice();
+        actual_slice_count += 1;
+        max_actual_slice_duration = max_actual_slice_duration.max(slice_started.elapsed());
+        match outcome {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(report) => break report,
+            other => panic!("unexpected directory audit outcome: {other:?}"),
+        }
+    };
+    assert_eq!(report.cas_report.removed_orphan_blobs, 17);
+    println!(
+        "[DIR-AUDIT-TIME] files_per_stage=17 slices={actual_slice_count} max_actual_slice_ms={}",
+        max_actual_slice_duration.as_secs_f64() * 1000.0
+    );
+    assert!(max_actual_slice_duration <= budget.max_slice_duration);
+    assert!(report.max_slice_duration_ms <= 50);
+    assert!(report.max_lock_hold_ms <= 20);
     Ok(())
 }
 
@@ -446,6 +505,10 @@ fn interleaved_writes_new_reference_read_lease_and_pending_marker_protect_live_b
         "newly referenced blob must be retained"
     );
     assert!(leased_path.exists(), "read-leased blob must be retained");
+    assert!(
+        report1.cas_report.skipped_read_leased_blobs > 0,
+        "active read lease must be counted during the exceptional audit path"
+    );
     assert!(
         pending_path.exists(),
         "pending-protected blob must be retained"
