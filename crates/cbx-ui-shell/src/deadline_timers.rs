@@ -252,16 +252,109 @@ mod tests {
     fn counterexample_event_driven_fullscreen_mouse_hold_and_quiet_standby_watch_lifecycle(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use cbx_config::AppPaths;
         use cbx_domain::{MouseTriggerButton, WindowBlurBehavior};
-        use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
+        use cbx_host::platform_bundle::resolve_headless_test_platform_bundle;
+        use cbx_host::test_support::IsolatedTestDir;
+        use cbx_platform::{
+            GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
+            PasteShortcut, PlatformBackends, PlatformBundle,
+        };
         use cbx_platform_shared::{FullscreenChange, PointerButton, PointerButtonEvent};
         use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 
+        struct PointerState {
+            left_down: AtomicBool,
+        }
+
+        struct ControlledInput {
+            state: Arc<PointerState>,
+        }
+
+        struct EmptyHotkeySubscription;
+
+        impl HotkeySubscription for EmptyHotkeySubscription {
+            fn poll_event(&self) -> Option<cbx_domain::HotkeyEventKind> {
+                None
+            }
+        }
+
+        impl InputBackend for ControlledInput {
+            fn is_hotkey_modifier_held(&self, _hotkey_spec: &str) -> bool {
+                false
+            }
+
+            fn is_hotkey_main_key_held(&self, _hotkey_spec: &str) -> bool {
+                false
+            }
+
+            fn are_any_modifiers_held(&self) -> bool {
+                false
+            }
+
+            fn is_left_mouse_button_down(&self) -> bool {
+                self.state.left_down.load(Ordering::Acquire)
+            }
+
+            fn is_any_mouse_button_down(&self) -> bool {
+                self.is_left_mouse_button_down()
+            }
+
+            fn is_accessibility_trusted(&self) -> bool {
+                true
+            }
+
+            fn send_native_paste_with_shortcut(
+                &self,
+                _shortcut: PasteShortcut,
+            ) -> Option<Result<(), cbx_domain::PlatformError>> {
+                Some(Ok(()))
+            }
+
+            fn send_native_key_tap(
+                &self,
+                _key: cbx_domain::SimulatedKey,
+            ) -> Option<Result<(), cbx_domain::PlatformError>> {
+                Some(Ok(()))
+            }
+
+            fn register_global_hotkeys(
+                &self,
+                _slots: &GlobalHotkeySlots,
+                _required_slot: Option<cbx_domain::HotkeyEventKind>,
+                _on_issue: HotkeyRegistrationIssueCallback,
+            ) -> Result<Box<dyn HotkeySubscription>, cbx_domain::PlatformError> {
+                Ok(Box::new(EmptyHotkeySubscription))
+            }
+        }
+
         let _serial = acquire_headless_ui_test_lock();
         let dir = IsolatedTestDir::new("event_driven_shell_watches");
-        let Some(runtime) = build_test_runtime(&dir) else {
-            return;
-        };
+        let base = resolve_headless_test_platform_bundle();
+        let pointer_state = Arc::new(PointerState {
+            left_down: AtomicBool::new(false),
+        });
+        let custom = PlatformBundle::from_backends(PlatformBackends {
+            window_frame: Arc::clone(&base.window_frame),
+            window_focus: Arc::clone(&base.window_focus),
+            display: Arc::clone(&base.display),
+            clipboard: Arc::clone(&base.clipboard),
+            input: Arc::new(ControlledInput {
+                state: Arc::clone(&pointer_state),
+            }),
+            drag: Arc::clone(&base.drag),
+            desktop: Arc::clone(&base.desktop),
+            system: Arc::clone(&base.system),
+            suppressor: base.suppressor.clone(),
+        });
+        let runtime = cbx_host::runtime::AppRuntime::new_for_headless_ui_test_with_platform(
+            AppPaths::from_root(dir.path()),
+            Arc::new(custom),
+        )
+        .unwrap_or_else(|err| panic!("failed to bootstrap isolated shell test runtime: {err}"));
         runtime.config().update_config(|c| {
             c.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
             c.portable.hide_capsule_in_fullscreen = true;
@@ -290,6 +383,54 @@ mod tests {
             assert_eq!(
                 shell.deadlines.armed_for(ShellDeadline::HoverPreviewLeave),
                 None
+            );
+
+            // Isolate the platform left-button query used by the middle-hold path and exercise
+            // both edges before starting the middle-button gesture.
+            pointer_state.left_down.store(true, Ordering::Release);
+            shell.on_pointer_button(
+                PointerButtonEvent {
+                    occurred_at: Instant::now(),
+                    button: PointerButton::Left,
+                    pressed: true,
+                    position: (400, 400),
+                    over_own_window: false,
+                },
+                cx,
+            );
+            shell.on_pointer_button(
+                PointerButtonEvent {
+                    occurred_at: Instant::now(),
+                    button: PointerButton::Middle,
+                    pressed: true,
+                    position: (400, 400),
+                    over_own_window: false,
+                },
+                cx,
+            );
+            shell.sync_deadlines(cx);
+            assert!(!shell.mouse_hold_fsm.is_holding());
+            assert_eq!(shell.deadlines.armed_for(ShellDeadline::MouseHold), None);
+            shell.on_pointer_button(
+                PointerButtonEvent {
+                    occurred_at: Instant::now(),
+                    button: PointerButton::Middle,
+                    pressed: false,
+                    position: (400, 400),
+                    over_own_window: false,
+                },
+                cx,
+            );
+            pointer_state.left_down.store(false, Ordering::Release);
+            shell.on_pointer_button(
+                PointerButtonEvent {
+                    occurred_at: Instant::now(),
+                    button: PointerButton::Left,
+                    pressed: false,
+                    position: (400, 400),
+                    over_own_window: false,
+                },
+                cx,
             );
 
             // Mouse-hold press arms the motion watch and one-shot deadline; drifting past
