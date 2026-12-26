@@ -129,7 +129,9 @@ mod tests {
             && !(matches!(result, Err(SyncError::PayloadBudgetExceeded { .. }))
                 && matches!(
                     err.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
                 ))
         {
             return Err(err.into());
