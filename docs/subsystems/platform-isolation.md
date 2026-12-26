@@ -23,6 +23,7 @@
    - 全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包并编排跨能力协同（`PlatformBundle`）的模块。
    - 通过 `InputBackend::probe_sensitive_input` 按需重查凭据注入能力。初次填充和每次派发前以实时证据判断，并在修饰键等待结束后核对目标窗口与安全输入。Windows 核对输入桌面与目标进程完整性级别，macOS 无提示查询辅助功能，X11 实测 XTEST，Wayland 因无可核验的目标而拒绝自动填充。
    - 普通粘贴派发前检查当前系统剪贴板的保密标记。普通 Wayland 粘贴仍可使用 RemoteDesktop/EIS，并在门户准备完成后、发送按键前执行此检查。
+   - `DesktopBackend::watch_capability_changes` 通过可释放的订阅报告唤醒、桌面会话等变化。回调只提示重新探测。显示和应用激活继续使用已有界面观察者。保险箱授权始终在操作边界重查，桌面事件不携带授权结果。
 
 ---
 
@@ -37,6 +38,7 @@
 | Windows 屏幕放大镜 `9×9` GDI 采样（含负坐标副屏） | `crates/platform/cbx-platform-win/src/display.rs` |
 | Windows OLE 原生拖出与浮动徽章 | `crates/platform/cbx-platform-win/src/drag.rs`（`src/ffi/ole_data_object.rs`、`src/ffi/ole.rs`） |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`DisabledHotkeys` 接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
+| Windows 唤醒和当前桌面会话能力刷新 | `crates/platform/cbx-platform-win/src/desktop.rs` + `crates/platform/cbx-platform-win/src/ffi/desktop_capabilities.rs` |
 | Windows 焦点捕获/还原/辅助弹窗协调 | `crates/platform/cbx-platform-win/src/focus.rs` |
 | macOS 无边框全透明画布、`14pt` 阴影边距、动态 `contentMinSize`、Space 切换、Accessory 策略与盲拖门禁 | `crates/platform/cbx-platform-macos/src/window.rs` |
 | macOS 放大镜 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
@@ -45,6 +47,7 @@
 | macOS `NonactivatingPanel` 被动 keyWindow、焦点排空栅栏与辅助浮窗透明阴影 | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS 合成输入、辅助功能提示与 `CGEvent` 过滤 | `crates/platform/cbx-platform-macos/src/input.rs` |
 | macOS 托盘与状态栏菜单 | `crates/platform/cbx-platform-macos/src/desktop.rs` |
+| macOS 唤醒和桌面会话能力刷新 | `crates/platform/cbx-platform-macos/src/desktop.rs` + `crates/platform/cbx-platform-macos/src/ffi/desktop_capabilities.rs` |
 | macOS Vision OCR、Keychain 签名探针、`.app` 原子交换、`malloc_zone_pressure_relief` 内存回收与辅助功能设置深链 | `crates/platform/cbx-platform-macos/src/system.rs` + `crates/platform/cbx-platform-macos/src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）、自启与单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` + `crates/platform/cbx-platform-linux/src/ffi/x11_pixel_sampler.rs` |

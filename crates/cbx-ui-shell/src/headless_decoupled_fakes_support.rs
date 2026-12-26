@@ -118,6 +118,7 @@ pub(crate) struct FakeTrace {
 pub(crate) struct FakePortsImpl {
     cfg: RefCell<AppConfig>,
     pub(crate) capabilities: RefCell<PlatformCapabilities>,
+    pub(crate) capability_queries: Cell<usize>,
     pub(crate) trace: Rc<FakeTrace>,
     shared_query_requests: Arc<Mutex<Vec<String>>>,
     shared_favorite_toggles: Arc<Mutex<Vec<ClipItemId>>>,
@@ -130,6 +131,7 @@ impl FakePortsImpl {
         Rc::new(Self {
             cfg: RefCell::new(AppConfig::default()),
             capabilities: RefCell::new(cbx_ui_core::platform_bridge::static_capabilities().clone()),
+            capability_queries: Cell::new(0),
             trace: Rc::new(FakeTrace::default()),
             shared_query_requests: Arc::new(Mutex::new(Vec::new())),
             shared_favorite_toggles: Arc::new(Mutex::new(Vec::new())),
@@ -594,6 +596,8 @@ impl ShellPort for FakePortsImpl {
             .set(self.trace.shutdown_calls.get() + 1);
     }
     fn capabilities(&self) -> PlatformCapabilities {
+        self.capability_queries
+            .set(self.capability_queries.get() + 1);
         self.capabilities.borrow().clone()
     }
     fn open_in_external_editor(&self, _id: ClipItemId) {}

@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
-    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
-    sync_launch_at_startup_for_os,
+    BRAND_TRAY_ICON_PNG, DesktopBackend, DesktopCapabilityChangeSink,
+    DesktopCapabilitySubscription, FileSingleInstanceLock, ShutdownFlushHook, ShutdownFlushSlot,
+    ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController, sync_launch_at_startup_for_os,
 };
 
 static LINUX_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
@@ -501,6 +501,23 @@ mod unix_wakeup {
 }
 
 impl DesktopBackend for LinuxDesktopBackend {
+    fn watch_capability_changes(
+        &self,
+        on_change: DesktopCapabilityChangeSink,
+    ) -> Result<Option<DesktopCapabilitySubscription>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            if !cbx_platform_shared::should_use_linux_wayland_backends_from_process() {
+                return Ok(crate::ffi::x11_desktop_events::watch_randr_changes(
+                    on_change,
+                ));
+            }
+        }
+        // Native Wayland and logind need an event source with an owned executor.
+        let _ = on_change;
+        Ok(None)
+    }
+
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         FileSingleInstanceLock::try_acquire_for_os(OsKind::Linux)
             .ok()

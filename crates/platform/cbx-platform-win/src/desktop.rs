@@ -12,6 +12,7 @@ use cbx_platform_shared::{
 };
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
+    DesktopCapabilityChangeSink, DesktopCapabilitySubscription,
     is_explorer_win_v_disabled_in_value, is_windows_startup_approved_bytes,
     sync_launch_at_startup_for_os, update_explorer_disabled_hotkeys_value,
 };
@@ -402,6 +403,7 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        crate::ffi::desktop_capabilities::report_if_changed(msg, wparam.0 as u32);
         let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
         if taskbar_msg != 0 && msg == taskbar_msg {
             recreate_hosted_tray_on_taskbar_created();
@@ -461,6 +463,7 @@ mod win_impl {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                crate::ffi::desktop_capabilities::unregister(hwnd);
                 // SAFETY: Terminates the `GetMessageW` loop running on this lifecycle thread.
                 unsafe {
                     PostQuitMessage(0);
@@ -620,6 +623,14 @@ mod win_impl {
         let fresh = Arc::new(WinLifecycleHost::spawn()?);
         *guard = Some(Arc::clone(&fresh));
         Ok(fresh)
+    }
+
+    pub(super) fn existing_lifecycle_host() -> Result<Option<Arc<WinLifecycleHost>>, PlatformError>
+    {
+        GLOBAL_LIFECYCLE_HOST
+            .lock()
+            .map(|slot| slot.clone())
+            .map_err(|_| PlatformError::window("desktop lifecycle host state is unavailable"))
     }
 
     pub(super) fn query_launch_at_startup_approved() -> Option<bool> {
@@ -996,6 +1007,16 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 impl DesktopBackend for WinDesktopBackend {
+    fn watch_capability_changes(
+        &self,
+        on_change: DesktopCapabilityChangeSink,
+    ) -> Result<Option<DesktopCapabilitySubscription>, PlatformError> {
+        let Some(host) = win_impl::existing_lifecycle_host()? else {
+            return Ok(None);
+        };
+        crate::ffi::desktop_capabilities::watch(host.hwnd(), on_change).map(Some)
+    }
+
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         win_impl::try_acquire_single_instance()
     }

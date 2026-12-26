@@ -478,6 +478,16 @@ type XrrFreeScreenResourcesFn = unsafe extern "C" fn(*mut XrrScreenResources);
 type XrrGetCrtcInfoFn =
     unsafe extern "C" fn(*mut c_void, *mut XrrScreenResources, c_ulong) -> *mut XrrCrtcInfo;
 type XrrFreeCrtcInfoFn = unsafe extern "C" fn(*mut XrrCrtcInfo);
+type XrrQueryExtensionFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+type XrrQueryVersionFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+type XrrSelectInputFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int);
+
+#[derive(Clone, Copy)]
+pub(super) struct XrandrEventApi {
+    pub(super) query_extension: XrrQueryExtensionFn,
+    pub(super) query_version: XrrQueryVersionFn,
+    pub(super) select_input: XrrSelectInputFn,
+}
 
 type XFixesQueryExtensionFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
 type XFixesSelectSelectionInputFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, c_ulong);
@@ -654,6 +664,7 @@ pub(crate) struct X11Api {
     pub(super) xrr_free_screen_resources: Option<XrrFreeScreenResourcesFn>,
     pub(super) xrr_get_crtc_info: Option<XrrGetCrtcInfoFn>,
     pub(super) xrr_free_crtc_info: Option<XrrFreeCrtcInfoFn>,
+    pub(super) xrandr_events: Option<XrandrEventApi>,
     pub(crate) xfixes_query_extension: Option<XFixesQueryExtensionFn>,
     pub(crate) xfixes_select_selection_input: Option<XFixesSelectSelectionInputFn>,
     pub(super) xtest_query_extension: Option<XTestQueryExtensionFn>,

@@ -228,7 +228,7 @@ impl AppWorkspaceView {
         }
     }
 
-    fn refresh_visible_settings_capabilities(&self, cx: &mut App) {
+    pub(super) fn refresh_visible_settings_capabilities(&self, cx: &mut App) {
         if self.page == ActivePage::Settings
             && let Some(settings) = &self.settings
         {

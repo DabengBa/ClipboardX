@@ -8,6 +8,8 @@ use cbx_platform_shared::{
     ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
     sync_launch_at_startup_for_os,
 };
+#[cfg(target_os = "macos")]
+use cbx_platform_shared::{DesktopCapabilityChangeSink, DesktopCapabilitySubscription};
 
 const MENU_ID_SHOW_OR_HIDE: &str = "cbx.tray.show_or_hide";
 const MENU_ID_TOGGLE_PAUSE: &str = "cbx.tray.toggle_pause";
@@ -140,6 +142,14 @@ impl MacosDesktopBackend {
 }
 
 impl DesktopBackend for MacosDesktopBackend {
+    #[cfg(target_os = "macos")]
+    fn watch_capability_changes(
+        &self,
+        on_change: DesktopCapabilityChangeSink,
+    ) -> Result<Option<DesktopCapabilitySubscription>, PlatformError> {
+        crate::ffi::desktop_capabilities::watch(on_change).map(Some)
+    }
+
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         FileSingleInstanceLock::try_acquire_for_os(OsKind::MacOs)
             .ok()

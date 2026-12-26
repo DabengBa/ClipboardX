@@ -8,6 +8,8 @@ pub(crate) mod appkit;
 pub(crate) mod ax_cg;
 pub(crate) mod cocoa_display;
 #[cfg(target_os = "macos")]
+pub(crate) mod desktop_capabilities;
+#[cfg(target_os = "macos")]
 pub(crate) mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod objc;

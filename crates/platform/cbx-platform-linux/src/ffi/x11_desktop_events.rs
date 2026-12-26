@@ -1,27 +1,35 @@
 //! X11 desktop events on one dedicated connection and thread: `_NET_ACTIVE_WINDOW` property changes
 //! on the root window (foreground switches) and XInput2 raw button events (desktop-wide pointer
-//! presses and releases, delivered without grabbing the pointer). `libXi.so.6` is loaded
-//! dynamically; without it only foreground events are reported.
+//! presses and releases, delivered without grabbing the pointer). RandR capability hints reuse
+//! that connection when the extension is available.
 
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use cbx_domain::ForegroundWindowToken;
 use cbx_platform_shared::{
-    ForegroundChange, ForegroundChangeSink, FullscreenChange, FullscreenChangeSink,
-    NativeWindowHandle, PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink,
-    global_window_roles,
+    DesktopCapabilityChangeSink, DesktopCapabilitySubscription, ForegroundChange,
+    ForegroundChangeSink, FullscreenChange, FullscreenChangeSink, NativeWindowHandle,
+    PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink, global_window_roles,
 };
 
-use super::x11::{X11Api, XEvent, close_x11_display, load_x11_api, open_x11_display};
+use super::x11::{
+    X11Api, XEvent, XrandrEventApi, close_x11_display, load_x11_api, open_x11_display,
+};
 
 const RTLD_LAZY: c_int = 1;
 const PROPERTY_CHANGE_MASK: i64 = 1 << 22;
 const PROPERTY_NOTIFY: c_int = 28;
 const GENERIC_EVENT: c_int = 35;
+const RR_SCREEN_CHANGE_NOTIFY_MASK: c_int = 1 << 0;
+const RR_CRTC_CHANGE_NOTIFY_MASK: c_int = 1 << 1;
+const RR_OUTPUT_CHANGE_NOTIFY_MASK: c_int = 1 << 2;
+const RR_SCREEN_CHANGE_NOTIFY: c_int = 0;
+const RR_NOTIFY: c_int = 1;
 const XA_ATOM: c_ulong = 4;
 const XA_WINDOW: c_ulong = 33;
 const XA_CARDINAL: c_ulong = 6;
@@ -112,6 +120,79 @@ struct XiApi {
 struct EventLoopHandle {
     raw_buttons: bool,
     wake_wr: c_int,
+    randr_listeners: Option<Arc<RandrListeners>>,
+}
+
+struct RandrListener {
+    on_change: DesktopCapabilityChangeSink,
+    active: AtomicBool,
+}
+
+#[derive(Default)]
+struct RandrListeners(Mutex<Vec<Arc<RandrListener>>>);
+
+impl RandrListeners {
+    fn add(&self, on_change: DesktopCapabilityChangeSink) -> Option<Arc<RandrListener>> {
+        let listener = Arc::new(RandrListener {
+            on_change,
+            active: AtomicBool::new(true),
+        });
+        self.0.lock().ok()?.push(Arc::clone(&listener));
+        Some(listener)
+    }
+
+    fn remove(&self, listener: &Arc<RandrListener>) {
+        listener.active.store(false, Ordering::Release);
+        if let Ok(mut listeners) = self.0.lock() {
+            listeners.retain(|entry| !Arc::ptr_eq(entry, listener));
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.0.lock().is_ok_and(|listeners| !listeners.is_empty())
+    }
+
+    fn report_change(&self) {
+        let listeners = self
+            .0
+            .lock()
+            .map(|listeners| listeners.clone())
+            .unwrap_or_default();
+        for listener in listeners {
+            if listener.active.load(Ordering::Acquire) {
+                (listener.on_change)();
+            }
+        }
+    }
+}
+
+struct RandrWatch {
+    api: XrandrEventApi,
+    event_base: c_int,
+    mask: c_int,
+    listeners: Arc<RandrListeners>,
+}
+
+fn randr_mask(major: c_int, minor: c_int) -> Option<c_int> {
+    if (major, minor) >= (1, 2) {
+        Some(
+            RR_SCREEN_CHANGE_NOTIFY_MASK
+                | RR_CRTC_CHANGE_NOTIFY_MASK
+                | RR_OUTPUT_CHANGE_NOTIFY_MASK,
+        )
+    } else if major == 1 && minor >= 0 {
+        Some(RR_SCREEN_CHANGE_NOTIFY_MASK)
+    } else {
+        None
+    }
+}
+
+fn randr_event_matches(event_base: c_int, mask: c_int, event_type: c_int) -> bool {
+    event_type.checked_sub(event_base).is_some_and(|offset| {
+        offset == RR_SCREEN_CHANGE_NOTIFY
+            || (offset == RR_NOTIFY
+                && mask & (RR_CRTC_CHANGE_NOTIFY_MASK | RR_OUTPUT_CHANGE_NOTIFY_MASK) != 0)
+    })
 }
 
 static FOREGROUND_SINK: Mutex<Option<ForegroundChangeSink>> = Mutex::new(None);
@@ -185,6 +266,30 @@ pub(crate) fn watch_foreground(sink: Option<ForegroundChangeSink>) -> bool {
         *slot = sink;
     }
     !start || ensure_started().is_some()
+}
+
+/// Attaches RandR notifications only to an existing X11 desktop event loop.
+pub(crate) fn watch_randr_changes(
+    on_change: DesktopCapabilityChangeSink,
+) -> Option<DesktopCapabilitySubscription> {
+    let event_loop = EVENT_LOOP.lock().ok()?;
+    let handle = event_loop.as_ref()?;
+    let listeners = Arc::clone(handle.randr_listeners.as_ref()?);
+    let listener = listeners.add(on_change)?;
+    wake_event_loop(handle.wake_wr);
+    Some(DesktopCapabilitySubscription::new(move || {
+        listeners.remove(&listener);
+        // Keep the loop lock through the wake so an exited loop cannot recycle the pipe fd.
+        if let Ok(event_loop) = EVENT_LOOP.lock()
+            && let Some(handle) = event_loop.as_ref()
+            && handle
+                .randr_listeners
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &listeners))
+        {
+            wake_event_loop(handle.wake_wr);
+        }
+    }))
 }
 
 /// Installs, replaces or removes the fullscreen-change sink (`_NET_WM_STATE_FULLSCREEN` on the
@@ -268,6 +373,7 @@ fn ensure_started() -> Option<(bool, c_int)> {
 struct Watch {
     api: &'static X11Api,
     xi: Option<(XiApi, c_int)>,
+    randr: Option<RandrWatch>,
     dpy: *mut c_void,
     root: c_ulong,
     active_atom: c_ulong,
@@ -293,6 +399,25 @@ impl Drop for Watch {
             close_x11_display(self.api, self.dpy);
             let _ = close(self.wake_rd);
             let _ = close(self.wake_wr);
+        }
+    }
+}
+
+impl Watch {
+    fn sync_randr_subscription(&self, armed: &mut bool) {
+        let Some(randr) = &self.randr else {
+            return;
+        };
+        let wanted = randr.listeners.active();
+        if wanted != *armed {
+            let mask = if wanted { randr.mask } else { 0 };
+            // SAFETY: Only the event thread uses this display, and its root and RandR version
+            // were queried on this connection before constructing the subscription mask.
+            unsafe {
+                (randr.api.select_input)(self.dpy, self.root, mask);
+                let _ = (self.api.flush)(self.dpy);
+            }
+            *armed = wanted;
         }
     }
 }
@@ -344,6 +469,8 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         })
     });
     let raw_buttons = xi.is_some();
+    let randr = api.xrandr_events.and_then(|api| probe_randr(api, dpy));
+    let randr_listeners = randr.as_ref().map(|randr| Arc::clone(&randr.listeners));
     // SAFETY: Pushes the subscriptions to the server.
     unsafe {
         let _ = (api.flush)(dpy);
@@ -351,6 +478,7 @@ fn start_event_thread() -> Option<EventLoopHandle> {
     let watch = Watch {
         api,
         xi,
+        randr,
         dpy,
         root,
         active_atom,
@@ -367,12 +495,31 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         Ok(_) => Some(EventLoopHandle {
             raw_buttons,
             wake_wr,
+            randr_listeners,
         }),
         Err(err) => {
             tracing::warn!(error = %err, "X11 desktop events are unavailable");
             None
         }
     }
+}
+
+fn probe_randr(api: XrandrEventApi, dpy: *mut c_void) -> Option<RandrWatch> {
+    let (mut event_base, mut error_base, mut major, mut minor) = (0, 0, 0, 0);
+    // SAFETY: The caller owns the open Xlib connection; all query outputs are valid integers.
+    let available = unsafe {
+        (api.query_extension)(dpy, &mut event_base, &mut error_base) != 0
+            && (api.query_version)(dpy, &mut major, &mut minor) != 0
+    };
+    if !available {
+        return None;
+    }
+    Some(RandrWatch {
+        api,
+        event_base,
+        mask: randr_mask(major, minor)?,
+        listeners: Arc::default(),
+    })
 }
 
 /// Probes XInput2 availability on `dpy` and returns the extension opcode.
@@ -695,9 +842,11 @@ fn run(
     }
     let mut tracked_active_win: c_ulong = 0;
     let mut last_fullscreen: Option<bool> = None;
+    let mut randr_armed = false;
     watch.sync_fullscreen_tracking(&mut tracked_active_win, &mut last_fullscreen);
     loop {
         // Drain every event already buffered in Xlib before blocking in `poll(2)`.
+        let mut randr_changed = false;
         loop {
             // SAFETY: `watch.dpy` is live and exclusively accessed by this thread.
             let pending = unsafe { (watch.api.pending)(watch.dpy) };
@@ -734,8 +883,19 @@ fn run(
                         watch.report_raw_button(xi, *opcode, &mut event);
                     }
                 }
+                event_type
+                    if randr_armed
+                        && watch.randr.as_ref().is_some_and(|randr| {
+                            randr_event_matches(randr.event_base, randr.mask, event_type)
+                        }) =>
+                {
+                    randr_changed = true
+                }
                 _ => {}
             }
+        }
+        if randr_changed && let Some(randr) = &watch.randr {
+            randr.listeners.report_change();
         }
 
         let mut fds = [
@@ -764,6 +924,7 @@ fn run(
         }
         if (fds[1].revents & POLLIN) != 0 {
             drain_wake_pipe(watch.wake_rd);
+            watch.sync_randr_subscription(&mut randr_armed);
             watch.sync_fullscreen_tracking(&mut tracked_active_win, &mut last_fullscreen);
             let want_buttons = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
             let want_key_release = RAW_KEY_RELEASE_SINK
@@ -807,6 +968,51 @@ fn x11_window_handle(window: c_ulong) -> Option<NativeWindowHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn randr_uses_only_notifications_supported_by_the_server_version() {
+        assert_eq!(randr_mask(0, 0), None);
+        assert_eq!(randr_mask(1, 0), Some(RR_SCREEN_CHANGE_NOTIFY_MASK));
+        let legacy = RR_SCREEN_CHANGE_NOTIFY_MASK;
+        let modern = legacy | RR_CRTC_CHANGE_NOTIFY_MASK | RR_OUTPUT_CHANGE_NOTIFY_MASK;
+        assert_eq!(randr_mask(1, 2), Some(modern));
+        let event_base = 90;
+        assert!(randr_event_matches(event_base, legacy, event_base));
+        assert!(!randr_event_matches(event_base, legacy, event_base + 1));
+        assert!(randr_event_matches(event_base, modern, event_base));
+        assert!(randr_event_matches(event_base, modern, event_base + 1));
+        for other in [PROPERTY_NOTIFY, GENERIC_EVENT, event_base + 2] {
+            assert!(!randr_event_matches(event_base, modern, other));
+        }
+    }
+
+    #[test]
+    fn removing_a_randr_listener_does_not_remove_other_subscriptions() {
+        let listeners = RandrListeners::default();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let add_counter = |counter: &Arc<AtomicUsize>| {
+            let counter = Arc::clone(counter);
+            listeners.add(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }))
+        };
+
+        assert!(!listeners.active());
+        let (Some(old), Some(new)) = (add_counter(&first), add_counter(&second)) else {
+            assert!(false, "test listener registration failed");
+            return;
+        };
+        listeners.report_change();
+        listeners.remove(&old);
+        listeners.report_change();
+        assert!(listeners.active());
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 2);
+        listeners.remove(&new);
+        assert!(!listeners.active());
+    }
 
     #[test]
     fn core_button_numbers_map_to_buttons_and_wheel_is_ignored() {

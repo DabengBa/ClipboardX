@@ -305,6 +305,14 @@ impl PlatformBundle {
         self.input.probe_sensitive_input(target)
     }
 
+    /// Subscribes to desktop changes that can invalidate displayed capability information.
+    pub fn watch_capability_changes(
+        &self,
+        on_change: DesktopCapabilityChangeSink,
+    ) -> Result<Option<DesktopCapabilitySubscription>, PlatformError> {
+        self.desktop.watch_capability_changes(on_change)
+    }
+
     /// Creates an RAII guard around an atomic main-window transition.
     pub fn enter_atomic_window_transition(
         &self,

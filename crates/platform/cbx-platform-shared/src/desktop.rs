@@ -73,6 +73,30 @@ impl TrayCallbackDispatchSlot {
 /// `NSApplicationWillTerminateNotification`, POSIX `SIGTERM`) to flush `config.toml` and SQLite WAL.
 pub type ShutdownFlushHook = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// Notification that the desktop environment changed and platform facts may need refreshing.
+pub type DesktopCapabilityChangeSink = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Owns a desktop capability change registration.
+pub struct DesktopCapabilitySubscription {
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl DesktopCapabilitySubscription {
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+}
+
+impl Drop for DesktopCapabilitySubscription {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
 /// RAII registration guard that unregisters a [`ShutdownFlushHook`] when dropped.
 pub struct ShutdownHookGuard {
     cleanup: Option<Box<dyn FnOnce() + Send>>,
@@ -200,6 +224,16 @@ pub trait WinVTakeover: Send + Sync {
 /// Platform backend contract for single-instance locking, launch-at-startup, system tray,
 /// and OS shutdown/logoff flush hooks.
 pub trait DesktopBackend: Send + Sync {
+    /// Subscribes to available desktop capability change hints without probing or prompting.
+    /// Native callbacks should only forward the hint. A callback already in flight may finish
+    /// after the subscription is released. Returns `None` if no source is available.
+    fn watch_capability_changes(
+        &self,
+        _on_change: DesktopCapabilityChangeSink,
+    ) -> Result<Option<DesktopCapabilitySubscription>, PlatformError> {
+        Ok(None)
+    }
+
     /// Returns the optional Windows-only `Win+V` takeover extension when supported.
     fn win_v_takeover(&self) -> Option<&dyn WinVTakeover> {
         None

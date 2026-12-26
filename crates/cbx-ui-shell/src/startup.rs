@@ -201,6 +201,7 @@ impl ShellController {
             pin_close_tx,
             wake_drain: Rc::new(|| {}),
             remote_wake: None,
+            capability_changes: None,
             focus: ShellFocusPolicy::new(focus_policy_caps(), Instant::now()),
             focus_facts: None,
             focus_queue: VecDeque::from([(
@@ -249,20 +250,22 @@ impl ShellController {
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
         let async_app = cx.to_async();
-        let wake_ctrl = Rc::clone(&controller);
+        let wake_ctrl = Rc::downgrade(&controller);
         let wake_pending = Rc::new(Cell::new(false));
         let wake_drain: Rc<dyn Fn()> = Rc::new(move || {
             if wake_pending.replace(true) {
                 return;
             }
-            let ctrl = Rc::clone(&wake_ctrl);
+            let ctrl = wake_ctrl.clone();
             let flag = Rc::clone(&wake_pending);
             async_app
                 .spawn(async move |cx| {
                     flag.set(false);
-                    cx.update(|cx| {
-                        ctrl.borrow_mut().drain_and_reconcile(cx);
-                    });
+                    if let Some(ctrl) = ctrl.upgrade() {
+                        cx.update(|cx| {
+                            ctrl.borrow_mut().drain_and_reconcile(cx);
+                        });
+                    }
                 })
                 .detach();
         });
@@ -284,11 +287,18 @@ impl ShellController {
         }));
         let passive_wake_tx = controller.borrow().action_tx.clone();
         let remote_signal = ext_wake_tx.clone();
+        let remote_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = remote_signal.try_send(());
+        });
         controller
             .borrow_mut()
-            .install_focus_event_sources(Arc::new(move || {
-                let _ = remote_signal.try_send(());
-            }));
+            .install_focus_event_sources(Arc::clone(&remote_wake));
+        match crate::capability_events::CapabilityChangeWatch::subscribe(remote_wake, |sink| {
+            platform_for_wake.watch_capability_changes(sink)
+        }) {
+            Ok(watch) => controller.borrow_mut().capability_changes = watch,
+            Err(error) => tracing::warn!(%error, "desktop capability change subscription failed"),
+        }
         let passive_signal = ext_wake_tx;
         platform_for_wake
             .input

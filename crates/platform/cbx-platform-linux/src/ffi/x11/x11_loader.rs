@@ -6,8 +6,9 @@ use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use super::{
     PREV_X11_ERROR_HANDLER, RTLD_LAZY, RTLD_LOCAL, X11_ERR_HANDLER_INIT, X11Api, XDestroyImageFn,
     XErrorHandler, XEvent, XFixesQueryExtensionFn, XFixesSelectSelectionInputFn, XGetImageFn,
-    XGetPixelFn, XTestFakeKeyEventFn, XTestQueryExtensionFn, XrrFreeCrtcInfoFn, XrrFreeMonitorsFn,
-    XrrFreeScreenResourcesFn, XrrGetCrtcInfoFn, XrrGetMonitorsFn, XrrGetScreenResourcesCurrentFn,
+    XGetPixelFn, XTestFakeKeyEventFn, XTestQueryExtensionFn, XrandrEventApi, XrrFreeCrtcInfoFn,
+    XrrFreeMonitorsFn, XrrFreeScreenResourcesFn, XrrGetCrtcInfoFn, XrrGetMonitorsFn,
+    XrrGetScreenResourcesCurrentFn, XrrQueryExtensionFn, XrrQueryVersionFn, XrrSelectInputFn,
     dlopen, dlsym, ensure_x11_threads_initialized, x11_chained_error_handler,
 };
 
@@ -133,6 +134,7 @@ pub(super) struct XrandrSymbols {
     free_screen_resources: Option<XrrFreeScreenResourcesFn>,
     get_crtc_info: Option<XrrGetCrtcInfoFn>,
     free_crtc_info: Option<XrrFreeCrtcInfoFn>,
+    events: Option<XrandrEventApi>,
 }
 
 /// Optional XFixes symbols resolved from `libXfixes.so.3` when available.
@@ -222,6 +224,7 @@ pub(super) unsafe fn resolve_x11_api() -> Option<X11Api> {
             xrr_free_screen_resources: xrandr.free_screen_resources,
             xrr_get_crtc_info: xrandr.get_crtc_info,
             xrr_free_crtc_info: xrandr.free_crtc_info,
+            xrandr_events: xrandr.events,
             xfixes_query_extension: xfixes.query_extension,
             xfixes_select_selection_input: xfixes.select_selection_input,
             xtest_query_extension: xtst.query_extension,
@@ -259,6 +262,7 @@ unsafe fn load_xrandr_symbols() -> XrandrSymbols {
                 free_screen_resources: None,
                 get_crtc_info: None,
                 free_crtc_info: None,
+                events: None,
             };
         }
         let gm = dlsym(xrr, c"XRRGetMonitors".as_ptr());
@@ -290,6 +294,23 @@ unsafe fn load_xrandr_symbols() -> XrandrSymbols {
             } else {
                 (None, None, None, None)
             };
+        let query_extension = dlsym(xrr, c"XRRQueryExtension".as_ptr());
+        let query_version = dlsym(xrr, c"XRRQueryVersion".as_ptr());
+        let select_input = dlsym(xrr, c"XRRSelectInput".as_ptr());
+        let events = if query_extension.is_null()
+            || query_version.is_null()
+            || select_input.is_null()
+        {
+            None
+        } else {
+            Some(XrandrEventApi {
+                query_extension: std::mem::transmute::<*mut c_void, XrrQueryExtensionFn>(
+                    query_extension,
+                ),
+                query_version: std::mem::transmute::<*mut c_void, XrrQueryVersionFn>(query_version),
+                select_input: std::mem::transmute::<*mut c_void, XrrSelectInputFn>(select_input),
+            })
+        };
         XrandrSymbols {
             get_monitors,
             free_monitors,
@@ -297,6 +318,7 @@ unsafe fn load_xrandr_symbols() -> XrandrSymbols {
             free_screen_resources,
             get_crtc_info,
             free_crtc_info,
+            events,
         }
     }
 }

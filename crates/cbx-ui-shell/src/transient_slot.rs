@@ -243,6 +243,7 @@ impl ShellController {
     /// pending shell timers, flushes pending config writes, checkpoints both SQLite WAL journals,
     /// releases OS hotkey and tray handles, and exits the GPUI application.
     pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
+        self.capability_changes = None;
         self.ports.platform.input.set_passive_overlay_wakeup(None);
         self.ports
             .platform

@@ -4,6 +4,7 @@
 //! floating panel, docked mini-capsule standby, pooled hover preview popup, custom GPUI
 //! tray menu, desktop pin stickers, dual-mode global hotkeys, and two-tier standby reclamation.
 
+mod capability_events;
 pub mod capsule;
 mod capsule_morph;
 mod capsule_restore;
@@ -237,6 +238,7 @@ pub struct ShellController {
     pub(crate) wake_drain: Rc<dyn Fn()>,
     /// Wakes the controller from platform threads.
     pub(crate) remote_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    capability_changes: Option<capability_events::CapabilityChangeWatch>,
     /// Decides when the panel and its menus close; see [`ShellFocusPolicy`].
     pub(crate) focus: ShellFocusPolicy,
     /// Focus facts last sent to the policy.
@@ -651,6 +653,7 @@ impl ShellController {
         if self.apply_tick_ui_events(&cfg, cx) {
             return;
         }
+        self.consume_capability_changes(cx);
         self.pump_focus(cx);
         self.sync_deadlines(cx);
     }
