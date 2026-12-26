@@ -347,6 +347,38 @@ fn probe_exact_unit_plan_bytes(
     Ok((exact_base, plan))
 }
 
+#[test]
+fn exact_budget_sync_commit_releases_its_reservation_before_reply() -> TestResult {
+    let dav = LoopbackWebDav::spawn()?;
+    let source_dir = TempDirGuard::new("budget_reply_source")?;
+    let source = spawn_actor_with_budget(source_dir.path(), 64 * 1024 * 1024)?;
+    source.ingest_event(make_text_event("reservation release", 1_700_200_000_000))?;
+    source.sync_webdav_with_options(webdav_opts(
+        source_dir.path(),
+        &dav.endpoint_url,
+        SyncDirection::PushOnly,
+    ))?;
+    source.shutdown();
+
+    let (_, plan) = probe_exact_unit_plan_bytes(&dav.endpoint_url)?;
+    assert_eq!(plan.pulled_batches.len(), 1);
+    let bytes = checked_estimate_sync_commit_plan_bytes(&plan).ok_or("plan cost overflowed")?;
+    let destination_dir = TempDirGuard::new("budget_reply_destination")?;
+    let destination = spawn_actor_with_budget(destination_dir.path(), bytes)?;
+
+    // Submit at the full byte ceiling again as soon as each reply arrives.
+    for attempt in 0..256 {
+        let outcome = destination.submit_sync_commit_plan(plan.clone())?;
+        assert!(outcome.first_error.is_none());
+        let metrics = destination.queue_metrics();
+        assert_eq!(metrics.work_current_bytes, 0, "sync reply {attempt}");
+        assert_eq!(metrics.work_peak_bytes, bytes);
+    }
+    destination.shutdown();
+    assert_eq!(active_preview_set(destination_dir.path())?.len(), 1);
+    Ok(())
+}
+
 /// Verifies exact `B-1`, `B`, and `B+1` boundary admission on both `sync_webdav_with_options` and
 /// `sync_with_transport`, confirming peak bytes scale with actual payload size and rejected units
 /// cause zero SQLite writes or watermark changes.

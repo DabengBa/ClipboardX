@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::actor_queue::{
     ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
-    EngineTaskClass, EnqueueReject, PendingControlState, VisibilityCoalescer,
+    EngineTaskClass, EnqueueReject, PendingControlState, ReservedEngineTask, VisibilityCoalescer,
     VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope,
 };
 use crate::clip_ops::load_merged_plain_text;
@@ -183,9 +183,11 @@ impl CoreEngineActor {
     /// Enqueues an [`EngineCommand`] asynchronously onto the appropriate priority channel.
     pub fn send(&self, cmd: EngineCommand) -> Result<(), ClipboardXError> {
         match cmd {
-            EngineCommand::Task(task) => {
-                self.enqueue_work(EngineTaskClass::InteractiveWrite, 256, task)
-            }
+            EngineCommand::Task(task) => self.enqueue_work(
+                EngineTaskClass::InteractiveWrite,
+                256,
+                Box::new(move |engine, _reservation| task(engine)),
+            ),
             EngineCommand::Shutdown => {
                 self.accounting.mark_shutting_down();
                 self.accounting.bump_cancel_generation();
@@ -210,7 +212,7 @@ impl CoreEngineActor {
         self.enqueue_work(
             EngineTaskClass::BackgroundWork,
             estimated_bytes,
-            Box::new(task),
+            Box::new(move |engine, _reservation| task(engine)),
         )
     }
 
@@ -218,7 +220,7 @@ impl CoreEngineActor {
         &self,
         class: EngineTaskClass,
         estimated_bytes: usize,
-        task: BoxedEngineTask,
+        task: ReservedEngineTask,
     ) -> Result<(), ClipboardXError> {
         let cancel_gen = self.accounting.current_cancel_generation();
         self.accounting
@@ -246,8 +248,11 @@ impl CoreEngineActor {
         self.enqueue_work(
             EngineTaskClass::Query,
             estimated_bytes,
-            Box::new(move |engine| {
-                let _ = reply_tx.send(f(engine));
+            Box::new(move |engine, reservation| {
+                let result = f(engine);
+                if reservation.reply(reply_tx, result).is_err() {
+                    tracing::debug!("engine query caller dropped before reply");
+                }
             }),
         )?;
         reply_rx.recv().map_err(|_| actor_closed_error())?
@@ -270,8 +275,11 @@ impl CoreEngineActor {
         self.enqueue_work(
             EngineTaskClass::InteractiveWrite,
             estimated_bytes,
-            Box::new(move |engine| {
-                let _ = reply_tx.send(f(engine));
+            Box::new(move |engine, reservation| {
+                let result = f(engine);
+                if reservation.reply(reply_tx, result).is_err() {
+                    tracing::debug!("synchronous engine caller dropped before reply");
+                }
             }),
         )?;
         reply_rx.recv().map_err(|_| actor_closed_error())?
@@ -291,8 +299,11 @@ impl CoreEngineActor {
         self.enqueue_work(
             EngineTaskClass::InteractiveWrite,
             128,
-            Box::new(move |engine| {
-                let _ = reply_tx.send(f(engine));
+            Box::new(move |engine, reservation| {
+                let result = f(engine);
+                if reservation.reply(reply_tx, result).is_err() {
+                    tracing::debug!("synchronous engine caller dropped before reply");
+                }
             }),
         )?;
         reply_rx.recv().map_err(|_| actor_closed_error())
@@ -307,7 +318,7 @@ impl CoreEngineActor {
         self.enqueue_work(
             EngineTaskClass::BackgroundWork,
             128,
-            Box::new(move |engine| {
+            Box::new(move |engine, _reservation| {
                 if let Err(err) = f(engine) {
                     tracing::warn!(error = %err, "CoreEngineActor {op} failed");
                 }
@@ -339,9 +350,12 @@ impl CoreEngineActor {
                 class: EngineTaskClass::Query,
                 estimated_bytes,
                 cancel_gen,
-                task: Box::new(move |engine| {
+                task: Box::new(move |engine, reservation| {
                     let outcome = engine.execute_query(&request);
-                    let _ = reply_tx.send(outcome);
+                    drop(request);
+                    if reservation.reply(reply_tx, outcome).is_err() {
+                        tracing::debug!("history query caller dropped before reply");
+                    }
                 }),
             },
         );
@@ -626,9 +640,9 @@ impl CoreEngineActor {
                 class: EngineTaskClass::InteractiveWrite,
                 estimated_bytes,
                 cancel_gen,
-                task: Box::new(move |engine| {
+                task: Box::new(move |engine, reservation| {
                     let outcome = f(engine);
-                    if reply_tx.send(outcome).is_err() {
+                    if reservation.reply(reply_tx, outcome).is_err() {
                         tracing::debug!(
                             command_id = command_id.0,
                             "write command caller dropped before receipt delivery"
@@ -1086,7 +1100,7 @@ fn process_work_envelope(
     accounting: &EngineQueueAccounting,
     draining_for_shutdown: bool,
 ) {
-    let _byte_guard = accounting.on_dequeue_for_execution(envelope.estimated_bytes);
+    let reservation = accounting.on_dequeue_for_execution(envelope.estimated_bytes);
     match envelope.class {
         EngineTaskClass::BackgroundWork => {
             if draining_for_shutdown || envelope.cancel_gen < accounting.current_cancel_generation()
@@ -1094,18 +1108,18 @@ fn process_work_envelope(
                 accounting.record_cancelled();
                 return;
             }
-            (envelope.task)(engine);
+            (envelope.task)(engine, reservation);
         }
         EngineTaskClass::Query => {
             if draining_for_shutdown {
                 accounting.record_cancelled();
                 return;
             }
-            (envelope.task)(engine);
+            (envelope.task)(engine, reservation);
         }
         EngineTaskClass::InteractiveWrite => {
             // Every accepted interactive write always completes and delivers its terminal reply.
-            (envelope.task)(engine);
+            (envelope.task)(engine, reservation);
             accounting.record_completed_write();
         }
     }

@@ -24,6 +24,7 @@
   - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 仅在 `404`/`405`/`501` 时回退根清单，限流、鉴权失败或读体失败严禁折为空目录；不缓存进程期 `ensured_dirs` 跳过 `MKCOL`；`test_connection` 执行真实写探测并清理；
   - [verify_existing_repository_meta](../../crates/cbx-sync/src/engine.rs) 在 `repo_meta.json` 存在而 `key_check.cxs` 缺失时，先认证已有加密对象证明口令，再以 `put_bytes_if_absent` 补写；`compact_local_batches_if_needed` 错误严禁吞掉；
   - [同步提交](../../crates/cbx-sync/src/engine_commit.rs) 分别维护正常拉取水位与分组时钟回放水位。只有所有回放批次都已确认才在同一事务内清除待办和回放水位；仓库换代与旧水位清理同事务。预算截断保留已确认前缀。[同步状态](../../crates/cbx-sync/src/status.rs) 仅在全部完成时刷新成功时间，旧状态文件缺少终态字段时仍可读取。
+  - [引擎队列](../../crates/cbx-engine/src/actor_queue.rs) 在工作执行期间保留字节预算。有回执的工作先消费请求载荷并释放该请求的预留，再发送结果。调用方收到结果后可立即再次使用已释放的预算。
   - [响应读取](../../crates/cbx-sync/src/webdav_body.rs) 在读取前检查已知报头长度，并持续约束无长度和分块响应。[批次解码](../../crates/cbx-sync/src/batch_decode.rs) 按事件准入，提交后将候选指纹转移到确认缓存，省去同时驻留的指纹副本。
   - [sync_card.rs](../../crates/cbx-ui-settings/src/sync_card.rs) 在连接测试或手动同步成功后持久化有效凭据并通知后台 worker 重载，连接测试表单口令为空时保留旧值。
 

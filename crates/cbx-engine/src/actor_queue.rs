@@ -8,7 +8,7 @@ use cbx_domain::{
     VaultEntryDraft, VaultLockReason,
 };
 use cbx_storage::SyncBatchEvent;
-use crossbeam_channel::{Sender, TrySendError};
+use crossbeam_channel::{SendError, Sender, TrySendError};
 
 use crate::engine::CoreEngine;
 
@@ -138,6 +138,14 @@ pub(crate) struct InFlightByteGuard<'a> {
     cost: usize,
 }
 
+impl InFlightByteGuard<'_> {
+    /// Settles the budget before waking the caller. The task has already consumed its input.
+    pub(crate) fn reply<T>(self, tx: Sender<T>, response: T) -> Result<(), SendError<T>> {
+        drop(self);
+        tx.send(response)
+    }
+}
+
 impl Drop for InFlightByteGuard<'_> {
     fn drop(&mut self) {
         self.accounting.release_bytes(self.cost);
@@ -209,12 +217,15 @@ pub(crate) enum ControlCommand {
     Shutdown,
 }
 
+/// Actor work that can settle its byte reservation before publishing a result.
+pub(crate) type ReservedEngineTask = Box<dyn FnOnce(&mut CoreEngine, InFlightByteGuard<'_>) + Send>;
+
 /// Work item enqueued on the bounded work channel with explicit class, byte cost, and cancel epoch.
 pub(crate) struct WorkEnvelope {
     pub(crate) class: EngineTaskClass,
     pub(crate) estimated_bytes: usize,
     pub(crate) cancel_gen: u64,
-    pub(crate) task: Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>,
+    pub(crate) task: ReservedEngineTask,
 }
 
 /// Reason a work item could not enter the bounded engine queue.
@@ -1009,7 +1020,7 @@ mod tests {
                     class: EngineTaskClass::InteractiveWrite,
                     estimated_bytes: 2048,
                     cancel_gen: 0,
-                    task: Box::new(|_| {}),
+                    task: Box::new(|_, _reservation| {}),
                 },
             )
             .expect("enqueue");

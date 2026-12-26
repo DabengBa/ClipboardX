@@ -569,7 +569,7 @@ impl CoreEngineActor {
             class: EngineTaskClass::InteractiveWrite,
             estimated_bytes,
             cancel_gen,
-            task: Box::new(move |engine| {
+            task: Box::new(move |engine, reservation| {
                 let res = execute_guarded_vault_auth(
                     engine,
                     GuardedAuthRequest {
@@ -582,7 +582,7 @@ impl CoreEngineActor {
                         cache_trusted,
                     },
                 );
-                if reply_tx.send(res).is_err() {
+                if reservation.reply(reply_tx, res).is_err() {
                     tracing::debug!("vault auth caller dropped before receiving guarded outcome");
                 }
             }),
