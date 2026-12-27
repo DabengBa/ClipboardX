@@ -412,7 +412,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> Option<HoverPreviewContent> {
         let history = self.ports.query();
-        let (live_ds, live_vault, live_priv) = history.live_epochs();
+        let (live_ds, _, live_priv) = history.live_epochs();
         match target {
             HoverPreviewTarget::Clip(id) => {
                 if !history.authorize_clip_access(id, live_ds, live_priv) {
@@ -477,7 +477,8 @@ impl HistoryPanel {
                 })
             }
             HoverPreviewTarget::Vault(vid) => {
-                if !history.authorize_vault_access(vid, live_ds, live_vault) {
+                let (applied_ds, applied_vault, _) = self.query_coordinator.applied_epochs();
+                if !history.authorize_vault_access(vid, applied_ds, applied_vault) {
                     return None;
                 }
                 self.rows.iter().find_map(|r| match r {

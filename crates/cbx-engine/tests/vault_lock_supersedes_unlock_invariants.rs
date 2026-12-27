@@ -539,3 +539,44 @@ fn independent_readers_observe_zero_post_lock_readable_window_and_attach_passphr
 
     Ok(())
 }
+
+#[test]
+fn retained_field_copy_or_autofill_cannot_read_same_id_after_reunlock() -> TestResult {
+    let (_dir, actor) = spawn_actor_with_vault(
+        "v01_expired_action",
+        EngineQueueLimits::default(),
+        VaultUnlockPolicy::PromptWithTimeout,
+    )?;
+    actor.init_vault_with_passphrase(b"v01-synthetic-passphrase", false)?;
+    let id = actor.create_vault_entry(sample_draft("V01-SYNTHETIC-ACCOUNT"))?;
+    let old = actor.current_snapshot();
+    let old_epochs = (old.dataset_epoch, old.vault_epoch);
+
+    actor.lock_vault()?;
+    assert!(actor.load_vault_secret_for_epoch(id, old_epochs).is_err());
+    actor.unlock_vault_with_passphrase(b"v01-synthetic-passphrase", false)?;
+    let new = actor.current_snapshot();
+    assert!(new.vault_unlocked);
+    assert_ne!(new.vault_epoch, old.vault_epoch);
+    assert!(actor.load_vault_secret_for_epoch(id, old_epochs).is_err());
+    let stale_search = cbx_domain::QueryRequest {
+        view_id: cbx_domain::ViewInstanceId(1),
+        query_gen: cbx_domain::QueryGeneration(1),
+        filter: cbx_domain::ViewFilterState {
+            active_tab: cbx_domain::FilterTab::Accounts,
+            search_query: "V01-SYNTHETIC-ACCOUNT".to_owned(),
+            ..Default::default()
+        },
+        expected_dataset_epoch: Some(old.dataset_epoch),
+        expected_privacy_epoch: Some(old.privacy_epoch),
+        expected_vault_epoch: Some(old.vault_epoch),
+    };
+    assert!(matches!(
+        actor.execute_query(stale_search),
+        cbx_domain::QueryOutcome::Revoked { vault_epoch, .. } if vault_epoch == new.vault_epoch
+    ));
+    let secret = actor.load_vault_secret_for_epoch(id, (new.dataset_epoch, new.vault_epoch))?;
+    assert_eq!(secret.id, id);
+    actor.shutdown();
+    Ok(())
+}

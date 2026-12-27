@@ -109,9 +109,21 @@ impl HistoryPanel {
         self.cancel_in_flight_vault_auth();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
+        *self.vault_totp_cache.get_mut() = None;
+        self.vault_ui.reveal_password = false;
+        self.vault_ui.confirm_delete_id = None;
         self.vault_ui.unlock_error = None;
         self.vault_ui.unlock_key_mismatch = false;
         self.vault_ui.clear_sensitive_editor(window, cx);
+        let epochs = self.ports.query().live_epochs();
+        self.undo_stack.invalidate_for_epochs(epochs);
+        if self
+            .toast_banner
+            .as_ref()
+            .is_some_and(|banner| banner.undoable)
+        {
+            self.toast_banner = None;
+        }
         if self.active_tab == FilterTab::Accounts {
             self.rows = Rc::from([]);
             self.total_count = 0;
@@ -124,17 +136,36 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    /// Clears data owned by the prior vault generation, including a lock followed by unlock
+    /// before the UI observes either transition.
+    pub fn sync_vault_view_epoch(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let (dataset, vault, _) = self.ports.query().live_epochs();
+        if self.vault_view_epoch == (dataset, vault) {
+            return;
+        }
+        self.vault_view_epoch = (dataset, vault);
+        self.clear_vault_editor_if_locked(window, cx);
+        if self.active_tab == FilterTab::Accounts
+            || cbx_content::parse_query(&self.search_query).type_filter == Some(FilterTab::Accounts)
+            || self.pending_search_query.as_deref().is_some_and(|query| {
+                cbx_content::parse_query(query).type_filter == Some(FilterTab::Accounts)
+            })
+        {
+            self.search_debounce_task = None;
+            zeroize::Zeroize::zeroize(&mut self.pending_search_query);
+            zeroize::Zeroize::zeroize(&mut self.search_query);
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.refresh_items(cx);
+        }
+    }
+
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.cancel_in_flight_vault_auth();
         if let Err(err) = self.ports.vault().lock_vault_session() {
             tracing::warn!(error = %err, "lock_vault_now failed");
             self.show_toast(err.to_string(), cx);
         }
-        self.selected_vault = None;
-        self.revealed_vault_secret = None;
-        self.vault_ui.unlock_error = None;
-        self.vault_ui.unlock_key_mismatch = false;
-        self.vault_ui.clear_sensitive_editor(window, cx);
+        self.sync_vault_view_epoch(window, cx);
         self.refresh_items(cx);
     }
 
@@ -143,38 +174,13 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) {
-        let username_opt = self
-            .selected_vault
-            .as_ref()
-            .filter(|v| v.id == id)
-            .map(|v| v.username.clone())
-            .or_else(|| {
-                self.rows.iter().find_map(|r| match r {
-                    RowEntry::Vault(v) if v.id == id => Some(v.username.clone()),
-                    _ => None,
-                })
-            })
-            .or_else(|| {
-                self.ports
-                    .vault_data()
-                    .load_vault_secret(id)
-                    .ok()
-                    .map(|s| s.username.clone())
-            });
-        if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
-            let payload = ClipboardPayload::Text { plain: username };
-            match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
-                Ok(()) => self.show_toast(cbx_config::t!("preview.copied").to_string(), cx),
-                Err(err) => {
-                    tracing::warn!(error = %err, "copy vault username failed");
-                    self.show_toast(
-                        cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                            .into_owned(),
-                        cx,
-                    );
-                }
-            }
-        }
+        let (dataset, vault, _) = self.query_coordinator.applied_epochs();
+        let result = self.ports.paste().write_vault_secret_to_clipboard(
+            id,
+            cbx_domain::VaultCopyField::Username,
+            (dataset, vault),
+        );
+        let _ = self.finish_vault_copy(result, cx);
     }
 
     pub(super) fn copy_vault_password_by_id(
@@ -182,39 +188,13 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.ports.vault_data().load_vault_secret(id) {
-            Ok(secret) if !secret.password.is_empty() => {
-                match self
-                    .ports
-                    .paste()
-                    .write_vault_secret_to_clipboard(&secret.password)
-                {
-                    Ok(()) => {
-                        self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
-                        true
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "copy vault password failed");
-                        self.show_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                        false
-                    }
-                }
-            }
-            Ok(_) => false,
-            Err(err) => {
-                tracing::warn!(error = %err, "load vault secret for password copy failed");
-                self.show_toast(
-                    cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                        .into_owned(),
-                    cx,
-                );
-                false
-            }
-        }
+        let (dataset, vault, _) = self.query_coordinator.applied_epochs();
+        let result = self.ports.paste().write_vault_secret_to_clipboard(
+            id,
+            cbx_domain::VaultCopyField::Password,
+            (dataset, vault),
+        );
+        self.finish_vault_copy(result, cx)
     }
 
     pub(super) fn copy_vault_totp_by_id(
@@ -222,34 +202,27 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.ports.vault_data().load_vault_secret(id) {
-            Ok(secret) => {
-                let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
-                else {
-                    return false;
-                };
-                match self
-                    .ports
-                    .paste()
-                    .write_vault_secret_to_clipboard(&totp.digits)
-                {
-                    Ok(()) => {
-                        self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
-                        true
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "copy vault TOTP code failed");
-                        self.show_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                        false
-                    }
-                }
+        let (dataset, vault, _) = self.query_coordinator.applied_epochs();
+        let result = self.ports.paste().write_vault_secret_to_clipboard(
+            id,
+            cbx_domain::VaultCopyField::Totp,
+            (dataset, vault),
+        );
+        self.finish_vault_copy(result, cx)
+    }
+
+    fn finish_vault_copy(
+        &mut self,
+        result: Result<bool, cbx_domain::ClipboardXError>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        match result {
+            Ok(true) => {
+                self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
+                true
             }
+            Ok(false) => false,
             Err(err) => {
-                tracing::warn!(error = %err, "load vault secret for TOTP copy failed");
                 self.show_toast(
                     cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                         .into_owned(),
@@ -278,7 +251,7 @@ impl HistoryPanel {
             return;
         }
 
-        let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
+        let (dataset_epoch, vault_epoch) = self.vault_view_epoch;
         let session_id = self.vault_ui.editor_session_id;
         let editing_id = self.vault_ui.editing_id;
         let expected_updated_at_ms = self.vault_ui.editing_updated_at_ms;
@@ -928,8 +901,9 @@ impl HistoryPanel {
             }
             VaultAction::Lock => self.lock_vault_now(window, cx),
             VaultAction::Autofill(id, autofill) => {
-                self.ports.paste().execute_vault_autofill(id, autofill);
-                (self.on_request)(PanelRequest::AfterPaste);
+                if let Some(entry) = self.selected_vault.clone().filter(|entry| entry.id == id) {
+                    let _ = self.activate_vault_entry_checked(&entry, autofill, cx);
+                }
             }
             VaultAction::ToggleReveal => {
                 if self.vault_ui.reveal_password {
@@ -937,7 +911,11 @@ impl HistoryPanel {
                     self.revealed_vault_secret = None;
                     cx.notify();
                 } else if let Some(id) = self.selected_vault.as_ref().map(|e| e.id) {
-                    match self.ports.vault_data().load_vault_secret(id) {
+                    match self
+                        .ports
+                        .vault_data()
+                        .load_vault_secret(id, self.vault_view_epoch)
+                    {
                         Ok(secret) => {
                             self.revealed_vault_secret =
                                 Some((id, Zeroizing::new(secret.password.clone())));
@@ -954,12 +932,14 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ToggleEntrySubmit(id) => {
-                let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
+                let (dataset_epoch, vault_epoch) = self.vault_view_epoch;
                 let history = self.ports.vault_data();
                 cx.spawn(async move |weak, cx| {
                     let res = cx
                         .background_executor()
-                        .spawn(async move { history.toggle_vault_auto_submit(id) })
+                        .spawn(async move {
+                            history.toggle_vault_auto_submit(id, (dataset_epoch, vault_epoch))
+                        })
                         .await;
                     let _ = weak.update(cx, |panel, cx| {
                         let (live_ds, live_vault, _) = panel.ports.query().live_epochs();
@@ -998,7 +978,11 @@ impl HistoryPanel {
                 let Some(row_meta) = row_opt else {
                     return;
                 };
-                match self.ports.vault_data().load_vault_secret(id) {
+                match self
+                    .ports
+                    .vault_data()
+                    .load_vault_secret(id, self.vault_view_epoch)
+                {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
@@ -1062,16 +1046,21 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let weak = cx.weak_entity();
+        let epochs = self.vault_view_epoch;
         let on_action: VaultActionHandler = Rc::new(move |action, window, cx| {
             if was_blind_drag_consumed() {
                 return;
             }
             let _ = weak.update(cx, |panel, cx| {
-                panel.dispatch_vault_action(action, window, cx);
+                let (dataset, vault, _) = panel.ports.query().live_epochs();
+                if epochs == (dataset, vault) {
+                    panel.dispatch_vault_action(action, window, cx);
+                }
             });
         });
 
-        let editor_password_snapshot = self.vault_ui.pass_input.read(cx).value().to_string();
+        let editor_password_snapshot =
+            Zeroizing::new(self.vault_ui.pass_input.read(cx).value().to_string());
         let revealed_password = if self.vault_ui.reveal_password {
             self.selected_vault.as_ref().and_then(|sel| {
                 self.revealed_vault_secret
@@ -1101,7 +1090,7 @@ impl HistoryPanel {
                             let next = self
                                 .ports
                                 .vault_data()
-                                .load_vault_secret_passive(sel.id)
+                                .load_vault_secret_passive(sel.id, self.vault_view_epoch)
                                 .ok()
                                 .and_then(|secret| evaluate_totp_at(&secret.totp_secret, now));
                             *cache = Some((sel.id, window, next.clone()));
@@ -1117,6 +1106,8 @@ impl HistoryPanel {
             None
         };
 
+        let (dataset, vault, _) = self.ports.query().live_epochs();
+        let vault_unlocked = vault_unlocked && epochs == (dataset, vault);
         render_vault_right_pane(
             VaultPaneProps {
                 vault_unlocked,
@@ -1124,10 +1115,14 @@ impl HistoryPanel {
                 has_passphrase: self.vault_has_passphrase,
                 policy: cfg.local.vault_unlock_policy,
                 supports_trusted_keyring: supports_trusted_vault_keyring(),
-                selected_entry: self.selected_vault.as_ref(),
-                revealed_password,
-                editor_password_value: &editor_password_snapshot,
-                active_totp,
+                selected_entry: self.selected_vault.as_ref().filter(|_| vault_unlocked),
+                revealed_password: revealed_password.filter(|_| vault_unlocked),
+                editor_password_value: if vault_unlocked {
+                    &editor_password_snapshot
+                } else {
+                    ""
+                },
+                active_totp: active_totp.filter(|_| vault_unlocked),
                 ui_scale: cfg.ui_scale_factor(),
                 right_pane_width,
             },

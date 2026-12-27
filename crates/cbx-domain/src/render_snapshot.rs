@@ -74,6 +74,7 @@ pub struct QueryRequest {
     pub filter: ViewFilterState,
     pub expected_dataset_epoch: Option<DatasetEpoch>,
     pub expected_privacy_epoch: Option<PrivacyEpoch>,
+    pub expected_vault_epoch: Option<VaultEpoch>,
 }
 
 /// Explicit reason why a query request was rejected before execution.

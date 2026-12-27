@@ -240,11 +240,16 @@ pub trait VaultDataPort: Send + Sync {
     }
 
     /// Decrypted vault entry for display, editing, copy or autofill.
-    fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError>;
+    fn load_vault_secret(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<VaultSecretDetail, ClipboardXError>;
     /// Decrypted vault entry for a passive preview that must not extend the unlock session.
     fn load_vault_secret_passive(
         &self,
         id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
     ) -> Result<VaultSecretDetail, ClipboardXError>;
     /// Initializes the vault with a passphrase, optionally trusting this device.
     fn init_vault_with_passphrase(
@@ -274,9 +279,11 @@ pub trait VaultDataPort: Send + Sync {
     /// Deletes a vault entry.
     fn delete_vault_entry(&self, id: VaultEntryId) -> Result<(), ClipboardXError>;
     /// Toggles auto-submit after autofill; returns the new state.
-    fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError>;
-    /// Locks the vault everywhere.
-    fn lock_vault(&self) -> Result<(), ClipboardXError>;
+    fn toggle_vault_auto_submit(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError>;
     /// Forgets the OS-keyring-trusted unlock for this session.
     fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError>;
 }

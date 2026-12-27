@@ -526,6 +526,10 @@ fn handle_captured_clipboard_event(ctx: &ClipboardWatchEventCtx, event: Captured
     if paused.load(Ordering::Acquire) {
         return;
     }
+    let cfg_snap = config.load();
+    if should_skip_captured_payload(&event.payload, &cfg_snap) {
+        return;
+    }
     let fingerprint = payload_coalesce_fingerprint(&event.payload);
     let captured_at_ms = event.captured_at_ms;
     let source_app = event.source_app_name.clone();
@@ -534,10 +538,6 @@ fn handle_captured_clipboard_event(ctx: &ClipboardWatchEventCtx, event: Captured
     if let Ok(mut guard) = coalescer.lock()
         && guard.is_duplicate(&fingerprint, captured_at_ms)
     {
-        return;
-    }
-    let cfg_snap = config.load();
-    if should_skip_captured_payload(&event.payload, &cfg_snap) {
         return;
     }
     let is_image_event = event.payload.kind() == ClipKind::Image;
@@ -585,11 +585,11 @@ fn handle_captured_clipboard_event(ctx: &ClipboardWatchEventCtx, event: Captured
                 platform_for_watch.system.trim_allocator_caches();
             }
         }
-        Err(err) => {
+        Err(_) => {
             if should_trim_capture {
                 platform_for_watch.system.trim_allocator_caches();
             }
-            tracing::warn!(error = %err, "clipboard event ingestion failed");
+            tracing::warn!("clipboard event ingestion failed");
         }
     }
 }
@@ -988,7 +988,7 @@ fn process_ocr_item(
                 .and_then(|path| load_image_file_as_png_bytes(&path)),
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    code = ?err.code(),
                     clip_id = item_id.0,
                     "background OCR failed to load clip payload"
                 );
@@ -998,19 +998,12 @@ fn process_ocr_item(
         let recognized = if let Some(png_bytes) = ocr_png_bytes {
             touched_payload = true;
             match mode {
-                OcrDispatchMode::DirectProvider => {
-                    match resolved_provider.recognize_png(&png_bytes, lang_hint) {
-                        Ok(out) => Some(out.full_text),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                clip_id = item_id.0,
-                                "background OCR provider failed"
-                            );
-                            None
-                        }
-                    }
-                }
+                OcrDispatchMode::DirectProvider => recognize_background_ocr(
+                    resolved_provider.as_ref(),
+                    &png_bytes,
+                    lang_hint,
+                    item_id,
+                ),
                 OcrDispatchMode::Unavailable => None,
             }
         } else {
@@ -1024,12 +1017,31 @@ fn process_ocr_item(
             && !full_text.trim().is_empty()
             && let Err(err) = deps.engine.update_ocr_text(item_id, full_text)
         {
-            tracing::warn!(error = %err, "failed to store OCR text");
+            tracing::warn!(code = ?err.code(), "failed to store OCR text");
         }
         (deps.on_history_updated)();
     }
     if touched_payload {
         deps.platform.system.trim_allocator_caches();
+    }
+}
+
+fn recognize_background_ocr(
+    provider: &dyn OcrProvider,
+    png_bytes: &[u8],
+    lang_hint: Option<&str>,
+    item_id: ClipItemId,
+) -> Option<String> {
+    match provider.recognize_png(png_bytes, lang_hint) {
+        Ok(output) => Some(output.full_text),
+        Err(err) => {
+            tracing::warn!(
+                code = ?err.code(),
+                clip_id = item_id.0,
+                "background OCR provider failed"
+            );
+            None
+        }
     }
 }
 

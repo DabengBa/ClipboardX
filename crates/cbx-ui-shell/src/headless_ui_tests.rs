@@ -417,7 +417,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     };
     let insert_res = runtime.history().create_vault_entry(draft);
     assert!(insert_res.is_ok(), "vault insert failed: {insert_res:?}");
-    let _ = runtime.history().lock_vault();
+    let _ = runtime.lock_vault_session();
     let _ = runtime.history().sync_barrier();
     assert!(!runtime.history().render_snapshot().vault_unlocked);
 
@@ -471,7 +471,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 1);
 
     // Re-lock and refresh UI: immediately clears visible vault rows and selection.
-    let _ = runtime.history().lock_vault();
+    let _ = runtime.lock_vault_session();
     let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));

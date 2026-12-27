@@ -727,14 +727,27 @@ impl HoverPreviewPopupView {
         let ui_s = self.effective_ui_scale();
         let zoom_pill = self.render_zoom_reset_pill(ui_s, palette, cx);
         let copy_label = t!("preview.copy");
-        let user_copy_chip = self.copy_micro_chip(
-            "hov-vault-user",
-            copy_label.as_ref(),
-            entry.username.clone(),
-            copied_key,
-            palette,
-            cx,
-        );
+        let user_copy_chip = self.vault_access.clone().map(|access| {
+            self.copy_micro_chip_with(
+                "hov-vault-user",
+                copy_label.as_ref(),
+                copied_key,
+                palette,
+                cx,
+                move |this, cx| {
+                    if (access.authorize)() {
+                        match (access.copy_username)() {
+                            Ok(true) => this.mark_copy_feedback("hov-vault-user".into(), cx),
+                            Ok(false) => {}
+                            Err(err) => this.port.push_toast(
+                                t!("preview.copy_failed_toast", error = err.to_string())
+                                    .into_owned(),
+                            ),
+                        }
+                    }
+                },
+            )
+        });
         let note_trimmed = entry.note.trim();
         let seq_text = if entry.auto_submit {
             "User → Tab → Pass → Enter"
@@ -836,7 +849,7 @@ impl HoverPreviewPopupView {
                             .truncate()
                             .child(entry.username.clone()),
                     )
-                    .child(user_copy_chip),
+                    .when_some(user_copy_chip, |row, chip| row.child(chip)),
             )
             .child(
                 div()

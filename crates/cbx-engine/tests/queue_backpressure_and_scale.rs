@@ -112,6 +112,7 @@ fn counterexample_full_work_queue_never_blocks_control_preempts_cancel_and_drain
         },
         expected_dataset_epoch: None,
         expected_privacy_epoch: None,
+        expected_vault_epoch: None,
     });
     assert!(
         q_start.elapsed() < Duration::from_millis(100),

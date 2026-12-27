@@ -10,6 +10,9 @@ use cbx_domain::{
     CapturedNativeFormat, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
 };
 
+/// Native metadata identifying confidential copies made by ClipboardX.
+pub const OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT: &str = "application/x-clipboardx-confidential";
+
 /// Windows format name whose mere presence instructs clipboard monitors to ignore the item.
 pub const WIN_FORMAT_EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
 
@@ -604,7 +607,7 @@ fn is_forbidden_format_token(token: &str) -> bool {
 /// deferred CAD/design formats).
 pub fn is_forbidden_native_raw_format(format_name: &str) -> bool {
     let trimmed = format_name.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT) {
         return true;
     }
     if is_forbidden_format_token(trimmed) {

@@ -122,12 +122,24 @@ impl PastePort for HostProjection {
         self.0.paste().execute_raw_text_paste(plain)
     }
 
-    fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
-        self.0.paste().write_vault_secret_to_clipboard(secret)
+    fn write_vault_secret_to_clipboard(
+        &self,
+        id: VaultEntryId,
+        field: cbx_domain::VaultCopyField,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError> {
+        self.0
+            .paste()
+            .write_vault_secret_to_clipboard(id, field, epochs)
     }
 
-    fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
-        self.0.paste().execute_vault_autofill(id, action);
+    fn execute_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        action: AutofillAction,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) {
+        self.0.paste().execute_vault_autofill(id, action, epochs);
     }
 
     fn execute_quick_paste_slot(

@@ -189,6 +189,7 @@ mod win_isolated_winsta {
         let Some(seq_before) = backend.sequence_number() else {
             return Err("expected non-zero clipboard sequence number after priming".to_owned());
         };
+        verify_confidential_write_ownership(&backend, &suppressor)?;
 
         let custom_biff_name = "ClipboardX.Spreadsheet.Biff12";
         let biff_payload: Vec<u8> = vec![
@@ -353,6 +354,75 @@ mod win_isolated_winsta {
 
         verify_dual_channel_image_staged_hdrop_write(&backend)?;
 
+        Ok(())
+    }
+
+    fn verify_confidential_write_ownership(
+        backend: &WinClipboardBackend,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), String> {
+        const SECRET: &str = "V01-FAKE-TRACKED-CREDENTIAL";
+        let prior = ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
+            plain: "V01-PRIOR-CLIPBOARD".to_owned(),
+        });
+        for external in [SECRET, "V01-EXTERNAL-DIFFERENT"] {
+            let receipt = backend
+                .write_owned_confidential_text(SECRET, None, suppressor)
+                .map_err(|err| err.to_string())?;
+            assert_eq!(backend.sequence_number(), Some(receipt.sequence));
+            let external = ClipboardPayload::Text {
+                plain: external.to_owned(),
+            };
+            backend
+                .write_payload(&external, suppressor)
+                .map_err(|err| err.to_string())?;
+            assert!(
+                backend
+                    .write_owned_confidential_text(SECRET, Some(receipt.sequence), suppressor)
+                    .is_err()
+            );
+            assert!(
+                !backend
+                    .finish_confidential_write(receipt, None, suppressor)
+                    .map_err(|err| err.to_string())?
+            );
+            assert!(
+                !backend
+                    .finish_confidential_write(receipt, Some(&prior), suppressor)
+                    .map_err(|err| err.to_string())?
+            );
+            assert_eq!(
+                backend.read_snapshot().map_err(|err| err.to_string())?,
+                Some(external)
+            );
+        }
+        let receipt = backend
+            .write_owned_confidential_text(SECRET, None, suppressor)
+            .map_err(|err| err.to_string())?;
+        assert!(
+            backend
+                .finish_confidential_write(receipt, Some(&prior), suppressor)
+                .map_err(|err| err.to_string())?
+        );
+        assert_eq!(
+            backend.read_snapshot().map_err(|err| err.to_string())?,
+            Some(prior.primary)
+        );
+        let receipt = backend
+            .write_owned_confidential_text(SECRET, None, suppressor)
+            .map_err(|err| err.to_string())?;
+        assert!(
+            backend
+                .finish_confidential_write(receipt, None, suppressor)
+                .map_err(|err| err.to_string())?
+        );
+        assert!(
+            backend
+                .read_snapshot()
+                .map_err(|err| err.to_string())?
+                .is_none()
+        );
+        println!("isolated confidential clipboard ownership, restoration, and cleanup verified");
         Ok(())
     }
 

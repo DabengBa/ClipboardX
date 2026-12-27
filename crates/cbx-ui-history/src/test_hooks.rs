@@ -272,9 +272,8 @@ mod regression_tests {
             root,
             cbx_config::DataDirSource::Portable,
         );
-        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
-            return;
-        };
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths)
+            .expect("isolated vault UI runtime");
         let Ok(public_id) = runtime.history().create_text_item(
             "Canary public clip row".to_owned(),
             String::new(),
@@ -356,6 +355,7 @@ mod regression_tests {
                     "positive control: unlocked Accounts tab shows the vault entry"
                 );
                 let frozen_unlocked = p.ports.query().render_snapshot();
+                let frozen_rows = Rc::clone(&p.rows);
                 assert!(frozen_unlocked.vault_unlocked);
 
                 // Select the vault entry before locking.
@@ -363,7 +363,7 @@ mod regression_tests {
                 assert!(p.selected_vault.is_some());
 
                 // Lock vault: VaultEpoch advances.
-                assert!(p.ports.vault_data().lock_vault().is_ok());
+                assert!(p.ports.vault().lock_vault_session().is_ok());
 
                 // Attempt keyboard activation of still-held row after lock -> must be rejected.
                 let before_act = after_paste_count.get();
@@ -421,6 +421,13 @@ mod regression_tests {
                         .engine
                         .unlock_vault_with_passphrase(b"rev01-ui-passphrase", false)
                         .is_ok()
+                );
+                p.rows = frozen_rows;
+                let retained_id = vault_id.expect("synthetic vault entry");
+                assert!(
+                    p.resolve_hover_preview_content(crate::HoverPreviewTarget::Vault(retained_id), cx)
+                        .is_none(),
+                    "hover hydration must reject the retained row even when its ID is valid again"
                 );
                 p.apply_snapshot_rows(&frozen_unlocked, true, None, false, cx);
                 assert!(

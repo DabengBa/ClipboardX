@@ -257,12 +257,16 @@ fn build_vault_row_actions(
     on_request: &Rc<dyn Fn(PanelRequest)>,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
+    epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
 ) -> VaultRowActions {
     let weak_act = list_weak.clone();
     let on_activate: RowIndexCb = Rc::new(move |idx, cx: &mut App| {
         let _ = weak_act.update(cx, |panel, cx| {
-            panel.select_index(idx, cx);
-            panel.activate_selected(false, cx);
+            let (dataset, vault, _) = panel.ports.query().live_epochs();
+            if epochs == (dataset, vault) {
+                panel.select_index(idx, cx);
+                panel.activate_selected(false, cx);
+            }
         });
     });
 
@@ -270,21 +274,35 @@ fn build_vault_row_actions(
     let req_af = Rc::clone(on_request);
     let on_autofill_inline: Rc<dyn Fn(cbx_domain::VaultEntryId, AutofillAction)> =
         Rc::new(move |id, action| {
-            rt_af.paste().execute_vault_autofill(id, action);
-            (req_af)(PanelRequest::AfterPaste);
+            if rt_af.query().authorize_vault_access(id, epochs.0, epochs.1) {
+                rt_af.paste().execute_vault_autofill(id, action, epochs);
+                (req_af)(PanelRequest::AfterPaste);
+            }
         });
 
     let weak_cu = list_weak.clone();
     let on_copy_username_inline = Rc::new(move |id, cx: &mut App| {
         let _ = weak_cu.update(cx, |panel, cx| {
-            panel.copy_vault_username_by_id(id, cx);
+            if panel
+                .ports
+                .query()
+                .authorize_vault_access(id, epochs.0, epochs.1)
+            {
+                panel.copy_vault_username_by_id(id, cx);
+            }
         });
     });
 
     let weak_cp = list_weak.clone();
     let on_copy_password_inline = Rc::new(move |id, cx: &mut App| {
         let _ = weak_cp.update(cx, |panel, cx| {
-            panel.copy_vault_password_by_id(id, cx);
+            if panel
+                .ports
+                .query()
+                .authorize_vault_access(id, epochs.0, epochs.1)
+            {
+                panel.copy_vault_password_by_id(id, cx);
+            }
         });
     });
 
@@ -480,12 +498,14 @@ impl HistoryPanel {
         let shared_ctx = build_shared_row_context_menu_cb(&list_weak);
         let clip_actions_proto =
             build_clip_row_actions(&list_weak, Rc::clone(&shared_hover), Rc::clone(&shared_ctx));
+        let (dataset, vault, _) = self.query_coordinator.applied_epochs();
         let vault_actions_proto = build_vault_row_actions(
             &list_weak,
             &self.ports,
             &self.on_request,
             shared_hover,
             shared_ctx,
+            (dataset, vault),
         );
 
         let clip_row_height = cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT);

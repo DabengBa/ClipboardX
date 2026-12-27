@@ -15,8 +15,8 @@ use cbx_domain::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, P
 use cbx_platform_shared::is_network_unc_path;
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
-    AtomicTextSnapshotResult, execute_suppressed_clear, execute_suppressed_write,
-    execute_suppressed_write_batch,
+    AtomicTextSnapshotResult, ClipboardWriteReceipt, execute_suppressed_clear,
+    execute_suppressed_write, execute_suppressed_write_batch,
 };
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
@@ -202,6 +202,9 @@ mod win_native {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+    use windows::Win32::System::DataExchange::GetClipboardOwner;
+    use zeroize::Zeroizing;
 
     use cbx_domain::{
         CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
@@ -210,10 +213,11 @@ mod win_native {
     use cbx_platform_shared::{
         AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, CaptureGate, ClipboardBackend,
         ClipboardReadOutcome, ClipboardSequenceTracker, ClipboardWatchSubscription,
-        ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-        RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data,
-        decode_win32_dib_to_png, encode_png_to_win32_dib, is_windows_confidential_format_value,
-        sleep_interruptible, wrap_windows_cf_html,
+        ClipboardWriteReceipt, ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor,
+        NativeClipboardProbe, OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT, RawClipboardData,
+        SelfWriteSuppressor, classify_raw_clipboard_data, decode_win32_dib_to_png,
+        encode_png_to_win32_dib, is_windows_confidential_format_value, sleep_interruptible,
+        wrap_windows_cf_html,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::{
@@ -235,8 +239,9 @@ mod win_native {
         ClipboardOpenGuard, OwnedMessageWindow, cached_custom_formats, cached_privacy_formats,
         check_confidential_unlocked, collect_native_raw_formats_unlocked,
         decode_win32_ansi_text_nul_terminated, enumerate_clipboard_format_names_unlocked,
-        read_clipboard_bytes_unlocked, read_clipboard_dword_unlocked, set_clipboard_bytes_unlocked,
-        write_confidential_markers_unlocked, write_registered_native_formats_unlocked,
+        read_clipboard_bytes_unlocked, read_clipboard_dword_unlocked, register_format_id,
+        set_clipboard_bytes_unlocked, write_confidential_markers_unlocked,
+        write_registered_native_formats_unlocked,
     };
 
     const WIN32_COALESCE_DELAY_MS: u64 = 90;
@@ -244,6 +249,17 @@ mod win_native {
     const WIN32_SEQ_WATCHDOG_INTERVAL_MS: u32 = 600;
     const WIN32_FAILED_SEQ_MAX_RETRIES: u8 = 5;
     const MAX_CLIP_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
+
+    fn owned_confidential_format() -> u32 {
+        static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FORMAT.get_or_init(|| register_format_id(OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT))
+    }
+
+    fn has_owned_confidential_marker() -> bool {
+        let format = owned_confidential_format();
+        // SAFETY: A read-only Win32 clipboard format availability query.
+        format != 0 && unsafe { IsClipboardFormatAvailable(format).is_ok() }
+    }
 
     #[cfg(test)]
     pub(super) fn cached_privacy_formats_counts() -> (usize, usize, bool) {
@@ -433,7 +449,7 @@ mod win_native {
         let seq_before = unsafe { GetClipboardSequenceNumber() };
         // SAFETY: `clip_guard` holds the clipboard open.
         let os_confidential = unsafe { check_confidential_unlocked() };
-        if check_confidential && os_confidential {
+        if has_owned_confidential_marker() || (check_confidential && os_confidential) {
             return NativeClipboardProbe::ConfidentialBlocked;
         }
 
@@ -648,6 +664,10 @@ mod win_native {
         let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
             PlatformError::clipboard("OpenClipboard failed while clearing clipboard".to_owned())
         })?;
+        clear_locked()
+    }
+
+    fn clear_locked() -> Result<(), PlatformError> {
         // SAFETY: `_guard` opened the clipboard with a valid non-null thread message window HWND.
         unsafe {
             EmptyClipboard()
@@ -655,12 +675,103 @@ mod win_native {
         }
     }
 
+    fn locked_receipt() -> Option<ClipboardWriteReceipt> {
+        // SAFETY: This only queries the owner of the clipboard currently open on this thread.
+        let owner = unsafe { GetClipboardOwner() }.ok()?;
+        Some(ClipboardWriteReceipt {
+            sequence: sequence_number()?,
+            owner: owner.0 as usize as u64,
+        })
+    }
+
+    fn locked_write_matches(expected: ClipboardWriteReceipt) -> Result<bool, PlatformError> {
+        let sequence = sequence_number().ok_or_else(|| {
+            PlatformError::clipboard("clipboard sequence unavailable during cleanup".to_owned())
+        })?;
+        if sequence != expected.sequence {
+            return Ok(false);
+        }
+        let current = locked_receipt().ok_or_else(|| {
+            PlatformError::clipboard("clipboard owner unavailable during cleanup".to_owned())
+        })?;
+        Ok(current == expected)
+    }
+
+    pub(super) fn write_owned_confidential_text(
+        secret: &str,
+        expected: Option<u64>,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        let utf16 = Zeroizing::new(encode_utf16le_nul_bytes(secret));
+        let marker = owned_confidential_format();
+        if marker == 0 {
+            return Err(PlatformError::clipboard(
+                "confidential clipboard ownership marker is unavailable".to_owned(),
+            ));
+        }
+        let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
+            PlatformError::clipboard("OpenClipboard failed during confidential write".to_owned())
+        })?;
+        let before = sequence_number();
+        if expected.is_some_and(|value| before != Some(value)) {
+            return Err(PlatformError::clipboard(
+                "clipboard changed or could not be verified before confidential write".to_owned(),
+            ));
+        }
+        clear_locked()?;
+        // SAFETY: The clipboard is locked and owned by this thread. Publish every privacy
+        // marker before publishing the eagerly rendered secret text.
+        unsafe {
+            write_confidential_markers_unlocked()?;
+            set_clipboard_bytes_unlocked(marker, &[1])?;
+            set_clipboard_bytes_unlocked(CF_UNICODETEXT_ID, &utf16)?;
+        }
+        let Some(receipt) = locked_receipt() else {
+            clear_locked()?;
+            return Err(PlatformError::clipboard(
+                "confidential clipboard write could not be verified and was cleared".to_owned(),
+            ));
+        };
+        suppressor.suppress_sequence_range(before, Some(receipt.sequence), Duration::from_secs(2));
+        Ok(receipt)
+    }
+
+    pub(super) fn finish_confidential_write(
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<bool, PlatformError> {
+        if let Some(batch) = restore {
+            return write_clipboard_transaction(
+                &batch.primary,
+                &batch.native_formats,
+                &batch.staged_file_paths,
+                batch.sensitivity,
+                Some((receipt, suppressor)),
+            );
+        }
+        let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
+            PlatformError::clipboard("OpenClipboard failed during confidential cleanup".to_owned())
+        })?;
+        if !locked_write_matches(receipt)? {
+            return Ok(false);
+        }
+        clear_locked()?;
+        suppressor.suppress_sequence_range(
+            Some(receipt.sequence),
+            sequence_number(),
+            Duration::from_secs(2),
+        );
+        Ok(true)
+    }
+
     fn write_clipboard_transaction(
         payload: &ClipboardPayload,
         native_formats: &[CapturedNativeFormat],
         staged_file_paths: &[String],
         sensitivity: ClipboardSensitivity,
-    ) -> Result<(), PlatformError> {
+        condition: Option<(ClipboardWriteReceipt, &SelfWriteSuppressor)>,
+    ) -> Result<bool, PlatformError> {
         let precomputed_dib = match payload {
             ClipboardPayload::Image { png_bytes, .. } => encode_png_to_win32_dib(png_bytes).ok(),
             _ => None,
@@ -677,6 +788,11 @@ mod win_native {
         let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
             PlatformError::clipboard("OpenClipboard failed while writing payload".to_owned())
         })?;
+        if let Some((receipt, _)) = condition
+            && !locked_write_matches(receipt)?
+        {
+            return Ok(false);
+        }
         // SAFETY: `_guard` opened the clipboard with a valid non-null thread message window HWND.
         unsafe {
             EmptyClipboard()
@@ -749,11 +865,19 @@ mod win_native {
                 write_registered_native_formats_unlocked(native_formats)?;
             }
         }
-        Ok(())
+        if let Some((receipt, suppressor)) = condition {
+            suppressor.suppress_sequence_range(
+                Some(receipt.sequence),
+                sequence_number(),
+                Duration::from_secs(2),
+            );
+        }
+        Ok(true)
     }
 
     pub(super) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        write_clipboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
+        write_clipboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard, None)
+            .map(|_| ())
     }
 
     pub(super) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -762,7 +886,9 @@ mod win_native {
             &batch.native_formats,
             &batch.staged_file_paths,
             batch.sensitivity,
+            None,
         )
+        .map(|_| ())
     }
 
     struct WinNativeWatcherSubscription {
@@ -971,6 +1097,23 @@ mod win_native {
 
 #[cfg(target_os = "windows")]
 impl ClipboardBackend for WinClipboardBackend {
+    fn write_owned_confidential_text(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        win_native::write_owned_confidential_text(secret, expected, suppressor)
+    }
+
+    fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<bool, PlatformError> {
+        win_native::finish_confidential_write(receipt, restore, suppressor)
+    }
     fn sequence_number(&self) -> Option<u64> {
         win_native::sequence_number()
     }

@@ -10,3 +10,11 @@ pub enum AutofillAction {
     /// Paste only the password (e.g. two-step login flows / `Shift+Enter`).
     PasswordOnly,
 }
+
+/// Vault field selected by an explicit confidential copy action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultCopyField {
+    Username,
+    Password,
+    Totp,
+}

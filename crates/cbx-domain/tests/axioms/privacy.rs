@@ -45,7 +45,11 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
     );
 
     let right_pane_prod = strip_production_code(&right_pane);
-    for fn_name in ["fn copy_vault_password_by_id(", "fn copy_vault_totp_by_id("] {
+    for fn_name in [
+        "fn copy_vault_username_by_id(",
+        "fn copy_vault_password_by_id(",
+        "fn copy_vault_totp_by_id(",
+    ] {
         let fn_body = extract_balanced_fn_body(&right_pane_prod, fn_name);
         assert!(
             fn_body.is_some(),
@@ -70,12 +74,14 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
     let autofill_prod = strip_production_code(&autofill);
     assert!(
         autofill_prod.contains("fn write_confidential_text(")
-            && autofill_prod.contains("driver.write_confidential_text(&secret.password)")
-            && autofill_prod.contains("driver.write_confidential_text(&secret.username)"),
+            && autofill_prod.contains("write_and_paste(&secret.password)")
+            && autofill_prod.contains("write_and_paste(&secret.username)")
+            && autofill_prod.contains("guard.write(value, write)")
+            && autofill_prod.contains("driver.write_confidential_text(text, expected)"),
         "all autofill credential writes (password and username) must route through AutofillTargetDriver::write_confidential_text"
     );
     let autofill_fn_body =
-        extract_balanced_fn_body(&autofill_prod, "pub fn execute_secret_autofill(")
+        extract_balanced_fn_body(&autofill_prod, "pub fn execute_secret_autofill_guarded(")
             .unwrap_or_default();
     assert!(
         !autofill_fn_body.is_empty() && !autofill_fn_body.contains("write_clipboard("),

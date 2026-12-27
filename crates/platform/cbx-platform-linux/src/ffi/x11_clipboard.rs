@@ -8,7 +8,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroizing;
 
 use cbx_domain::{
     CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
@@ -16,14 +17,14 @@ use cbx_domain::{
     MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError,
 };
 use cbx_platform_shared::{
-    CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
-    ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor,
-    classify_raw_clipboard_data, encode_gnome_copied_files_paths, encode_uri_list_paths,
-    has_deferred_word_link_formats, is_forbidden_native_raw_format,
-    is_linux_confidential_target_name, linux_x11_emitted_confidential_markers,
-    normalize_html_for_clipboard_write, parse_uri_list_paths,
-    select_advertised_mimes_in_priority_order, sleep_interruptible,
+    CONFIDENTIAL_CLIPBOARD_TTL, CaptureGate, ClipboardBackend, ClipboardReadOutcome,
+    ClipboardWatchSubscription, ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor,
+    NativeClipboardProbe, NativeFormatBudgetCollector, OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT,
+    RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data,
+    encode_gnome_copied_files_paths, encode_uri_list_paths, has_deferred_word_link_formats,
+    is_forbidden_native_raw_format, is_linux_confidential_target_name,
+    linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
+    parse_uri_list_paths, select_advertised_mimes_in_priority_order, sleep_interruptible,
 };
 
 use super::x11_incr::{
@@ -33,12 +34,17 @@ use super::x11_incr::{
 };
 
 use super::x11::{
-    EVENT_PROPERTY_NOTIFY, EVENT_SELECTION_CLEAR, PROP_MODE_APPEND, PROP_MODE_REPLACE,
-    PROPERTY_CHANGE_MASK, PROPERTY_DELETE, PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST,
-    X11Api, XA_ATOM, XA_INTEGER, XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK,
-    XSelectionEvent, XSelectionRequestEvent, close_x11_display, has_display_env, load_x11_api,
-    open_x11_display, poll_readable, u64_to_ulong, ulong_to_u64, usize_to_ulong,
+    EVENT_PROPERTY_NOTIFY, EVENT_SELECTION_CLEAR, PROP_MODE_REPLACE, PROPERTY_CHANGE_MASK,
+    PROPERTY_DELETE, PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api, XA_ATOM,
+    XA_INTEGER, XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent,
+    XSelectionRequestEvent, close_x11_display, has_display_env, load_x11_api, open_x11_display,
+    poll_readable, u64_to_ulong, ulong_to_u64, usize_to_ulong,
 };
+
+mod confidential;
+mod owner_timestamp;
+pub(crate) use confidential::{finish_confidential_write, write_owned_confidential_text};
+use owner_timestamp::acquire_server_timestamp;
 
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_X11_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -423,7 +429,11 @@ pub(crate) fn probe_x11_transaction(
 
     let formats = sess.read_target_names(clip_atom, targets_atom, prop_atom, incr_atom);
     let os_confidential = formats.iter().any(|f| is_linux_confidential_target_name(f));
-    if check_confidential && os_confidential {
+    if formats
+        .iter()
+        .any(|format| format == OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT)
+        || (check_confidential && os_confidential)
+    {
         return NativeClipboardProbe::ConfidentialBlocked;
     }
     let timestamp_atom = formats
@@ -605,7 +615,7 @@ pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, Platf
 
 enum OwnerCommand {
     Claim(
-        BTreeMap<String, Vec<u8>>,
+        BTreeMap<String, Zeroizing<Vec<u8>>>,
         mpsc::SyncSender<Result<(), String>>,
     ),
     Clear(mpsc::SyncSender<Result<(), String>>),
@@ -618,7 +628,7 @@ fn selection_owner_sender() -> Result<&'static Mutex<mpsc::Sender<OwnerCommand>>
             let (tx, rx) = mpsc::channel::<OwnerCommand>();
             thread::Builder::new()
                 .name("cbx-x11-selection-owner".to_owned())
-                .spawn(move || run_selection_owner_loop(rx))
+                .spawn(move || run_selection_owner_loop(rx, false))
                 .ok()?;
             Some(Mutex::new(tx))
         })
@@ -626,57 +636,7 @@ fn selection_owner_sender() -> Result<&'static Mutex<mpsc::Sender<OwnerCommand>>
         .ok_or_else(|| PlatformError::clipboard("spawn X11 selection owner failed".to_owned()))
 }
 
-/// Acquires a valid X11 server timestamp by performing a zero-length `PropModeAppend` property
-/// change on `sess.win` (ICCCM section 2.1), preserving any concurrent X11 events inside
-/// `deferred_events` so in-flight `SelectionRequest` or `PropertyDelete` notifications are never
-/// dropped.
-unsafe fn acquire_server_timestamp(
-    sess: &X11ClipboardSession,
-    stamp_prop_atom: c_ulong,
-    deferred_events: &mut VecDeque<XEvent>,
-) -> c_ulong {
-    if stamp_prop_atom == 0 {
-        return 0;
-    }
-    let dummy: u8 = 0;
-    // SAFETY: Caller guarantees `sess.dpy` and `sess.win` are valid on the owner loop thread.
-    unsafe {
-        let _ = (sess.api.change_property)(
-            sess.dpy,
-            sess.win,
-            stamp_prop_atom,
-            XA_INTEGER,
-            8,
-            PROP_MODE_APPEND,
-            &dummy as *const u8,
-            0,
-        );
-        let _ = (sess.api.flush)(sess.dpy);
-        let fd = (sess.api.connection_number)(sess.dpy);
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            while (sess.api.pending)(sess.dpy) > 0 {
-                let mut ev = XEvent { pad: [0; 24] };
-                let _ = (sess.api.next_event)(sess.dpy, &mut ev);
-                if ev.event_type == EVENT_PROPERTY_NOTIFY
-                    && ev.property.window == sess.win
-                    && ev.property.atom == stamp_prop_atom
-                {
-                    return ev.property.time;
-                }
-                deferred_events.push_back(ev);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return 0;
-            }
-            let rem_ms = deadline.saturating_duration_since(now).as_millis().min(50) as c_int;
-            poll_readable(fd, rem_ms.max(1));
-        }
-    }
-}
-
-fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
+fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>, confidential: bool) {
     let Some(sess) = X11ClipboardSession::open() else {
         while let Ok(cmd) = rx.recv() {
             let reply = match cmd {
@@ -695,9 +655,17 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     let timestamp_atom = sess.intern("TIMESTAMP");
     let stamp_prop_atom = sess.intern("CBX_TIMESTAMP_PROP").unwrap_or(targets_atom);
     let incr_atom = sess.intern("INCR");
-    SELF_SELECTION_OWNER_WINDOW.store(sess.win as usize, Ordering::Release);
+    if !confidential {
+        SELF_SELECTION_OWNER_WINDOW.store(sess.win as usize, Ordering::Release);
+    }
+    let deadline = confidential.then(|| {
+        (
+            Instant::now() + CONFIDENTIAL_CLIPBOARD_TTL,
+            SystemTime::now() + CONFIDENTIAL_CLIPBOARD_TTL,
+        )
+    });
 
-    let mut active_map: BTreeMap<c_ulong, Vec<u8>> = BTreeMap::new();
+    let mut active_map: BTreeMap<c_ulong, Zeroizing<Vec<u8>>> = BTreeMap::new();
     let mut owner_timestamp: c_ulong = 0;
     let mut deferred_events: VecDeque<XEvent> = VecDeque::new();
     let mut active_incr: X11IncrWriteTable<c_ulong, c_ulong, Instant> =
@@ -707,7 +675,12 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     unsafe {
         let fd = (sess.api.connection_number)(sess.dpy);
         loop {
-            while let Ok(cmd) = rx.try_recv() {
+            loop {
+                let cmd = match rx.try_recv() {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                };
                 apply_owner_command(
                     cmd,
                     &sess,
@@ -717,6 +690,11 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     &mut owner_timestamp,
                     &mut deferred_events,
                 );
+            }
+            if deadline
+                .is_some_and(|(local, wall)| Instant::now() >= local || SystemTime::now() >= wall)
+            {
+                return;
             }
             loop {
                 let ev = if let Some(queued) = deferred_events.pop_front() {
@@ -729,6 +707,9 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                     break;
                 };
                 if ev.event_type == EVENT_SELECTION_CLEAR && ev.sel_notify.selection == clip_atom {
+                    if confidential {
+                        return;
+                    }
                     // ICCCM §2.2 requires continuing any already-started `INCR` transfer after
                     // losing selection ownership; only stop advertising new targets.
                     active_map.clear();
@@ -804,7 +785,7 @@ fn apply_owner_command(
     sess: &X11ClipboardSession,
     clip_atom: c_ulong,
     stamp_prop_atom: c_ulong,
-    active_map: &mut BTreeMap<c_ulong, Vec<u8>>,
+    active_map: &mut BTreeMap<c_ulong, Zeroizing<Vec<u8>>>,
     owner_timestamp: &mut c_ulong,
     deferred_events: &mut VecDeque<XEvent>,
 ) {
@@ -860,7 +841,7 @@ fn serve_selection_request(
     timestamp_atom: Option<c_ulong>,
     owner_timestamp: c_ulong,
     incr_atom: Option<c_ulong>,
-    active_map: &BTreeMap<c_ulong, Vec<u8>>,
+    active_map: &BTreeMap<c_ulong, Zeroizing<Vec<u8>>>,
     active_incr: &mut X11IncrWriteTable<c_ulong, c_ulong, Instant>,
 ) {
     // SAFETY: the selection-owner loop owns `sess` on this thread; `req` was read from
@@ -921,7 +902,7 @@ fn serve_selection_request(
                         req.requestor,
                         out_prop,
                         prop_type,
-                        X11IncrWriteTransfer::new(bytes.clone(), X11_INCR_WRITE_CHUNK_BYTES),
+                        X11IncrWriteTransfer::new(bytes.to_vec(), X11_INCR_WRITE_CHUNK_BYTES),
                         Instant::now(),
                     );
                     for old_win in effects.unsubscribe_windows {
@@ -1090,7 +1071,10 @@ fn write_x11_claim_transaction(
     staged_file_paths: &[String],
     sensitivity: ClipboardSensitivity,
 ) -> Result<(), PlatformError> {
-    let map = build_x11_claim_target_map(payload, native_formats, staged_file_paths, sensitivity);
+    let map = build_x11_claim_target_map(payload, native_formats, staged_file_paths, sensitivity)
+        .into_iter()
+        .map(|(mime, data)| (mime, Zeroizing::new(data)))
+        .collect();
 
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock

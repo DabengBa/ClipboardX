@@ -563,14 +563,22 @@ impl HistoryPanel {
                 self.delete_clip_with_undo(id, cx);
             }
             ContextMenuAction::VaultAutofill { id, action } => {
-                self.ports.paste().execute_vault_autofill(id, action);
-                (self.on_request)(PanelRequest::AfterPaste);
+                if let Some(entry) = self.rows.iter().find_map(|row| match row {
+                    RowEntry::Vault(entry) if entry.id == id => Some(entry.clone()),
+                    _ => None,
+                }) {
+                    let _ = self.activate_vault_entry_checked(&entry, action, cx);
+                }
             }
             ContextMenuAction::VaultEdit(row_meta) => {
                 if self.is_slim {
                     self.toggle_compact(window, cx);
                 }
-                match self.ports.vault_data().load_vault_secret(row_meta.id) {
+                match self
+                    .ports
+                    .vault_data()
+                    .load_vault_secret(row_meta.id, self.vault_view_epoch)
+                {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();

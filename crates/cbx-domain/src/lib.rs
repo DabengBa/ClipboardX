@@ -38,7 +38,7 @@ pub mod workflow;
 pub mod write_receipt;
 
 // Explicit root re-exports: every name below is intentionally part of the crate facade.
-pub use autofill::AutofillAction;
+pub use autofill::{AutofillAction, VaultCopyField};
 pub use base64::{
     decode_base64_bytes, decode_base64_strict, decode_base64_utf8, encode_base64_standard,
 };

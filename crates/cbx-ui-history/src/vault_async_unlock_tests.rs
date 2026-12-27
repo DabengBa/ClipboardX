@@ -925,12 +925,20 @@ mod tests {
                 });
                 p.refresh_items(cx);
                 p.switch_filter_tab(FilterTab::All, cx);
+                assert_eq!(
+                    p.search_input.read(cx).value().as_ref(),
+                    "Synthetic",
+                    "switching to ordinary history preserves its search while the vault is locked"
+                );
                 p.switch_filter_tab(FilterTab::Accounts, cx);
                 let _ = p.release_full_preview_image();
                 p.apply_nonblocking_summon_projection(cx, true);
                 p.refresh_items(cx);
                 p.lock_vault_now(window, cx);
-                assert_eq!(p.search_input.read(cx).value().as_ref(), "Synthetic");
+                assert!(
+                    p.search_input.read(cx).value().is_empty(),
+                    "manual lock must clear the previous account search"
+                );
             });
         });
         vcx2.update(|window, cx| {

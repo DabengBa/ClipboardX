@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 cbx-domain.workspace = true
 cbx-platform-shared.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey.workspace = true

@@ -309,14 +309,16 @@ mod tests {
         fn load_vault_secret(
             &self,
             id: cbx_domain::VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
         ) -> Result<cbx_domain::VaultSecretDetail, cbx_domain::ClipboardXError> {
-            self.inner.load_vault_secret(id)
+            self.inner.load_vault_secret(id, epochs)
         }
         fn load_vault_secret_passive(
             &self,
             id: cbx_domain::VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
         ) -> Result<cbx_domain::VaultSecretDetail, cbx_domain::ClipboardXError> {
-            self.inner.load_vault_secret_passive(id)
+            self.inner.load_vault_secret_passive(id, epochs)
         }
         fn init_vault_with_passphrase(
             &self,
@@ -369,11 +371,9 @@ mod tests {
         fn toggle_vault_auto_submit(
             &self,
             id: cbx_domain::VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
         ) -> Result<bool, cbx_domain::ClipboardXError> {
-            self.inner.toggle_vault_auto_submit(id)
-        }
-        fn lock_vault(&self) -> Result<(), cbx_domain::ClipboardXError> {
-            self.inner.lock_vault()
+            self.inner.toggle_vault_auto_submit(id, epochs)
         }
         fn clear_vault_trusted_cache(&self) -> Result<(), cbx_domain::ClipboardXError> {
             self.inner.clear_vault_trusted_cache()
@@ -553,6 +553,7 @@ mod tests {
             filter,
             expected_dataset_epoch: None,
             expected_privacy_epoch: None,
+            expected_vault_epoch: None,
         }) {
             QueryOutcome::Applied(snap) => (
                 snap.clips.iter().map(|c| c.id).collect(),
@@ -815,6 +816,7 @@ mod tests {
             },
             expected_dataset_epoch: None,
             expected_privacy_epoch: None,
+            expected_vault_epoch: None,
         });
         let beta_outcome = runtime.history().execute_query(QueryRequest {
             view_id: cbx_domain::ViewInstanceId(502),
@@ -828,6 +830,7 @@ mod tests {
             },
             expected_dataset_epoch: None,
             expected_privacy_epoch: None,
+            expected_vault_epoch: None,
         });
         let QueryOutcome::Applied(beta_snap) = beta_outcome else {
             panic!("expected beta snapshot");

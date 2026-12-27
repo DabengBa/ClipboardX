@@ -242,10 +242,21 @@ impl PastePort for FakePortsImpl {
     fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
         Ok(())
     }
-    fn write_vault_secret_to_clipboard(&self, _secret: &str) -> Result<(), PlatformError> {
-        Ok(())
+    fn write_vault_secret_to_clipboard(
+        &self,
+        _id: cbx_domain::VaultEntryId,
+        _field: cbx_domain::VaultCopyField,
+        _epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, cbx_domain::ClipboardXError> {
+        Ok(true)
     }
-    fn execute_vault_autofill(&self, _id: VaultEntryId, _action: AutofillAction) {}
+    fn execute_vault_autofill(
+        &self,
+        _id: VaultEntryId,
+        _action: AutofillAction,
+        _epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) {
+    }
     fn execute_quick_paste_slot(
         &self,
         _slot: u8,
@@ -1019,79 +1030,8 @@ impl HistoryCommandPort for FakeBackgroundHistory {
     }
 }
 
-impl VaultDataPort for FakeBackgroundHistory {
-    fn load_vault_secret(&self, _id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError> {
-        Err(ClipboardXError::validation("locked in fake"))
-    }
-    fn load_vault_secret_passive(
-        &self,
-        _id: VaultEntryId,
-    ) -> Result<VaultSecretDetail, ClipboardXError> {
-        Err(ClipboardXError::validation("locked in fake"))
-    }
-    fn init_vault_with_passphrase(
-        &self,
-        _passphrase: &[u8],
-        _cache_trusted: bool,
-    ) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn execute_create_vault_entry(
-        &self,
-        _cmd: CreateVaultEntryCommand,
-    ) -> WriteOutcome<VaultEntryId> {
-        WriteOutcome::Committed {
-            value: VaultEntryId(1),
-            command_id: CommandId(1),
-            data_revision: DataRevision(1),
-            projection_revision: ProjectionRevision(1),
-            cleanup_warning: None,
-        }
-    }
-    fn execute_update_vault_entry(&self, _cmd: UpdateVaultEntryCommand) -> WriteOutcome<()> {
-        WriteOutcome::Committed {
-            value: (),
-            command_id: CommandId(1),
-            data_revision: DataRevision(1),
-            projection_revision: ProjectionRevision(1),
-            cleanup_warning: None,
-        }
-    }
-    fn execute_delete_vault_entry(&self, _cmd: DeleteVaultEntryCommand) -> WriteOutcome<()> {
-        WriteOutcome::Committed {
-            value: (),
-            command_id: CommandId(1),
-            data_revision: DataRevision(1),
-            projection_revision: ProjectionRevision(1),
-            cleanup_warning: None,
-        }
-    }
-    fn create_vault_entry(&self, _draft: VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError> {
-        Ok(VaultEntryId(1))
-    }
-    fn update_vault_entry(
-        &self,
-        _id: VaultEntryId,
-        _draft: VaultEntryDraft,
-    ) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn delete_vault_entry(&self, _id: VaultEntryId) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn toggle_vault_auto_submit(&self, _id: VaultEntryId) -> Result<bool, ClipboardXError> {
-        Ok(true)
-    }
-    fn lock_vault(&self) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-}
+#[path = "headless_decoupled_fakes_vault.rs"]
+mod vault_data;
 
 impl HistoryMaintenancePort for FakeBackgroundHistory {
     fn maintenance_status(&self) -> HistoryMaintenanceStatus {

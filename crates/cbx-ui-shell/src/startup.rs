@@ -188,6 +188,7 @@ impl ShellController {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
+        let (dataset, vault, _) = ports.query().live_epochs();
         let controller = Rc::new(RefCell::new(Self {
             weak_self: Weak::new(),
             ports,
@@ -277,7 +278,7 @@ impl ShellController {
             window_focus_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
-            last_vault_unlocked: false,
+            last_vault_epochs: (dataset, vault),
             reconcile_count: 0,
             machine: ShellMachine::new(),
         }));

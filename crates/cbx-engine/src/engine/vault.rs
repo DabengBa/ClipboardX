@@ -22,6 +22,7 @@ impl CoreEngine {
         let expired = self.vault.expire_if_timed_out();
         if expired || (self.snapshot_cell.load().vault_unlocked && !self.vault.is_unlocked()) {
             self.revocation_gate.bump_vault_epoch();
+            self.clear_vault_rows_cache();
             self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
             return Ok(true);
         }
@@ -58,7 +59,13 @@ impl CoreEngine {
 
     pub(crate) fn clear_vault_rows_cache(&mut self) {
         self.vault_rows_cache = std::sync::Arc::from([]);
-        self.vault_cache_query = None;
+        zeroize::Zeroize::zeroize(&mut self.vault_cache_query);
+        if self.view_filter.active_tab == cbx_domain::FilterTab::Accounts
+            || cbx_content::parse_query(&self.view_filter.search_query).type_filter
+                == Some(cbx_domain::FilterTab::Accounts)
+        {
+            zeroize::Zeroize::zeroize(&mut self.view_filter.search_query);
+        }
     }
 
     pub(crate) fn publish_vault_state_snapshot(&mut self) -> Result<(), ClipboardXError> {
@@ -69,6 +76,7 @@ impl CoreEngine {
     /// rolling back already-persisted vault initialization files on disk.
     pub(crate) fn force_lock_vault_session(&mut self) {
         self.vault.lock();
+        self.clear_vault_rows_cache();
         if let Err(err) = self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT) {
             tracing::warn!(
                 error = %err,
@@ -87,6 +95,7 @@ impl CoreEngine {
             return Ok(());
         }
         self.vault.lock();
+        self.clear_vault_rows_cache();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 
@@ -126,6 +135,7 @@ impl CoreEngine {
         }
         self.revocation_gate.bump_vault_epoch();
         self.vault.lock();
+        self.clear_vault_rows_cache();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 
@@ -136,6 +146,7 @@ impl CoreEngine {
 
     pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {
         self.revocation_gate.bump_vault_epoch();
+        self.clear_vault_rows_cache();
         self.vault.reset_vault()?;
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
@@ -157,6 +168,7 @@ impl CoreEngine {
         ) && self.snapshot_cell.load().vault_unlocked
         {
             self.revocation_gate.bump_vault_epoch();
+            self.clear_vault_rows_cache();
             let _ = self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT);
         }
     }

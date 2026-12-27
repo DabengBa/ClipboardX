@@ -935,9 +935,8 @@ pub fn format_sanitized_panic_record(
     redact_home_paths(&raw_record)
 }
 
-/// Installs a panic hook appending sanitized crash records to `logs/clipboardx-crash.log`.
+/// Installs a panic hook writing sanitized crash records to stderr and `logs/clipboardx-crash.log`.
 pub fn install_sanitized_panic_hook(logs_dir: PathBuf) {
-    let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let epoch_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -980,7 +979,20 @@ pub fn install_sanitized_panic_hook(logs_dir: PathBuf) {
             let _ = file.write_all(record.as_bytes());
             let _ = file.flush();
         }
-        prev_hook(info);
+        // The default hook prints the original payload. Emit the same safe record to stderr.
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(record.as_bytes());
+        if let Ok(mode) = std::env::var("RUST_BACKTRACE")
+            && matches!(mode.as_str(), "1" | "full")
+        {
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let rendered = if mode == "full" {
+                format!("{backtrace:#}")
+            } else {
+                backtrace.to_string()
+            };
+            let _ = writeln!(stderr, "stack backtrace:\n{}", redact_home_paths(&rendered));
+        }
     }));
 }
 

@@ -323,3 +323,95 @@ fn counterexample_processor_tracked_entry_seq_settles_actually_read_sequence_not
     assert_eq!(none_observed.settled_seq(), Some(30));
     assert!(none_observed.should_process(Some(31)));
 }
+
+#[test]
+fn privacy_gates_stop_synthetic_image_materialization_and_delivery() {
+    let mut config = AppConfig::default();
+    config.portable.app_blacklist = vec!["V01-Blocked-App".to_owned()];
+    config.portable.ignore_private_browsing = true;
+    config.portable.ignore_confidential_clipboard = true;
+    let Some((png_bytes, _, _)) =
+        cbx_platform_shared::encode_rgba8_to_png(1, 1, vec![1, 2, 3, 255])
+    else {
+        panic!("synthetic image fixture must encode");
+    };
+    let payload = ClipboardPayload::Image {
+        png_bytes,
+        width: 1,
+        height: 1,
+    };
+    for scenario in [
+        "paused",
+        "private",
+        "source",
+        "once",
+        "confidential",
+        "override",
+        "public",
+    ] {
+        config.portable.ignore_confidential_clipboard = scenario != "override";
+        let gate = CaptureGate::from_config(&config);
+        if scenario == "paused" {
+            gate.pause_indefinitely();
+        }
+        if scenario == "once" {
+            gate.ignore_next_once();
+        }
+        let foreground = match scenario {
+            "private" => ActiveWindowInfo {
+                app_name: Some("Google Chrome".to_owned()),
+                window_title: Some("New Tab - Google Chrome (Incognito)".to_owned()),
+                ..Default::default()
+            },
+            "source" => ActiveWindowInfo {
+                app_name: Some("V01-Blocked-App".to_owned()),
+                ..Default::default()
+            },
+            _ => ActiveWindowInfo::default(),
+        };
+        let deliveries = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::clone(&deliveries);
+        let processor = NativeChangeProcessor::new(
+            Arc::new(StubClipboardBackend::new(1)),
+            gate.clone(),
+            SelfWriteSuppressor::new(),
+            Arc::new(move || foreground.clone()),
+            Box::new(move |event| {
+                assert!(matches!(event.payload, ClipboardPayload::Image { .. }));
+                delivered.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let mut reads = 0;
+        let marked = matches!(scenario, "confidential" | "override");
+        let mut probe = |check_confidential: bool, _: Option<&str>, _: Option<&str>| {
+            if check_confidential && marked {
+                return NativeClipboardProbe::ConfidentialBlocked;
+            }
+            reads += 1;
+            NativeClipboardProbe::Ready {
+                formats: vec!["image/png".to_owned()],
+                native_formats: Vec::new(),
+                os_confidential: marked,
+                outcome: ClipboardReadOutcome::Captured(payload.clone(), payload_hash(&payload)),
+            }
+        };
+        let outcome = processor.process_change(0, &mut probe);
+        let allowed = matches!(scenario, "override" | "public");
+        assert_eq!(reads, u64::from(allowed), "{scenario}");
+        assert_eq!(
+            deliveries.load(Ordering::Relaxed),
+            u64::from(allowed),
+            "{scenario}"
+        );
+        assert_eq!(
+            outcome,
+            if allowed {
+                ClipboardCaptureOutcome::Captured
+            } else {
+                ClipboardCaptureOutcome::SkippedByPolicy
+            },
+            "{scenario}"
+        );
+        assert!(!gate.is_ignore_next_once_armed());
+    }
+}

@@ -285,7 +285,7 @@ pub struct ShellController {
     pub(crate) window_focus_gen: Rc<Cell<u64>>,
     pub(crate) hover_op_gen: Rc<Cell<u64>>,
     pub(crate) mouse_hold_fsm: MouseHoldTriggerFsm,
-    pub(crate) last_vault_unlocked: bool,
+    last_vault_epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
     pub(crate) reconcile_count: u64,
 }
 
@@ -959,6 +959,9 @@ impl ShellController {
                 let view = view.clone();
                 let is_hidden = self.main_window_hidden;
                 let res = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |ws, cx| {
+                        ws.update_history(cx, |h, cx| h.sync_vault_view_epoch(window, cx));
+                    });
                     if history_changed || config_changed {
                         view.update(cx, |ws, _| ws.revalidate_standby_navigation());
                     }
@@ -990,9 +993,9 @@ impl ShellController {
                     self.forget_lost_main_window(cx);
                 }
             }
+            let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
+            self.sync_vault_lock_transition(vault_unlocked, cx);
             if history_changed {
-                let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
-                self.sync_vault_lock_transition(vault_unlocked, cx);
                 self.refresh_pin_stickers_from_storage(cx);
                 self.on_history_changed_for_idle_reclaim(cx);
                 if self.hover_preview_visible

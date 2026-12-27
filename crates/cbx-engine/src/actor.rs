@@ -807,8 +807,18 @@ impl CoreEngineActor {
         self.exec(move |e| e.update_vault_entry(id, &draft))
     }
 
-    pub fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
-        self.exec(move |e| e.toggle_vault_auto_submit(id))
+    pub fn toggle_vault_auto_submit(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError> {
+        let snapshot = self.snapshot.clone();
+        self.exec(move |engine| {
+            if !snapshot.authorize_vault_access(id, epochs.0, epochs.1) {
+                return Err(ClipboardXError::Storage(StorageError::VaultLocked));
+            }
+            engine.toggle_vault_auto_submit(id)
+        })
     }
 
     pub fn delete_vault_entry(&self, id: VaultEntryId) -> Result<(), ClipboardXError> {
@@ -898,6 +908,46 @@ impl CoreEngineActor {
         id: VaultEntryId,
     ) -> Result<VaultSecretDetail, ClipboardXError> {
         self.exec(move |e| e.load_vault_secret(id))
+    }
+
+    /// Resolves an explicit action only while its accepted vault generation remains authorized.
+    pub fn load_vault_secret_for_epoch(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        self.load_authorized_vault_secret(id, epochs, CoreEngine::load_vault_secret)
+    }
+
+    pub fn load_vault_secret_passive_for_epoch(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        self.load_authorized_vault_secret(id, epochs, CoreEngine::load_vault_secret_passive)
+    }
+
+    fn load_authorized_vault_secret(
+        &self,
+        id: VaultEntryId,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+        load: fn(&mut CoreEngine, VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError>,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        let snapshot = self.snapshot.clone();
+        self.exec(move |engine| {
+            if !snapshot.authorize_vault_access(id, epochs.0, epochs.1) {
+                return Err(ClipboardXError::Storage(
+                    cbx_domain::StorageError::VaultLocked,
+                ));
+            }
+            let secret = load(engine, id)?;
+            if !snapshot.authorize_vault_access(id, epochs.0, epochs.1) {
+                return Err(ClipboardXError::Storage(
+                    cbx_domain::StorageError::VaultLocked,
+                ));
+            }
+            Ok(secret)
+        })
     }
 
     pub fn load_vault_secret_passive(

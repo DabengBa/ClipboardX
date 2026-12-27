@@ -3,7 +3,7 @@
 //! Inspects live OS capabilities, tray/autostart integration probes, native OCR availability,
 //! serial-free monitor work-area geometry, 16-byte database file headers (never opening SQLite
 //! connections or reading user records), sanitized environment booleans, and the 30 most recent
-//! home-path-redacted `WARN`/`ERROR` log entries.
+//! warning, error, and crash log levels.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -18,13 +18,9 @@ use cbx_domain::{
 use cbx_platform::PlatformBundle;
 use serde::Serialize;
 
-use crate::logging::redact_home_paths;
-
 const SQLITE3_PLAINTEXT_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const MAX_RECENT_DIAGNOSTIC_LOG_LINES: usize = 30;
 const MAX_LOG_TAIL_READ_BYTES: u64 = 256 * 1024;
-const MAX_DIAGNOSTIC_LOG_LINE_CHARS: usize = 512;
-const MAX_ENV_LABEL_CHARS: usize = 64;
 
 /// Read-only 16-byte header classification of a local database file without opening SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,25 +116,53 @@ impl EnvironmentSummaryDiagnostic {
         flatpak_info_exists: bool,
     ) -> Self {
         let non_empty = |key: &str| get_env(key).is_some_and(|v| !v.is_empty());
-        let clean_label = |key: &str| -> Option<String> {
+        let known_label = |key: &str, known: &[&str]| -> Option<String> {
             let raw = get_env(key)?;
-            let text = raw.to_string_lossy();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+            let value = raw.to_string_lossy();
+            let value = value.trim();
+            if value.is_empty() {
                 return None;
             }
-            let redacted = redact_home_paths(trimmed);
-            let bounded: String = redacted
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_ENV_LABEL_CHARS)
-                .collect();
-            (!bounded.is_empty()).then_some(bounded)
+            let label = value
+                .split(':')
+                .find_map(|part| {
+                    known
+                        .iter()
+                        .find(|name| part.trim().eq_ignore_ascii_case(name))
+                })
+                .copied()
+                .unwrap_or("unknown");
+            Some(label.to_owned())
         };
 
         Self {
-            xdg_session_type: clean_label("XDG_SESSION_TYPE"),
-            xdg_current_desktop: clean_label("XDG_CURRENT_DESKTOP"),
+            xdg_session_type: known_label(
+                "XDG_SESSION_TYPE",
+                &["wayland", "x11", "tty", "mir", "web", "unspecified"],
+            ),
+            xdg_current_desktop: known_label(
+                "XDG_CURRENT_DESKTOP",
+                &[
+                    "GNOME",
+                    "KDE",
+                    "XFCE",
+                    "Cinnamon",
+                    "X-Cinnamon",
+                    "MATE",
+                    "LXQt",
+                    "LXDE",
+                    "sway",
+                    "Hyprland",
+                    "COSMIC",
+                    "Deepin",
+                    "Pantheon",
+                    "Unity",
+                    "Budgie",
+                    "niri",
+                    "river",
+                    "labwc",
+                ],
+            ),
             has_wayland_display: non_empty("WAYLAND_DISPLAY"),
             has_x11_display: non_empty("DISPLAY"),
             has_dbus_session_bus: non_empty("DBUS_SESSION_BUS_ADDRESS"),
@@ -186,17 +210,7 @@ const fn data_dir_source_label(source: DataDirSource) -> &'static str {
 }
 
 fn sanitize_diagnostic_issue(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let redacted = redact_home_paths(trimmed);
-    let bounded: String = redacted
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_DIAGNOSTIC_LOG_LINE_CHARS)
-        .collect();
-    (!bounded.is_empty()).then_some(bounded)
+    (!raw.trim().is_empty()).then(|| "Hotkey registration issue".to_owned())
 }
 
 /// Inspects at most the first 16 bytes of a database file on disk without opening SQLite.
@@ -248,16 +262,21 @@ pub fn inspect_database_file(path: &Path) -> DatabaseFileDiagnostic {
     }
 }
 
-fn is_warn_or_error_log_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
+fn diagnostic_log_level(line: &str) -> Option<&'static str> {
+    let mut fields = line.split_ascii_whitespace();
+    let first = fields.next()?;
+    let level = if first.starts_with("ts=") && line.contains("reason=") {
+        return Some("CRASH");
+    } else if first.as_bytes().get(4) == Some(&b'-') && first.ends_with('Z') {
+        fields.next()?
+    } else {
+        first
+    };
+    match level {
+        "WARN" => Some("WARN"),
+        "ERROR" => Some("ERROR"),
+        _ => None,
     }
-    trimmed.contains(" WARN ")
-        || trimmed.contains(" ERROR ")
-        || trimmed.starts_with("WARN ")
-        || trimmed.starts_with("ERROR ")
-        || (trimmed.starts_with("ts=") && trimmed.contains("reason="))
 }
 
 fn read_bounded_log_tail(path: &Path) -> String {
@@ -286,8 +305,8 @@ fn read_bounded_log_tail(path: &Path) -> String {
     raw.into_owned()
 }
 
-/// Collects up to `max_lines` most recent `WARN`/`ERROR` log entries from `logs_dir`,
-/// applying [`redact_home_paths`] to every line.
+/// Collects warning, error, and crash levels from bounded tails of recent log files.
+/// Log text and structured fields can contain arbitrary user data, especially in older files.
 pub fn collect_recent_warn_error_logs(logs_dir: &Path, max_lines: usize) -> Vec<String> {
     if max_lines == 0 {
         return Vec::new();
@@ -324,13 +343,8 @@ pub fn collect_recent_warn_error_logs(logs_dir: &Path, max_lines: usize) -> Vec<
     for file_path in daily_files.iter().rev() {
         let text = read_bounded_log_tail(file_path);
         for line in text.lines().rev() {
-            if is_warn_or_error_log_line(line) {
-                let redacted = redact_home_paths(line.trim_end());
-                let bounded: String = redacted
-                    .chars()
-                    .take(MAX_DIAGNOSTIC_LOG_LINE_CHARS)
-                    .collect();
-                collected_newest_first.push(bounded);
+            if let Some(level) = diagnostic_log_level(line) {
+                collected_newest_first.push(level.to_owned());
                 if collected_newest_first.len() >= max_lines {
                     break;
                 }
@@ -479,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_recent_warn_error_logs_filters_levels_caps_count_and_redacts_home() {
+    fn diagnostic_logs_export_only_levels_even_with_synthetic_private_markers() {
         let dir = temp_diag_dir("logs");
         let mut day1 = String::new();
         day1.push_str("2026-12-07T10:00:00Z INFO startup ok at /home/alice/.local/share\n");
@@ -501,25 +515,43 @@ mod tests {
         assert!(
             fs::write(
                 dir.join("clipboardx-ui.log.2026-12-08"),
-                "2026-12-08T08:05:00Z ERROR ui worker notice in /Users/Carol/Library\n",
+                "2026-12-08T08:05:00Z ERROR private=CBX-FAKE-PRIVATE encoded=Q0JYLUZBS0UtUFJJVkFURQ==\n",
             )
             .is_ok()
         );
 
+        assert!(
+            fs::write(
+                dir.join("clipboardx-crash.log"),
+                "ts=1 thread=CBX-FAKE-PRIVATE reason=Q0JYLUZBS0UtUFJJVkFURQ==\n",
+            )
+            .is_ok()
+        );
         let lines = collect_recent_warn_error_logs(&dir, 30);
-        assert_eq!(lines.len(), 30);
-        assert!(lines.iter().any(|l| l.contains("ui worker notice")));
-        assert!(lines.iter().any(|l| l.contains("failure #34")));
-        for line in &lines {
-            assert!(!line.contains("alice"));
-            assert!(!line.contains("Bob"));
-            assert!(!line.contains("Carol"));
-            assert!(line.contains("<HOME>"));
-            assert!(!line.contains("INFO"));
-            assert!(!line.contains("DEBUG"));
-        }
+        fs::remove_dir_all(&dir).expect("remove diagnostic test fixture");
+        assert_eq!(
+            lines,
+            [vec!["WARN"; 13], vec!["ERROR"; 16], vec!["CRASH"]].concat()
+        );
+        let json = serde_json::to_string(&lines).expect("diagnostic levels serialize");
+        assert!(!json.contains("CBX-FAKE-PRIVATE"));
+        assert!(!json.contains("Q0JYLUZBS0UtUFJJVkFURQ"));
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn diagnostic_environment_exports_only_known_labels() {
+        let env = EnvironmentSummaryDiagnostic::from_lookup(
+            |key| match key {
+                "XDG_SESSION_TYPE" => Some(OsString::from("CBX-FAKE-SESSION")),
+                "XDG_CURRENT_DESKTOP" => Some(OsString::from("CBX-FAKE-ACCOUNT:GNOME")),
+                _ => None,
+            },
+            false,
+        );
+        assert_eq!(env.xdg_session_type.as_deref(), Some("unknown"));
+        assert_eq!(env.xdg_current_desktop.as_deref(), Some("GNOME"));
+        let json = serde_json::to_string(&env).expect("environment summary serializes");
+        assert!(!json.contains("CBX-FAKE"));
     }
 
     #[test]
@@ -581,9 +613,7 @@ mod tests {
                 "Cmd+Shift+V: shortcut occupied at /Users/alice/Library",
             ),
             env: env_summary,
-            recent_warn_error_logs: vec![
-                "2026-12-08T09:00:00Z WARN fallback in <HOME>/.local/share/clipboardx".to_owned(),
-            ],
+            recent_warn_error_logs: vec!["WARN".to_owned()],
         };
 
         let md = format_diagnostic_markdown(&report);
@@ -597,11 +627,7 @@ mod tests {
             assert_eq!(val["history_db"]["header_format"], "PlaintextSqlite3");
             assert_eq!(val["vault_db"]["header_format"], "EncryptedOrCustomHeader");
             assert_eq!(val["data_dir_source"], "CustomOverride");
-            assert!(
-                val["last_hotkey_issue"]
-                    .as_str()
-                    .is_some_and(|s| !s.contains("alice") && s.contains("<HOME>"))
-            );
+            assert_eq!(val["last_hotkey_issue"], "Hotkey registration issue");
             assert_eq!(val["monitors"][0]["width"], 2560);
             assert_eq!(val["monitors"][0]["height"], 1440);
             assert_eq!(

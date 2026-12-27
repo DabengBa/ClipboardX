@@ -29,6 +29,8 @@ pub(super) struct VaultAutofillRequest {
     pub(super) engine: CoreEngineActor,
     pub(super) platform: Arc<PlatformBundle>,
     pub(super) id: VaultEntryId,
+    pub(super) epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    pub(super) confidential_writer: super::clipboard_dispatch::ConfidentialClipboardWriter,
     pub(super) token: Option<ForegroundWindowToken>,
     pub(super) action: AutofillAction,
     pub(super) restore: bool,
@@ -168,6 +170,8 @@ impl PasteExecutor {
             engine,
             platform,
             id,
+            epochs,
+            confidential_writer,
             token,
             action,
             restore,
@@ -184,7 +188,7 @@ impl PasteExecutor {
             if !session.still_current("vault autofill") {
                 return;
             }
-            let secret = match engine.load_vault_secret(id) {
+            let secret = match engine.load_vault_secret_for_epoch(id, epochs) {
                 Ok(secret) => secret,
                 Err(err) => {
                     tracing::warn!(error = %err, "vault secret on-demand lookup failed");
@@ -198,10 +202,34 @@ impl PasteExecutor {
                     return;
                 }
             };
-            if !session.still_current("vault autofill") {
+            if !session.still_current("vault autofill")
+                || !engine
+                    .snapshot_handle()
+                    .authorize_vault_access(id, epochs.0, epochs.1)
+            {
                 return;
             }
-            match platform.autofill_secret(token, &secret, action, restore) {
+            let snapshot = engine.snapshot_handle();
+            let authorize = || {
+                confidential_writer.check_open()?;
+                if session.still_current("vault autofill")
+                    && snapshot.authorize_vault_access(id, epochs.0, epochs.1)
+                {
+                    Ok(())
+                } else {
+                    Err(PlatformError::clipboard(
+                        "vault autofill authorization expired",
+                    ))
+                }
+            };
+            match platform.autofill_secret_guarded(
+                token,
+                &secret,
+                action,
+                restore,
+                &authorize,
+                &|text, expected| confidential_writer.write(text, expected, &authorize, epochs),
+            ) {
                 Ok(()) => {
                     if sound_on_paste {
                         platform.system.play_sound_cue(SoundCue::PasteDispatched);
@@ -559,7 +587,12 @@ impl AppRuntime {
                         reason: ActivationCancelReason::ForegroundTargetChanged,
                     };
                 }
-                self.execute_vault_autofill(id, action);
+                self.execute_vault_autofill_for_epoch(
+                    id,
+                    action,
+                    (precondition.dataset_epoch, precondition.vault_epoch),
+                    precondition.expected_foreground,
+                );
                 ActivationOutcome::Executed {
                     stage2_enqueued: true,
                 }
@@ -653,8 +686,44 @@ impl AppRuntime {
     /// platform-standard confidential/history-exclusion markers, silent copy (no audio cue),
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
     #[must_use = "surface confidential clipboard write failure (including fail-closed scrubber checks)"]
-    pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
-        self.dispatch.write_confidential_text(secret)
+    pub fn write_vault_secret_to_clipboard(
+        &self,
+        id: VaultEntryId,
+        field: cbx_domain::VaultCopyField,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError> {
+        use cbx_domain::VaultCopyField;
+        let secret = self.engine.load_vault_secret_for_epoch(id, epochs)?;
+        let totp;
+        let text = match field {
+            VaultCopyField::Username => secret.username.as_str(),
+            VaultCopyField::Password => secret.password.as_str(),
+            VaultCopyField::Totp => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_secs());
+                let Some(mut snapshot) = cbx_domain::evaluate_totp_at(&secret.totp_secret, now)
+                else {
+                    return Ok(false);
+                };
+                totp = zeroize::Zeroizing::new(std::mem::take(&mut snapshot.digits));
+                totp.as_str()
+            }
+        };
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let snapshot = self.engine.snapshot_handle();
+        let authorize = || {
+            if snapshot.authorize_vault_access(id, epochs.0, epochs.1) {
+                Ok(())
+            } else {
+                Err(PlatformError::clipboard("vault copy authorization expired"))
+            }
+        };
+        self.dispatch
+            .write_confidential_text(text, &authorize, epochs)?;
+        Ok(true)
     }
 
     /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
@@ -736,21 +805,35 @@ impl AppRuntime {
     /// Loads `id`'s zeroizing [`cbx_domain::VaultSecretDetail`] on demand off the GPUI render
     /// thread and runs credential autofill (or single-field paste) on the serial [`PasteExecutor`]
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
-    pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
+    pub fn execute_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        action: AutofillAction,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) {
+        self.execute_vault_autofill_for_epoch(id, action, epochs, self.current_foreground_target());
+    }
+
+    fn execute_vault_autofill_for_epoch(
+        &self,
+        id: VaultEntryId,
+        action: AutofillAction,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+        token: Option<ForegroundWindowToken>,
+    ) {
         let cfg = self.snapshot_config();
         let restore = cfg.portable.restore_clipboard_after_autofill;
         let session = PasteSessionGuard {
             current: Arc::clone(&self.ui.input_session),
             requested: self.ui.input_session.load(Ordering::Acquire),
         };
-        let token = self.current_foreground_target();
         self.dispatch.dispatch_vault_autofill(
             id,
             token,
             action,
             restore,
             cfg.portable.sound_on_paste,
-            session,
+            (epochs, session),
         );
     }
     /// Executes an out-of-panel `1..=9` history slot paste via the shared zero-GUI pipeline.

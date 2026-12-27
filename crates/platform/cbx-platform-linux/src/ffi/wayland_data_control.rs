@@ -7,6 +7,12 @@
 pub(crate) use super::wayland_wire::NativeDataControlAvailability;
 
 #[cfg(target_os = "linux")]
+#[path = "wayland_data_control/confidential.rs"]
+mod confidential;
+#[cfg(target_os = "linux")]
+pub(crate) use confidential::{finish_confidential_write, write_owned_confidential_text};
+
+#[cfg(target_os = "linux")]
 #[path = "wayland_data_control_pipe_io.rs"]
 mod pipe_io;
 #[cfg(target_os = "linux")]
@@ -29,7 +35,8 @@ mod linux_imp {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
+    use zeroize::Zeroizing;
 
     use cbx_domain::{ClipboardWriteBatch, PlatformError};
 
@@ -113,7 +120,7 @@ mod linux_imp {
             Ok(stream)
         }
 
-        fn connect_and_bind() -> Result<Self, NativeDataControlAvailability> {
+        pub(super) fn connect_and_bind() -> Result<Self, NativeDataControlAvailability> {
             let stream = Self::connect_raw()?;
             let mut client = Self {
                 stream,
@@ -569,7 +576,7 @@ mod linux_imp {
 
     pub(super) enum SourceCommand {
         Set {
-            entries: Vec<(String, Vec<u8>)>,
+            entries: Vec<(String, Zeroizing<Vec<u8>>)>,
             reply: mpsc::Sender<Result<(), PlatformError>>,
         },
         Clear {
@@ -631,7 +638,7 @@ mod linux_imp {
         }
     }
 
-    fn serve_source_send_fd(fd: OwnedFd, data: Arc<[u8]>) {
+    fn serve_source_send_fd(fd: OwnedFd, data: Arc<Zeroizing<Vec<u8>>>, confidential: bool) {
         let raw = fd.as_raw_fd();
         // SAFETY: Preserves existing descriptor flags and sets `O_NONBLOCK` so stalled readers time out cleanly.
         unsafe {
@@ -654,7 +661,7 @@ mod linux_imp {
                 Err(_) => return,
             }
         }
-        if written >= data.len() {
+        if written >= data.len() || confidential {
             return;
         }
 
@@ -697,8 +704,9 @@ mod linux_imp {
     fn handle_native_source_client_readable(
         client: &mut WlWireClient,
         active_source_id: &mut u32,
-        active_mimes: &mut HashMap<String, Arc<[u8]>>,
+        active_mimes: &mut HashMap<String, Arc<Zeroizing<Vec<u8>>>>,
         live_source_ids: &mut BoundedLiveSourceTracker,
+        confidential: bool,
     ) -> bool {
         let mut disconnected = false;
         match client.read_more_bytes(Duration::from_millis(0)) {
@@ -737,7 +745,7 @@ mod linux_imp {
                             let mut cur = WlPayloadCursor::new(&frame.payload);
                             let mime = cur.take_string().unwrap_or_default();
                             if let (Some(fd), Some(bytes)) = (fd_opt, active_mimes.get(&mime)) {
-                                serve_source_send_fd(fd, Arc::clone(bytes));
+                                serve_source_send_fd(fd, Arc::clone(bytes), confidential);
                             }
                         }
                         WaylandSourceSendDisposition::DiscardStale
@@ -788,18 +796,41 @@ mod linux_imp {
     pub(super) fn run_native_source_server_with<F>(
         cmd_rx: mpsc::Receiver<SourceCommand>,
         wake_read: OwnedFd,
-        mut connect_client: F,
+        connect_client: F,
     ) where
         F: FnMut() -> Option<WlWireClient>,
     {
+        run_source_server(cmd_rx, wake_read, connect_client, None);
+    }
+
+    pub(super) fn run_source_server(
+        cmd_rx: mpsc::Receiver<SourceCommand>,
+        wake_read: OwnedFd,
+        mut connect_client: impl FnMut() -> Option<WlWireClient>,
+        lifetime: Option<Duration>,
+    ) {
         let mut client_opt: Option<WlWireClient> = None;
         let mut active_source_id: u32 = 0;
-        let mut active_mimes: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut active_mimes: HashMap<String, Arc<Zeroizing<Vec<u8>>>> = HashMap::new();
         let mut live_source_ids =
             BoundedLiveSourceTracker::with_capacity(MAX_TRACKED_LIVE_SOURCE_IDS);
         let mut wake_drain = [0u8; 64];
+        let mut deadline: Option<(Instant, SystemTime)> = None;
 
         loop {
+            let timeout = if let Some((local, wall)) = deadline {
+                let remaining = local
+                    .saturating_duration_since(Instant::now())
+                    .min(wall.duration_since(SystemTime::now()).unwrap_or_default());
+                if remaining.is_zero() {
+                    return;
+                }
+                c_int::try_from(remaining.as_millis())
+                    .unwrap_or(c_int::MAX)
+                    .max(1)
+            } else {
+                -1
+            };
             let mut pfds = [
                 PollFd {
                     fd: wake_read.as_raw_fd(),
@@ -815,7 +846,7 @@ mod linux_imp {
             let nfds: c_ulong = if client_opt.is_some() { 2 } else { 1 };
             // SAFETY: `pfds` holds `nfds` valid `pollfd` entries; sleeps at 0% CPU until either a
             // write command arrives or the compositor requests a MIME payload.
-            let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, -1) };
+            let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, timeout) };
             if rc < 0 {
                 if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                     continue;
@@ -882,10 +913,8 @@ mod linux_imp {
                         }
                         SourceCommand::Set { entries, reply } => {
                             let (order, raw_map) = index_mime_entries(entries);
-                            let map: HashMap<String, Arc<[u8]>> = raw_map
-                                .into_iter()
-                                .map(|(k, v)| (k, Arc::from(v)))
-                                .collect();
+                            let map: HashMap<String, Arc<Zeroizing<Vec<u8>>>> =
+                                raw_map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
                             let src_id = client.alloc_id();
                             let mut create_b = WlPayloadBuilder::new();
                             create_b.put_u32(src_id);
@@ -924,7 +953,11 @@ mod linux_imp {
                                     live_source_ids.insert(src_id);
                                     active_source_id = src_id;
                                     active_mimes = map;
-                                    let _ = reply.send(Ok(()));
+                                    deadline = lifetime
+                                        .map(|ttl| (Instant::now() + ttl, SystemTime::now() + ttl));
+                                    if reply.send(Ok(())).is_err() && lifetime.is_some() {
+                                        return;
+                                    }
                                 }
                                 Err(err) => {
                                     client_opt = None;
@@ -947,6 +980,7 @@ mod linux_imp {
                         &mut active_source_id,
                         &mut active_mimes,
                         &mut live_source_ids,
+                        lifetime.is_some(),
                     );
                 }
                 if disconnected {
@@ -954,6 +988,9 @@ mod linux_imp {
                     active_source_id = 0;
                     active_mimes.clear();
                     live_source_ids.clear();
+                }
+                if lifetime.is_some() && active_source_id == 0 {
+                    return;
                 }
             }
         }
@@ -1009,7 +1046,10 @@ mod linux_imp {
                 "Wayland native selection server unavailable".to_owned(),
             ));
         };
-        let entries = build_wayland_source_batch_mime_entries(batch);
+        let entries = build_wayland_source_batch_mime_entries(batch)
+            .into_iter()
+            .map(|(mime, data)| (mime, Zeroizing::new(data)))
+            .collect();
         let (reply_tx, reply_rx) = mpsc::channel();
         srv.tx
             .lock()

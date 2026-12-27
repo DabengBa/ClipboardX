@@ -109,10 +109,21 @@ mod tests {
         fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
             Ok(())
         }
-        fn write_vault_secret_to_clipboard(&self, _secret: &str) -> Result<(), PlatformError> {
-            Ok(())
+        fn write_vault_secret_to_clipboard(
+            &self,
+            _id: cbx_domain::VaultEntryId,
+            _field: cbx_domain::VaultCopyField,
+            _epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+        ) -> Result<bool, cbx_domain::ClipboardXError> {
+            Ok(true)
         }
-        fn execute_vault_autofill(&self, _id: VaultEntryId, _action: AutofillAction) {}
+        fn execute_vault_autofill(
+            &self,
+            _id: VaultEntryId,
+            _action: AutofillAction,
+            _epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+        ) {
+        }
         fn execute_quick_paste_slot(
             &self,
             _slot: u8,

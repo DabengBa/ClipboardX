@@ -389,8 +389,12 @@ impl CoreEngine {
                 privacy_epoch: pre_epochs.privacy,
             };
         }
-        if let Some(expected_priv) = request.expected_privacy_epoch
-            && expected_priv != pre_epochs.privacy
+        if request
+            .expected_privacy_epoch
+            .is_some_and(|expected| expected != pre_epochs.privacy)
+            || request
+                .expected_vault_epoch
+                .is_some_and(|expected| expected != pre_epochs.vault)
         {
             return QueryOutcome::Revoked {
                 dataset_epoch: pre_epochs.dataset,
@@ -426,8 +430,12 @@ impl CoreEngine {
                 privacy_epoch: post_epochs.privacy,
             };
         }
-        if let Some(expected_priv) = request.expected_privacy_epoch
-            && expected_priv != post_epochs.privacy
+        if request
+            .expected_privacy_epoch
+            .is_some_and(|expected| expected != post_epochs.privacy)
+            || request
+                .expected_vault_epoch
+                .is_some_and(|expected| expected != post_epochs.vault)
         {
             return QueryOutcome::Revoked {
                 dataset_epoch: post_epochs.dataset,
@@ -996,6 +1004,14 @@ impl CoreEngine {
         let vault_exists = self.vault.exists();
         let vault_has_passphrase = self.vault.has_passphrase_envelope();
         let mut vault_unlocked = self.vault.is_unlocked();
+        let revoked_on_expiry = !vault_unlocked && {
+            let prior = self.snapshot_cell.load();
+            prior.vault_unlocked && prior.vault_epoch == self.revocation_gate.current_epochs().vault
+        };
+        if revoked_on_expiry {
+            self.revocation_gate.bump_vault_epoch();
+            self.clear_vault_rows_cache();
+        }
 
         let vault_rows: Arc<[VaultRowMeta]> = if vault_unlocked {
             let vault_query = if self.view_filter.active_tab == FilterTab::Accounts
@@ -1018,8 +1034,7 @@ impl CoreEngine {
                     Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
                         self.revocation_gate.bump_vault_epoch();
                         vault_unlocked = false;
-                        self.vault_rows_cache = Arc::from([]);
-                        self.vault_cache_query = None;
+                        self.clear_vault_rows_cache();
                     }
                     Err(err) => {
                         self.publish_query_error_snapshot(&err);

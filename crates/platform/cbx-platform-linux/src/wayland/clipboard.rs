@@ -40,9 +40,10 @@ use crate::ffi::portal_clipboard::{
 };
 #[cfg(target_os = "linux")]
 use crate::ffi::wayland_data_control::{
-    NativeDataControlAvailability, NativeWaylandWatcher, clear_native_selection, list_native_mimes,
-    probe_native_availability, read_native_selection_mimes, start_native_watcher,
-    write_native_selection_batch,
+    NativeDataControlAvailability, NativeWaylandWatcher, clear_native_selection,
+    finish_confidential_write, list_native_mimes, probe_native_availability,
+    read_native_selection_mimes, start_native_watcher, write_native_selection_batch,
+    write_owned_confidential_text,
 };
 pub use crate::ffi::wl_cli::{build_wl_copy_args, wl_copy_help_supports_sensitive};
 #[cfg(target_os = "linux")]
@@ -60,11 +61,12 @@ use cbx_platform_shared::{
 };
 #[cfg(target_os = "linux")]
 use cbx_platform_shared::{
-    ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    RawClipboardData, WaylandImagePollThrottle, WaylandWatchStreamTracker,
-    classify_raw_clipboard_data, collect_wayland_probe_mimes, compute_wayland_formats_hash,
-    compute_wayland_probe_fingerprint, encode_uri_list_paths, execute_suppressed_clear,
-    execute_suppressed_write, execute_suppressed_write_batch, is_linux_confidential_target_name,
+    ClipboardReadOutcome, ClipboardWriteReceipt, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor,
+    NativeClipboardProbe, OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT, RawClipboardData,
+    WaylandImagePollThrottle, WaylandWatchStreamTracker, classify_raw_clipboard_data,
+    collect_wayland_probe_mimes, compute_wayland_formats_hash, compute_wayland_probe_fingerprint,
+    encode_uri_list_paths, execute_suppressed_clear, execute_suppressed_write,
+    execute_suppressed_write_batch, is_linux_confidential_target_name,
     normalize_html_for_clipboard_write, parse_uri_list_paths,
     select_advertised_mimes_in_priority_order, should_resync_wayland_baseline, sleep_interruptible,
 };
@@ -320,7 +322,11 @@ fn probe_wayland_transaction_with_reader(
         };
     }
     let os_confidential = formats.iter().any(|f| is_linux_confidential_target_name(f));
-    if check_confidential && os_confidential {
+    if formats
+        .iter()
+        .any(|format| format == OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT)
+        || (check_confidential && os_confidential)
+    {
         return NativeClipboardProbe::ConfidentialBlocked;
     }
 
@@ -440,11 +446,26 @@ struct WaylandProbeSnapshot {
 fn probe_wayland_snapshot(
     previous: Option<&WaylandProbeSnapshot>,
     throttle: &mut WaylandImagePollThrottle,
-    check_confidential: bool,
+    processor: &NativeChangeProcessor,
 ) -> Option<WaylandProbeSnapshot> {
+    let source = (processor.foreground_probe)();
+    if processor.gate.should_skip_capture_with_os_marker(
+        source.app_name.as_deref(),
+        source.app_id.as_deref(),
+        source.window_title.as_deref(),
+        &[],
+        false,
+    ) {
+        return None;
+    }
     let formats = list_wayland_formats().ok()?;
     let formats_hash = compute_wayland_formats_hash(&formats)?;
-    if check_confidential && formats.iter().any(|f| is_linux_confidential_target_name(f)) {
+    if formats
+        .iter()
+        .any(|format| format == OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT)
+        || (processor.gate.ignores_confidential()
+            && formats.iter().any(|f| is_linux_confidential_target_name(f)))
+    {
         // Short-circuit confidential password-manager items before materializing any plaintext
         // via `wl-paste --type ...`.
         return Some(WaylandProbeSnapshot {
@@ -563,7 +584,7 @@ fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &
     let mut last_snapshot = if was_paused {
         None
     } else {
-        probe_wayland_snapshot(None, &mut throttle, processor.gate.ignores_confidential())
+        probe_wayland_snapshot(None, &mut throttle, processor)
     };
 
     while !stop_worker.load(Ordering::Acquire) {
@@ -574,18 +595,17 @@ fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &
             was_paused = true;
             continue;
         }
-        let check_confidential = processor.gate.ignores_confidential();
         let current_epoch = processor.gate.resume_baseline_epoch();
         if should_resync_wayland_baseline(was_paused, seen_resume_epoch, current_epoch) {
             throttle.reset();
-            last_snapshot = probe_wayland_snapshot(None, &mut throttle, check_confidential);
+            last_snapshot = probe_wayland_snapshot(None, &mut throttle, processor);
             was_paused = false;
             seen_resume_epoch = current_epoch;
             continue;
         }
 
         let next_snapshot =
-            probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle, check_confidential);
+            probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle, processor);
         if next_snapshot != last_snapshot {
             let has_content = next_snapshot.is_some();
             last_snapshot = next_snapshot;
@@ -724,7 +744,7 @@ fn spawn_wayland_fallback_watcher(
                     let initial_snapshot = probe_wayland_snapshot(
                         None,
                         &mut throttle,
-                        processor.gate.ignores_confidential(),
+                        &processor,
                     );
                     WaylandWatchStreamTracker::new_active(initial_snapshot, initial_epoch)
                 };
@@ -756,7 +776,7 @@ fn spawn_wayland_fallback_watcher(
                                     probe_wayland_snapshot(
                                         None,
                                         &mut throttle,
-                                        check_confidential,
+                                        &processor,
                                     )
                                 },
                             );
@@ -808,6 +828,35 @@ impl ClipboardWatchSubscription for PortalClipboardWatchSubscription {
 }
 
 impl ClipboardBackend for LinuxWaylandClipboardBackend {
+    #[cfg(target_os = "linux")]
+    fn write_owned_confidential_text(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        if expected.is_some() {
+            return Err(PlatformError::unsupported(
+                "Wayland clipboard does not support conditional credential replacement".to_owned(),
+            ));
+        }
+        write_owned_confidential_text(secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<bool, PlatformError> {
+        if restore.is_some() {
+            return Err(PlatformError::unsupported(
+                "Wayland clipboard does not support conditional restoration".to_owned(),
+            ));
+        }
+        finish_confidential_write(receipt)
+    }
     fn detect_watch_mode(&self) -> ClipboardWatchMode {
         #[cfg(target_os = "linux")]
         {

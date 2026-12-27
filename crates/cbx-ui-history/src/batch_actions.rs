@@ -678,6 +678,14 @@ impl HistoryPanel {
         id: cbx_domain::VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) {
+        let (dataset_epoch, vault_epoch, _) = self.query_coordinator.applied_epochs();
+        if !self
+            .ports
+            .query()
+            .authorize_vault_access(id, dataset_epoch, vault_epoch)
+        {
+            return;
+        }
         if self.vault_ui.confirm_delete_id == Some(id) {
             if self.vault_ui.delete_in_flight_id == Some(id) {
                 return;
@@ -685,7 +693,6 @@ impl HistoryPanel {
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
             self.vault_ui.delete_in_flight_id = Some(id);
-            let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
             let session_id = self.vault_ui.editor_session_id;
             let cmd = cbx_domain::DeleteVaultEntryCommand::new(id)
                 .with_epochs(dataset_epoch, vault_epoch);

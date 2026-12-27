@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use cbx_domain::{
 use cbx_domain::{NativeDragData, NativeDragOutcome};
 use cbx_platform::{
     AutofillTargetDriver, CaptureGate, ClipboardBackend, ClipboardWatchSubscription,
-    DesktopBackend, DisplayBackend, DragBackend, ForegroundWindowProbe,
+    ClipboardWriteReceipt, DesktopBackend, DisplayBackend, DragBackend, ForegroundWindowProbe,
     HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, OrdinaryPasteDispatch,
     PasteShortcut, PlatformBackends, PlatformBundle, SelfWriteSuppressor, ShutdownFlushHook,
     ShutdownHookGuard, SystemBackend, TrayController, WindowFocusBackend, WindowFrameBackend,
@@ -32,6 +32,7 @@ struct MockState {
     modifier_checks: Mutex<VecDeque<bool>>,
     input_facts: Mutex<VecDeque<CapabilitySet>>,
     confidential_clipboard: AtomicBool,
+    clipboard_sequence: AtomicU64,
     mark_clipboard_during_paste_preparation: AtomicBool,
     secure_input_checks: Mutex<VecDeque<bool>>,
     events: Mutex<Vec<String>>,
@@ -52,6 +53,7 @@ impl MockState {
             modifier_checks: Mutex::new(VecDeque::new()),
             input_facts: Mutex::new(VecDeque::new()),
             confidential_clipboard: AtomicBool::new(false),
+            clipboard_sequence: AtomicU64::new(1),
             mark_clipboard_during_paste_preparation: AtomicBool::new(false),
             secure_input_checks: Mutex::new(VecDeque::new()),
             events: Mutex::new(Vec::new()),
@@ -194,7 +196,41 @@ impl ClipboardBackend for MockBackend {
         self.0.watch_mode
     }
     fn sequence_number(&self) -> Option<u64> {
-        None
+        Some(self.0.clipboard_sequence.load(Ordering::Acquire))
+    }
+    fn write_owned_confidential_text(
+        &self,
+        _: &str,
+        expected: Option<u64>,
+        _: &SelfWriteSuppressor,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        let before = self.0.clipboard_sequence.load(Ordering::Acquire);
+        if expected.is_some_and(|seq| seq != before) {
+            return Err(PlatformError::clipboard(
+                "mock clipboard changed".to_owned(),
+            ));
+        }
+        self.0
+            .clipboard_sequence
+            .store(before + 1, Ordering::Release);
+        self.0.record("write_clipboard");
+        Ok(ClipboardWriteReceipt {
+            sequence: before + 1,
+            owner: 1,
+        })
+    }
+    fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        _: Option<&cbx_domain::ClipboardWriteBatch>,
+        _: &SelfWriteSuppressor,
+    ) -> Result<bool, PlatformError> {
+        if self.sequence_number() != Some(receipt.sequence) {
+            return Ok(false);
+        }
+        self.0.clipboard_sequence.fetch_add(1, Ordering::AcqRel);
+        self.0.record("clear_clipboard");
+        Ok(true)
     }
     fn has_confidential_marker(&self) -> bool {
         self.0.confidential_clipboard.load(Ordering::Acquire)

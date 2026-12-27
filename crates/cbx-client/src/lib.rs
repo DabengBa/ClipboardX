@@ -29,6 +29,7 @@
 //!         filter: ViewFilterState::default(),
 //!         expected_dataset_epoch: Some(snap.dataset_epoch),
 //!         expected_privacy_epoch: Some(snap.privacy_epoch),
+//!         expected_vault_epoch: None,
 //!     });
 //!     let _ = query.history().load_cold_clip(ClipItemId(1));
 //!     let _ = query.history().load_blob_png("blob-ref".to_owned());
@@ -64,7 +65,8 @@
 //! use cbx_domain::VaultEntryId;
 //!
 //! fn try_read_vault_secret_from_query(query: &QueryCapability) {
-//!     let _ = query.history().load_vault_secret(VaultEntryId(1));
+//!     let (dataset, vault, _) = query.history().live_epochs();
+//!     let _ = query.history().load_vault_secret(VaultEntryId(1), (dataset, vault));
 //! }
 //! ```
 //!
@@ -259,7 +261,10 @@
 //! use cbx_client::PreviewCapability;
 //!
 //! fn try_write_secret_from_preview(preview: &PreviewCapability) {
-//!     let _ = preview.paste().write_vault_secret_to_clipboard("secret");
+//!     let _ = preview.paste().write_vault_secret_to_clipboard(
+//!         cbx_domain::VaultEntryId(1), cbx_domain::VaultCopyField::Password,
+//!         (cbx_domain::DatasetEpoch(1), cbx_domain::VaultEpoch(1)),
+//!     );
 //! }
 //! ```
 //!
@@ -269,13 +274,17 @@
 //!
 //! ```no_run
 //! use cbx_client::VaultCapability;
-//! use cbx_domain::VaultEntryId;
+//! use cbx_domain::{DatasetEpoch, VaultEntryId, VaultEpoch};
 //!
-//! fn drive_vault(vault: &VaultCapability) {
+//! fn drive_vault(
+//!     vault: &VaultCapability,
+//!     id: VaultEntryId,
+//!     accepted_epochs: (DatasetEpoch, VaultEpoch),
+//! ) {
 //!     let _auth = vault.session().auth_service();
+//!     let _ = vault.data().load_vault_secret(id, accepted_epochs);
+//!     let _ = vault.data().delete_vault_entry(id);
 //!     let _ = vault.session().lock_vault_session();
-//!     let _ = vault.data().load_vault_secret(VaultEntryId(1));
-//!     let _ = vault.data().delete_vault_entry(VaultEntryId(1));
 //! }
 //! ```
 //!
@@ -324,10 +333,13 @@
 //!
 //! ```compile_fail,E0599
 //! use cbx_client::SettingsCapability;
-//! use cbx_domain::VaultEntryId;
+//! use cbx_domain::{DatasetEpoch, VaultEntryId, VaultEpoch};
 //!
-//! fn try_read_vault_secret_from_settings_maintenance(settings: &SettingsCapability) {
-//!     let _ = settings.maintenance().load_vault_secret(VaultEntryId(1));
+//! fn try_read_vault_secret_from_settings_maintenance(
+//!     settings: &SettingsCapability,
+//!     accepted_epochs: (DatasetEpoch, VaultEpoch),
+//! ) {
+//!     let _ = settings.maintenance().load_vault_secret(VaultEntryId(1), accepted_epochs);
 //! }
 //! ```
 //!
@@ -335,10 +347,13 @@
 //!
 //! ```compile_fail,E0599
 //! use cbx_client::SettingsCapability;
-//! use cbx_domain::VaultEntryId;
+//! use cbx_domain::{DatasetEpoch, VaultEntryId, VaultEpoch};
 //!
-//! fn try_read_vault_secret_from_settings_session(settings: &SettingsCapability) {
-//!     let _ = settings.vault_session().load_vault_secret(VaultEntryId(1));
+//! fn try_read_vault_secret_from_settings_session(
+//!     settings: &SettingsCapability,
+//!     accepted_epochs: (DatasetEpoch, VaultEpoch),
+//! ) {
+//!     let _ = settings.vault_session().load_vault_secret(VaultEntryId(1), accepted_epochs);
 //! }
 //! ```
 //!
@@ -936,6 +951,7 @@ mod tests {
             filter: ViewFilterState::default(),
             expected_dataset_epoch: Some(snap.dataset_epoch),
             expected_privacy_epoch: Some(snap.privacy_epoch),
+            expected_vault_epoch: None,
         });
         assert!(matches!(outcome, QueryOutcome::Applied(_)));
         let cold = query.history().load_cold_clip(ClipItemId(7));

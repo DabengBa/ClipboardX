@@ -327,6 +327,7 @@ impl AppRuntime {
         reason: cbx_domain::VaultLockReason,
     ) -> Result<(), ClipboardXError> {
         let res = self.engine.lock_vault_with_reason(reason);
+        self.dispatch.revoke_confidential_clipboard();
         if let Err(ref err) = res {
             tracing::warn!(error = %err, ?reason, "lock_vault_session failed to dispatch lock request");
         }
@@ -336,7 +337,10 @@ impl AppRuntime {
 
     /// Resets the encrypted vault database and notifies registered lock hooks automatically.
     pub fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
-        self.engine.reset_vault()
+        let result = self.engine.reset_vault();
+        self.dispatch.revoke_confidential_clipboard();
+        self.notify_ui(UiEvent::HistoryUpdated);
+        result
     }
 
     /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.

@@ -37,6 +37,8 @@ use cbx_ocr::OcrPluginManager;
 use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
+mod vault_data;
+
 impl AppRuntime {
     /// Update port.
     pub fn updates(&self) -> &dyn UpdatePort {
@@ -435,84 +437,6 @@ impl HistoryCommandPort for EngineHistory {
     }
 }
 
-impl VaultDataPort for EngineHistory {
-    fn vault_rows_for(&self, history: &HistoryProjection) -> Arc<[cbx_domain::VaultRowMeta]> {
-        let current = self.snapshot.load_full();
-        if !history.confirmed
-            || !history.vault_unlocked
-            || !current.vault_unlocked
-            || history.revision != current.revision
-            || history.dataset_epoch != current.dataset_epoch
-            || history.privacy_epoch != current.privacy_epoch
-            || history.vault_epoch != current.vault_epoch
-        {
-            return Arc::from([]);
-        }
-        Arc::clone(&current.vault_rows)
-    }
-
-    fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError> {
-        self.engine.load_vault_secret(id)
-    }
-    fn load_vault_secret_passive(
-        &self,
-        id: VaultEntryId,
-    ) -> Result<VaultSecretDetail, ClipboardXError> {
-        self.engine.load_vault_secret_passive(id)
-    }
-    fn init_vault_with_passphrase(
-        &self,
-        passphrase: &[u8],
-        cache_trusted: bool,
-    ) -> Result<(), ClipboardXError> {
-        self.engine
-            .init_vault_with_passphrase(passphrase, cache_trusted)
-    }
-    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-        self.engine.enable_vault_trusted_while_unlocked()
-    }
-    fn execute_create_vault_entry(
-        &self,
-        cmd: cbx_domain::CreateVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<VaultEntryId> {
-        self.engine.execute_create_vault_entry(cmd)
-    }
-    fn execute_update_vault_entry(
-        &self,
-        cmd: cbx_domain::UpdateVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<()> {
-        self.engine.execute_update_vault_entry(cmd)
-    }
-    fn execute_delete_vault_entry(
-        &self,
-        cmd: cbx_domain::DeleteVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<()> {
-        self.engine.execute_delete_vault_entry(cmd)
-    }
-    fn create_vault_entry(&self, draft: VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError> {
-        self.engine.create_vault_entry(draft)
-    }
-    fn update_vault_entry(
-        &self,
-        id: VaultEntryId,
-        draft: VaultEntryDraft,
-    ) -> Result<(), ClipboardXError> {
-        self.engine.update_vault_entry(id, draft)
-    }
-    fn delete_vault_entry(&self, id: VaultEntryId) -> Result<(), ClipboardXError> {
-        self.engine.delete_vault_entry(id)
-    }
-    fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
-        self.engine.toggle_vault_auto_submit(id)
-    }
-    fn lock_vault(&self) -> Result<(), ClipboardXError> {
-        self.engine.lock_vault()
-    }
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        self.engine.clear_vault_trusted_cache()
-    }
-}
-
 impl HistoryMaintenancePort for EngineHistory {
     fn maintenance_status(&self) -> HistoryMaintenanceStatus {
         let snapshot = self.snapshot.load_full();
@@ -662,11 +586,21 @@ impl PastePort for AppRuntime {
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
         AppRuntime::execute_raw_text_paste(self, plain)
     }
-    fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
-        AppRuntime::write_vault_secret_to_clipboard(self, secret)
+    fn write_vault_secret_to_clipboard(
+        &self,
+        id: VaultEntryId,
+        field: cbx_domain::VaultCopyField,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError> {
+        AppRuntime::write_vault_secret_to_clipboard(self, id, field, epochs)
     }
-    fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
-        AppRuntime::execute_vault_autofill(self, id, action);
+    fn execute_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        action: AutofillAction,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) {
+        AppRuntime::execute_vault_autofill(self, id, action, epochs);
     }
     fn execute_quick_paste_slot(
         &self,
@@ -1264,6 +1198,7 @@ mod tests {
             },
             expected_dataset_epoch: Some(current.dataset_epoch),
             expected_privacy_epoch: Some(current.privacy_epoch),
+            expected_vault_epoch: None,
         });
         let HistoryQueryOutcome::Applied(searched) = result else {
             panic!("ordinary search must complete: {result:?}");
@@ -1275,7 +1210,7 @@ mod tests {
                 .all(|marker| !format!("{searched:?}").contains(marker))
         );
 
-        history.lock_vault()?;
+        runtime.lock_vault_session()?;
         assert!(history.vault_rows_for(&searched).is_empty());
         assert!(!history.sanitize_stale_snapshot(&searched).vault_unlocked);
         runtime

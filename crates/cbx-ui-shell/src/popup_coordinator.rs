@@ -399,32 +399,6 @@ impl ShellController {
         }
     }
 
-    /// Immediately hides and scrubs all auxiliary popups (hover preview and external context
-    /// menu) whenever the vault locks so no decrypted metadata or preview stays resident.
-    pub(super) fn on_vault_locked_cleanup(&mut self, cx: &mut App) {
-        self.last_vault_unlocked = false;
-        self.close_hover_preview(cx);
-        self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
-        self.close_external_context_menu(cx);
-    }
-
-    /// Triggers vault popup cleanup on unlock->lock edge transitions or whenever a pooled hover
-    /// preview still retains vault metadata while the vault is locked, without disturbing ordinary
-    /// clipboard previews during normal locked-vault browsing.
-    pub(super) fn sync_vault_lock_transition(&mut self, currently_unlocked: bool, cx: &mut App) {
-        let locked_edge = self.last_vault_unlocked && !currently_unlocked;
-        let stale_vault_hover = !currently_unlocked
-            && self
-                .hover_preview_window
-                .as_ref()
-                .is_some_and(|(_, view)| view.read(cx).holds_vault_content());
-        if locked_edge || stale_vault_hover {
-            self.on_vault_locked_cleanup(cx);
-        } else {
-            self.last_vault_unlocked = currently_unlocked;
-        }
-    }
-
     /// Permanently tears down the cached hover preview popup window on exit or deep standby.
     pub(super) fn destroy_hover_preview(&mut self, cx: &mut App) {
         let _ = bump_effect_gen(&self.hover_op_gen);
@@ -683,6 +657,7 @@ impl ShellController {
             return;
         };
 
+        let (dataset, vault, _) = self.ports.query().live_epochs();
         let mut scale = 1.0_f32;
         let mut main_bounds_opt: Option<Bounds<gpui_kit::Pixels>> = None;
         let mut content_opt = None;
@@ -715,6 +690,28 @@ impl ShellController {
             return;
         };
 
+        let vault_access = if let cbx_ui_history::HoverPreviewContent::Vault(entry) = &content {
+            let query = self.ports.query();
+            let id = entry.id;
+            let authorize = move || query.authorize_vault_access(id, dataset, vault);
+            if !authorize() {
+                self.close_hover_preview(cx);
+                return;
+            }
+            let paste = Rc::clone(&self.ports.paste);
+            Some(crate::hover_preview::VaultHoverAccess {
+                authorize: Rc::new(authorize),
+                copy_username: Rc::new(move || {
+                    paste.write_vault_secret_to_clipboard(
+                        id,
+                        cbx_domain::VaultCopyField::Username,
+                        (dataset, vault),
+                    )
+                }),
+            })
+        } else {
+            None
+        };
         let cfg = self.ports.config().snapshot_config();
         let active_zoom_steps = resolve_hover_zoom_steps_for_content(
             &content,
@@ -753,6 +750,7 @@ impl ShellController {
         let pad = hover_shadow * 2.0;
         let ctx = HoverPreviewOpenCtx {
             content,
+            vault_access,
             geom,
             placement,
             layout_input,

@@ -382,8 +382,8 @@ impl AppRuntime {
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
         let auto_sync_worker = start_background_workers.then(AutoSyncWorkerHandle::new_unattached);
-        let maintenance_worker =
-            start_background_workers.then(MaintenanceWorkerHandle::new_unattached);
+        let maintenance_worker = (start_background_workers || isolated_local_secret)
+            .then(MaintenanceWorkerHandle::new_unattached);
         let engine_wakeup =
             build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
@@ -420,6 +420,7 @@ impl AppRuntime {
 
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
+        let confidential_scrubber = ConfidentialClipboardScrubber::new();
         let (shared_config, config_persister, shutdown_hook_guard) =
             spawn_config_persister_with_shutdown(
                 &platform,
@@ -428,6 +429,7 @@ impl AppRuntime {
                 sync_os_autostart,
                 register_shutdown_hook,
                 &engine,
+                &confidential_scrubber,
             );
 
         let ocr_bundle = build_ocr_and_watcher_bundle(&BootstrapOcrCtx {
@@ -456,8 +458,6 @@ impl AppRuntime {
         let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
             &paths.data_dir,
         )));
-        let confidential_scrubber = ConfidentialClipboardScrubber::new();
-
         let wakeup_guard = start_bootstrap_workers(BootstrapWorkersCtx {
             platform: &platform,
             paths: &paths,
@@ -471,6 +471,7 @@ impl AppRuntime {
             writes_since_prune: Arc::clone(&ocr_bundle.writes_since_prune),
             sync_in_flight_depth: &sync_in_flight_depth,
             last_webdav_sync_status: &last_webdav_sync_status,
+            pending_toast: &ocr_bundle.pending_toast,
             ui_tx: &ui_tx,
             ui_wakeup: &ui_wakeup,
             start_background_workers,
@@ -559,6 +560,8 @@ impl AppRuntime {
     /// 4. Checkpoint SQLite WAL and shut down the single-writer engine (draining every
     ///    already-accepted interactive write to a terminal reply before joining).
     pub fn shutdown_gracefully(&self) {
+        self.dispatch.confidential_scrubber.begin_shutdown();
+        self.dispatch.paste_executor.shutdown();
         let _ = self.lifecycle_guards.startup_audit.cancel_and_join();
         if let Ok(mut guard) = self._watcher.lock() {
             *guard = None;
@@ -573,8 +576,10 @@ impl AppRuntime {
         if let Err(err) = self.engine.lock_vault() {
             tracing::debug!(error = %err, "shutdown_gracefully lock_vault skipped");
         }
+        if let Err(err) = self.dispatch.confidential_scrubber.shutdown(&self.platform) {
+            tracing::warn!(error = %err, "confidential clipboard cleanup failed during shutdown");
+        }
         self.engine.cancel_background_work();
-        self.dispatch.paste_executor.shutdown();
         if let Err(err) = self.config_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
         }
@@ -966,6 +971,7 @@ fn spawn_config_persister_with_shutdown(
     sync_os_autostart: bool,
     register_shutdown_hook: bool,
     engine: &CoreEngineActor,
+    confidential_scrubber: &ConfidentialClipboardScrubber,
 ) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister, ShutdownHookGuard) {
     let shared_config = Arc::new(ArcSwap::from_pointee(config));
     let desktop_for_autostart = Arc::clone(&platform.desktop);
@@ -987,7 +993,12 @@ fn spawn_config_persister_with_shutdown(
 
     let shutdown_persister = config_persister.clone();
     let shutdown_engine = engine.clone();
+    let shutdown_scrubber = confidential_scrubber.clone();
+    let shutdown_platform = Arc::clone(platform);
     let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
+        if let Err(err) = shutdown_scrubber.shutdown(&shutdown_platform) {
+            tracing::warn!(error = %err, "confidential clipboard cleanup failed during OS shutdown");
+        }
         if let Err(err) = shutdown_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown config flush failed");
         }
@@ -1106,6 +1117,7 @@ struct BootstrapWorkersCtx<'a> {
     writes_since_prune: Arc<AtomicUsize>,
     sync_in_flight_depth: &'a Arc<AtomicUsize>,
     last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
+    pending_toast: &'a PendingToastSlot,
     ui_tx: &'a mpsc::Sender<UiEvent>,
     ui_wakeup: &'a UiWakeupSlot,
     start_background_workers: bool,
@@ -1113,23 +1125,27 @@ struct BootstrapWorkersCtx<'a> {
 
 /// Starts the wakeup listener and attaches the periodic sync and maintenance workers.
 fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>> {
-    if !ctx.start_background_workers {
-        return None;
-    }
     let wakeup_ui_tx = ctx.ui_tx.clone();
     let wakeup_slot = Arc::clone(ctx.ui_wakeup);
-    let guard = ctx.platform.desktop.start_wakeup_listener(
-        &ctx.paths.data_dir,
-        Arc::new(move |signal| {
-            let ev = match signal {
-                SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
-                SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
-                SingleInstanceWakeup::PasteSlot(slot) => UiEvent::QuickPasteSlotFromCli(slot),
-            };
-            let _ = wakeup_ui_tx.send(ev);
-            trigger_ui_wakeup(&wakeup_slot);
-        }),
-    );
+    let guard = ctx
+        .start_background_workers
+        .then(|| {
+            ctx.platform.desktop.start_wakeup_listener(
+                &ctx.paths.data_dir,
+                Arc::new(move |signal| {
+                    let ev = match signal {
+                        SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
+                        SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                        SingleInstanceWakeup::PasteSlot(slot) => {
+                            UiEvent::QuickPasteSlotFromCli(slot)
+                        }
+                    };
+                    let _ = wakeup_ui_tx.send(ev);
+                    trigger_ui_wakeup(&wakeup_slot);
+                }),
+            )
+        })
+        .flatten();
     let has_native_wakeup_listener = guard.is_some();
 
     if let Some(worker) = ctx.auto_sync_worker {
@@ -1152,6 +1168,8 @@ fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>
             engine: ctx.engine.clone(),
             config: Arc::clone(ctx.shared_config),
             confidential_scrubber: ctx.confidential_scrubber.clone(),
+            pending_toast: Arc::clone(ctx.pending_toast),
+            clipboard_only: !ctx.start_background_workers,
             update_status: Arc::clone(ctx.update_status),
             data_dir: ctx.paths.data_dir.clone(),
             has_native_wakeup_listener,

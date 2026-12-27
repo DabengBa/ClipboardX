@@ -628,14 +628,16 @@ mod tests {
         fn load_vault_secret(
             &self,
             id: VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
         ) -> Result<VaultSecretDetail, ClipboardXError> {
-            self.inner.load_vault_secret(id)
+            self.inner.load_vault_secret(id, epochs)
         }
         fn load_vault_secret_passive(
             &self,
             id: VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
         ) -> Result<VaultSecretDetail, ClipboardXError> {
-            self.inner.load_vault_secret_passive(id)
+            self.inner.load_vault_secret_passive(id, epochs)
         }
         fn init_vault_with_passphrase(
             &self,
@@ -676,11 +678,12 @@ mod tests {
         fn delete_vault_entry(&self, id: VaultEntryId) -> Result<(), ClipboardXError> {
             self.inner.delete_vault_entry(id)
         }
-        fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
-            self.inner.toggle_vault_auto_submit(id)
-        }
-        fn lock_vault(&self) -> Result<(), ClipboardXError> {
-            self.inner.lock_vault()
+        fn toggle_vault_auto_submit(
+            &self,
+            id: VaultEntryId,
+            epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+        ) -> Result<bool, ClipboardXError> {
+            self.inner.toggle_vault_auto_submit(id, epochs)
         }
         fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
             self.inner.clear_vault_trusted_cache()

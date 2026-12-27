@@ -145,6 +145,23 @@ fn execute_guarded_vault_auth(
 
     fire_hook(VaultAuthStage::BeforeAuthWork);
 
+    // The storage deadline may have elapsed while this request waited for the writer.
+    // Revoke the old generation before an unlock can replace its session.
+    if is_ticket_valid(ticket, control_state, gate) && engine.expire_vault_if_timed_out()? {
+        gate.with_vault_transition_lock(|| {
+            let live = gate.current_epochs();
+            if live.dataset == ticket.accepted_dataset_epoch
+                && live.vault.0 == ticket.accepted_vault_epoch.0.saturating_add(1)
+                && control_state.desired_lock_gen() == ticket.accepted_lock_gen
+            {
+                control_state.set_lock_reason(VaultLockReason::IdleTimeout);
+            }
+        });
+        return Ok(VaultAuthOutcome::SupersededByLock {
+            persisted_init: false,
+        });
+    }
+
     if matches!(
         op_kind,
         VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)

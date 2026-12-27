@@ -26,6 +26,14 @@ pub(crate) fn allocate_view_instance_id() -> ViewInstanceId {
     ViewInstanceId(NEXT_VIEW_INSTANCE_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+fn expected_vault_epoch(filter: &ViewFilterState, epoch: VaultEpoch) -> Option<VaultEpoch> {
+    (filter.active_tab == FilterTab::Accounts
+        || (filter.search_query.contains("type:")
+            && cbx_content::parse_query(&filter.search_query).type_filter
+                == Some(FilterTab::Accounts)))
+    .then_some(epoch)
+}
+
 /// Dispatch envelope paired with UI scroll/anchor preferences for one logical query generation.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingQueryDispatch {
@@ -176,6 +184,7 @@ impl SingleFlightQueryCoordinator {
         center_on_anchor: bool,
     ) -> Option<PendingQueryDispatch> {
         self.latest_gen = self.latest_gen.saturating_add(1);
+        let expected_vault_epoch = expected_vault_epoch(&filter, live_epochs.1);
         let dispatch = PendingQueryDispatch {
             request: QueryRequest {
                 view_id: self.view_id,
@@ -183,6 +192,7 @@ impl SingleFlightQueryCoordinator {
                 filter,
                 expected_dataset_epoch: Some(live_epochs.0),
                 expected_privacy_epoch: Some(live_epochs.2),
+                expected_vault_epoch,
             },
             reset_scroll,
             anchor,
@@ -409,12 +419,15 @@ impl HistoryPanel {
         if next.is_none() {
             self.query_task = None;
             let live = self.ports.query().live_epochs();
+            let filter = self.current_view_filter();
+            let expected_vault_epoch = expected_vault_epoch(&filter, live.1);
             let req = QueryRequest {
                 view_id: allocate_view_instance_id(),
                 query_gen: QueryGeneration(1),
-                filter: self.current_view_filter(),
+                filter,
                 expected_dataset_epoch: Some(live.0),
                 expected_privacy_epoch: Some(live.2),
+                expected_vault_epoch,
             };
             let outcome = self.ports.query().execute_query(req);
             if let QueryOutcome::Applied(raw_snap) = outcome {

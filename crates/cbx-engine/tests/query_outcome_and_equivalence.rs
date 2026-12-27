@@ -170,6 +170,7 @@ fn query_execute_matches_cold_sqlite_across_ordering_pinyin_regex_group_app_limi
             filter: filter.clone(),
             expected_dataset_epoch: None,
             expected_privacy_epoch: None,
+            expected_vault_epoch: None,
         };
         let outcome = engine.execute_query(&req);
         let QueryOutcome::Applied(snap) = outcome else {
@@ -222,6 +223,7 @@ fn query_execute_matches_cold_sqlite_across_ordering_pinyin_regex_group_app_limi
         filter: bad_regex_filter.clone(),
         expected_dataset_epoch: None,
         expected_privacy_epoch: None,
+        expected_vault_epoch: None,
     });
     let QueryOutcome::Applied(bad_snap) = bad_outcome else {
         return Err(format!(
@@ -261,6 +263,7 @@ fn counterexample_execute_query_distinguishes_revoked_rejected_and_compute_faile
         },
         expected_dataset_epoch: Some(snap.dataset_epoch),
         expected_privacy_epoch: Some(stale_privacy),
+        expected_vault_epoch: None,
     });
     assert!(
         matches!(revoked, QueryOutcome::Revoked { .. }),
@@ -281,6 +284,7 @@ fn counterexample_execute_query_distinguishes_revoked_rejected_and_compute_faile
         },
         expected_dataset_epoch: None,
         expected_privacy_epoch: None,
+        expected_vault_epoch: None,
     });
     assert_eq!(
         rejected,
@@ -318,6 +322,7 @@ fn counterexample_execute_query_distinguishes_revoked_rejected_and_compute_faile
         },
         expected_dataset_epoch: None,
         expected_privacy_epoch: None,
+        expected_vault_epoch: None,
     });
     assert!(
         matches!(compute_failed, QueryOutcome::ComputeFailed { .. }),

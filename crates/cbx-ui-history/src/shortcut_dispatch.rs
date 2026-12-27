@@ -415,8 +415,10 @@ impl HistoryPanel {
                             if self.is_slim {
                                 self.toggle_compact(window, cx);
                             }
-                            if let Ok(secret) =
-                                self.ports.vault_data().load_vault_secret(row_meta.id)
+                            if let Ok(secret) = self
+                                .ports
+                                .vault_data()
+                                .load_vault_secret(row_meta.id, self.vault_view_epoch)
                             {
                                 self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                                 cx.notify();

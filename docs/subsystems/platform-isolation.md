@@ -76,7 +76,8 @@
   - **Windows**：机密写入先写隐私标记再写主载荷；watcher `stop` 幂等清零 HWND；键盘钩子看门狗仅在 `WM_INPUT` 原始键盘事件晚于最后一次钩子回调（含 250ms 容差）且冷却期已过时重装；`SendInput` 部分注入时按已注入前缀补齐恢复事件。
   - **macOS**：校验与构造全部完成后再 `prepareForNewContents`；UTI 匹配忽略 ASCII 大小写；主队列交接使用可取消 token 注册表避免超时泄漏 `Arc`；[display.rs](../../crates/platform/cbx-platform-macos/src/display.rs) 在旧截图 API 返回 `nil` 时回退有界 `screencapture`。
   - **Linux**：Portal 信号 MatchRule 限定 `sender = org.freedesktop.portal.Desktop`；X11 Claim 校验 `SetSelectionOwner` 与 owner，`SelectionNotify` 校验 `property == prop_atom` 与 requestor；跨格式读取遇 owner 或 `TIMESTAMP` 变化判定撕裂并返回 `Busy`。
-- **伴生桥与自动填充校验**：GNOME 伴生桥不提供窗口 token，`foreground_window_capture` 保持 `false`；支持合成输入但无 token 时，[resolve_auto_paste_route](../../crates/cbx-host/src/runtime/paste_executor.rs) 走 `TokenlessDirect` 直接向当前焦点注入。自动填充在修饰键释放等待后以零等待 `verify_foreground_active` 复核前景窗口且非提权窗口，焦点变化即中止；`ClipboardRestoreGuard` 清空失败须有限重试并告警（不含明文）。
+- **伴生桥与自动填充校验**：GNOME 伴生桥不提供窗口 token，`foreground_window_capture` 保持 `false`。普通粘贴在支持合成输入但缺少 token 时可使用 `TokenlessDirect`。凭据自动填充需要可验证的目标与支持条件清理的剪贴板后端。修饰键释放后，写入归属、授权、前景窗口和提权状态须再次核验。恢复和清理仅对该次写入生效，失败须有限重试并提示。
+- **机密剪贴板写入**：Windows 在同一个 `OpenClipboard` 锁内完成写入和归属凭证采集，并在锁内使用凭证执行条件清理或恢复。X11 和支持原生数据控制协议的 Wayland 可复制机密字段，通过退出本次专有源释放本次选择所有权。Linux 当前缺少安全的条件替换能力，拒绝使用剪贴板的凭据自动填充。macOS 及缺少原生数据控制协议的 Wayland 路径无法证明机密清理归属，在写入前返回可见错误。
 - **单实例锁与拖拽临时目录**：`FileSingleInstanceLock::try_acquire_at` 仅在 `WouldBlock` 返回 `Ok(None)`，权限/只读等 I/O 失败返回 `Err`，启动遇 `LockFailed` 直接报错而不误唤醒；拖拽临时 PNG 目录按用户隔离，校验非符号链接、属主与 `0700` 权限，文件以 `0600` + `create_new` 写入，失败即删除。
 
 ---

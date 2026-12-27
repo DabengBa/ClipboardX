@@ -413,6 +413,47 @@ fn sanitized_panic_record_preserves_static_literals_and_redacts_dynamic_strings(
 }
 
 #[test]
+fn panic_hook_keeps_dynamic_payload_out_of_stderr_and_crash_log()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD_LOG_DIR: &str = "CBX_PANIC_HOOK_TEST_LOG_DIR";
+    const PRIVATE: &str = "CBX-FAKE-PRIVATE Q0JYLUZBS0UtUFJJVkFURQ==";
+    if let Some(dir) = std::env::var_os(CHILD_LOG_DIR) {
+        install_sanitized_panic_hook(PathBuf::from(dir));
+        std::panic::panic_any(PRIVATE.to_owned());
+    }
+
+    for backtrace_mode in ["0", "1"] {
+        let dir = make_temp_logs_dir("panic_child");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "logging::tests::panic_hook_keeps_dynamic_payload_out_of_stderr_and_crash_log",
+                "--nocapture",
+            ])
+            .env(CHILD_LOG_DIR, &dir)
+            .env("RUST_BACKTRACE", backtrace_mode)
+            .output();
+        let crash_log = fs::read_to_string(dir.join(CRASH_LOG_FILENAME));
+        fs::remove_dir_all(&dir)?;
+
+        let output = output?;
+        assert_eq!(output.status.code(), Some(101));
+        let crash_log = crash_log?;
+        let stderr = String::from_utf8(output.stderr)?;
+        for diagnostic in [&stderr, &crash_log] {
+            assert!(!diagnostic.contains("CBX-FAKE-PRIVATE"));
+            assert!(!diagnostic.contains("Q0JYLUZBS0UtUFJJVkFURQ"));
+            assert!(diagnostic.contains("location="));
+            assert!(diagnostic.contains("logging_tests.rs:"));
+            assert!(diagnostic.contains("<redacted dynamic panic payload>"));
+        }
+        assert!(stderr.starts_with(&crash_log));
+        assert_eq!(stderr.contains("stack backtrace:"), backtrace_mode == "1");
+    }
+    Ok(())
+}
+
+#[test]
 fn rolling_log_sink_creates_daily_log_file() {
     let dir = std::env::temp_dir().join(format!(
         "cbx_log_sink_{}_{}",

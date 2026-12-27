@@ -43,9 +43,19 @@ pub trait PastePort: PreviewCopyPort {
     /// Pastes text that is not a history item.
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError>;
     /// Writes a secret through the confidential clipboard channel.
-    fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError>;
+    fn write_vault_secret_to_clipboard(
+        &self,
+        id: VaultEntryId,
+        field: cbx_domain::VaultCopyField,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    ) -> Result<bool, ClipboardXError>;
     /// Autofills the vault entry `id` into the remembered target.
-    fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction);
+    fn execute_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        action: AutofillAction,
+        epochs: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
+    );
     /// Pastes history slot `slot` (1..=9) without opening the panel.
     fn execute_quick_paste_slot(&self, slot: u8, target_override: Option<QuickPasteTargetOverride>);
     /// Sends the paste keystroke queued for input `session`; it is dropped if the shell has

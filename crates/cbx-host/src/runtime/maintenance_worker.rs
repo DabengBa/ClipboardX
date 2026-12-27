@@ -27,7 +27,9 @@ use crate::runtime::update_worker::{
     next_periodic_update_delay, trigger_periodic_update_check_once,
 };
 use crate::runtime::worker_supervisor::{ActorWeakSender, SelfHealingActor};
-use crate::runtime::{UiWakeupSlot, UpdateState, trigger_ui_wakeup};
+use crate::runtime::{
+    PendingToastSlot, UiWakeupSlot, UpdateState, push_toast_to_slot, trigger_ui_wakeup,
+};
 
 const WAKEUP_SIGNAL_FALLBACK_POLL: Duration = Duration::from_millis(280);
 const VAULT_TIMEOUT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -80,6 +82,8 @@ pub struct MaintenanceDeps {
     pub engine: CoreEngineActor,
     pub config: Arc<ArcSwap<AppConfig>>,
     pub confidential_scrubber: ConfidentialClipboardScrubber,
+    pub pending_toast: PendingToastSlot,
+    pub clipboard_only: bool,
     pub update_status: Arc<Mutex<UpdateState>>,
     pub data_dir: PathBuf,
     pub has_native_wakeup_listener: bool,
@@ -96,6 +100,8 @@ impl Clone for MaintenanceDeps {
             engine: self.engine.clone(),
             config: Arc::clone(&self.config),
             confidential_scrubber: self.confidential_scrubber.clone(),
+            pending_toast: Arc::clone(&self.pending_toast),
+            clipboard_only: self.clipboard_only,
             update_status: Arc::clone(&self.update_status),
             data_dir: self.data_dir.clone(),
             has_native_wakeup_listener: self.has_native_wakeup_listener,
@@ -200,12 +206,41 @@ struct MaintenanceLoopState {
     update_check_in_flight: bool,
 }
 
+struct ClipboardCleanupOnExit<'a> {
+    scrubber: &'a ConfidentialClipboardScrubber,
+    platform: &'a PlatformBundle,
+    pending_toast: &'a PendingToastSlot,
+    ui_tx: &'a Sender<UiEvent>,
+    ui_wakeup: &'a UiWakeupSlot,
+}
+
+impl ClipboardCleanupOnExit<'_> {
+    fn report(&self, outcome: Result<bool, cbx_domain::PlatformError>) {
+        if let Err(err) = outcome {
+            push_toast_to_slot(
+                self.pending_toast,
+                self.ui_tx,
+                self.ui_wakeup,
+                err.to_string(),
+            );
+        }
+    }
+}
+
+impl Drop for ClipboardCleanupOnExit<'_> {
+    fn drop(&mut self) {
+        self.report(self.scrubber.revoke(self.platform));
+    }
+}
+
 fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSignal>) {
     let MaintenanceDeps {
         platform,
         engine,
         config,
         confidential_scrubber,
+        pending_toast,
+        clipboard_only,
         update_status,
         data_dir,
         has_native_wakeup_listener,
@@ -214,6 +249,31 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
         ui_wakeup,
         self_notify,
     } = deps;
+    let clipboard_cleanup = ClipboardCleanupOnExit {
+        scrubber: &confidential_scrubber,
+        platform: &platform,
+        pending_toast: &pending_toast,
+        ui_tx: &ui_tx,
+        ui_wakeup: &ui_wakeup,
+    };
+    if clipboard_only {
+        loop {
+            clipboard_cleanup.report(confidential_scrubber.poll_and_scrub_due(&platform, || {
+                let (dataset, vault, _) = engine.snapshot_handle().live_epochs();
+                (dataset, vault)
+            }));
+            let wake = match confidential_scrubber.time_until_due(Instant::now()) {
+                Some(wait) => wake_rx.recv_timeout(wait).map(|_| ()),
+                None => wake_rx
+                    .recv()
+                    .map(|_| ())
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            if wake == Err(mpsc::RecvTimeoutError::Disconnected) {
+                return;
+            }
+        }
+    }
     clear_stale_single_instance_wakeup(&data_dir);
     let start = Instant::now();
     let mut last_vault_sweep = start
@@ -270,8 +330,6 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
         }
 
         let now = Instant::now();
-        let _ = confidential_scrubber.poll_and_scrub_due(&platform);
-
         if should_poll_wakeup_fallback(has_native_wakeup_listener)
             && let Some(signal) = poll_single_instance_wakeup(&data_dir)
         {
@@ -293,6 +351,10 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
                 trigger_ui_wakeup(&ui_wakeup);
             }
         }
+        clipboard_cleanup.report(confidential_scrubber.poll_and_scrub_due(&platform, || {
+            let (dataset, vault, _) = engine.snapshot_handle().live_epochs();
+            (dataset, vault)
+        }));
 
         let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
         let cfg_now = config.load();
@@ -471,6 +533,8 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber.clone(),
+            pending_toast: Arc::new(Mutex::new(None)),
+            clipboard_only: false,
             update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
@@ -492,7 +556,19 @@ mod tests {
         assert!(handle.needs_respawn());
 
         // 2. Subsequent ScrubberArmed signal self-heals and spawns the real maintenance thread.
-        scrubber.arm("synthetic-secret-token", None);
+        assert!(
+            scrubber
+                .write_and_arm(
+                    (cbx_domain::DatasetEpoch(1), cbx_domain::VaultEpoch(1)),
+                    || Ok(cbx_platform::ClipboardWriteReceipt {
+                        sequence: 7,
+                        owner: 1
+                    }),
+                    || Ok(()),
+                    |_| Ok(false)
+                )
+                .is_ok()
+        );
         assert!(handle.send(MaintenanceSignal::ScrubberArmed));
         assert!(handle.actor.is_running());
         assert!(!handle.needs_respawn());
@@ -536,6 +612,8 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber,
+            pending_toast: Arc::new(Mutex::new(None)),
+            clipboard_only: false,
             update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
@@ -598,6 +676,8 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber,
+            pending_toast: Arc::new(Mutex::new(None)),
+            clipboard_only: false,
             update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,

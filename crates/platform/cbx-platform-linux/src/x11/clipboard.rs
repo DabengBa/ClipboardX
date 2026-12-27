@@ -18,7 +18,8 @@ use cbx_platform_shared::{
 };
 #[cfg(target_os = "linux")]
 use cbx_platform_shared::{
-    execute_suppressed_clear, execute_suppressed_write, execute_suppressed_write_batch,
+    ClipboardWriteReceipt, execute_suppressed_clear, execute_suppressed_write,
+    execute_suppressed_write_batch,
 };
 
 /// Isolated Linux X11 clipboard reading, writing, and event-driven change monitoring backend.
@@ -32,6 +33,35 @@ impl LinuxX11ClipboardBackend {
 }
 
 impl ClipboardBackend for LinuxX11ClipboardBackend {
+    #[cfg(target_os = "linux")]
+    fn write_owned_confidential_text(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        if expected.is_some() {
+            return Err(PlatformError::unsupported(
+                "X11 clipboard does not support conditional credential replacement".to_owned(),
+            ));
+        }
+        crate::ffi::x11_clipboard::write_owned_confidential_text(secret)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<bool, PlatformError> {
+        if restore.is_some() {
+            return Err(PlatformError::unsupported(
+                "X11 clipboard does not support conditional restoration".to_owned(),
+            ));
+        }
+        crate::ffi::x11_clipboard::finish_confidential_write(receipt)
+    }
     fn detect_watch_mode(&self) -> ClipboardWatchMode {
         #[cfg(target_os = "linux")]
         {

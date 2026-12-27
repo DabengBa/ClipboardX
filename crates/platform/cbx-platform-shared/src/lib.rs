@@ -21,6 +21,8 @@ pub use audio_cue::{
     AUDIO_CUE_COOLDOWN_MS, AUDIO_CUE_SAMPLE_RATE_HZ, AUDIO_CUE_WAKEUP_PILOT_MS, AudioCueThrottle,
     sound_cue_pcm_bytes, sound_cue_wav_bytes, try_acquire_global_audio_cue_slot,
 };
+pub use clipboard::ConfidentialWrite;
+pub use clipboard::OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT;
 pub use clipboard::{
     AtomicClipboardTextSnapshot, AtomicTextResolution, AtomicTextSnapshotResult,
     AutofillTargetDriver, CANONICAL_HANDLED_CLIPBOARD_FORMATS, CLIPBOARD_LOCK_MAX_ATTEMPTS,
@@ -50,14 +52,15 @@ pub use clipboard::{
     detect_corrupted_windows_plain_text, dimensions_within_decode_budget,
     encode_gnome_copied_files_paths, encode_local_path_to_file_uri, encode_png_to_win32_dib,
     encode_rgba8_to_png, encode_uri_list_paths, execute_account_autofill, execute_secret_autofill,
-    execute_suppressed_clear, execute_suppressed_write, execute_suppressed_write_batch,
-    extract_visible_text_from_html, gate, has_deferred_word_link_formats, has_delay_saving_format,
-    has_substantive_html, has_substantive_rtf, html_codec, image_io,
-    is_clipboard_sequence_superseded, is_file_manager_app, is_forbidden_native_raw_format,
-    is_heavy_deferred_design_format, is_internal_paste_staging_path,
-    is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
-    is_macos_nsstring_within_byte_budget, is_macos_utf16_pasteboard_uti,
-    is_pasteboard_change_count_torn, is_private_browser_window_title, is_supported_image_file_path,
+    execute_secret_autofill_guarded, execute_suppressed_clear, execute_suppressed_write,
+    execute_suppressed_write_batch, extract_visible_text_from_html, gate,
+    has_deferred_word_link_formats, has_delay_saving_format, has_substantive_html,
+    has_substantive_rtf, html_codec, image_io, is_clipboard_sequence_superseded,
+    is_file_manager_app, is_forbidden_native_raw_format, is_heavy_deferred_design_format,
+    is_internal_paste_staging_path, is_linux_confidential_target_name,
+    is_macos_confidential_pasteboard_type, is_macos_nsstring_within_byte_budget,
+    is_macos_utf16_pasteboard_uti, is_pasteboard_change_count_torn,
+    is_private_browser_window_title, is_supported_image_file_path,
     is_windows_confidential_format_value, is_windows_dword_flag_confidential_format,
     is_windows_presence_confidential_format, is_windows_style_file_path,
     linux_x11_emitted_confidential_markers, load_image_file_as_png_bytes,
@@ -76,6 +79,7 @@ pub use clipboard::{
     trim_utf8_bytes_to_char_boundary, utf8, validate_macos_richtext_write_outcome, watcher,
     windows_emitted_confidential_markers, windows_privacy_rule_kind, wrap_windows_cf_html,
 };
+pub use clipboard::{CONFIDENTIAL_CLIPBOARD_TTL, ClipboardWriteReceipt};
 pub use desktop::{
     BRAND_TRAY_ICON_PNG, BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, DesktopCapabilityChangeSink,
     DesktopCapabilitySubscription, FileSingleInstanceLock, SINGLE_INSTANCE_LOCK_FILE_NAME,

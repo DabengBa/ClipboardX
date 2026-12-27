@@ -40,8 +40,8 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
         PlatformError,
     };
     use cbx_platform::{
-        CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
-        SelfWriteSuppressor,
+        CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ClipboardWriteReceipt,
+        ForegroundWindowProbe, SelfWriteSuppressor,
     };
 
     struct InMemoryTestClipboard {
@@ -51,6 +51,45 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
     }
 
     impl ClipboardBackend for InMemoryTestClipboard {
+        fn write_owned_confidential_text(
+            &self,
+            secret: &str,
+            expected: Option<u64>,
+            suppressor: &SelfWriteSuppressor,
+        ) -> Result<ClipboardWriteReceipt, PlatformError> {
+            let mut batch = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
+            if expected.is_some() && self.sequence_number() != expected {
+                return Err(PlatformError::clipboard(
+                    "test clipboard changed".to_owned(),
+                ));
+            }
+            *batch = Some(ClipboardWriteBatch::confidential_text(secret));
+            let sequence = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            suppressor.suppress_observed_sequence(Some(sequence));
+            Ok(ClipboardWriteReceipt { sequence, owner: 1 })
+        }
+
+        fn finish_confidential_write(
+            &self,
+            receipt: ClipboardWriteReceipt,
+            restore: Option<&ClipboardWriteBatch>,
+            suppressor: &SelfWriteSuppressor,
+        ) -> Result<bool, PlatformError> {
+            let mut batch = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
+            if self.sequence_number() != Some(receipt.sequence) || receipt.owner != 1 {
+                return Ok(false);
+            }
+            *batch = restore.cloned();
+            let sequence = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            suppressor.suppress_observed_sequence(Some(sequence));
+            Ok(true)
+        }
         fn sequence_number(&self) -> Option<u64> {
             Some(self.seq.load(Ordering::Acquire))
         }

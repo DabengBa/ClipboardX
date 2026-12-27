@@ -214,6 +214,15 @@ impl NativeChangeProcessor {
         }
 
         let win_info = (self.foreground_probe)();
+        if self.gate.should_skip_capture_with_os_marker(
+            win_info.app_name.as_deref(),
+            win_info.app_id.as_deref(),
+            win_info.window_title.as_deref(),
+            &[],
+            false,
+        ) {
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+        }
         let static_backoff = clipboard_backoff_ms_for_window(
             win_info.app_name.as_deref(),
             win_info.app_id.as_deref(),
@@ -351,11 +360,10 @@ impl NativeChangeProcessor {
                     entry_seq,
                 );
             }
-            Err(reason) => {
+            Err(_) => {
                 tracing::warn!(
                     seq = ?entry_seq,
                     format_count = last_format_count,
-                    reason = %reason,
                     "clipboard capture retries exhausted"
                 );
                 return (ClipboardCaptureOutcome::RetryableFailure, entry_seq);

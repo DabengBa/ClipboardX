@@ -759,6 +759,20 @@ impl HoverPreviewPopupView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        self.copy_micro_chip_with(id, label, copied_key, palette, cx, move |this, cx| {
+            this.copy_text_with_feedback(id, payload.clone(), cx)
+        })
+    }
+
+    pub(super) fn copy_micro_chip_with(
+        &self,
+        id: &'static str,
+        label: &str,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+        copy: impl Fn(&mut Self, &mut Context<'_, Self>) + 'static,
+    ) -> AnyElement {
         let is_copied = copied_key == Some(id);
         div()
             .id(id)
@@ -783,7 +797,7 @@ impl HoverPreviewPopupView {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.copy_text_with_feedback(id, payload.clone(), cx);
+                copy(this, cx);
             }))
             .child(if is_copied {
                 format!("{} ✓", t!("preview.copied"))

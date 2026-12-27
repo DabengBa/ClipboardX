@@ -9,7 +9,7 @@ const TOTP_STEP_SECS: u64 = 30;
 const TOTP_DIGITS_MOD: u32 = 1_000_000;
 
 /// Evaluated 6-digit TOTP token and countdown window for a given UNIX timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct TotpSnapshot {
     /// Raw 6-digit string suitable for clipboard copy or autofill (`"482910"`).
     pub digits: String,
@@ -238,7 +238,7 @@ mod tests {
         let uri = format!("otpauth://totp/GitHub:dev@example.com?secret={seed_b32}&issuer=GitHub");
         assert!(has_valid_totp_secret(&uri));
         assert_eq!(
-            evaluate_totp_at(&uri, 1_234_567_890).map(|s| s.digits),
+            evaluate_totp_at(&uri, 1_234_567_890).map(|mut s| std::mem::take(&mut s.digits)),
             Some("005924".to_owned())
         );
 

@@ -81,7 +81,7 @@ impl Render for HistoryPanel {
         let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
-        let pre =
+        let mut pre =
             self.prepare_history_render(&cfg, drawer.slim_visual, drawer.is_accounts, window, cx);
         let layout = self.compute_history_layout_metrics(
             &cfg,
@@ -90,12 +90,6 @@ impl Render for HistoryPanel {
             &drawer,
             pre.vault_unlocked,
         );
-
-        let count_text = if drawer.is_accounts {
-            cbx_config::t!("vault.count_entries", count = self.total_count).to_string()
-        } else {
-            cbx_config::t!("search.count_items", count = self.total_count).to_string()
-        };
 
         self.sync_preview_cache_load(layout.show_right, window, cx);
         let cached_image = self.selected_item.as_ref().and_then(|item| {
@@ -119,6 +113,21 @@ impl Render for HistoryPanel {
             ))
         } else {
             None
+        };
+
+        if pre.vault_unlocked {
+            let (dataset, vault, _) = self.ports.query().live_epochs();
+            if self.vault_view_epoch != (dataset, vault) {
+                self.sync_vault_view_epoch(window, cx);
+                pre.vault_unlocked = false;
+                right_pane = None;
+            }
+        }
+
+        let count_text = if drawer.is_accounts {
+            cbx_config::t!("vault.count_entries", count = self.total_count).to_string()
+        } else {
+            cbx_config::t!("search.count_items", count = self.total_count).to_string()
         };
 
         let chrome = PanelChromeCtx {
@@ -274,6 +283,7 @@ impl HistoryPanel {
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
         let is_paused = self.ports.capture().is_paused();
+        self.sync_vault_view_epoch(window, cx);
         let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
         if !vault_unlocked
             && (self.vault_ui.editor_open

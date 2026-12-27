@@ -396,9 +396,22 @@ impl PlatformBundle {
     /// Atomically writes sensitive credential text (vault passwords, TOTP codes, autofill secrets)
     /// to the OS clipboard with platform-standard confidential/history-exclusion markers and
     /// internal self-write loop suppression.
-    pub fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
-        let batch = ClipboardWriteBatch::confidential_text(secret);
-        self.clipboard.write_batch(&batch, &self.suppressor)
+    pub fn write_confidential_text(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        self.clipboard
+            .write_owned_confidential_text(secret, expected, &self.suppressor)
+    }
+
+    pub fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+    ) -> Result<bool, PlatformError> {
+        self.clipboard
+            .finish_confidential_write(receipt, restore, &self.suppressor)
     }
 
     /// Clears the OS clipboard under self-write suppression.
@@ -594,6 +607,7 @@ impl PlatformBundle {
                 ..QuirkPlan::default()
             },
             None,
+            &|| Ok(()),
         )
     }
 
@@ -601,6 +615,7 @@ impl PlatformBundle {
         &self,
         plan: QuirkPlan,
         target: Option<ForegroundWindowToken>,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
@@ -655,6 +670,7 @@ impl PlatformBundle {
         if target.is_none() {
             return self.send_ordinary_paste(shortcut, None);
         }
+        authorize()?;
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(
@@ -809,6 +825,26 @@ impl PlatformBundle {
         )
     }
 
+    pub fn autofill_secret_guarded(
+        &self,
+        foreground: Option<ForegroundWindowToken>,
+        secret: &VaultSecretDetail,
+        action: AutofillAction,
+        restore_clipboard: bool,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
+        write: &ConfidentialWrite<'_>,
+    ) -> Result<(), ClipboardXError> {
+        execute_secret_autofill_guarded(
+            self,
+            foreground,
+            secret,
+            action,
+            restore_clipboard,
+            authorize,
+            write,
+        )
+    }
+
     /// Executes vault credential autofill from a full [`VaultEntry`].
     pub fn autofill_entry(
         &self,
@@ -859,28 +895,28 @@ impl AutofillTargetDriver for PlatformBundle {
         self.probe_sensitive_input(target)
     }
 
-    fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
-        self.read_clipboard_snapshot()
+    fn clipboard_sequence(&self) -> Option<u64> {
+        self.clipboard.sequence_number()
     }
 
     fn read_clipboard_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
         self.read_clipboard_batch_snapshot()
     }
 
-    fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        self.write_clipboard(payload)
+    fn write_confidential_text(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        self.write_confidential_text(secret, expected)
     }
 
-    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        self.write_clipboard_batch(batch)
-    }
-
-    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
-        self.write_confidential_text(secret)
-    }
-
-    fn clear_clipboard(&self) -> Result<(), PlatformError> {
-        self.clear_clipboard()
+    fn finish_confidential_write(
+        &self,
+        receipt: ClipboardWriteReceipt,
+        restore: Option<&ClipboardWriteBatch>,
+    ) -> Result<bool, PlatformError> {
+        self.finish_confidential_write(receipt, restore)
     }
 
     fn restore_and_verify_autofill_target(
@@ -926,18 +962,35 @@ impl AutofillTargetDriver for PlatformBundle {
         &self,
         target: Option<ForegroundWindowToken>,
     ) -> Result<(), PlatformError> {
+        self.paste_authorized(target, &|| Ok(()))
+    }
+
+    fn paste_authorized(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
         require_vault_autofill_plan(self.probe_sensitive_input(target), target, false)?;
         let caps = self.capabilities();
         let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
         // Inside, after the modifier-release wait and immediately before injection, the bundle
         // re-verifies `target` (when provided) so focus changes during the wait cannot misdirect.
-        self.simulate_paste_with_plan(plan, target)
+        self.simulate_paste_with_plan(plan, target, authorize)
     }
 
     fn simulate_key_tap(
         &self,
         key: SimulatedKey,
         target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError> {
+        self.key_tap_authorized(key, target, &|| Ok(()))
+    }
+
+    fn key_tap_authorized(
+        &self,
+        key: SimulatedKey,
+        target: Option<ForegroundWindowToken>,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         let target =
             require_vault_autofill_plan(self.probe_sensitive_input(target), target, false)?.target;
@@ -974,6 +1027,7 @@ impl AutofillTargetDriver for PlatformBundle {
         if self.system.is_secure_event_input_enabled() {
             return Err(PlatformError::SecureInputBlocked);
         }
+        authorize()?;
         match self.input.send_native_key_tap(key) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(

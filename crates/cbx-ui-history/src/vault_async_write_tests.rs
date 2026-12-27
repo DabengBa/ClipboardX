@@ -178,7 +178,7 @@ mod tests {
             let Some(row_meta) = row_meta else {
                 panic!("expected seeded row metadata");
             };
-            let Ok(secret) = runtime.history().load_vault_secret(seeded_id) else {
+            let Ok(secret) = runtime.engine.load_vault_secret(seeded_id) else {
                 panic!("expected seeded vault secret");
             };
             let latch = pause_engine_writer(&runtime, Duration::from_secs(3));
@@ -230,6 +230,27 @@ mod tests {
 
         // --- Scenario 3: Slow writer + non-blocking vault delete + duplicate click guard ---
         {
+            vcx.update(|_, cx| {
+                panel.update(cx, |p, cx| {
+                    p.refresh_items(cx);
+                });
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                panel.update(cx, |p, cx| {
+                    p.run_single_flight_query_for_test(cx, false, None, false);
+                    assert!(p.rows.iter().any(|row| {
+                        matches!(row, crate::RowEntry::Vault(entry) if entry.id == seeded_id)
+                    }));
+                    let (dataset, vault, _) = p.query_coordinator.applied_epochs();
+                    assert!(
+                        p.ports
+                            .query()
+                            .authorize_vault_access(seeded_id, dataset, vault)
+                    );
+                });
+            });
+
             let latch = pause_engine_writer(&runtime, Duration::from_secs(3));
             let ui_t0 = Instant::now();
             vcx.update(|_, cx| {

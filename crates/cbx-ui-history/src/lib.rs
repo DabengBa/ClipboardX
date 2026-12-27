@@ -327,6 +327,7 @@ pub struct HistoryPanel {
     pub(crate) search_debounce_task: Option<Task<()>>,
     pub(crate) list_invalid_regex: Option<String>,
     pub(crate) list_query_error: Option<String>,
+    vault_view_epoch: (cbx_domain::DatasetEpoch, cbx_domain::VaultEpoch),
     pub(crate) query_coordinator: SingleFlightQueryCoordinator,
     pub(crate) query_task: Option<Task<()>>,
     pub(crate) fetch_limit: usize,
@@ -577,7 +578,9 @@ impl HistoryPanel {
         let initial_stride =
             cfg.scaled_list_row_stride_for(cbx_domain::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
 
+        let (dataset_epoch, vault_epoch, _) = ports.query().live_epochs();
         let mut panel = Self {
+            vault_view_epoch: (dataset_epoch, vault_epoch),
             ports,
             images,
             on_request,

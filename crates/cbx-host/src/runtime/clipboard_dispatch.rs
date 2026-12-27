@@ -5,12 +5,12 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use cbx_domain::AutofillAction;
+use cbx_domain::{AutofillAction, DatasetEpoch, VaultEpoch};
 use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, VaultEntryId,
 };
 use cbx_engine::CoreEngineActor;
-use cbx_platform::PlatformBundle;
+use cbx_platform::{ClipboardWriteReceipt, PlatformBundle};
 
 use super::maintenance_worker::{MaintenanceSignal, MaintenanceWorkerHandle};
 use super::paste_executor::VaultAutofillRequest;
@@ -30,6 +30,54 @@ pub struct ClipboardDispatch {
     pub ui_wakeup: UiWakeupSlot,
 }
 
+#[derive(Clone)]
+pub(super) struct ConfidentialClipboardWriter {
+    platform: Arc<PlatformBundle>,
+    scrubber: ConfidentialClipboardScrubber,
+    maintenance_worker: Option<MaintenanceWorkerHandle>,
+}
+
+impl ConfidentialClipboardWriter {
+    pub(super) fn check_open(&self) -> Result<(), PlatformError> {
+        self.scrubber.check_open()
+    }
+
+    pub(super) fn write(
+        &self,
+        secret: &str,
+        expected: Option<u64>,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
+        epochs: (DatasetEpoch, VaultEpoch),
+    ) -> Result<ClipboardWriteReceipt, PlatformError> {
+        let unavailable = || {
+            PlatformError::clipboard(
+                "confidential clipboard auto-clear worker unavailable".to_owned(),
+            )
+        };
+        let worker = self.maintenance_worker.as_ref().ok_or_else(unavailable)?;
+        worker.ensure_running().map_err(|err| {
+            tracing::warn!(error = %err, "confidential clipboard worker unavailable");
+            unavailable()
+        })?;
+        self.scrubber.write_and_arm(
+            epochs,
+            || {
+                authorize()?;
+                self.platform.write_confidential_text(secret, expected)
+            },
+            || {
+                authorize()?;
+                if worker.send(MaintenanceSignal::ScrubberArmed) {
+                    Ok(())
+                } else {
+                    Err(unavailable())
+                }
+            },
+            |receipt| self.platform.finish_confidential_write(receipt, None),
+        )
+    }
+}
+
 impl ClipboardDispatch {
     pub fn paste_executor(&self) -> &PasteExecutor {
         &self.paste_executor
@@ -43,34 +91,43 @@ impl ClipboardDispatch {
         self.platform.write_clipboard(payload)
     }
 
-    pub fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
-        if let Some(ref worker) = self.maintenance_worker {
-            worker.ensure_running().map_err(|err| {
-                tracing::warn!(
-                    error = %err,
-                    "refusing confidential clipboard write: background maintenance scrubber unavailable"
-                );
-                PlatformError::clipboard(format!(
-                    "confidential clipboard auto-clear worker unavailable: {err}"
-                ))
-            })?;
+    pub fn write_confidential_text(
+        &self,
+        secret: &str,
+        authorize: &dyn Fn() -> Result<(), PlatformError>,
+        epochs: (DatasetEpoch, VaultEpoch),
+    ) -> Result<(), PlatformError> {
+        self.confidential_writer()
+            .write(secret, None, authorize, epochs)
+            .map(|_| ())
+    }
+
+    fn confidential_writer(&self) -> ConfidentialClipboardWriter {
+        ConfidentialClipboardWriter {
+            platform: Arc::clone(&self.platform),
+            scrubber: self.confidential_scrubber.clone(),
+            maintenance_worker: self.maintenance_worker.clone(),
         }
-        self.platform.write_confidential_text(secret)?;
-        let seq = self.platform.clipboard.sequence_number();
-        self.confidential_scrubber.arm(secret, seq);
-        if let Some(ref worker) = self.maintenance_worker
-            && !worker.send(MaintenanceSignal::ScrubberArmed)
+    }
+
+    pub fn revoke_confidential_clipboard(&self) {
+        if let Err(err) = self
+            .confidential_scrubber
+            .poll_and_scrub_due(&self.platform, || {
+                let (dataset, vault, _) = self.engine.snapshot_handle().live_epochs();
+                (dataset, vault)
+            })
         {
-            tracing::warn!(
-                "maintenance worker disconnected right after confidential write; clearing clipboard immediately"
+            super::push_toast_to_slot(
+                &self.pending_toast,
+                &self.ui_tx,
+                &self.ui_wakeup,
+                err.to_string(),
             );
-            let _ = self.platform.clear_clipboard();
-            self.confidential_scrubber.disarm();
-            return Err(PlatformError::clipboard(
-                "confidential clipboard auto-clear worker unavailable".to_owned(),
-            ));
+            if let Some(worker) = &self.maintenance_worker {
+                worker.send(MaintenanceSignal::ScrubberArmed);
+            }
         }
-        Ok(())
     }
 
     pub fn dispatch_auto_paste(
@@ -110,8 +167,12 @@ impl ClipboardDispatch {
         action: AutofillAction,
         restore_clipboard: bool,
         sound_on_paste: bool,
-        session: super::paste_executor::PasteSessionGuard,
+        authorization: (
+            (DatasetEpoch, VaultEpoch),
+            super::paste_executor::PasteSessionGuard,
+        ),
     ) {
+        let (epochs, session) = authorization;
         self.paste_executor
             .enqueue_vault_autofill(VaultAutofillRequest {
                 engine: self.engine.clone(),
@@ -121,6 +182,8 @@ impl ClipboardDispatch {
                 action,
                 restore: restore_clipboard,
                 sound_on_paste,
+                epochs,
+                confidential_writer: self.confidential_writer(),
                 session,
                 toast_slot: Arc::clone(&self.pending_toast),
                 ui_tx: self.ui_tx.clone(),

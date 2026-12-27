@@ -92,12 +92,19 @@ pub(crate) fn is_hover_resize_guard_active(
     now.saturating_duration_since(armed_at) < HOVER_RESIZE_FALLBACK_GUARD
 }
 
+#[derive(Clone)]
+pub(crate) struct VaultHoverAccess {
+    pub(crate) authorize: Rc<dyn Fn() -> bool>,
+    pub(crate) copy_username: Rc<dyn Fn() -> Result<bool, cbx_domain::ClipboardXError>>,
+}
+
 /// Borderless smart hover preview window:
 /// - Positioned without stealing OS foreground focus so scrubbing list rows keeps search typing active;
 /// - Pre-activates on pointer entry while ClipboardX is foreground so drag-to-select highlights cleanly
 ///   and `Ctrl`/`Cmd+C` copies selected snippets silently without polluting clipboard history;
 /// - Supports smooth mouse-wheel zoom in/out across all card types with middle-click / pill reset.
 pub struct HoverPreviewPopupView {
+    pub(crate) vault_access: Option<VaultHoverAccess>,
     pub(super) port: Rc<dyn HoverPreviewPort>,
     pub(super) spec: HoverPreviewSpec,
     pub(super) selectable_text: Entity<TextareaState>,
@@ -149,6 +156,7 @@ impl HoverPreviewPopupView {
         focus_raw_handle(&text_focus, window, cx);
         cx.notify();
         Self {
+            vault_access: None,
             port,
             spec,
             selectable_text,
@@ -309,6 +317,7 @@ impl HoverPreviewPopupView {
         self.resize_pointer_guard = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
+        self.vault_access = None;
         sync_readonly_textarea(&self.selectable_text, "", window, cx);
         let placeholder = empty_hover_preview_content();
         let previous = std::mem::replace(&mut self.spec.content, placeholder);
@@ -401,7 +410,14 @@ impl HoverPreviewPopupView {
             );
             return;
         }
-        let key_shared: SharedString = key.into();
+        self.mark_copy_feedback(key.into(), cx);
+    }
+
+    pub(super) fn mark_copy_feedback(
+        &mut self,
+        key_shared: SharedString,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.copied_feedback = Some((key_shared, Instant::now()));
         cx.notify();
 
@@ -435,6 +451,13 @@ impl HoverPreviewPopupView {
 
 impl Render for HoverPreviewPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self
+            .vault_access
+            .as_ref()
+            .is_some_and(|access| !(access.authorize)())
+        {
+            let _ = self.clear_for_standby_or_lock(window, cx);
+        }
         let palette = self.cached_palette.clone();
         let geom = self.spec.geometry;
         let copied_key = self.active_copied_key();
@@ -539,7 +562,7 @@ impl Render for HoverPreviewPopupView {
     }
 }
 
-fn empty_hover_preview_content() -> HoverPreviewContent {
+pub(crate) fn empty_hover_preview_content() -> HoverPreviewContent {
     let item = ClipItem {
         summary: ClipSummary {
             id: ClipItemId(0),

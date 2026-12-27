@@ -25,6 +25,7 @@ use cbx_ui_history::{HoverPreviewContent, HoverPreviewRequest};
 /// Precomputed geometry, placement, and bounds shared by the hover preview open paths.
 pub(super) struct HoverPreviewOpenCtx {
     pub(super) content: HoverPreviewContent,
+    pub(super) vault_access: Option<crate::hover_preview::VaultHoverAccess>,
     pub(super) geom: HoverCardGeometry,
     pub(super) placement: HoverPopupPlacement,
     pub(super) layout_input: HoverPopupLayoutInput,
@@ -83,6 +84,29 @@ fn resolve_initial_hover_preview_bounds(
 }
 
 impl ShellController {
+    /// Immediately hides and scrubs all auxiliary popups (hover preview and external context
+    /// menu) whenever the vault locks so no decrypted metadata or preview stays resident.
+    pub(super) fn on_vault_locked_cleanup(&mut self, cx: &mut App) {
+        self.close_hover_preview(cx);
+        self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
+        self.close_external_context_menu(cx);
+    }
+
+    /// Revokes auxiliary windows when the vault generation changes, including when lock and
+    /// unlock arrive in the same UI batch.
+    pub(super) fn sync_vault_lock_transition(&mut self, currently_unlocked: bool, cx: &mut App) {
+        let (dataset, vault, _) = self.ports.query().live_epochs();
+        let previous = std::mem::replace(&mut self.last_vault_epochs, (dataset, vault));
+        let stale_vault_hover = !currently_unlocked
+            && self
+                .hover_preview_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).holds_vault_content());
+        if previous != (dataset, vault) || stale_vault_hover {
+            self.on_vault_locked_cleanup(cx);
+        }
+    }
+
     /// Updates the pooled hover preview window when it is already open; returns `true` when the
     /// request was handled and the caller should not open a fresh popup window.
     pub(super) fn try_update_existing_hover_preview(
@@ -120,7 +144,10 @@ impl ShellController {
         };
         let ok = handle
             .update(cx, |_, win, cx| {
-                view.update(cx, |v, cx| v.update_spec(spec, animate_entrance, win, cx));
+                view.update(cx, |v, cx| {
+                    v.vault_access = ctx.vault_access.clone();
+                    v.update_spec(spec, animate_entrance, win, cx);
+                });
             })
             .is_ok();
         if ok {
@@ -204,33 +231,45 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
         let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
-        let initial_spec = HoverPreviewSpec {
+        let mut initial_spec = HoverPreviewSpec {
             content: ctx.content,
             geometry: ctx.geom,
             opened_on_left: initial_on_left,
             anchor_row_center_y: ctx.row_center_y,
         };
+        let vault_access = ctx.vault_access;
+        let pending_vault_access = vault_access.clone();
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
+            if vault_access
+                .as_ref()
+                .is_some_and(|access| !(access.authorize)())
+            {
+                initial_spec.content = crate::hover_preview::empty_hover_preview_content();
+            }
             opened_native_writer.set(bind_gpui_popup_window_role(
                 &plat_register,
                 WindowRole::HoverPreview,
                 window,
             ));
             let view = cx.new(|cx| {
-                HoverPreviewPopupView::new(hover_port, initial_spec, hover_op_gen, window, cx)
-                    .with_activation_observer(
-                        Rc::new(move || {
-                            let _ = focus_tx.send(crate::ShellAction::FocusFactsChanged);
-                            wake_focus();
-                        }),
-                        window,
-                        cx,
-                    )
-                    .with_pointer_observer(Rc::new(move |inside| {
-                        let _ = ptr_tx.send(crate::ShellAction::HoverPreviewPointerChanged(inside));
-                        wake_ptr();
-                    }))
+                let mut view =
+                    HoverPreviewPopupView::new(hover_port, initial_spec, hover_op_gen, window, cx)
+                        .with_activation_observer(
+                            Rc::new(move || {
+                                let _ = focus_tx.send(crate::ShellAction::FocusFactsChanged);
+                                wake_focus();
+                            }),
+                            window,
+                            cx,
+                        )
+                        .with_pointer_observer(Rc::new(move |inside| {
+                            let _ =
+                                ptr_tx.send(crate::ShellAction::HoverPreviewPointerChanged(inside));
+                            wake_ptr();
+                        }));
+                view.vault_access = vault_access;
+                view
             });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, 12.0, window, cx)
@@ -263,6 +302,9 @@ impl ShellController {
                 if let (Ok(handle), Some(view)) = (opened, built_view) {
                     let any_handle: AnyWindowHandle = handle.into();
                     if gen_cell.get() != open_token
+                        || pending_vault_access
+                            .as_ref()
+                            .is_some_and(|access| !(access.authorize)())
                         || shell.main_window_hidden
                         || shell.context_popup_window.is_some()
                         || shell.context_popup_opening

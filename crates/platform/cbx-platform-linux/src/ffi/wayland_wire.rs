@@ -384,9 +384,9 @@ impl<'a> WlPayloadCursor<'a> {
 
 /// Converts a list of `(mime, bytes)` pairs into an O(1) lookup map while preserving offer order.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn index_mime_entries(
-    entries: Vec<(String, Vec<u8>)>,
-) -> (Vec<String>, HashMap<String, Vec<u8>>) {
+pub(crate) fn index_mime_entries<T>(
+    entries: Vec<(String, T)>,
+) -> (Vec<String>, HashMap<String, T>) {
     let mut order = Vec::with_capacity(entries.len());
     let mut map = HashMap::with_capacity(entries.len());
     for (mime, bytes) in entries {

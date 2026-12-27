@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use super::super::wayland_wire::{
     DC_DEVICE_EVT_DATA_OFFER, DC_DEVICE_EVT_SELECTION, DC_DEVICE_REQ_SET_SELECTION,
@@ -120,7 +121,10 @@ fn counterexample_cancelled_source_late_send_drains_fd_and_never_freezes_next_pa
     assert!(
         cmd_tx
             .send(SourceCommand::Set {
-                entries: vec![("text/plain;charset=utf-8".to_owned(), b"first".to_vec())],
+                entries: vec![(
+                    "text/plain;charset=utf-8".to_owned(),
+                    Zeroizing::new(b"first".to_vec())
+                )],
                 reply: reply1_tx,
             })
             .is_ok()
@@ -165,7 +169,7 @@ fn counterexample_cancelled_source_late_send_drains_fd_and_never_freezes_next_pa
             .send(SourceCommand::Set {
                 entries: vec![(
                     "text/plain;charset=utf-8".to_owned(),
-                    b"hello-wayland".to_vec(),
+                    Zeroizing::new(b"hello-wayland".to_vec()),
                 )],
                 reply: reply2_tx,
             })
@@ -207,8 +211,11 @@ fn counterexample_large_concurrent_multi_mime_sends_do_not_head_of_line_block() 
         cmd_tx
             .send(SourceCommand::Set {
                 entries: vec![
-                    ("text/plain;charset=utf-8".to_owned(), payload.clone()),
-                    ("text/plain".to_owned(), payload.clone()),
+                    (
+                        "text/plain;charset=utf-8".to_owned(),
+                        Zeroizing::new(payload.clone())
+                    ),
+                    ("text/plain".to_owned(), Zeroizing::new(payload.clone())),
                 ],
                 reply: reply_tx,
             })
