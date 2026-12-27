@@ -1036,3 +1036,46 @@ impl AutofillTargetDriver for PlatformBundle {
         }
     }
 }
+
+/// Reserves a quiescent installed Windows executable against concurrent launches.
+pub fn lock_windows_install_image(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "windows")]
+    {
+        cbx_platform_win::system::lock_install_image(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Places a new Windows image or replaces an existing one with a same-volume backup.
+pub fn replace_windows_install_image(
+    target: &std::path::Path,
+    staged: &std::path::Path,
+    displaced: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        cbx_platform_win::system::replace_install_image(target, staged, displaced)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target, staged, displaced);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Checks the original Windows install registration before adopting a legacy installation.
+pub fn windows_registered_installation_matches(root: &std::path::Path) -> std::io::Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        cbx_platform_win::system::registered_installation_matches(root)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = root;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}

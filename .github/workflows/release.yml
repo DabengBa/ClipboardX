@@ -97,11 +97,16 @@ jobs:
         shell: bash
 
       - name: Build Linux release binaries in GLIBC 2.35 baseline container
+        id: linux-baseline
         if: runner.os == 'Linux'
+        env:
+          CBX_LINUX_BUILD_IMAGE: clipboardx-linux-glibc235:release
         run: |
           bash ./tools/linux-build/build-in-container.sh release
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
             ./target/release/${{ matrix.bin }}
+          image_id="$(docker image inspect --format '{{.Id}}' "$CBX_LINUX_BUILD_IMAGE")"
+          echo "image=$image_id" >> "$GITHUB_OUTPUT"
 
       - name: Build macOS release binaries (aarch64 + x86_64 on single runner)
         if: runner.os == 'macOS'
@@ -123,95 +128,15 @@ jobs:
           Remove-Item dist/ClipboardX.exe
 
           $ver = "${{ github.ref_name }}".TrimStart('v')
-          $nsi = @"
-          Unicode True
-          !include "MUI2.nsh"
-
-          Name "ClipboardX"
-          OutFile "dist\clipboardx-windows-x86_64-setup.exe"
-          InstallDir "`$LOCALAPPDATA\Programs\ClipboardX"
-          InstallDirRegKey HKCU "Software\ClipboardX" "InstallDir"
-          RequestExecutionLevel user
-          SetCompressor /SOLID lzma
-
-          !define MUI_ICON "assets\brand\clipboardx.ico"
-          !define MUI_UNICON "assets\brand\clipboardx.ico"
-          !define MUI_ABORTWARNING
-          !define MUI_FINISHPAGE_RUN "`$INSTDIR\ClipboardX.exe"
-
-          !insertmacro MUI_PAGE_DIRECTORY
-          !insertmacro MUI_PAGE_INSTFILES
-          !insertmacro MUI_PAGE_FINISH
-
-          !insertmacro MUI_UNPAGE_CONFIRM
-          !insertmacro MUI_UNPAGE_INSTFILES
-
-          !insertmacro MUI_LANGUAGE "SimpChinese"
-          !insertmacro MUI_LANGUAGE "English"
-
-          Section "ClipboardX" SecMain
-            ; Stop any running ClipboardX instance before overwriting the executable during upgrades.
-            nsExec::ExecToLog 'taskkill /F /IM ClipboardX.exe'
-            SetOutPath "`$INSTDIR"
-            File "/oname=ClipboardX.exe" "target\release\${{ matrix.bin }}"
-            File "assets\brand\clipboardx.ico"
-
-            WriteRegStr HKCU "Software\ClipboardX" "InstallDir" "`$INSTDIR"
-            WriteUninstaller "`$INSTDIR\Uninstall.exe"
-
-            CreateDirectory "`$SMPROGRAMS\ClipboardX"
-            CreateShortCut "`$SMPROGRAMS\ClipboardX\ClipboardX.lnk" "`$INSTDIR\ClipboardX.exe" "" "`$INSTDIR\ClipboardX.exe" 0
-            CreateShortCut "`$DESKTOP\ClipboardX.lnk" "`$INSTDIR\ClipboardX.exe" "" "`$INSTDIR\ClipboardX.exe" 0
-
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "DisplayName" "ClipboardX"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "DisplayVersion" "$ver"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "Publisher" "ClipboardX Contributors"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "DisplayIcon" "`$INSTDIR\ClipboardX.exe,0"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "InstallLocation" "`$INSTDIR"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "UninstallString" '"`$INSTDIR\Uninstall.exe"'
-            WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "NoModify" 1
-            WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX" "NoRepair" 1
-          SectionEnd
-
-          Section "Uninstall"
-            nsExec::ExecToLog 'taskkill /F /IM ClipboardX.exe'
-            Delete "`$INSTDIR\ClipboardX.exe"
-            Delete "`$INSTDIR\clipboardx.ico"
-            Delete "`$INSTDIR\Uninstall.exe"
-            RMDir "`$INSTDIR"
-
-            Delete "`$SMPROGRAMS\ClipboardX\ClipboardX.lnk"
-            RMDir "`$SMPROGRAMS\ClipboardX"
-            Delete "`$DESKTOP\ClipboardX.lnk"
-
-            DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ClipboardX"
-            DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardX"
-            DeleteRegKey HKCU "Software\ClipboardX"
-
-            ; Restore native Win+V by removing only 'V' from Explorer's DisabledHotkeys value.
-            ReadRegStr `$0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys"
-            StrCmp `$0 "" done_winv_cleanup
-            StrCpy `$1 ""
-            StrCpy `$2 0
-            loop_winv_cleanup:
-              StrCpy `$3 `$0 1 `$2
-              StrCmp `$3 "" end_winv_cleanup
-              StrCmp `$3 "V" skip_winv_char
-              StrCpy `$1 "`$1`$3"
-            skip_winv_char:
-              IntOp `$2 `$2 + 1
-              Goto loop_winv_cleanup
-            end_winv_cleanup:
-              StrCmp `$1 `$0 done_winv_cleanup
-              StrCmp `$1 "" delete_winv_value
-              WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys" `$1
-              Goto done_winv_cleanup
-            delete_winv_value:
-              DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "DisabledHotkeys"
-            done_winv_cleanup:
-          SectionEnd
-          "@
-          Set-Content -Path installer.nsi -Value $nsi -Encoding utf8BOM
+          cargo build --release -p cbx-host --example windows_setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $payload = (Resolve-Path "target/release/${{ matrix.bin }}").Path
+          $worker = (Resolve-Path "target/release/examples/windows_setup.exe").Path
+          python ./tools/windows-build/verify-pe-imports.py "$worker"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $icon = (Resolve-Path "assets/brand/clipboardx.ico").Path
+          $setupSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $payload).Hash
+          $setup = Join-Path (Get-Location).Path "dist/clipboardx-windows-x86_64-setup.exe"
           $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
           if (-not $makensis) {
             foreach ($cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
@@ -237,7 +162,9 @@ jobs:
           }
           & $makensis /VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $makensis /V2 installer.nsi
+          & $makensis /V2 "/DSETUP_PAYLOAD=$payload" "/DSETUP_PAYLOAD_SHA=$setupSha" `
+            "/DSETUP_WORKER=$worker" "/DSETUP_ICON=$icon" "/DSETUP_VERSION=$ver" `
+            "/DSETUP_OUTPUT=$setup" tools/windows-build/clipboardx-setup.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package macOS App Bundles (aarch64 + x86_64) & DMGs
@@ -314,6 +241,8 @@ jobs:
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
+        env:
+          CBX_LINUX_BASELINE_IMAGE: ${{ steps.linux-baseline.outputs.image }}
         run: |
           set -euo pipefail
           mkdir -p dist AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
@@ -327,20 +256,11 @@ jobs:
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
           chmod +x AppDir/usr/bin/clipboardx
 
-          # Bundle non-core XKB/XCB shared libraries into AppDir/usr/lib as fallback runtime dependencies
-          # so minimal distros without preinstalled libxkbcommon/libxcb-xkb still launch cleanly.
-          for bin_path in AppDir/usr/bin/clipboardx; do
-            ldd "$bin_path" | awk '/=> \// { print $3 }' | while read -r lib_path; do
-              base_name="$(basename "$lib_path")"
-              case "$base_name" in
-                libxkbcommon*.so*|libxcb*.so*|libXau.so*|libXdmcp.so*)
-                  if [ -f "$lib_path" ] && [ ! -e "AppDir/usr/lib/$base_name" ]; then
-                    cp -L "$lib_path" "AppDir/usr/lib/$base_name"
-                  fi
-                  ;;
-              esac
-            done
-          done
+          # Resolve fallback libraries against the same baseline as the application.
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace:ro" -v "$PWD/AppDir/usr/lib:/output" \
+            "$CBX_LINUX_BASELINE_IMAGE" bash /workspace/tools/linux-build/appimage-baseline.sh \
+            collect /workspace/AppDir/usr/bin/clipboardx /output
 
           if python3 -c "from PIL import Image; Image.open('assets/brand/app_icon_1024.png').resize((256, 256), Image.Resampling.LANCZOS).save('AppDir/clipboardx.png', 'PNG')" 2>/dev/null; then
             echo "Generated 256x256 AppImage PNG icon via Pillow"
@@ -399,6 +319,16 @@ jobs:
           echo "${RUNTIME_SHA256}  runtime-x86_64" | sha256sum -c -
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run --runtime-file ./runtime-x86_64 AppDir dist/clipboardx-linux-x86_64.AppImage
+
+      - name: Verify Linux AppImage on GLIBC 2.35
+        if: runner.os == 'Linux'
+        env:
+          CBX_LINUX_BASELINE_IMAGE: ${{ steps.linux-baseline.outputs.image }}
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace:ro" "$CBX_LINUX_BASELINE_IMAGE" \
+            bash /workspace/tools/linux-build/appimage-baseline.sh verify \
+            /workspace/dist/clipboardx-linux-x86_64.AppImage /workspace/target/release/${{ matrix.bin }}
 
       - uses: actions/upload-artifact@v4
         with:

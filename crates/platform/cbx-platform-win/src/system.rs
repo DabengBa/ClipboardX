@@ -817,6 +817,101 @@ impl SystemBackend for WinSystemBackend {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn lock_install_image(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const SHARE_READ_WRITE_DELETE: u32 = 7;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(SHARE_READ_WRITE_DELETE)
+        .open(path)
+}
+
+#[cfg(target_os = "windows")]
+pub fn replace_install_image(
+    target: &Path,
+    staged: &Path,
+    displaced: Option<&Path>,
+) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let target = wide(target);
+    let staged = wide(staged);
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW,
+    };
+    use windows::core::PCWSTR;
+
+    let result = if let Some(displaced) = displaced {
+        let displaced = wide(displaced);
+        // SAFETY: All paths are NUL-terminated UTF-16 buffers held across the call.
+        // Reserved pointers are null and all paths are on the destination volume.
+        unsafe {
+            ReplaceFileW(
+                PCWSTR(target.as_ptr()),
+                PCWSTR(staged.as_ptr()),
+                PCWSTR(displaced.as_ptr()),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        }
+    } else {
+        // SAFETY: Both paths are NUL-terminated UTF-16 buffers held across the call.
+        // Without REPLACE_EXISTING, an unexpectedly populated destination is an error.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(staged.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+    };
+    result.map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}
+
+#[cfg(target_os = "windows")]
+pub fn registered_installation_matches(root: &Path) -> io::Result<bool> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+
+    let mut value = [0u16; 1024];
+    let mut length = 2048u32;
+    // SAFETY: The writable UTF-16 buffer is 2048 bytes, matching the input length.
+    // The names are NUL-terminated and the hive is a predefined registry handle.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\ClipboardX"),
+            w!("InstallDir"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut length),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result.0 as i32));
+    }
+    let name = OsString::from_wide(value.split(|word| *word == 0).next().unwrap_or_default());
+    Ok(!name.is_empty() && std::fs::canonicalize(name)? == root)
+}
+
 #[cfg(test)]
 mod tests {
     use cbx_domain::SecretStorePolicy;

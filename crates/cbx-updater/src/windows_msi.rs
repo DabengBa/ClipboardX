@@ -23,6 +23,10 @@ const STAGE_PREFIX: &str = "staged-msi-handoff-";
 const READY_FILE: &str = "helper.ready";
 const PACKAGE: &str = "clipboardx-installer.msi";
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+/// Identifies the private directory owned by the per-user Windows Setup.
+pub const SETUP_STATE_DIR: &str = ".clipboardx-setup";
+/// Identifies compatible versions of the ownership marker used by Windows Setup.
+pub const SETUP_OWNER: &str = "ClipboardX managed setup 1\n";
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 fn install_error(err: impl std::fmt::Display) -> UpdaterError {
@@ -66,6 +70,41 @@ pub(crate) fn startup_blocked(data_dir: &Path) -> bool {
     false
 }
 
+fn reserve_managed_setup(install_image: &Path) -> Result<Option<File>, UpdaterError> {
+    if !install_image.is_absolute() {
+        return Err(UpdaterError::VerificationFailed);
+    }
+    let root = install_image
+        .parent()
+        .ok_or(UpdaterError::VerificationFailed)?;
+    let state = root.join(SETUP_STATE_DIR);
+    match fs::symlink_metadata(&state) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(install_error(error)),
+        _ => return Err(UpdaterError::VerificationFailed),
+    }
+    let owner = state.join("owner");
+    let lock = state.join("lock");
+    if !fs::symlink_metadata(&owner)
+        .map_err(install_error)?
+        .is_file()
+        || fs::read_to_string(&owner).map_err(install_error)? != SETUP_OWNER
+        || !fs::symlink_metadata(&lock)
+            .map_err(install_error)?
+            .is_file()
+    {
+        return Err(UpdaterError::VerificationFailed);
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .map_err(install_error)?;
+    file.try_lock().map_err(install_error)?;
+    Ok(Some(file))
+}
+
 pub(crate) fn handoff(
     staged: &StagedUpdate,
     current_exe: &Path,
@@ -97,6 +136,7 @@ pub(crate) fn handoff(
             .arg(selected_root)
             .arg(INSTALL_ARG)
             .arg(data_dir)
+            .arg(current_exe)
             .args([staged.version(), platform, digest, signature])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -140,7 +180,7 @@ pub(crate) fn handle_cli(args: &[String], system: &dyn SystemBackend) -> Option<
         let fields = args
             .get(pos + 1..)
             .ok_or(UpdaterError::VerificationFailed)?;
-        let [data, version, platform, digest, signature] = fields else {
+        let [data, installed, version, platform, digest, signature] = fields else {
             return Err(UpdaterError::VerificationFailed);
         };
         if !platform.starts_with("windows-") || !is_newer_semver(env!("CARGO_PKG_VERSION"), version)
@@ -161,6 +201,9 @@ pub(crate) fn handle_cli(args: &[String], system: &dyn SystemBackend) -> Option<
             }
             Ok(())
         };
+        // Reserve the installation before publishing READY, while the source process is still
+        // holding its update session. Manual Setup probes both locks without waiting.
+        let _setup = reserve_managed_setup(Path::new(installed))?;
         run_handoff(data_dir, &directory, verify, || {
             let system_root = std::env::var_os("SystemRoot")
                 .filter(|value| !value.is_empty())
@@ -235,6 +278,7 @@ mod tests {
     use std::io::{Read, Write};
 
     const ROOT_ENV: &str = "CBX_V02_ISOLATED_MSI_ROOT";
+    const INSTALL_IMAGE: &str = "ClipboardX.exe";
     const FAIL_ENV: &str = "CBX_V02_ISOLATED_MSI_FAIL";
 
     fn wait_for_fixture_marker(path: &Path, child: &mut std::process::Child) {
@@ -258,6 +302,10 @@ mod tests {
             .join("updates")
             .join("staged-msi-handoff-fixture");
         let fail = std::env::var_os(FAIL_ENV).is_some();
+        let image = root.join("program").join(INSTALL_IMAGE);
+        let _setup = reserve_managed_setup(&image)
+            .expect("reserve actual installation")
+            .expect("managed installation");
         let result = run_handoff(
             &data,
             &stage,
@@ -317,6 +365,17 @@ mod tests {
             )));
             let data = root.0.join("data");
             fs::create_dir_all(&data).expect("data fixture");
+            let program = root.0.join("program");
+            let image = program.join(INSTALL_IMAGE);
+            assert!(
+                reserve_managed_setup(&image)
+                    .expect("unmanaged legacy installation")
+                    .is_none()
+            );
+            let setup_state = program.join(SETUP_STATE_DIR);
+            fs::create_dir_all(&setup_state).expect("setup state");
+            fs::write(setup_state.join("owner"), SETUP_OWNER).expect("setup ownership");
+            fs::File::create(setup_state.join("lock")).expect("setup lock");
             let updates = data.join("updates");
             let stage = updates.join("staged-msi-handoff-fixture");
             fs::create_dir_all(&stage).expect("staging fixture");
@@ -343,6 +402,7 @@ mod tests {
             }
             let mut helper = ChildGuard(command.spawn().expect("isolated helper"));
             wait_for_fixture_marker(&stage.join(READY_FILE), &mut helper.0);
+            assert!(reserve_managed_setup(&image).is_err());
             assert!(!root.0.join("installer-entered").exists());
             assert!(
                 stage.join(PACKAGE).exists(),
@@ -362,6 +422,9 @@ mod tests {
             assert!(!stage.join(PACKAGE).exists());
             assert!(!stage.join(READY_FILE).exists());
             let next = crate::try_acquire_update_session_lock(&data).expect("next update session");
+            let _setup = reserve_managed_setup(&image)
+                .expect("next manual setup")
+                .expect("managed setup");
             assert!(copied_helper.exists());
             assert_eq!(crate::prune_stale_updates_dir(&updates, Duration::ZERO), 1);
             assert!(!stage.exists());

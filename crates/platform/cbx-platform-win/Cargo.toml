@@ -19,4 +19,4 @@ global-hotkey.workspace = true
 image.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
