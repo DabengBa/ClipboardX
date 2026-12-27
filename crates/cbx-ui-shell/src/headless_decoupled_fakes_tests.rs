@@ -86,7 +86,7 @@ fn counterexample_visible_settings_refresh_after_permission_changes(cx: &mut Tes
 
     let view = workspace_view.borrow().clone().expect("workspace view");
     let cached_settings = cx
-        .read(|cx| view.read(cx).settings.clone())
+        .read(|cx| view.read(cx).settings_view().cloned())
         .expect("settings view");
     workspace_context.update(|window, cx| {
         view.update(cx, |view, cx| view.exit_settings(window, cx));
@@ -102,7 +102,7 @@ fn counterexample_visible_settings_refresh_after_permission_changes(cx: &mut Tes
         view.update(cx, |view, cx| {
             assert_eq!(view.page, ActivePage::History);
             view.open_settings(None, window, cx);
-            assert_eq!(view.settings.as_ref(), Some(&cached_settings));
+            assert_eq!(view.settings_view(), Some(&cached_settings));
         });
     });
     assert!(draw(&mut workspace_context));

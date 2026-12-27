@@ -6,10 +6,13 @@
 //! captured CAS blobs, and thumbnails, and clearing immediately on expiry, dataset switch, vault
 //! lock/epoch transition, or privacy tightening.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{DatasetEpoch, DeletedClipSnapshot, PrivacyEpoch, VaultEpoch};
+use gpui_kit::{App, Global, Task};
 
 /// Maximum number of delete batches retained in the in-memory undo stack.
 pub(crate) const UNDO_MAX_BATCHES: usize = 10;
@@ -57,6 +60,7 @@ pub(crate) struct UndoBatch {
     pub(crate) total_bytes: usize,
     pub(crate) deleted_at: Instant,
     pub(crate) auth_epochs: UndoAuthEpochs,
+    sequence: u64,
 }
 
 impl UndoBatch {
@@ -73,11 +77,12 @@ impl UndoBatch {
             total_bytes,
             deleted_at,
             auth_epochs,
+            sequence: 0,
         }
     }
 
     pub(crate) fn is_expired_at(&self, now: Instant, ttl: Duration) -> bool {
-        now.saturating_duration_since(self.deleted_at) > ttl
+        now.saturating_duration_since(self.deleted_at) >= ttl
     }
 }
 
@@ -158,7 +163,7 @@ impl DeletedClipUndoStack {
     /// ceilings are satisfied. Returns `true` if retained, `false` if empty or rejected for
     /// exceeding the single-batch byte ceiling.
     pub(crate) fn push_at(&mut self, batch: UndoBatch, now: Instant) -> bool {
-        if batch.items.is_empty() {
+        if batch.items.is_empty() || batch.is_expired_at(now, self.budget.ttl) {
             return false;
         }
         self.prune_and_invalidate_at(now, batch.auth_epochs);
@@ -167,19 +172,24 @@ impl DeletedClipUndoStack {
         {
             return false;
         }
-        while self.entries.len() >= self.budget.max_batches
-            || self.resident_bytes.saturating_add(batch.total_bytes) > self.budget.max_total_bytes
-        {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.resident_bytes = self.resident_bytes.saturating_sub(evicted.total_bytes);
-            } else {
-                break;
-            }
-        }
+        let key = (batch.deleted_at, batch.sequence);
+        let position = self
+            .entries
+            .partition_point(|pending| (pending.deleted_at, pending.sequence) <= key);
+        let mut retained = true;
         self.resident_bytes = self.resident_bytes.saturating_add(batch.total_bytes);
+        self.entries.insert(position, batch);
+        while self.entries.len() > self.budget.max_batches
+            || self.resident_bytes > self.budget.max_total_bytes
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            retained &= (evicted.deleted_at, evicted.sequence) != key;
+            self.resident_bytes = self.resident_bytes.saturating_sub(evicted.total_bytes);
+        }
         self.peak_bytes = self.peak_bytes.max(self.resident_bytes);
-        self.entries.push_back(batch);
-        true
+        retained
     }
 
     /// Borrows the most recent non-expired deletion batch authorized under `live_epochs` without
@@ -193,30 +203,32 @@ impl DeletedClipUndoStack {
         self.entries.back()
     }
 
-    /// Reconciles the top pending undo batch against a terminal restore outcome:
+    /// Reconciles the originally submitted undo batch against a terminal restore outcome:
     /// - Removes the batch when `remaining_items` is empty.
-    /// - Replaces the top batch in place with only the uncompleted `remaining_items` (keeping its
+    /// - Replaces that batch in place with only the uncompleted `remaining_items` (keeping its
     ///   original `deleted_at` and `auth_epochs` and updating `resident_bytes` accurately) so
     ///   subsequent retries re-attempt only remaining eligible items without replaying completed ones.
-    pub(crate) fn reconcile_top_after_restore(
+    pub(crate) fn reconcile_after_restore(
         &mut self,
-        original_deleted_at: Instant,
+        original: (Instant, u64),
         remaining_items: Vec<DeletedClipSnapshot>,
         now: Instant,
         live_epochs: UndoAuthEpochs,
     ) {
         self.prune_and_invalidate_at(now, live_epochs);
-        let Some(top) = self.entries.back() else {
+        let Some(index) = self
+            .entries
+            .iter()
+            .rposition(|batch| (batch.deleted_at, batch.sequence) == original)
+        else {
             return;
         };
-        if top.deleted_at != original_deleted_at {
-            return;
-        }
-        if let Some(removed) = self.entries.pop_back() {
+        if let Some(removed) = self.entries.remove(index) {
             self.resident_bytes = self.resident_bytes.saturating_sub(removed.total_bytes);
         }
         if !remaining_items.is_empty() {
-            let trimmed = UndoBatch::new(remaining_items, original_deleted_at, live_epochs);
+            let mut trimmed = UndoBatch::new(remaining_items, original.0, live_epochs);
+            trimmed.sequence = original.1;
             if !trimmed.is_expired_at(now, self.budget.ttl)
                 && trimmed.total_bytes <= self.budget.max_single_batch_bytes
                 && self.resident_bytes.saturating_add(trimmed.total_bytes)
@@ -224,7 +236,7 @@ impl DeletedClipUndoStack {
             {
                 self.resident_bytes = self.resident_bytes.saturating_add(trimmed.total_bytes);
                 self.peak_bytes = self.peak_bytes.max(self.resident_bytes);
-                self.entries.push_back(trimmed);
+                self.entries.insert(index, trimmed);
             }
         }
     }
@@ -242,6 +254,7 @@ impl DeletedClipUndoStack {
         Some(popped)
     }
 
+    #[cfg(test)]
     /// Returns `true` when at least one non-expired deletion batch authorized under `live_epochs`
     /// is available to restore.
     pub(crate) fn has_valid_at(&mut self, now: Instant, live_epochs: UndoAuthEpochs) -> bool {
@@ -265,6 +278,199 @@ impl DeletedClipUndoStack {
     }
 }
 
+#[derive(Default)]
+struct HistoryUndoState {
+    stack: DeletedClipUndoStack,
+    generation: u64,
+    restoring: bool,
+    next_sequence: u64,
+    live_epochs: Option<UndoAuthEpochs>,
+    expiry: Option<Task<()>>,
+}
+
+/// Bounded undo state shared by successive history views in one application.
+/// Owns snapshots and expiry, never a window or view entity.
+#[derive(Clone, Default)]
+pub struct HistoryUndo(Rc<RefCell<HistoryUndoState>>);
+
+impl Global for HistoryUndo {}
+
+pub(crate) struct UndoRestoreTicket {
+    generation: u64,
+    batch_key: (Instant, u64),
+}
+
+impl HistoryUndo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Removes snapshots revoked by the current runtime epochs while no history is mounted.
+    pub fn invalidate_for_epochs(&self, live_epochs: (DatasetEpoch, VaultEpoch, PrivacyEpoch)) {
+        let mut state = self.0.borrow_mut();
+        if state.live_epochs == Some(live_epochs) {
+            return;
+        }
+        if state.live_epochs.replace(live_epochs).is_some() {
+            state.generation = state.generation.wrapping_add(1);
+        }
+        state.stack.invalidate_for_epochs(live_epochs);
+        if state.stack.entries.is_empty() {
+            state.expiry.take();
+        }
+    }
+
+    /// Clears all snapshots and invalidates outstanding UI capture tickets.
+    pub fn clear(&self) {
+        let mut state = self.0.borrow_mut();
+        state.generation = state.generation.wrapping_add(1);
+        state.stack.clear();
+        state.expiry.take();
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.borrow().generation
+    }
+
+    pub(crate) fn prune_and_invalidate_at(&self, now: Instant, live_epochs: UndoAuthEpochs) {
+        self.invalidate_for_epochs(live_epochs);
+        self.0.borrow_mut().stack.prune_expired_at(now);
+    }
+
+    pub(crate) fn has_valid_at(&self, now: Instant, live_epochs: UndoAuthEpochs) -> bool {
+        self.prune_and_invalidate_at(now, live_epochs);
+        !self.0.borrow().stack.entries.is_empty()
+    }
+
+    pub(crate) fn retain(
+        &self,
+        generation: u64,
+        batch: UndoBatch,
+        now: Instant,
+        live_epochs: UndoAuthEpochs,
+        cx: &App,
+    ) -> bool {
+        self.invalidate_for_epochs(live_epochs);
+        if self.retain_current(generation, batch, now, live_epochs) {
+            self.arm_expiry(cx);
+            return true;
+        }
+        false
+    }
+
+    fn retain_current(
+        &self,
+        generation: u64,
+        mut batch: UndoBatch,
+        now: Instant,
+        live_epochs: UndoAuthEpochs,
+    ) -> bool {
+        let mut state = self.0.borrow_mut();
+        if generation != state.generation || batch.auth_epochs != live_epochs {
+            return false;
+        }
+        state.next_sequence = state.next_sequence.wrapping_add(1);
+        batch.sequence = state.next_sequence;
+        state.stack.push_at(batch, now)
+    }
+
+    /// Claims the newest eligible batch without removing its retry payload.
+    pub(crate) fn begin_restore(
+        &self,
+        now: Instant,
+        live_epochs: UndoAuthEpochs,
+    ) -> Option<(UndoRestoreTicket, Vec<DeletedClipSnapshot>)> {
+        self.invalidate_for_epochs(live_epochs);
+        let mut state = self.0.borrow_mut();
+        if state.restoring {
+            return None;
+        }
+        let batch = state.stack.peek_valid_at(now, live_epochs)?;
+        let batch_key = (batch.deleted_at, batch.sequence);
+        let submitted = batch.items.iter().rev().cloned().collect();
+        state.restoring = true;
+        Some((
+            UndoRestoreTicket {
+                generation: state.generation,
+                batch_key,
+            },
+            submitted,
+        ))
+    }
+
+    pub(crate) fn is_restoring(&self) -> bool {
+        self.0.borrow().restoring
+    }
+
+    /// Reconciles a receipt with its own batch, even when newer deletes arrived meanwhile.
+    pub(crate) fn finish_restore(
+        &self,
+        ticket: UndoRestoreTicket,
+        remaining_indices: Option<&[usize]>,
+        expected_epochs: UndoAuthEpochs,
+        live_epochs: UndoAuthEpochs,
+    ) -> Option<usize> {
+        self.invalidate_for_epochs(live_epochs);
+        let mut state = self.0.borrow_mut();
+        state.restoring = false;
+        if ticket.generation != state.generation || expected_epochs != live_epochs {
+            return None;
+        }
+        let now = Instant::now();
+        state.stack.prune_expired_at(now);
+        let Some(indices) = remaining_indices else {
+            return Some(0);
+        };
+        let Some(batch) = state
+            .stack
+            .entries
+            .iter()
+            .rfind(|batch| (batch.deleted_at, batch.sequence) == ticket.batch_key)
+        else {
+            return Some(0);
+        };
+        let pending: Vec<_> = indices
+            .iter()
+            .rev()
+            .filter_map(|idx| batch.items.iter().rev().nth(*idx).cloned())
+            .collect();
+        let count = pending.len();
+        state
+            .stack
+            .reconcile_after_restore(ticket.batch_key, pending, now, live_epochs);
+        Some(count)
+    }
+
+    fn arm_expiry(&self, cx: &App) {
+        let mut state = self.0.borrow_mut();
+        let owner = Rc::downgrade(&self.0);
+        state.expiry = Some(cx.spawn(async move |cx| {
+            loop {
+                let deadline = {
+                    let Some(state) = owner.upgrade() else {
+                        return;
+                    };
+                    let mut state = state.borrow_mut();
+                    state.stack.prune_expired_at(Instant::now());
+                    let Some(deadline) = state
+                        .stack
+                        .entries
+                        .front()
+                        .map(|batch| batch.deleted_at + state.stack.budget.ttl)
+                    else {
+                        state.expiry.take();
+                        return;
+                    };
+                    deadline
+                };
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+            }
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary, SmartSubtype};
@@ -272,6 +478,97 @@ mod tests {
     use super::*;
 
     const EPOCHS_A: UndoAuthEpochs = (DatasetEpoch(1), VaultEpoch(1), PrivacyEpoch(1));
+
+    #[test]
+    fn detached_owner_retains_original_deadline_and_rejects_revoked_capture() {
+        let owner = HistoryUndo::new();
+        owner.invalidate_for_epochs(EPOCHS_A);
+        let capture = owner.generation();
+        let deleted_at = Instant::now();
+        let batch = || {
+            UndoBatch::new(
+                vec![sample_snapshot_with_payload(1, 32, 0, 0)],
+                deleted_at,
+                EPOCHS_A,
+            )
+        };
+        let settlement = owner.clone();
+        drop(owner);
+        assert!(settlement.retain_current(capture, batch(), deleted_at, EPOCHS_A));
+        assert!(
+            settlement.has_valid_at(deleted_at + UNDO_TTL - Duration::from_millis(1), EPOCHS_A)
+        );
+        assert!(!settlement.has_valid_at(deleted_at + UNDO_TTL, EPOCHS_A));
+        assert!(!settlement.retain_current(capture, batch(), deleted_at + UNDO_TTL, EPOCHS_A));
+
+        let changed = (DatasetEpoch(1), VaultEpoch(1), PrivacyEpoch(2));
+        settlement.invalidate_for_epochs(changed);
+        settlement.invalidate_for_epochs(EPOCHS_A);
+        assert!(!settlement.retain_current(capture, batch(), deleted_at, EPOCHS_A));
+        assert_eq!(settlement.0.borrow().stack.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn restore_receipt_reconciles_its_original_batch_with_newer_delete_present() {
+        let owner = HistoryUndo::new();
+        owner.invalidate_for_epochs(EPOCHS_A);
+        let generation = owner.generation();
+        let now = Instant::now();
+        let store = |ids: &[i64]| {
+            let snapshots = ids
+                .iter()
+                .map(|id| sample_snapshot_with_payload(*id, 32, 0, 0))
+                .collect();
+            assert!(owner.retain_current(
+                generation,
+                UndoBatch::new(snapshots, now, EPOCHS_A),
+                now,
+                EPOCHS_A
+            ));
+        };
+        store(&[1, 2]);
+        let (old_ticket, snapshots) = owner.begin_restore(now, EPOCHS_A).unwrap();
+        assert_eq!(snapshots[0].item.summary.id, ClipItemId(2));
+        store(&[3]);
+        assert!(owner.begin_restore(now, EPOCHS_A).is_none());
+        assert_eq!(
+            owner.finish_restore(old_ticket, Some(&[1]), EPOCHS_A, EPOCHS_A),
+            Some(1)
+        );
+        let (new_ticket, snapshots) = owner.begin_restore(now, EPOCHS_A).unwrap();
+        assert_eq!(snapshots[0].item.summary.id, ClipItemId(3));
+        assert_eq!(
+            owner.finish_restore(new_ticket, Some(&[]), EPOCHS_A, EPOCHS_A),
+            Some(0)
+        );
+        let (old_retry, snapshots) = owner.begin_restore(now, EPOCHS_A).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].item.summary.id, ClipItemId(1));
+        owner.clear();
+        assert_eq!(
+            owner.finish_restore(old_retry, Some(&[0]), EPOCHS_A, EPOCHS_A),
+            None
+        );
+        assert!(!owner.has_valid_at(now, EPOCHS_A));
+    }
+
+    #[test]
+    fn delayed_receipt_keeps_most_recent_delete_first() {
+        let owner = HistoryUndo::new();
+        owner.invalidate_for_epochs(EPOCHS_A);
+        let generation = owner.generation();
+        let now = Instant::now();
+        for (id, deleted_at) in [(2, now), (1, now - Duration::from_millis(1))] {
+            let batch = UndoBatch::new(
+                vec![sample_snapshot_with_payload(id, 32, 0, 0)],
+                deleted_at,
+                EPOCHS_A,
+            );
+            assert!(owner.retain_current(generation, batch, now, EPOCHS_A));
+        }
+        let (_, snapshots) = owner.begin_restore(now, EPOCHS_A).unwrap();
+        assert_eq!(snapshots[0].item.summary.id, ClipItemId(2));
+    }
 
     fn sample_snapshot_with_payload(
         id: i64,
@@ -457,8 +754,8 @@ mod tests {
         assert_eq!(peeked.map(|b| b.items.len()), Some(4));
 
         // Partial restore completed items 1 & 2, leaving items 3 & 4 for follow-up retry.
-        stack.reconcile_top_after_restore(
-            t0,
+        stack.reconcile_after_restore(
+            (t0, 0),
             vec![items[2].clone(), items[3].clone()],
             t0 + Duration::from_secs(2),
             EPOCHS_A,
@@ -472,7 +769,7 @@ mod tests {
         assert_eq!(remaining_ids, vec![3, 4]);
 
         // Completing the remaining items clears the batch and resets resident bytes to zero.
-        stack.reconcile_top_after_restore(t0, Vec::new(), t0 + Duration::from_secs(4), EPOCHS_A);
+        stack.reconcile_after_restore((t0, 0), Vec::new(), t0 + Duration::from_secs(4), EPOCHS_A);
         assert_eq!(stack.len(), 0);
         assert_eq!(stack.resident_bytes(), 0);
     }

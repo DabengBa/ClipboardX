@@ -505,14 +505,14 @@ impl HistoryPanel {
                     Some((item, prep, thumb))
                 })
                 .await;
-            let Some((item, prep, thumb)) = loaded else {
-                return;
-            };
             let _ = weak.update(cx, |panel, cx| {
                 if panel.preview_load_gen != load_gen {
                     return;
                 }
                 panel.preview_load_task = None;
+                let Some((item, prep, thumb)) = loaded else {
+                    return;
+                };
                 let live_history = panel.ports.query();
                 let (live_ds, _live_vault, live_priv) = live_history.live_epochs();
                 if (live_ds, live_priv) != expected_epochs

@@ -87,6 +87,20 @@ pub(crate) fn with_own_x11_window<R>(f: impl FnOnce(&mut X11Conn) -> R) -> Optio
     with_x11(f)
 }
 
+fn update_size_hints_minimum(hints: &mut [c_long; 18], min_w: i32, min_h: i32) -> bool {
+    // ICCCM WM_SIZE_HINTS: PMinSize flag and physical minimum width/height.
+    const P_MIN_SIZE: c_long = 1 << 4;
+    let width = i64_to_clong(i64::from(min_w.max(1)));
+    let height = i64_to_clong(i64::from(min_h.max(1)));
+    if hints[0] & P_MIN_SIZE != 0 && hints[5] == width && hints[6] == height {
+        return false;
+    }
+    hints[0] |= P_MIN_SIZE;
+    hints[5] = width;
+    hints[6] = height;
+    true
+}
+
 impl X11Conn {
     pub(crate) fn root(&self) -> c_ulong {
         // SAFETY: `self.dpy` is an active X11 Display connection.
@@ -488,21 +502,22 @@ impl X11Conn {
         }
     }
 
-    /// Writes unlocked `WM_NORMAL_HINTS` (`PMinSize` only, no `PMaxSize`) so window managers allow
-    /// 8-edge `_NET_WM_MOVERESIZE` resizing on borderless `WindowKind::Floating` panels.
-    pub(crate) fn ensure_window_resizable_hints(&mut self, win: c_ulong, min_w: i32, min_h: i32) {
-        // ICCCM `WM_SIZE_HINTS` layout: 18 32-bit fields (flags = PMinSize (1 << 4) at index 0,
-        // min_width at index 5, min_height at index 6).
+    /// Updates the current stage's minimum while retaining the renderer's maximum and WM hints.
+    pub(crate) fn set_window_minimum_size(&mut self, win: c_ulong, min_w: i32, min_h: i32) {
         let wm_normal_hints = self.atom("WM_NORMAL_HINTS");
         let wm_size_hints = self.atom("WM_SIZE_HINTS");
         if wm_normal_hints == NONE || wm_size_hints == NONE {
             return;
         }
         let mut hints = [0 as c_long; 18];
-        hints[0] = 1 << 4; // PMinSize
-        hints[5] = i64_to_clong(i64::from(min_w.max(120)));
-        hints[6] = i64_to_clong(i64::from(min_h.max(120)));
-        // SAFETY: `hints` holds 18 valid `c_long` words for `format = 32` `XChangeProperty`.
+        let properties = self.read_u64_prop(win, wm_normal_hints, wm_size_hints);
+        for (hint, property) in hints.iter_mut().zip(properties) {
+            *hint = i64_to_clong(i64::from(property as i32));
+        }
+        if !update_size_hints_minimum(&mut hints, min_w, min_h) {
+            return;
+        }
+        // SAFETY: Xlib consumes 18 valid native long slots for this format-32 property.
         unsafe {
             let _ = (self.api.change_property)(
                 self.dpy,
@@ -572,7 +587,6 @@ impl X11Conn {
     pub(crate) fn apply_borderless_floating_chrome(&mut self, win: c_ulong, motif_hints: [u32; 5]) {
         self.set_window_borderless_motif_hints(win, motif_hints);
         self.set_window_type_utility(win);
-        self.ensure_window_resizable_hints(win, 260, 260);
         self.pre_map_net_wm_state(win, false);
         self.set_window_skip_taskbar_and_pager(win);
     }
@@ -858,5 +872,36 @@ impl X11Conn {
         // SAFETY: Dispatches a synthetic hardware key event on `self.dpy`.
         let status = unsafe { fake_key(self.dpy, c_uint::from(keycode), press_flag, CURRENT_TIME) };
         status != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_only_the_stage_minimum_and_skips_an_identical_update() {
+        let mut hints = [0 as c_long; 18];
+        hints[0] = (1 << 5) | (1 << 8);
+        hints[7] = 4096;
+        hints[8] = 8192;
+        hints[15] = 64;
+        let mut expected = hints;
+
+        assert!(update_size_hints_minimum(&mut hints, 38, 58));
+        expected[0] |= 1 << 4;
+        expected[5] = 38;
+        expected[6] = 58;
+        assert_eq!(hints, expected);
+        assert!(!update_size_hints_minimum(&mut hints, 38, 58));
+
+        assert!(update_size_hints_minimum(&mut hints, 390, 660));
+        expected[5] = 390;
+        expected[6] = 660;
+        assert_eq!(hints, expected);
+        assert!(update_size_hints_minimum(&mut hints, 57, 87));
+        expected[5] = 57;
+        expected[6] = 87;
+        assert_eq!(hints, expected);
     }
 }

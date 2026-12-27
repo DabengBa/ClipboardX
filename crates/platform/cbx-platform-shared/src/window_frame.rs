@@ -83,6 +83,9 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Configures custom transparent shadow margins and rounded-corner hit-test pass-through.
     fn configure_custom_shadow_window(&self, _phys_shadow_margin: i32, _phys_corner_radius: i32) {}
 
+    /// Supplies the active main window's toolkit scale for physical native resize hints.
+    fn set_main_window_visual_scale(&self, _scale: f32) {}
+
     /// Updates the stage-aware minimum logical visual dimensions `(min_logical_w, min_logical_h)`
     /// enforced by the OS native resize loop (`WM_GETMINMAXINFO` / `NSWindow.contentMinSize`).
     fn set_main_window_min_visual_size(&self, min_logical_w: f32, min_logical_h: f32) {

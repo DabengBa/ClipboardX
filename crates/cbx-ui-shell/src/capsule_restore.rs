@@ -81,7 +81,7 @@ impl AppWorkspaceView {
         };
         let _ = self.cancel_pending_geometry();
         self.ports.shell().mark_trigger_shown();
-        let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let target_w = if self.page == ActivePage::Settings || !self.workspace_is_slim(cx) {
             self.dual_width()
         } else {
             self.slim_width()

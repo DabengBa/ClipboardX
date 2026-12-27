@@ -234,3 +234,46 @@ fn counterexample_summon_type_esc_and_safe_empty_under_2s_writer_latch(cx: &mut 
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
+
+#[gpui_kit::test]
+fn minimized_start_keeps_workspace_unmounted_until_explicit_summon(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("minimized_capsule_workspace");
+    let runtime = build_test_runtime(&dir).expect("isolated capsule runtime");
+    runtime.config().update_config(|config| {
+        config.portable.blur_behavior = cbx_domain::WindowBlurBehavior::DockRightCapsule;
+    });
+    let controller = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let controller = crate::ShellController::build(runtime.clone(), cx);
+        crate::ShellController::open_initial_surface(&controller, true, None, cx);
+        controller
+    });
+    cx.run_until_parked();
+    let (window, view) = controller
+        .borrow()
+        .active_window
+        .clone()
+        .expect("parked capsule");
+    cx.update(|cx| {
+        assert!(view.read(cx).test_is_mini_capsule_idle());
+        assert!(view.read(cx).history().is_none());
+        assert!(view.read(cx).settings_view().is_none());
+        assert!(cx.try_global::<cbx_ui_history::HistoryUndo>().is_none());
+        controller.borrow_mut().show_panel(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let (current, view) = controller
+            .borrow()
+            .active_window
+            .clone()
+            .expect("opened panel");
+        assert_eq!(current, window);
+        assert!(view.read(cx).history().is_some());
+        assert!(cx.try_global::<cbx_ui_history::HistoryUndo>().is_some());
+        controller.borrow_mut().destroy_main_window(cx);
+    });
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

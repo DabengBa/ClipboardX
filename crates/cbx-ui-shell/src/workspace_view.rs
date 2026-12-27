@@ -36,9 +36,8 @@ use crate::capsule::{
 };
 use crate::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
-use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{global_platform_bundle, window_shadow_margin};
-use cbx_ui_history::HistoryPanel;
+use cbx_ui_history::{HistoryNavigation, HistoryPanel};
 use cbx_ui_settings::SettingsView;
 #[path = "workspace_render.rs"]
 mod workspace_render;
@@ -75,8 +74,9 @@ pub struct AppWorkspaceView {
     pub(super) hover_entered_at: Option<Instant>,
     pub(super) hover_left_at: Option<Instant>,
     pub(super) suppress_hover_until_leave: bool,
-    pub(super) history: Entity<HistoryPanel>,
-    pub(super) settings: Option<Entity<SettingsView>>,
+    mounted: Option<MountedWorkspace>,
+    standby_navigation: Option<HistoryNavigation>,
+
     pub(super) drag: BlindDragTracker,
     pub(super) drag_velocity: DragVelocityTracker,
 
@@ -114,7 +114,14 @@ pub struct AppWorkspaceView {
     _activation_observer: Subscription,
     _display_observer: Subscription,
     /// Tells the shell that view or history state the focus policy reads may have changed.
-    _focus_fact_observers: [Subscription; 2],
+    _focus_fact_observer: Subscription,
+}
+
+struct MountedWorkspace {
+    history: Entity<HistoryPanel>,
+    settings: Option<Entity<SettingsView>>,
+    _history_focus_observer: Subscription,
+    action_lifetime: Arc<()>,
 }
 
 impl AppWorkspaceView {
@@ -126,22 +133,24 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let mut shell = Self::new_capsule(ports, platform, on_action, window, cx);
+        shell.stage = FloatingStage::FullPanel;
+        shell.is_focused = true;
+        shell.mount_workspace_with_registry(images, window, cx);
+        shell
+    }
+
+    pub(super) fn new_capsule(
+        ports: WorkspacePorts,
+        platform: Arc<PlatformBundle>,
+        on_action: Rc<dyn Fn(ShellAction)>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let cfg = ports.config().snapshot_config();
         let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
-
-        let history_ports = ports.history.clone();
-        let action_for_panel = Rc::clone(&on_action);
-        let history = cx.new(|cx| {
-            HistoryPanel::new(
-                history_ports,
-                Rc::clone(&images),
-                Rc::new(move |req| action_for_panel(ShellAction::Panel(req))),
-                window,
-                cx,
-            )
-        });
 
         let focus_sink = Rc::clone(&on_action);
         let activation_observer =
@@ -160,19 +169,15 @@ impl AppWorkspaceView {
                 });
             }
         });
-        let focus_fact_observers = [
-            cx.observe_self(|this, _| (this.on_action)(ShellAction::FocusFactsChanged)),
-            cx.observe(&history, |this, _, _| {
-                (this.on_action)(ShellAction::FocusFactsChanged);
-            }),
-        ];
+        let focus_fact_observer =
+            cx.observe_self(|this, _| (this.on_action)(ShellAction::FocusFactsChanged));
 
         Self {
             ports,
             platform,
             on_action,
             page: ActivePage::History,
-            stage: FloatingStage::FullPanel,
+            stage: FloatingStage::MiniCapsuleIdle,
             capsule_expand_trigger: cfg.portable.capsule_expand_trigger,
             window_pinned: false,
             hover_expanded_panel: false,
@@ -184,13 +189,14 @@ impl AppWorkspaceView {
             settings_settled_origin: None,
             pre_expand_origin: None,
             expanded_settled_origin: None,
-            is_focused: true,
+            is_focused: false,
             is_pointer_over: false,
             hover_entered_at: None,
             hover_left_at: None,
             suppress_hover_until_leave: false,
-            history,
-            settings: None,
+            mounted: None,
+            standby_navigation: None,
+
             drag: BlindDragTracker::new(),
             drag_velocity: DragVelocityTracker::new(),
             window_geom_task: None,
@@ -224,13 +230,117 @@ impl AppWorkspaceView {
             page_transition: None,
             _activation_observer: activation_observer,
             _display_observer: display_observer,
-            _focus_fact_observers: focus_fact_observers,
+            _focus_fact_observer: focus_fact_observer,
+        }
+    }
+
+    pub(super) fn history(&self) -> Option<&Entity<HistoryPanel>> {
+        self.mounted.as_ref().map(|panel| &panel.history)
+    }
+
+    pub(super) fn settings_view(&self) -> Option<&Entity<SettingsView>> {
+        self.mounted
+            .as_ref()
+            .and_then(|panel| panel.settings.as_ref())
+    }
+
+    pub(super) fn clear_settings(&mut self) {
+        if let Some(panel) = &mut self.mounted {
+            panel.settings = None;
+        }
+    }
+
+    pub(super) fn update_history<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut HistoryPanel, &mut Context<'_, HistoryPanel>) -> R,
+    ) -> Option<R> {
+        self.history().map(|history| history.update(cx, f))
+    }
+
+    pub(super) fn workspace_is_slim(&self, cx: &App) -> bool {
+        self.history().map_or_else(
+            || self.ports.config().snapshot_config().window.is_compact_mode,
+            |history| history.read(cx).is_slim(),
+        )
+    }
+
+    pub(super) fn mount_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.mounted.is_some() {
+            return false;
+        }
+        let images = Rc::new(ImageRegistry::new(self.ports.query(), self.ports.desktop()));
+        self.mount_workspace_with_registry(images, window, cx);
+        true
+    }
+
+    fn mount_workspace_with_registry(
+        &mut self,
+        images: Rc<ImageRegistry>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ports = self.ports.history.clone();
+        let lifetime = Arc::new(());
+        let weak_lifetime = Arc::downgrade(&lifetime);
+        let dispatch = Rc::clone(&self.on_action);
+        let undo = cx
+            .try_global::<cbx_ui_history::HistoryUndo>()
+            .cloned()
+            .unwrap_or_else(|| {
+                let undo = cbx_ui_history::HistoryUndo::new();
+                cx.set_global(undo.clone());
+                undo
+            });
+        let navigation = self.standby_navigation.take();
+        let history = cx.new(|cx| {
+            let mut history = HistoryPanel::with_navigation(
+                ports,
+                images,
+                Rc::new(move |request| {
+                    dispatch(ShellAction::Panel(weak_lifetime.clone(), request));
+                }),
+                navigation,
+                window,
+                cx,
+            );
+            history.set_undo_owner(undo);
+            history
+        });
+        let observer = cx.observe(&history, |this, _, _| {
+            (this.on_action)(ShellAction::FocusFactsChanged);
+        });
+        self.mounted = Some(MountedWorkspace {
+            history,
+            settings: None,
+            _history_focus_observer: observer,
+            action_lifetime: lifetime,
+        });
+        cbx_host::perf_trace::mark("workspace_attached");
+    }
+
+    pub(super) fn retire_workspace(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(panel) = self.mounted.take() {
+            window.blur(cx);
+            self.ports.engine().set_ui_visible(false);
+            drop(panel.action_lifetime);
+            self.standby_navigation = panel.history.read(cx).standby_navigation();
+            panel.history.update(cx, |history, cx| {
+                history.reclaim_deep_idle_caches(window, cx);
+            });
+            self.page = ActivePage::History;
+            self.page_transition = None;
+            cbx_host::perf_trace::mark("workspace_detached");
         }
     }
 
     pub(super) fn refresh_visible_settings_capabilities(&self, cx: &mut App) {
         if self.page == ActivePage::Settings
-            && let Some(settings) = &self.settings
+            && let Some(settings) = self.settings_view()
         {
             settings.update(cx, |view, cx| view.refresh_platform_capabilities(cx));
         }
@@ -261,18 +371,23 @@ impl AppWorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn test_history(&self) -> Entity<HistoryPanel> {
-        self.history.clone()
+        self.history().expect("test workspace mounted").clone()
     }
 
     #[cfg(test)]
     pub(crate) fn test_settings(&self) -> Option<Entity<SettingsView>> {
-        self.settings.clone()
+        self.settings_view().cloned()
     }
 
     #[cfg(test)]
-    pub(crate) fn test_enter_capsule_stage_immediate(&mut self, cx: &mut Context<'_, Self>) {
-        let _ = self.dismiss_transient_popovers(cx);
+    pub(crate) fn test_enter_capsule_stage_immediate(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let _ = self.cancel_pending_geometry();
         self.stage = FloatingStage::MiniCapsuleIdle;
+        self.retire_workspace(window, cx);
         cx.notify();
     }
 
@@ -351,13 +466,18 @@ impl AppWorkspaceView {
     }
 
     pub fn is_effectively_window_pinned(&self, cx: &App) -> bool {
-        self.window_pinned || self.history.read(cx).is_window_pinned()
+        self.window_pinned
+            || self
+                .history()
+                .is_some_and(|history| history.read(cx).is_window_pinned())
     }
 
     pub fn is_transient_hold_exempt(&self, cx: &App) -> bool {
         self.ports.shell().has_active_modal_dialog()
             || crate::is_main_window_user_resizing()
-            || self.history.read(cx).is_transient_hold_exempt(cx)
+            || self
+                .history()
+                .is_some_and(|history| history.read(cx).is_transient_hold_exempt(cx))
     }
 
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
@@ -368,8 +488,8 @@ impl AppWorkspaceView {
 
     /// Dismisses transient history overlays (context menu or group dropdown) on outside clicks or blur.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        self.history
-            .update(cx, |h, cx| h.dismiss_transient_popovers(cx))
+        self.update_history(cx, |h, cx| h.dismiss_transient_popovers(cx))
+            .unwrap_or(false)
     }
 
     /// Cancels any in-flight async geometry, morph, or hover tasks and returns a fresh generation token.
@@ -460,8 +580,7 @@ impl AppWorkspaceView {
     pub(super) fn sync_stage_min_visual_size(&mut self, cx: &App) {
         let is_capsule_or_morphing =
             self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
-        let is_dual_or_settings =
-            self.page == ActivePage::Settings || !self.history.read(cx).is_slim();
+        let is_dual_or_settings = self.page == ActivePage::Settings || !self.workspace_is_slim(cx);
         let desired = Self::stage_min_visual_size_for_slim(
             is_capsule_or_morphing,
             is_dual_or_settings,
@@ -493,8 +612,7 @@ impl AppWorkspaceView {
         } else if !self.is_pointer_over {
             self.hover_left_at = Some(Instant::now());
         }
-        self.history
-            .update(cx, |h, cx| h.set_window_pinned(pinned, cx));
+        self.update_history(cx, |h, cx| h.set_window_pinned(pinned, cx));
         cx.notify();
         pinned
     }
@@ -519,22 +637,34 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Entity<SettingsView> {
-        if let Some(existing) = &self.settings {
+        self.mount_workspace(window, cx);
+        if let Some(existing) = self.settings_view() {
             return existing.clone();
         }
         let weak_close = cx.weak_entity();
+        let lifetime = self
+            .mounted
+            .as_ref()
+            .map(|workspace| Arc::downgrade(&workspace.action_lifetime));
         let settings_ports = self.ports.settings.clone();
         let created = cx.new(|cx| {
             SettingsView::new(
                 settings_ports,
                 Rc::new(move |win, app| {
-                    let _ = weak_close.update(app, |ws, cx| ws.exit_settings(win, cx));
+                    if lifetime
+                        .as_ref()
+                        .is_some_and(|lifetime| lifetime.strong_count() != 0)
+                    {
+                        let _ = weak_close.update(app, |ws, cx| ws.exit_settings(win, cx));
+                    }
                 }),
                 window,
                 cx,
             )
         });
-        self.settings = Some(created.clone());
+        if let Some(workspace) = &mut self.mounted {
+            workspace.settings = Some(created.clone());
+        }
         created
     }
 
@@ -556,36 +686,36 @@ impl AppWorkspaceView {
             && self.page_transition.is_none()
     }
 
-    pub fn release_full_preview_image(
-        &mut self,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<CachedGpuImage> {
-        self.history
-            .update(cx, |h, _cx| h.release_full_preview_image())
-    }
-
-    pub fn reclaim_light_idle_caches(
+    #[cfg(test)]
+    pub(crate) fn release_window_preview_images(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<CachedGpuImage> {
-        if self.page == ActivePage::History {
-            self.settings = None;
-        }
-        self.history
-            .update(cx, |h, cx| h.reclaim_light_idle_caches(window, cx))
+    ) {
+        self.update_history(cx, |h, cx| h.release_window_preview_images(window, cx));
     }
 
-    pub fn reclaim_deep_idle_caches(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<CachedGpuImage> {
+    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.page == ActivePage::History {
-            self.settings = None;
+            self.clear_settings();
         }
-        self.history
-            .update(cx, |h, cx| h.reclaim_deep_idle_caches(window, cx))
+        self.update_history(cx, |h, cx| h.reclaim_light_idle_caches(window, cx));
+    }
+
+    pub fn reclaim_deep_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.page == ActivePage::History {
+            self.clear_settings();
+        }
+        self.update_history(cx, |h, cx| h.reclaim_deep_idle_caches(window, cx));
+    }
+
+    pub(super) fn revalidate_standby_navigation(&mut self) {
+        if let Some(navigation) = &self.standby_navigation {
+            let (data, _, privacy) = self.ports.query().live_epochs();
+            if !navigation.is_current(data, privacy) {
+                self.standby_navigation = None;
+            }
+        }
     }
 
     pub fn refresh_events(
@@ -606,7 +736,7 @@ impl AppWorkspaceView {
                 self.active_ui_scale_percent = next_scale_pct;
                 if self.stage == FloatingStage::FullPanel {
                     let target_w =
-                        if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+                        if self.page == ActivePage::Settings || !self.workspace_is_slim(cx) {
                             self.dual_width()
                         } else {
                             self.slim_width()
@@ -615,11 +745,11 @@ impl AppWorkspaceView {
                     self.schedule_clamped_resize(target_w, target_h, None, false, window, cx);
                 }
             }
-            self.history.update(cx, |view, cx| {
+            self.update_history(cx, |view, cx| {
                 view.refresh_locale_placeholders(window, cx);
                 view.refresh_items(cx);
             });
-            if let Some(settings) = &self.settings {
+            if let Some(settings) = self.settings_view() {
                 settings.update(cx, |view, cx| {
                     view.refresh_locale_placeholders(window, cx);
                 });
@@ -627,7 +757,7 @@ impl AppWorkspaceView {
         }
 
         if toast_changed {
-            self.history.update(cx, |view, cx| {
+            self.update_history(cx, |view, cx| {
                 view.sync_pending_toast(cx);
             });
         }
@@ -639,33 +769,33 @@ impl AppWorkspaceView {
                 self.schedule_animation_frame(window, cx);
             } else if self.page == ActivePage::Settings {
                 self.history_snapshot_dirty = true;
-                if let Some(settings) = &self.settings {
+                if let Some(settings) = self.settings_view() {
                     settings.update(cx, |view, cx| {
                         view.refresh_active_tab_metrics();
                         cx.notify();
                     });
                 }
                 if !self.ports.query().render_snapshot().vault_unlocked {
-                    self.history.update(cx, |view, cx| {
+                    self.update_history(cx, |view, cx| {
                         view.clear_vault_editor_if_locked(window, cx);
                     });
                 }
             } else {
                 self.history_snapshot_dirty = false;
-                self.history.update(cx, |view, cx| {
+                self.update_history(cx, |view, cx| {
                     view.refresh_items(cx);
                 });
             }
         } else if update_changed {
-            self.history.update(cx, |_, cx| cx.notify());
-            if let Some(settings) = &self.settings {
+            self.update_history(cx, |_, cx| cx.notify());
+            if let Some(settings) = self.settings_view() {
                 settings.update(cx, |view, cx| {
                     view.refresh_last_sync_status();
                     cx.notify();
                 });
             }
         } else if self.page == ActivePage::Settings
-            && let Some(settings) = &self.settings
+            && let Some(settings) = self.settings_view()
         {
             settings.update(cx, |_, cx| cx.notify());
         }
@@ -710,7 +840,7 @@ impl AppWorkspaceView {
             any_geometry_persisted = true;
         }
 
-        let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
+        let cur_is_slim = self.page == ActivePage::History && self.workspace_is_slim(cx);
         let observed_w =
             (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
         let pending_w = self.pending_width_persist.take();
@@ -799,8 +929,7 @@ impl AppWorkspaceView {
         }
         if self.shell_morph.is_some() || self.hover_open_task.is_some() {
             let _ = self.cancel_pending_geometry();
-            self.history
-                .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+            self.update_history(cx, |h, cx| h.set_drawer_transition(None, cx));
         }
     }
 

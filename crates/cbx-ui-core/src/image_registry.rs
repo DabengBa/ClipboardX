@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
     EncodedImageFormat, PreviewableImageFile, dimensions_within_decode_budget,
 };
-use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
+use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage, WindowId};
 use image::{Frame, RgbaImage};
 
 use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
@@ -119,6 +119,7 @@ pub struct EncodedGpuImage {
     image: Arc<Image>,
     // Keep the same pixels available to active consumers after GPUI's asset is evicted.
     rendered: OnceLock<Arc<RenderImage>>,
+    pending_windows: Mutex<Vec<WindowId>>,
 }
 
 impl CachedGpuImage {
@@ -126,6 +127,7 @@ impl CachedGpuImage {
         Self::Encoded(Arc::new(EncodedGpuImage {
             image: Arc::new(Image::from_bytes(format, bytes)),
             rendered: OnceLock::new(),
+            pending_windows: Mutex::new(Vec::new()),
         }))
     }
 
@@ -152,8 +154,20 @@ impl CachedGpuImage {
                 let rendered = match encoded_img.rendered.get() {
                     Some(rendered) => rendered,
                     None => {
-                        let decoded =
-                            Arc::clone(&encoded_img.image).use_render_image(window, cx)?;
+                        let Some(decoded) =
+                            Arc::clone(&encoded_img.image).use_render_image(window, cx)
+                        else {
+                            let id = window.window_handle().window_id();
+                            if let Ok(mut pending) = encoded_img.pending_windows.lock()
+                                && !pending.contains(&id)
+                            {
+                                pending.push(id);
+                            }
+                            return None;
+                        };
+                        if let Ok(mut pending) = encoded_img.pending_windows.lock() {
+                            pending.clear();
+                        }
                         encoded_img.rendered.get_or_init(|| decoded)
                     }
                 };
@@ -169,25 +183,37 @@ impl EncodedGpuImage {
     }
 }
 
-/// Releases a [`CachedGpuImage`] from every window's active GPU/software sprite atlas
-/// (`cx.drop_image`) and, for encoded handles, GPUI's `ImageDecoder` asset cache.
+/// Releases the consumer window's atlas entry and, for encoded images, GPUI's decode asset.
+/// Once a window is gone, its atlas is gone with it.
 pub fn release_gpu_image(
     image: CachedGpuImage,
     window: Option<&mut gpui_kit::Window>,
     cx: &mut gpui_kit::App,
 ) {
-    match image {
-        CachedGpuImage::Render(render_img) => {
-            // `App::drop_image` evicts `render_img` from every open window's sprite atlas
-            // even when `window` is `None`.
-            cx.drop_image(render_img, window);
-        }
+    let rendered = match image {
+        CachedGpuImage::Render(rendered) => Some(rendered),
         CachedGpuImage::Encoded(encoded_img) => {
-            if let Some(rendered) = encoded_img.rendered() {
-                cx.drop_image(rendered, window);
+            let retiring = window
+                .as_ref()
+                .map(|window| window.window_handle().window_id());
+            let has_pending_peer = encoded_img.pending_windows.lock().is_ok_and(|mut pending| {
+                if pending.is_empty() {
+                    return false;
+                }
+                let live = cx.windows();
+                pending.retain(|id| {
+                    Some(*id) != retiring && live.iter().any(|handle| handle.window_id() == *id)
+                });
+                !pending.is_empty()
+            });
+            if !has_pending_peer {
+                Arc::clone(&encoded_img.image).remove_asset(cx);
             }
-            Arc::clone(&encoded_img.image).remove_asset(cx);
+            encoded_img.rendered()
         }
+    };
+    if let (Some(window), Some(rendered)) = (window, rendered) {
+        drop(window.drop_image(rendered));
     }
 }
 
@@ -723,6 +749,10 @@ impl ImageRegistry {
 }
 
 #[cfg(test)]
+#[path = "image_registry_gif_tests.rs"]
+mod gif_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -734,118 +764,6 @@ mod tests {
             estimated_bytes,
             is_full_res: false,
         }
-    }
-
-    #[gpui_kit::test]
-    fn encoded_release_cancels_pending_decode_and_preserves_gif_frames(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use gpui_kit::prelude::*;
-        use gpui_kit::{Render, VisualTestContext, div, img, px, size};
-        use image::codecs::gif::GifEncoder;
-
-        struct Surface(Option<CachedGpuImage>);
-        impl Render for Surface {
-            fn render(
-                &mut self,
-                _: &mut gpui_kit::Window,
-                _: &mut gpui_kit::Context<'_, Self>,
-            ) -> impl gpui_kit::IntoElement {
-                div().children(self.0.clone().map(|image| img(image.into_image_source())))
-            }
-        }
-
-        let mut bytes = Vec::new();
-        GifEncoder::new(&mut bytes)
-            .encode_frames(
-                [0, 255].map(|red| {
-                    Frame::new(RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255])))
-                }),
-            )
-            .expect("encode GIF fixture");
-        let image = CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes);
-        let CachedGpuImage::Encoded(encoded) = &image else {
-            panic!("expected encoded fixture");
-        };
-        let window = cx.open_window(size(px(100.), px(100.)), |_, _| Surface(None));
-        let mut vcx = VisualTestContext::from_window(window.into(), cx);
-        vcx.update(|window, cx| {
-            release_gpu_image(image.clone(), Some(window), cx);
-            assert!(!encoded.image.is_asset_cached(cx));
-        });
-        window
-            .update(cx, |surface, _, cx| {
-                surface.0 = Some(image.clone());
-                cx.notify();
-            })
-            .expect("window remains open");
-        vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-            assert!(encoded.image.is_asset_cached(cx));
-        });
-        window
-            .update(cx, |surface, window, cx| {
-                surface.0 = None;
-                cx.notify();
-                release_gpu_image(image.clone(), Some(window), cx);
-                assert!(!encoded.image.is_asset_cached(cx));
-            })
-            .expect("window remains open");
-        vcx.run_until_parked();
-        vcx.update(|_, cx| {
-            assert!(!encoded.image.is_asset_cached(cx));
-            assert!(encoded.rendered().is_none());
-        });
-        let second = cx.open_window(size(px(100.), px(100.)), |_, _| {
-            Surface(Some(image.clone()))
-        });
-        let mut second_vcx = VisualTestContext::from_window(second.into(), cx);
-        second_vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-            assert!(encoded.image.is_asset_cached(cx));
-            assert!(encoded.rendered().is_none());
-            release_gpu_image(image.clone(), Some(window), cx);
-            assert!(!encoded.image.is_asset_cached(cx));
-        });
-        second_vcx.run_until_parked();
-        assert!(
-            encoded.rendered().is_some(),
-            "a visible peer redraws after cancellation"
-        );
-        window
-            .update(cx, |surface, _, cx| {
-                surface.0 = Some(image.clone());
-                cx.notify();
-            })
-            .expect("window remains open");
-        vcx.run_until_parked();
-        let rendered = vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-            let gif = encoded.rendered().expect("decoded GIF");
-            assert_eq!(gif.frame_count(), 2);
-            release_gpu_image(image.clone(), Some(window), cx);
-            assert!(!encoded.image.is_asset_cached(cx));
-            Arc::downgrade(&gif)
-        });
-        second_vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-            assert!(!encoded.image.is_asset_cached(cx));
-            assert!(std::sync::Weak::ptr_eq(
-                &rendered,
-                &Arc::downgrade(&encoded.rendered().expect("second window shares GIF"),)
-            ));
-        });
-        for handle in [window, second] {
-            handle
-                .update(cx, |surface, _, cx| {
-                    surface.0 = None;
-                    cx.notify();
-                })
-                .expect("window remains open");
-        }
-        drop(image);
-        vcx.run_until_parked();
-        assert!(rendered.upgrade().is_none());
     }
 
     #[test]

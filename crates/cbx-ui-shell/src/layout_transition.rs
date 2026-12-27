@@ -331,9 +331,8 @@ impl AppWorkspaceView {
                 .clamp(0.0, 1.0);
             let current = ThemePalette::lerp(&tr.from, &tr.to, ease_out_expo_cubic(raw_t));
             self.rendered_palette = current.clone();
-            self.history
-                .update(cx, |h, cx| h.set_animated_palette(current.clone(), cx));
-            if let Some(settings) = &self.settings {
+            self.update_history(cx, |h, cx| h.set_animated_palette(current.clone(), cx));
+            if let Some(settings) = self.settings_view() {
                 settings.update(cx, |s, cx| s.set_animated_palette(current, cx));
             }
             if raw_t >= 1.0 {
@@ -345,8 +344,7 @@ impl AppWorkspaceView {
             let (_, _, _, _, _, p, done) = morph.advance(now);
             if !done {
                 if let Some(drawer_vis) = morph.sample_drawer_visual(now) {
-                    self.history
-                        .update(cx, |h, cx| h.set_drawer_transition(Some(drawer_vis), cx));
+                    self.update_history(cx, |h, cx| h.set_drawer_transition(Some(drawer_vis), cx));
                 }
                 if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
                     let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
@@ -368,8 +366,7 @@ impl AppWorkspaceView {
             } else {
                 self.shell_morph = None;
                 if morph.fluid_drawer.is_some() {
-                    self.history
-                        .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+                    self.update_history(cx, |h, cx| h.set_drawer_transition(None, cx));
                 }
                 match morph.completion {
                     MorphCompletion::None => {}
@@ -424,7 +421,7 @@ impl AppWorkspaceView {
         {
             self.page_transition = None;
             if !tr.to_settings && self.page == ActivePage::History {
-                self.settings = None;
+                self.clear_settings();
             }
         }
 
@@ -444,7 +441,7 @@ impl AppWorkspaceView {
         self.commit_user_resize_if_armed(window, cx);
         let now = Instant::now();
         let interrupted_morph = self.shell_morph.map(|m| (m, m.sample(now)));
-        let target_slim = !self.history.read(cx).is_slim();
+        let target_slim = !self.workspace_is_slim(cx);
 
         let cfg = self.ports.config().snapshot_config();
         let metrics = ToggleCompactMetrics {
@@ -466,8 +463,7 @@ impl AppWorkspaceView {
         }
 
         let geom_token = self.cancel_pending_geometry();
-        self.history
-            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+        self.update_history(cx, |h, cx| h.set_drawer_transition(None, cx));
 
         if !target_slim {
             self.expand_from_slim_to_dual(
@@ -542,8 +538,7 @@ impl AppWorkspaceView {
             SpringConfig::drawer(),
         ));
         let initial_vis = morph.sample_drawer_visual(now);
-        self.history
-            .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
+        self.update_history(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
         self.shell_morph = Some(morph);
         self.schedule_animation_frame(window, cx);
         cx.notify();
@@ -601,7 +596,7 @@ impl AppWorkspaceView {
             SpringConfig::drawer(),
         ));
         let initial_vis = next_morph.sample_drawer_visual(m.now);
-        self.history.update(cx, |h, cx| {
+        self.update_history(cx, |h, cx| {
             h.apply_slim_mode(false, window, cx);
             h.set_drawer_transition(initial_vis, cx);
         });
@@ -662,7 +657,7 @@ impl AppWorkspaceView {
             })
             .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer()));
             let initial_vis = morph.sample_drawer_visual(m.now);
-            self.history.update(cx, |h, cx| {
+            self.update_history(cx, |h, cx| {
                 h.apply_slim_mode(false, window, cx);
                 h.set_drawer_transition(initial_vis, cx);
             });
@@ -714,8 +709,7 @@ impl AppWorkspaceView {
 
         // Commit slim domain state and persisted compact flag synchronously at frame 0 so
         // collapsing into the mini-capsule mid-animation never loses the slim transition.
-        self.history
-            .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
+        self.update_history(cx, |h, cx| h.apply_slim_mode(true, window, cx));
 
         SlimCollapsePrep {
             cur_origin,

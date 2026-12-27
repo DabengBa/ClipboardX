@@ -101,7 +101,6 @@ use crate::hover_preview::HoverPreviewPopupView;
 use crate::pin_sticker::PinStickerView;
 use crate::tray_menu::TrayMenuCommand;
 use cbx_ipc::host::{HotkeyTriggerDecision, UiEvent};
-use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
 pub(crate) use effect_executor::{
@@ -135,7 +134,7 @@ pub(crate) struct HotkeyReleaseWatchBinding {
 }
 
 pub(crate) enum ShellAction {
-    Panel(PanelRequest),
+    Panel(std::sync::Weak<()>, PanelRequest),
     CapsuleExpandFull,
     WakeStandby,
     ContextPopupAction(cbx_ui_history::ContextMenuAction),
@@ -191,13 +190,12 @@ pub(crate) enum ShellAction {
 pub struct ShellController {
     pub(crate) weak_self: Weak<RefCell<Self>>,
     pub(crate) ports: shell_ports::ShellControllerPorts,
-    pub(crate) images: Rc<cbx_ui_core::image_registry::ImageRegistry>,
     machine: ShellMachine,
     pub(crate) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
     pub(crate) main_native_handle: Option<NativeWindowHandle>,
     pub(crate) main_window_hidden: bool,
     pub(crate) main_window_opening: bool,
-    pub(crate) pending_open_settings: Option<SettingsOpenTarget>,
+    pending_open_target: (Option<SettingsOpenTarget>, Option<(i32, i32)>),
     pub(crate) pending_open_standby: bool,
     pub(crate) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
     pub(crate) tray_menu_native_handle: Option<NativeWindowHandle>,
@@ -237,6 +235,7 @@ pub struct ShellController {
         Entity<PinStickerView>,
     )>,
     pub(crate) pin_sticker_seq: u64,
+    pin_sticker_loads: crate::pin_sticker::PinStickerLoads,
     pin_close_rx: mpsc::Receiver<u64>,
     pub(crate) pin_close_tx: mpsc::Sender<u64>,
     pub(crate) wake_drain: Rc<dyn Fn()>,
@@ -340,6 +339,12 @@ impl ShellController {
         estimate_display_scale_factor(work, logical_size)
     }
 
+    fn workspace_history(&self, cx: &App) -> Option<Entity<cbx_ui_history::HistoryPanel>> {
+        self.active_window
+            .as_ref()
+            .and_then(|(_, view)| view.read(cx).history().cloned())
+    }
+
     pub(crate) fn show_panel(&mut self, cx: &mut App) {
         self.ensure_window(None, None, cx);
     }
@@ -378,8 +383,6 @@ impl ShellController {
         if self.ports.platform.window_focus.is_own_process_foreground() {
             self.ports.paste().restore_foreground_now();
         }
-        let mut full_images = self.images.drain_full_image_cache();
-        full_images.extend(self.images.take_evicted_gpu_images());
         let mut fallback_handle = None;
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let alive = handle
@@ -388,17 +391,9 @@ impl ShellController {
                         ws.commit_user_resize_if_armed(window, cx);
                         let _ = ws.cancel_pending_geometry();
                         ws.dismiss_transient_popovers(cx);
-                        ws.history
-                            .update(cx, |h, cx| h.focus_panel_host(window, cx));
+                        ws.update_history(cx, |h, cx| h.focus_panel_host(window, cx));
                     });
-                    if let Some(extra) =
-                        view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx))
-                    {
-                        full_images.push(extra);
-                    }
-                    for image in full_images.drain(..) {
-                        release_gpu_image(image, Some(window), cx);
-                    }
+                    view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx));
                 })
                 .is_ok();
             if alive {
@@ -412,9 +407,6 @@ impl ShellController {
         } else {
             let _ = bump_effect_gen(&self.window_bounds_gen);
             let _ = bump_effect_gen(&self.window_focus_gen);
-        }
-        for image in full_images {
-            release_gpu_image(image, None, cx);
         }
         if fallback_handle.is_some() {
             schedule_main_window_hide(
@@ -463,23 +455,26 @@ impl ShellController {
 
         while let Ok(act) = self.action_rx.try_recv() {
             self.focus_dirty = true;
+            if matches!(&act, ShellAction::Panel(lifetime, _) if lifetime.strong_count() == 0) {
+                continue;
+            }
             match act {
-                ShellAction::Panel(PanelRequest::HideWindow) => {
+                ShellAction::Panel(_, PanelRequest::HideWindow) => {
                     self.close_hover_preview(cx);
                     // Restore foreground focus to the target external window BEFORE hiding the
                     // resident panel while ClipboardX still owns foreground focus rights.
                     self.ports.paste().restore_foreground_now();
                     self.dismiss_panel_explicitly(520, cx);
                 }
-                ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
-                ShellAction::Panel(PanelRequest::OpenSettings) => self.show_settings_inline(cx),
-                ShellAction::Panel(PanelRequest::OpenSettingsAbout) => {
+                ShellAction::Panel(_, PanelRequest::AfterPaste) => self.handle_after_paste(cx),
+                ShellAction::Panel(_, PanelRequest::OpenSettings) => self.show_settings_inline(cx),
+                ShellAction::Panel(_, PanelRequest::OpenSettingsAbout) => {
                     self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)
                 }
-                ShellAction::Panel(PanelRequest::OpenSettingsReleaseNotes) => {
+                ShellAction::Panel(_, PanelRequest::OpenSettingsReleaseNotes) => {
                     self.show_settings_release_notes_inline(cx)
                 }
-                ShellAction::Panel(PanelRequest::ToggleCompact) => {
+                ShellAction::Panel(_, PanelRequest::ToggleCompact) => {
                     self.close_hover_preview(cx);
                     if let Some((handle, view)) = &self.active_window {
                         let view = view.clone();
@@ -488,14 +483,16 @@ impl ShellController {
                         });
                     }
                 }
-                ShellAction::Panel(PanelRequest::ToggleWindowPin) => {
+                ShellAction::Panel(_, PanelRequest::ToggleWindowPin) => {
                     if let Some((handle, view)) = &self.active_window {
                         let view = view.clone();
                         let mut pinned = false;
                         let mut on_settings = false;
                         let _ = handle.update(cx, |_, _, cx| {
                             view.update(cx, |ws, cx| {
-                                let desired = ws.history.read(cx).is_window_pinned();
+                                let desired = ws
+                                    .history()
+                                    .is_some_and(|history| history.read(cx).is_window_pinned());
                                 pinned = if desired != ws.is_window_pinned() {
                                     ws.set_window_pinned(desired, cx)
                                 } else {
@@ -517,28 +514,31 @@ impl ShellController {
                         );
                     }
                 }
-                ShellAction::Panel(PanelRequest::HoverPreview(req)) => {
+                ShellAction::Panel(_, PanelRequest::HoverPreview(req)) => {
                     self.request_hover_preview(req, cx);
                 }
-                ShellAction::Panel(PanelRequest::PinToScreen(item_id)) => {
+                ShellAction::Panel(_, PanelRequest::PinToScreen(item_id)) => {
                     self.open_pin_sticker(item_id, cx);
                 }
-                ShellAction::Panel(PanelRequest::AdvancePasteQueue) => {
+                ShellAction::Panel(_, PanelRequest::AdvancePasteQueue) => {
                     self.trigger_advance_paste_queue(cx);
                 }
-                ShellAction::Panel(PanelRequest::OpenExternalContextMenu {
-                    row_index,
-                    row_top_logical_y,
-                }) => {
+                ShellAction::Panel(
+                    _,
+                    PanelRequest::OpenExternalContextMenu {
+                        row_index,
+                        row_top_logical_y,
+                    },
+                ) => {
                     self.open_external_context_menu(row_index, row_top_logical_y, cx);
                 }
-                ShellAction::Panel(PanelRequest::CloseExternalContextMenu) => {
+                ShellAction::Panel(_, PanelRequest::CloseExternalContextMenu) => {
                     self.close_external_context_menu(cx);
                 }
-                ShellAction::Panel(PanelRequest::StartScreenColorPick) => {
+                ShellAction::Panel(_, PanelRequest::StartScreenColorPick) => {
                     self.start_color_loupe_picker(cx);
                 }
-                ShellAction::Panel(PanelRequest::ImeComposition(composing)) => {
+                ShellAction::Panel(_, PanelRequest::ImeComposition(composing)) => {
                     let session = self.input.current_session();
                     let event = if composing {
                         InputEvent::ImeStarted { session }
@@ -552,7 +552,7 @@ impl ShellController {
                     if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                         let _ = handle.update(cx, |_, window, cx| {
                             view.update(cx, |ws, cx| {
-                                ws.history.update(cx, |h, cx| {
+                                ws.update_history(cx, |h, cx| {
                                     h.execute_external_context_action(ctx_act, window, cx);
                                 });
                             });
@@ -689,7 +689,7 @@ impl ShellController {
                         {
                             let _ = handle.update(cx, |_, window, cx| {
                                 view.update(cx, |ws, cx| {
-                                    ws.history.update(cx, |h, cx| {
+                                    ws.update_history(cx, |h, cx| {
                                         h.focus_panel_host(window, cx);
                                     });
                                 });
@@ -887,7 +887,7 @@ impl ShellController {
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
-                    ws.history.update(cx, |h, cx| {
+                    ws.update_history(cx, |h, cx| {
                         h.restore_root_focus_if_unlocked(window, cx);
                     });
                 });
@@ -912,6 +912,11 @@ impl ShellController {
             let history_changed = outcome.history_changed;
             let update_changed = outcome.update_changed;
             let toast_changed = outcome.toast_changed;
+            if (history_changed || config_changed)
+                && let Some(undo) = cx.try_global::<cbx_ui_history::HistoryUndo>()
+            {
+                undo.invalidate_for_epochs(self.ports.query().live_epochs());
+            }
             if config_changed {
                 let latest_cfg = self.ports.config().snapshot_config();
                 let mut is_favorite = false;
@@ -954,12 +959,15 @@ impl ShellController {
                 let view = view.clone();
                 let is_hidden = self.main_window_hidden;
                 let res = handle.update(cx, |_, window, cx| {
+                    if history_changed || config_changed {
+                        view.update(cx, |ws, _| ws.revalidate_standby_navigation());
+                    }
                     if is_hidden && !config_changed {
                         if history_changed {
                             view.update(cx, |ws, cx| {
                                 ws.history_snapshot_dirty = true;
                                 if !ws.ports.query().render_snapshot().vault_unlocked {
-                                    ws.history.update(cx, |h, cx| {
+                                    ws.update_history(cx, |h, cx| {
                                         h.clear_vault_editor_if_locked(window, cx);
                                     });
                                 }

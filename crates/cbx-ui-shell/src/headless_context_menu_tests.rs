@@ -1434,9 +1434,9 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
     //    viewport while the user is holding an OS border resize, rendering immediately heals it
     //    back to `FullPanel` instead of stretching a white capsule across the entire window.
     cbx_platform_shared::global_window_chrome().set_main_os_size_move_active(true);
-    vcx.update(|_, cx| {
+    vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            ws.test_enter_capsule_stage_immediate(cx);
+            ws.test_enter_capsule_stage_immediate(window, cx);
             assert!(ws.test_is_mini_capsule_idle());
         });
     });

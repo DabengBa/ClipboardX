@@ -358,7 +358,9 @@ fn verify_lan_drop_ttl_and_panel_hide(
     assert!(hide_port.is_some());
 
     vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
+        workspace.update(cx, |ws, cx| {
+            ws.test_enter_capsule_stage_immediate(window, cx)
+        });
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();

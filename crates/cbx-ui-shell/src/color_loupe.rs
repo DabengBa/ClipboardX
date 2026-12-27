@@ -672,7 +672,7 @@ impl ShellController {
             if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                 let _ = handle.update(cx, |_, _, cx| {
                     view.update(cx, |ws, cx| {
-                        ws.history.update(cx, |h, cx| {
+                        ws.update_history(cx, |h, cx| {
                             h.notify_color_picker_unavailable(cx);
                         });
                     });
@@ -850,7 +850,7 @@ impl ShellController {
         {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
-                    ws.history.update(cx, |h, cx| {
+                    ws.update_history(cx, |h, cx| {
                         h.ingest_picked_screen_color(color, window, cx);
                     });
                 });

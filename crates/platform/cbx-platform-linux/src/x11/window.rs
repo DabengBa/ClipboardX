@@ -55,11 +55,13 @@ pub const fn outer_to_visual_rect(outer: ScreenRect, margin: i32) -> ScreenRect 
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::sync::Mutex;
+
     use cbx_domain::{
-        BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
-        select_work_area_for_point,
+        BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, WindowSpec,
+        clamp_origin_in_work_area, select_work_area_for_point,
     };
-    use cbx_platform_shared::global_window_chrome;
+    use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
         motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,
@@ -68,6 +70,99 @@ mod imp {
     use crate::ffi::x11::{
         NET_WM_MOVERESIZE_MOVE, cint_to_clong, i64_to_clong, usize_to_ulong, with_x11,
     };
+
+    #[derive(Debug, PartialEq)]
+    struct MainWindowSizing {
+        raw: usize,
+        scale: f32,
+        minimum: Option<(f32, f32)>,
+    }
+
+    impl MainWindowSizing {
+        const fn for_window(raw: usize) -> Self {
+            Self {
+                raw,
+                scale: 1.0,
+                minimum: None,
+            }
+        }
+
+        fn update(&mut self, raw: usize, scale: Option<f32>, minimum: Option<(f32, f32)>) -> bool {
+            let previous = (self.raw, self.scale, self.minimum);
+            if self.raw != raw {
+                *self = Self::for_window(raw);
+            }
+            if let Some(scale) = scale {
+                self.scale = scale;
+            }
+            if let Some(minimum) = minimum {
+                self.minimum = Some(minimum);
+            }
+            previous != (self.raw, self.scale, self.minimum)
+        }
+    }
+
+    static MAIN_WINDOW_SIZING: Mutex<MainWindowSizing> =
+        Mutex::new(MainWindowSizing::for_window(0));
+
+    fn update_main_window_sizing(scale: Option<f32>, minimum: Option<(f32, f32)>) {
+        let raw = global_window_roles().main_handle_lock_free();
+        let Ok(mut sizing) = MAIN_WINDOW_SIZING.lock() else {
+            return;
+        };
+        if !sizing.update(raw, scale, minimum) || raw == 0 {
+            return;
+        }
+        let Some((logical_w, logical_h)) = sizing.minimum else {
+            return;
+        };
+        let scale = sizing.scale;
+        let dpi = (BASE_DPI as f32 * scale).round() as u32;
+        let pad = global_window_chrome()
+            .main_shadow_margin_phys(dpi)
+            .saturating_mul(2);
+        let min_w = WindowSpec::physical_length(logical_w, scale).saturating_add(pad);
+        let min_h = WindowSpec::physical_length(logical_h, scale).saturating_add(pad);
+        let _ = with_x11(|conn| {
+            if let Some(win) = conn
+                .resolve_main_window()
+                .filter(|&win| win == usize_to_ulong(raw))
+            {
+                conn.set_window_minimum_size(win, min_w, min_h);
+            }
+        });
+    }
+
+    pub(super) fn set_main_window_visual_scale(scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            update_main_window_sizing(Some(scale), None);
+        }
+    }
+
+    pub(super) fn set_main_window_min_visual_size(logical_w: f32, logical_h: f32) {
+        update_main_window_sizing(None, Some((logical_w, logical_h)));
+    }
+
+    pub(super) fn clear_main_window_sizing() {
+        update_main_window_sizing(None, None);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stage_minimum_is_reapplied_after_scale_change_but_not_rebound_to_the_next_window() {
+            let mut sizing = MainWindowSizing::for_window(42);
+            assert!(sizing.update(42, None, Some((38.0, 58.0))));
+            assert!(sizing.update(42, Some(1.5), None));
+            assert_eq!(sizing.minimum, Some((38.0, 58.0)));
+            assert!(!sizing.update(42, Some(1.5), None));
+            assert!(sizing.update(43, Some(2.0), None));
+            assert_eq!(sizing.minimum, None);
+            assert_eq!(sizing.scale, 2.0);
+        }
+    }
 
     pub(super) fn apply_bound_role_chrome(role: WindowRole, raw: usize) {
         let win = usize_to_ulong(raw);
@@ -310,7 +405,13 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
             Some(NativeWindowHandle::X11Window(nz)) => Some(nz.get() as usize),
             Some(_) => return,
         };
-        let _ = global_window_roles().unbind_role(role, exp_raw);
+        let unbound = global_window_roles().unbind_role(role, exp_raw);
+        #[cfg(target_os = "linux")]
+        if role == WindowRole::Main && unbound {
+            imp::clear_main_window_sizing();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = unbound;
     }
 
     fn set_main_window_topmost(&self, topmost: bool) {
@@ -359,6 +460,19 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
 
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {
         global_window_chrome().record_main_chrome(phys_shadow_margin, phys_corner_radius, BASE_DPI);
+    }
+
+    fn set_main_window_visual_scale(&self, scale: f32) {
+        #[cfg(target_os = "linux")]
+        imp::set_main_window_visual_scale(scale);
+        #[cfg(not(target_os = "linux"))]
+        let _ = scale;
+    }
+
+    fn set_main_window_min_visual_size(&self, min_logical_w: f32, min_logical_h: f32) {
+        global_window_chrome().set_main_min_visual_size_logical(min_logical_w, min_logical_h);
+        #[cfg(target_os = "linux")]
+        imp::set_main_window_min_visual_size(min_logical_w, min_logical_h);
     }
 
     fn begin_native_window_drag(&self) {

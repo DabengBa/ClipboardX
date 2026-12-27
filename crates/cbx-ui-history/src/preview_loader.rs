@@ -12,9 +12,9 @@ use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
 
 use crate::preview::PreparedPreview;
-use crate::undo::UNDO_TTL;
 use cbx_ui_core::image_registry::{
-    CachedGpuImage, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE, resolve_image_preview_load_tier,
+    CachedGpuImage, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE, release_gpu_image,
+    resolve_image_preview_load_tier,
 };
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 
@@ -72,15 +72,6 @@ impl HistoryPanel {
                     panel.toast_banner = None;
                     cx.notify();
                 }
-            });
-            cx.background_executor()
-                .timer(UNDO_TTL.saturating_sub(visual_ttl))
-                .await;
-            let _ = weak.update(cx, |panel, _| {
-                let live_epochs = panel.ports.query().live_epochs();
-                panel
-                    .undo_stack
-                    .prune_and_invalidate_at(Instant::now(), live_epochs);
             });
         }));
         cx.notify();
@@ -272,14 +263,42 @@ impl HistoryPanel {
         self.cached_image.take().map(|(_, img)| img)
     }
 
-    /// Light standby (`10s`) reclamation: drops `item_cache` parsed previews, active preview
-    /// state, full-resolution preview image, revealed secrets, and text buffers while preserving
-    /// lightweight list thumbnails for instant re-open within the `10s..60s` window.
-    pub fn reclaim_light_idle_caches(
+    pub fn release_window_preview_images(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<CachedGpuImage> {
+    ) {
+        let visible = self.release_full_preview_image();
+        self.release_window_image_tiers(visible, false, window, cx);
+    }
+
+    pub fn cached_full_image(&self, item: &ClipItem) -> Option<(CachedGpuImage, (u32, u32))> {
+        let current = self.selected_item.as_ref()?;
+        if !current.summary.same_persisted_state(&item.summary) {
+            return None;
+        }
+        let id = item.summary.id;
+        if let Some(entry) = self.images.cached_image_full(id) {
+            return Some((entry.image, (entry.orig_w, entry.orig_h)));
+        }
+        let (active_id, image) = self.cached_image.as_ref()?;
+        if self.cached_image_full_res && *active_id == id {
+            let dims = self.prepared_preview.as_ref().map_or((0, 0), |prep| {
+                (prep.image_dims.0 as u32, prep.image_dims.1 as u32)
+            });
+            return Some((image.clone(), dims));
+        }
+        None
+    }
+
+    /// Light standby (`10s`) reclamation: drops `item_cache` parsed previews, active preview
+    /// state, full-resolution preview image, revealed secrets, and text buffers while preserving
+    /// lightweight list thumbnails for instant re-open within the `10s..60s` window.
+    pub fn reclaim_light_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.reclaim_idle_caches(false, window, cx);
+    }
+
+    fn reclaim_idle_caches(&mut self, deep: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.cancel_all_async_cold_loads();
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
@@ -306,18 +325,37 @@ impl HistoryPanel {
             sync_readonly_textarea(&self.content_input, "", window, cx);
         }
         self.cached_image_full_res = false;
-        self.cached_image.take().map(|(_, img)| img)
+        let visible = self.cached_image.take().map(|(_, img)| img);
+        self.release_window_image_tiers(visible, deep, window, cx);
     }
 
-    /// Deep standby (`60s`) reclamation: runs light cleanup and also releases any retained
-    /// preview handle so the shell can drop its GPU sprite atlas texture explicitly.
-    pub fn reclaim_deep_idle_caches(
-        &mut self,
+    /// Releases the history generation's previews, caches, and pending work.
+    pub fn reclaim_deep_idle_caches(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.reclaim_idle_caches(true, window, cx);
+    }
+
+    fn release_window_image_tiers(
+        &self,
+        visible: Option<CachedGpuImage>,
+        deep: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<CachedGpuImage> {
-        let light_img = self.reclaim_light_idle_caches(window, cx);
-        self.cached_image.take().map(|(_, img)| img).or(light_img)
+    ) {
+        let mut images = if deep {
+            self.images.drain_image_cache()
+        } else {
+            let mut full = self.images.drain_full_image_cache();
+            full.extend(self.images.take_evicted_gpu_images());
+            full
+        };
+        if let Some(visible) = visible
+            && !images.iter().any(|image| image.ptr_eq(&visible))
+        {
+            images.push(visible);
+        }
+        for image in images {
+            release_gpu_image(image, Some(window), cx);
+        }
     }
 
     pub(super) fn active_preview_index(&self) -> Option<usize> {

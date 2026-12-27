@@ -350,7 +350,7 @@ impl ShellController {
         let _ = handle.update(cx, |_, window, cx| {
             view.update(cx, |ws, cx| {
                 if !ws.is_on_settings() {
-                    ws.history.update(cx, |h, cx| f(h, window, cx));
+                    ws.update_history(cx, |h, cx| f(h, window, cx));
                 }
             });
         });

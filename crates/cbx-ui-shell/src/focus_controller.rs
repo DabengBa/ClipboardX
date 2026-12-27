@@ -18,7 +18,6 @@ use gpui_kit::App;
 
 use crate::ShellController;
 use crate::effect_executor::bump_effect_gen;
-use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_core::platform_bridge::effective_blur_behavior;
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
@@ -109,27 +108,14 @@ impl ShellController {
         match effective_blur_behavior(&cfg) {
             WindowBlurBehavior::DockRightCapsule => {
                 self.main_window_hidden = false;
-                let mut full_images = self.images.drain_full_image_cache();
-                full_images.extend(self.images.take_evicted_gpu_images());
                 if let Some((handle, view)) = &self.active_window {
                     let view = view.clone();
                     let _ = handle.update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| {
                             ws.dismiss_transient_popovers(cx);
                         });
-                        if let Some(extra) =
-                            view.update(cx, |ws, cx| ws.release_full_preview_image(cx))
-                        {
-                            full_images.push(extra);
-                        }
-                        for image in full_images.drain(..) {
-                            release_gpu_image(image, Some(window), cx);
-                        }
                         view.update(cx, |ws, cx| ws.enter_mini_capsule_idle(window, cx));
                     });
-                }
-                for image in full_images {
-                    release_gpu_image(image, None, cx);
                 }
                 self.quiet_idle_since = None;
                 self.standby_background_dirty_since = None;
@@ -177,29 +163,11 @@ impl ShellController {
         if !self.hover_preview_visible {
             self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         }
-        let mut full_images = self.images.drain_full_image_cache();
-        full_images.extend(self.images.take_evicted_gpu_images());
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
             let _ = handle.update(cx, |_, window, cx| {
-                if let Some(extra) =
-                    view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx))
-                {
-                    full_images.push(extra);
-                }
-                for image in full_images.drain(..) {
-                    release_gpu_image(image, Some(window), cx);
-                }
-                self.images.flush_evicted_gpu_images(Some(window), cx);
+                view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx));
             });
-        } else {
-            for image in full_images.drain(..) {
-                release_gpu_image(image, None, cx);
-            }
-            self.images.flush_evicted_gpu_images(None, cx);
-        }
-        for image in full_images {
-            release_gpu_image(image, None, cx);
         }
         self.ports.data().reclaim_storage_memory();
         self.ports.platform.system.trim_allocator_caches();
@@ -212,15 +180,13 @@ impl ShellController {
         if let Some((handle, view)) = self.active_window.clone() {
             if handle
                 .update(cx, |_, window, cx| {
-                    let mut images = self.images.drain_image_cache();
-                    if let Some(extra) =
-                        view.update(cx, |ws, cx| ws.reclaim_deep_idle_caches(window, cx))
-                    {
-                        images.push(extra);
-                    }
-                    for image in images {
-                        release_gpu_image(image, Some(window), cx);
-                    }
+                    view.update(cx, |ws, cx| {
+                        if close_panel {
+                            ws.retire_workspace(window, cx);
+                        } else {
+                            ws.reclaim_deep_idle_caches(window, cx);
+                        }
+                    });
                     if close_panel {
                         window.remove_window();
                     }
@@ -236,11 +202,6 @@ impl ShellController {
                 return false;
             } else {
                 self.forget_reclaimed_main_window(cx);
-            }
-        }
-        if !reclaimed_in_window {
-            for image in self.images.drain_image_cache() {
-                release_gpu_image(image, None, cx);
             }
         }
         if close_panel && reclaimed_in_window {

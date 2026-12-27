@@ -10,7 +10,6 @@ use cbx_ui_primitives::reset_window_input_arbiter;
 use gpui_kit::App;
 
 use crate::effect_executor::bump_effect_gen;
-use cbx_ui_core::image_registry::release_gpu_image;
 
 use super::ShellController;
 
@@ -162,8 +161,7 @@ impl ShellController {
             self.restore_capsule_from_fullscreen(cx);
             return;
         }
-        self.show_panel(cx);
-        self.pending_open_standby = true;
+        self.ensure_window_mode(None, None, true, cx);
         self.transition_machine(ShellInput::CapsuleParked);
     }
 
@@ -205,21 +203,11 @@ impl ShellController {
         self.pending_open_standby = false;
         self.main_window_hidden = false;
         reset_window_input_arbiter();
-        let mut full_images = self.images.drain_full_image_cache();
-        full_images.extend(self.images.take_evicted_gpu_images());
         if let Some((handle, view)) = self.active_window.take() {
             let _ = handle.update(cx, |_, window, cx| {
-                if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx)) {
-                    full_images.push(extra);
-                }
-                for image in full_images.drain(..) {
-                    release_gpu_image(image, Some(window), cx);
-                }
+                view.update(cx, |ws, cx| ws.retire_workspace(window, cx));
                 window.remove_window();
             });
-        }
-        for image in full_images {
-            release_gpu_image(image, None, cx);
         }
         self.disarm_hotkey_release_watch();
         self.unbind_main_window_handle();

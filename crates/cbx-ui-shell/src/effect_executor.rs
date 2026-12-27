@@ -327,6 +327,9 @@ pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
     let logical_margin = window_shadow_margin();
     global_platform_bundle()
         .window_frame
+        .set_main_window_visual_scale(safe_scale);
+    global_platform_bundle()
+        .window_frame
         .configure_custom_shadow_window(
             (logical_margin * safe_scale).round() as i32,
             (visual_radius * safe_scale).round() as i32,
@@ -877,7 +880,7 @@ impl AppWorkspaceView {
                         }
                         AtomicDrawerExpandTarget::HistoryDual { animate } => {
                             ws.expanded_settled_origin = predicted;
-                            ws.history.update(cx, |h, cx| {
+                            ws.update_history(cx, |h, cx| {
                                 h.apply_slim_mode(false, window, cx);
                                 let vis = animate.then_some(DrawerTransitionVisual {
                                     open: 0.0,

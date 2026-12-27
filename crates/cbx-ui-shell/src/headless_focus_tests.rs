@@ -243,13 +243,15 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
+    let original_history = vcx.read(|cx| workspace.read(cx).test_history().downgrade());
+
     // 1. Reproduces the exact same-frame async race where `restore_full_panel` queued an async
     //    `window_geom_task` from `MiniCapsuleIdle` followed immediately by `enter_mini_capsule_idle`:
     //    `enter_mini_capsule_idle` MUST cancel the in-flight expansion so the capsule never pops open
     //    into a slim panel on the next tick.
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            ws.test_enter_capsule_stage_immediate(cx);
+            ws.test_enter_capsule_stage_immediate(window, cx);
             ws.restore_full_panel(true, false, true, window, cx);
             ws.enter_mini_capsule_idle(window, cx);
         });
@@ -260,6 +262,9 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
         vcx.read(|cx| workspace.read(cx).test_is_mini_capsule_idle()),
         "in-flight full-panel expansion must be aborted when capsule standby is requested immediately"
     );
+
+    assert!(vcx.read(|cx| workspace.read(cx).history().is_none()));
+    assert!(original_history.upgrade().is_none());
 
     // 2. Verifies silent capsule restoration after a fullscreen / WeChat Alt+A screenshot overlay
     //    exits keeps the workspace parked in `MiniCapsuleIdle` without expanding or focusing search.
@@ -279,16 +284,11 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     });
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
-    assert!(
-        vcx.read(|cx| workspace.read(cx).test_is_mini_capsule_idle()),
-        "silent fullscreen/screenshot capsule restore must park directly in MiniCapsuleIdle"
-    );
-
-    let history = vcx.read(|cx| workspace.read(cx).test_history());
-    assert!(
-        !vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx)),
-        "silent capsule restore must never focus the search input"
-    );
+    vcx.read(|cx| {
+        let parked = workspace.read(cx);
+        assert!(parked.test_is_mini_capsule_idle());
+        assert!(parked.history().is_none());
+    });
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
@@ -635,7 +635,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         workspace.update(cx, |ws, cx| {
             ws.toggle_compact_animated(window, cx);
             ws.enter_mini_capsule_idle(window, cx);
-            ws.test_enter_capsule_stage_immediate(cx);
+            ws.test_enter_capsule_stage_immediate(window, cx);
             ws.restore_full_panel(true, true, true, window, cx);
         });
     });

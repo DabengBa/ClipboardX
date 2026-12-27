@@ -184,6 +184,7 @@ impl AppWorkspaceView {
                 "self-healing oversized MiniCapsuleIdle state back to FullPanel"
             );
             let geom_token = self.cancel_pending_geometry();
+            self.mount_workspace(window, cx);
             self.stage = FloatingStage::FullPanel;
             self.hover_expanded_panel = false;
             self.is_focused = true;
@@ -207,8 +208,7 @@ impl AppWorkspaceView {
     fn schedule_stage_min_visual_size_sync(&mut self, cx: &mut Context<'_, Self>) {
         let is_capsule_or_morphing =
             self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
-        let is_dual_or_settings =
-            self.page == ActivePage::Settings || !self.history.read(cx).is_slim();
+        let is_dual_or_settings = self.page == ActivePage::Settings || !self.workspace_is_slim(cx);
         let min = Self::stage_min_visual_size_for_slim(
             is_capsule_or_morphing,
             is_dual_or_settings,
@@ -262,7 +262,7 @@ impl AppWorkspaceView {
                 }
             }
 
-            let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
+            let cur_is_slim = self.page == ActivePage::History && self.workspace_is_slim(cx);
             let observed_w =
                 (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
             let (configured_w, clamped_w) = if cur_is_slim {
@@ -377,9 +377,17 @@ impl AppWorkspaceView {
             }
             FloatingStage::FullPanel => {
                 let base_content = match self.page {
-                    ActivePage::History => self.history.clone().into_any_element(),
-                    ActivePage::Settings => self.settings.clone().map_or_else(
-                        || self.history.clone().into_any_element(),
+                    ActivePage::History => self
+                        .history()
+                        .cloned()
+                        .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+                    ActivePage::Settings => self.settings_view().cloned().map_or_else(
+                        || {
+                            self.history().cloned().map_or_else(
+                                || div().into_any_element(),
+                                IntoElement::into_any_element,
+                            )
+                        },
                         |s| s.into_any_element(),
                     ),
                 };

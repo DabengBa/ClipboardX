@@ -174,14 +174,18 @@ async fn search(window: &ProbeWindow, events: &Events, cx: &mut AsyncApp) -> Pro
     events.write("search_requested", "source=fixture")?;
     cx.update(|cx| {
         window.handle.update(cx, |root, window, cx| {
-            if let Some(workspace) = &root.workspace {
-                let history = workspace.read(cx).history.clone();
-                history.update(cx, |panel, cx| {
-                    panel.perf_probe_search(SEARCH_TOKEN, window, cx);
-                });
-            }
+            let history = root
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.read(cx).history())
+                .cloned()
+                .ok_or("fixture search requires mounted history")?;
+            history.update(cx, |panel, cx| {
+                panel.perf_probe_search(SEARCH_TOKEN, window, cx)
+            });
+            Ok::<(), Box<dyn std::error::Error>>(())
         })
-    })?;
+    })??;
     let deadline = Instant::now() + FRAME_TIMEOUT;
     loop {
         let rows = cx.update(|cx| {
@@ -189,9 +193,8 @@ async fn search(window: &ProbeWindow, events: &Events, cx: &mut AsyncApp) -> Pro
                 root.workspace.as_ref().and_then(|workspace| {
                     workspace
                         .read(cx)
-                        .history
-                        .read(cx)
-                        .perf_probe_search_result(SEARCH_TOKEN)
+                        .history()
+                        .and_then(|history| history.read(cx).perf_probe_search_result(SEARCH_TOKEN))
                 })
             })
         })?;

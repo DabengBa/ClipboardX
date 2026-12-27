@@ -991,7 +991,9 @@ fn verify_sequential_queue_banner_and_capsule(
 
     // Switch workspace into standby mini-capsule stage and verify live `2/3` progress badge renders.
     vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
+        workspace.update(cx, |ws, cx| {
+            ws.test_enter_capsule_stage_immediate(window, cx)
+        });
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();

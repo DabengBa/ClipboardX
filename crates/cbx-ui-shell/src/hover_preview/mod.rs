@@ -29,7 +29,7 @@ use crate::effect_executor::{
     schedule_hover_popup_restore_main_focus,
 };
 use cbx_ui_core::focus_driver::focus_raw_handle;
-use cbx_ui_core::image_registry::CachedGpuImage;
+use cbx_ui_core::image_registry::{CachedGpuImage, release_gpu_image};
 use cbx_ui_core::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
@@ -251,7 +251,18 @@ impl HoverPreviewPopupView {
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
-        self.spec = spec;
+        let previous = std::mem::replace(&mut self.spec, spec);
+        if let HoverPreviewContent::Clip {
+            image: Some(previous),
+            ..
+        } = previous.content
+            && !matches!(
+                &self.spec.content,
+                HoverPreviewContent::Clip { image: Some(current), .. } if current.ptr_eq(&previous)
+            )
+        {
+            release_gpu_image(previous, Some(window), cx);
+        }
         self.resize_pointer_guard = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
@@ -284,11 +295,6 @@ impl HoverPreviewPopupView {
 
     pub fn holds_vault_content(&self) -> bool {
         matches!(self.spec.content, HoverPreviewContent::Vault(_))
-    }
-
-    pub fn clear_pointer_inside(&mut self) {
-        self.pointer_inside = false;
-        self.resize_pointer_guard = None;
     }
 
     /// Scrubs all preview text, vault metadata, and GPU image references held by this pooled

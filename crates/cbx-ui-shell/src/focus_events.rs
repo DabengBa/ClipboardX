@@ -357,7 +357,7 @@ impl ShellController {
                 .update(cx, |_, window, cx| {
                     main_active = window.is_window_active();
                     let ws = view.read(cx);
-                    let history = ws.history.read(cx);
+                    let history = ws.history().map(|history| history.read(cx));
                     stage = PanelStage {
                         in_capsule: ws.stage == FloatingStage::MiniCapsuleIdle,
                         closing_to_idle: ws.shell_morph.is_some_and(|m| m.is_closing_to_idle()),
@@ -367,9 +367,11 @@ impl ShellController {
                     };
                     exemptions.on_settings = ws.is_on_settings();
                     exemptions.window_pinned = ws.is_effectively_window_pinned(cx);
-                    exemptions.transient_hold = history.is_transient_hold_exempt(cx);
-                    exemptions.hover_locked =
-                        history.is_search_focused(window, cx) || history.is_editing_inline();
+                    exemptions.transient_hold =
+                        history.is_some_and(|history| history.is_transient_hold_exempt(cx));
+                    exemptions.hover_locked = history.is_some_and(|history| {
+                        history.is_search_focused(window, cx) || history.is_editing_inline()
+                    });
                     view_pointer_over = ws.is_pointer_over;
                 })
                 .is_ok();

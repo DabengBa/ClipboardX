@@ -188,19 +188,14 @@ impl ShellController {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
-        let images = Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
-            ports.query(),
-            ports.desktop(),
-        ));
         let controller = Rc::new(RefCell::new(Self {
             weak_self: Weak::new(),
             ports,
-            images,
             active_window: None,
             main_native_handle: None,
             main_window_hidden: false,
             main_window_opening: false,
-            pending_open_settings: None,
+            pending_open_target: (None, None),
             pending_open_standby: false,
             tray_menu_window: None,
             tray_menu_native_handle: None,
@@ -235,6 +230,7 @@ impl ShellController {
             tray_menu_tx,
             pin_stickers: Vec::new(),
             pin_sticker_seq: 0,
+            pin_sticker_loads: Default::default(),
             pin_close_rx,
             pin_close_tx,
             wake_drain: Rc::new(|| {}),

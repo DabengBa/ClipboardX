@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{
-    AppConfig, ClipItemId, ClipKind, SmartSubtype, TrayAction, WindowBlurBehavior, WindowRole,
+    AppConfig, ClipItem, ClipItemId, ClipKind, SmartSubtype, TrayAction, WindowBlurBehavior,
+    WindowRole,
 };
 use cbx_platform_shared::{FullscreenChange, NativeWindowHandle};
 use cbx_shell_fsm::{
@@ -28,8 +29,9 @@ use crate::hover_preview::{
     hover_popup_placement, resolve_hover_zoom_steps_for_content,
 };
 use crate::pin_sticker::{
-    PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
-    next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
+    PinStickerAdmission, PinStickerLoad, PinStickerPayload, PinStickerView, compute_pin_base_size,
+    decode_sticker_data_uri_image, next_cascade_offset, pin_window_total_size,
+    scale_pin_base_size_for_ui_scale,
 };
 use crate::popup_hover_open::HoverPreviewOpenCtx;
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
@@ -38,7 +40,8 @@ use crate::{
 };
 use cbx_config::t;
 use cbx_ipc::host::UiEvent;
-use cbx_ui_core::image_registry::release_gpu_image;
+use cbx_ui_core::image_decode::load_image_for_tier_from_item_off_thread;
+use cbx_ui_core::image_registry::{CachedGpuImage, ImagePreviewLoadTier, release_gpu_image};
 use cbx_ui_core::platform_bridge::{
     bind_gpui_frame_window_role, bind_gpui_popup_window_role, extract_native_window_handle,
     hover_popup_canvas_size, hover_popup_shadow_margin, mount_borderless_window_root,
@@ -46,6 +49,14 @@ use cbx_ui_core::platform_bridge::{
 };
 use cbx_ui_history::HoverPreviewRequest;
 use cbx_ui_history::preview::PreparedPreview;
+
+struct LoadedPinSticker {
+    item: ClipItem,
+    prepared: PreparedPreview,
+    image: Option<CachedGpuImage>,
+    image_dims: (u32, u32),
+    reusable_image: bool,
+}
 
 impl ShellController {
     /// Reconciles `cfg.show_tray_icon` and runs bounded exponential-backoff recovery when startup
@@ -340,8 +351,12 @@ impl ShellController {
         self.hover_aim.clear();
         if let Some((handle, view)) = &self.hover_preview_window {
             let view = view.clone();
-            let _ = handle.update(cx, |_, _, cx| {
-                view.update(cx, |v, _| v.clear_pointer_inside());
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(image) =
+                    view.update(cx, |v, cx| v.clear_for_standby_or_lock(window, cx))
+                {
+                    release_gpu_image(image, Some(window), cx);
+                }
             });
         }
         if !self.hover_preview_visible {
@@ -380,7 +395,6 @@ impl ShellController {
                 {
                     release_gpu_image(img, Some(window), cx);
                 }
-                self.images.flush_evicted_gpu_images(Some(window), cx);
             });
         }
     }
@@ -681,14 +695,14 @@ impl ShellController {
                     if ws.is_morphing_or_locked()
                         || ws.is_on_settings()
                         || ws.stage != FloatingStage::FullPanel
-                        || !ws.history.read(cx).is_slim()
+                        || !ws.workspace_is_slim(cx)
                     {
                         blocked = true;
                         return;
                     }
                     content_opt = ws
-                        .history
-                        .update(cx, |h, cx| h.resolve_hover_preview_content(req.target, cx));
+                        .update_history(cx, |h, cx| h.resolve_hover_preview_content(req.target, cx))
+                        .flatten();
                 });
             })
             .is_ok();
@@ -899,32 +913,154 @@ impl ShellController {
 
     pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
         self.close_hover_preview(cx);
-        let Ok(item) = self.ports.query().load_cold_clip(item_id) else {
-            return;
-        };
-        let prepared = PreparedPreview::from_item(&item);
-
-        let (image, image_dims) = if item.summary.kind == ClipKind::Image {
-            let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
-            if let Some(full) = self.images.get_or_load_image_full(item_id) {
-                let resolved_dims = if dims.0 > 0 && dims.1 > 0 {
-                    dims
-                } else {
-                    (full.orig_w, full.orig_h)
-                };
-                (Some(full.image), resolved_dims)
-            } else {
-                (None, dims)
+        let (data, _, privacy) = self.ports.query().live_epochs();
+        match self.pin_sticker_loads.enqueue(item_id, (data, privacy)) {
+            PinStickerAdmission::Start(load) => self.spawn_pin_sticker_load(load, cx),
+            PinStickerAdmission::Queued | PinStickerAdmission::Duplicate => {}
+            PinStickerAdmission::Full => {
+                self.ports
+                    .shell()
+                    .push_toast(t!("toast.pin_sticker_queue_full").into_owned());
+                self.ports.shell().notify_ui(UiEvent::HistoryUpdated);
             }
-        } else if item.summary.subtype == SmartSubtype::Base64 {
-            match decode_sticker_data_uri_image(&item) {
-                Some((img, w, h)) => (Some(img), (w, h)),
-                None => (None, (0, 0)),
-            }
-        } else {
-            (None, (0, 0))
-        };
+        }
+    }
 
+    fn finish_pin_sticker_load(&mut self, load: PinStickerLoad, cx: &mut App) -> bool {
+        let current = self.pin_sticker_loads.finish(load);
+        if let Some(next) = self.pin_sticker_loads.start_next() {
+            self.spawn_pin_sticker_load(next, cx);
+        }
+        current
+    }
+
+    fn spawn_pin_sticker_load(&self, load: PinStickerLoad, cx: &mut App) {
+        let item_id = load.item;
+        let (data_epoch, privacy_epoch) = load.epochs;
+        let history = self.ports.query();
+        let desktop = self.ports.desktop();
+        let workspace = self.workspace_history(cx).map(|view| view.downgrade());
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let query = Arc::clone(&history);
+            let Some((item, prepared)) = cx
+                .background_executor()
+                .spawn(async move {
+                    if !query.authorize_clip_access(item_id, data_epoch, privacy_epoch) {
+                        return None;
+                    }
+                    let item = query.load_cold_clip(item_id).ok()?;
+                    let prepared = PreparedPreview::from_item(&item);
+                    Some((item, prepared))
+                })
+                .await
+            else {
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    cx.update(|cx| ctrl.borrow_mut().finish_pin_sticker_load(load, cx));
+                }
+                return;
+            };
+            let Some(ctrl) = weak_ctrl.upgrade() else {
+                return;
+            };
+            if !ctrl.borrow().pin_sticker_loads.is_current(load)
+                || !history.authorize_clip_access(item_id, data_epoch, privacy_epoch)
+            {
+                cx.update(|cx| ctrl.borrow_mut().finish_pin_sticker_load(load, cx));
+                return;
+            }
+            let cached = cx.update(|cx| {
+                let windows = cx.windows();
+                let existing =
+                    ctrl.borrow()
+                        .pin_stickers
+                        .iter()
+                        .find_map(|(_, handle, _, view)| {
+                            if windows.contains(handle) {
+                                view.read(cx).reusable_image_for(&item, load.epochs)
+                            } else {
+                                None
+                            }
+                        });
+                existing.or_else(|| {
+                    workspace
+                        .and_then(|view| view.upgrade())
+                        .and_then(|view| view.read(cx).cached_full_image(&item))
+                })
+            });
+            drop(ctrl);
+            let query = Arc::clone(&history);
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
+                    let (image, image_dims, reusable_image) = if let Some((image, dims)) = cached {
+                        (Some(image), dims, true)
+                    } else if item.summary.kind == ClipKind::Image {
+                        let full = load_image_for_tier_from_item_off_thread(
+                            query.as_ref(),
+                            desktop.as_ref(),
+                            &item,
+                            ImagePreviewLoadTier::FullResolutionOnDemand,
+                        )
+                        .map(|ready| {
+                            let entry = ready.entry;
+                            (entry.image, (entry.orig_w, entry.orig_h), entry.is_full_res)
+                        });
+                        match full {
+                            Some((image, decoded_dims, reusable)) => {
+                                let resolved = if dims.0 > 0 && dims.1 > 0 {
+                                    dims
+                                } else {
+                                    decoded_dims
+                                };
+                                (Some(image), resolved, reusable)
+                            }
+                            None => (None, dims, false),
+                        }
+                    } else if item.summary.subtype == SmartSubtype::Base64 {
+                        decode_sticker_data_uri_image(&item)
+                            .map_or((None, (0, 0), false), |(image, w, h)| {
+                                (Some(image), (w, h), true)
+                            })
+                    } else {
+                        (None, (0, 0), false)
+                    };
+                    LoadedPinSticker {
+                        item,
+                        prepared,
+                        image,
+                        image_dims,
+                        reusable_image,
+                    }
+                })
+                .await;
+            cx.update(|cx| {
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    let mut shell = ctrl.borrow_mut();
+                    if shell.pin_sticker_loads.is_current(load)
+                        && history.authorize_clip_access(item_id, data_epoch, privacy_epoch)
+                    {
+                        shell.mount_pin_sticker(loaded, load, cx);
+                    } else {
+                        shell.finish_pin_sticker_load(load, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn mount_pin_sticker(&mut self, loaded: LoadedPinSticker, load: PinStickerLoad, cx: &mut App) {
+        let LoadedPinSticker {
+            item,
+            prepared,
+            image,
+            image_dims,
+            reusable_image,
+        } = loaded;
+        let epochs = load.epochs;
+        let item_id = item.summary.id;
         let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
         let ui_scale = self.ports.config().snapshot_config().ui_scale_factor();
         let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
@@ -972,18 +1108,42 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
         let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
+        let query = self.ports.query();
+        let build_query = Arc::clone(&query);
+        let weak_build_ctrl = self.weak_self.clone();
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);
-            schedule_pin_sticker_window_bind(native, cx);
+            if !weak_build_ctrl.upgrade().is_some_and(|ctrl| {
+                ctrl.try_borrow()
+                    .is_ok_and(|shell| shell.pin_sticker_loads.is_current(load))
+            }) || !build_query.authorize_clip_access(item_id, epochs.0, epochs.1)
+            {
+                struct EmptySticker;
+                impl gpui_kit::Render for EmptySticker {
+                    fn render(
+                        &mut self,
+                        _: &mut gpui_kit::Window,
+                        _: &mut gpui_kit::Context<'_, Self>,
+                    ) -> impl gpui_kit::IntoElement {
+                        gpui_kit::div()
+                    }
+                }
+                return mount_borderless_window_root(cx.new(|_| EmptySticker), 0.0, window, cx);
+            }
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
             });
-            let view =
-                cx.new(|cx| PinStickerView::new(sticker_port, payload, on_close, window, cx));
+            let view = cx.new(|cx| {
+                let mut view = PinStickerView::new(sticker_port, payload, on_close, window, cx);
+                if reusable_image {
+                    view.mark_reusable_image(epochs, image_dims);
+                }
+                view
+            });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, cbx_domain::LayoutSpec::WINDOW_RADIUS, window, cx)
         });
@@ -997,7 +1157,10 @@ impl ShellController {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
                         let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| {
+                        let _ = any.update(cx, |_, window, cx| {
+                            if let Some(view) = built_view {
+                                view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
+                            }
                             window.remove_window();
                         });
                     }
@@ -1009,8 +1172,10 @@ impl ShellController {
                     return;
                 };
                 let mut shell = ctrl.borrow_mut();
+                let allowed = shell.finish_pin_sticker_load(load, cx)
+                    && query.authorize_clip_access(item_id, epochs.0, epochs.1);
                 match (opened, built_view) {
-                    (Ok(handle), Some(view)) => {
+                    (Ok(handle), Some(view)) if allowed => {
                         shell
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
@@ -1027,7 +1192,13 @@ impl ShellController {
                         }
                         tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
                     }
-                    (Ok(_), None) => {
+                    (Ok(handle), view) => {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if let Some(view) = view {
+                                view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
+                            }
+                            window.remove_window();
+                        });
                         if let Some(h) = opened_native {
                             platform
                                 .window_frame
@@ -1048,11 +1219,15 @@ impl ShellController {
                 .update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.sync_theme(window, cx));
                 })
-                .is_ok();
-            if !alive && let Some(h) = *native {
-                platform
-                    .window_frame
-                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+                .is_ok()
+                || cx.windows().contains(handle);
+            if !alive {
+                view.update(cx, |v, cx| v.release_gpu_resources(None, cx));
+                if let Some(h) = *native {
+                    platform
+                        .window_frame
+                        .unbind_window_role(WindowRole::PinSticker, Some(h));
+                }
             }
             alive
         });
@@ -1079,16 +1254,21 @@ impl ShellController {
             } else {
                 handle.update(cx, |_, _, _| {}).is_ok()
             };
-            if !alive && let Some(h) = *native {
-                platform
-                    .window_frame
-                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            let alive = alive || cx.windows().contains(handle);
+            if !alive {
+                view.update(cx, |v, cx| v.release_gpu_resources(None, cx));
+                if let Some(h) = *native {
+                    platform
+                        .window_frame
+                        .unbind_window_role(WindowRole::PinSticker, Some(h));
+                }
             }
             alive
         });
     }
 
     pub(super) fn close_all_pin_stickers(&mut self, cx: &mut App) {
+        self.pin_sticker_loads.invalidate();
         for (_, handle, native, view) in self.pin_stickers.drain(..) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));

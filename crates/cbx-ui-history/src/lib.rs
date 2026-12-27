@@ -50,8 +50,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cbx_domain::{
-    ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, ListItemStyle,
-    SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, DatasetEpoch, FilterTab, Group, GroupId,
+    ListItemStyle, PrivacyEpoch, SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
 use cbx_shell_fsm::{FocusStack, FocusTarget, SearchFocusTrigger, should_focus_search_input};
 use cbx_ui_primitives::{
@@ -77,7 +77,7 @@ use crate::lan_drop_modal::LanDropModalState;
 use crate::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::preview_cache::{BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab};
 use crate::query_scheduler::{SingleFlightQueryCoordinator, allocate_view_instance_id};
-use crate::undo::DeletedClipUndoStack;
+pub use crate::undo::HistoryUndo;
 use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input, focus_text_input_in_place};
 use cbx_ui_core::image_registry::ImageRegistry;
 use cbx_ui_core::image_registry::{
@@ -314,6 +314,7 @@ pub struct HistoryPanel {
     pub(crate) window_pinned: bool,
     pub(crate) brand_pin_hovered: bool,
 
+    navigation_origin: (DatasetEpoch, PrivacyEpoch),
     pub(crate) active_tab: FilterTab,
     pub(crate) last_search_placeholder_is_accounts: Option<bool>,
     pub(crate) tab_spring: SpringState,
@@ -337,8 +338,7 @@ pub struct HistoryPanel {
     pub(crate) hover_deadzone: PointerDeadzoneGuard,
     pub(crate) pressed_clip_intent: Option<CapturedClipIntent>,
     pub(crate) multi_selection: MultiSelection,
-    pub(crate) undo_stack: DeletedClipUndoStack,
-    pub(crate) undo_restore_in_flight: bool,
+    pub(crate) undo_stack: HistoryUndo,
     pub(crate) row_icon_drag: Option<RowIconDragState>,
     pub(crate) native_drag_in_flight: Arc<AtomicBool>,
     pub(crate) revealed_sensitive_id: Option<ClipItemId>,
@@ -386,7 +386,49 @@ impl Focusable for HistoryPanel {
     }
 }
 
+/// Navigation preserved when the shell unloads a history view.
+pub struct HistoryNavigation {
+    data_epoch: DatasetEpoch,
+    privacy_epoch: PrivacyEpoch,
+    tab: FilterTab,
+    group: Option<GroupId>,
+    query: zeroize::Zeroizing<String>,
+}
+
+impl HistoryNavigation {
+    pub fn is_current(&self, dataset: DatasetEpoch, privacy: PrivacyEpoch) -> bool {
+        self.data_epoch == dataset && self.privacy_epoch == privacy
+    }
+}
+
 impl HistoryPanel {
+    pub fn standby_navigation(&self) -> Option<HistoryNavigation> {
+        let (data_epoch, _, privacy_epoch) = self.ports.query().live_epochs();
+        if self.navigation_origin != (data_epoch, privacy_epoch) {
+            return None;
+        }
+        let query = if self.active_tab == FilterTab::Accounts {
+            String::new()
+        } else {
+            self.pending_search_query
+                .as_ref()
+                .unwrap_or(&self.search_query)
+                .clone()
+        };
+        Some(HistoryNavigation {
+            data_epoch,
+            privacy_epoch,
+            tab: self.active_tab,
+            group: self.active_group,
+            query: zeroize::Zeroizing::new(query),
+        })
+    }
+
+    /// Attaches the detached history-session undo owner to this view generation.
+    pub fn set_undo_owner(&mut self, owner: HistoryUndo) {
+        self.undo_stack = owner;
+    }
+
     /// Shared image caches this panel renders from.
     pub fn image_registry(&self) -> Rc<ImageRegistry> {
         Rc::clone(&self.images)
@@ -400,15 +442,41 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        Self::with_navigation(ports, images, on_request, None, window, cx)
+    }
+
+    pub fn with_navigation(
+        ports: HistoryPanelPorts,
+        images: Rc<ImageRegistry>,
+        on_request: Rc<dyn Fn(PanelRequest)>,
+        navigation: Option<HistoryNavigation>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let cfg = ports.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
 
         let is_slim = cfg.window.is_compact_mode;
+        let (data_epoch, _, privacy_epoch) = ports.query().live_epochs();
+        let (active_tab, active_group, search_query) = navigation
+            .filter(|nav| nav.is_current(data_epoch, privacy_epoch))
+            .map_or((FilterTab::All, None, String::new()), |nav| {
+                let tab = if is_slim && !FilterTab::ALL_FULL.contains(&nav.tab) {
+                    FilterTab::All
+                } else {
+                    nav.tab
+                };
+                (tab, nav.group, nav.query.to_string())
+            });
 
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(cbx_config::t!("search.placeholder_slim").to_string())
+            let mut input = InputState::new(window, cx)
+                .placeholder(search_placeholder_for_tab(active_tab).to_string());
+            if !search_query.is_empty() {
+                input.set_value(search_query.clone(), window, cx);
+            }
+            input
         });
         let alias_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -551,14 +619,19 @@ impl HistoryPanel {
             drawer_transition: None,
             window_pinned: false,
             brand_pin_hovered: false,
-            active_tab: FilterTab::All,
-            last_search_placeholder_is_accounts: Some(false),
-            tab_spring: SpringState::new(0.0, 0.0, FILTER_TAB_SPRING_CONFIG),
+            navigation_origin: (data_epoch, privacy_epoch),
+            active_tab,
+            last_search_placeholder_is_accounts: Some(active_tab == FilterTab::Accounts),
+            tab_spring: SpringState::new(
+                filter_tab_index(active_tab) as f32,
+                0.0,
+                FILTER_TAB_SPRING_CONFIG,
+            ),
             tab_spring_last_tick: None,
             tab_anim_scheduled: false,
-            active_group: None,
+            active_group,
             groups: Vec::new(),
-            search_query: String::new(),
+            search_query,
             pending_search_query: None,
             search_debounce_task: None,
             list_invalid_regex: None,
@@ -574,8 +647,7 @@ impl HistoryPanel {
             hover_deadzone: PointerDeadzoneGuard::new(),
             pressed_clip_intent: None,
             multi_selection: MultiSelection::new(),
-            undo_stack: DeletedClipUndoStack::new(),
-            undo_restore_in_flight: false,
+            undo_stack: HistoryUndo::new(),
             row_icon_drag: None,
             native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,

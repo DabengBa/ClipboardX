@@ -15,15 +15,16 @@ use cbx_domain::{
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
-    PanelFocusMode, SearchFocusTrigger, ShellInput, resolve_visible_panel_topmost,
+    CapsulePlacement, LogicalRect, PanelFocusMode, ScreenRect, SearchFocusTrigger, ShellInput,
+    compute_resting_capsule_bounds, estimate_display_scale_factor, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::ensure_embedded_fonts_registered;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, px, size};
+use gpui_kit::{AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, WindowBounds, px, size};
 
-use crate::capsule::CAPSULE_IDLE_WIDTH;
+use crate::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::effect_executor::{
     MainWindowShowAction, compute_initial_popup_window_bounds, is_cross_monitor_cursor_summon,
-    passive_panel_show_action, resolve_and_sync_panel_placement,
+    logical_rect_to_bounds, passive_panel_show_action, resolve_and_sync_panel_placement,
     resolve_panel_placement_with_platform, sync_native_shadow_region,
 };
 use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
@@ -39,6 +40,7 @@ struct PanelOpenRequest {
     settings_target: Option<SettingsOpenTarget>,
     cursor_summon_override: Option<(i32, i32)>,
     open_settings_immediately: bool,
+    start_in_capsule: bool,
 }
 
 /// Config and platform snapshot shared by the existing-window and fresh-open paths.
@@ -69,8 +71,6 @@ struct ExistingPresentation {
 struct OpenedWindowEnv {
     platform: Arc<PlatformBundle>,
     caps: &'static PlatformCapabilities,
-    open_settings_immediately: bool,
-    cursor_summon_override: Option<(i32, i32)>,
     primary_logical: Option<(f32, f32)>,
 }
 
@@ -80,7 +80,21 @@ struct OpenedWindow {
     view: Entity<AppWorkspaceView>,
     native: Option<NativeWindowHandle>,
     latest_settings: Option<SettingsOpenTarget>,
+    cursor_summon_override: Option<(i32, i32)>,
     should_standby: bool,
+}
+
+fn initial_capsule_bounds(work_area: ScreenRect, scale: f32, shadow: f32) -> Bounds<Pixels> {
+    let placement = CapsulePlacement::default();
+    let dock_margin = (crate::CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+    let (x, y, _, _, _) = compute_resting_capsule_bounds(work_area, placement, dock_margin, scale);
+    let (width, height) = placement.capsule_logical_size();
+    logical_rect_to_bounds(LogicalRect {
+        x: x as f32 / scale - shadow,
+        y: y as f32 / scale - shadow,
+        width: width + shadow * 2.0,
+        height: height + shadow * 2.0,
+    })
 }
 
 impl ShellController {
@@ -90,18 +104,30 @@ impl ShellController {
         cursor_summon_override: Option<(i32, i32)>,
         cx: &mut App,
     ) {
+        self.ensure_window_mode(settings_target, cursor_summon_override, false, cx);
+    }
+
+    pub(super) fn ensure_window_mode(
+        &mut self,
+        settings_target: Option<SettingsOpenTarget>,
+        cursor_summon_override: Option<(i32, i32)>,
+        start_in_capsule: bool,
+        cx: &mut App,
+    ) {
         cbx_host::perf_trace::mark("ensure_window");
         let open_settings_immediately = settings_target.is_some();
-        self.ports.capture().remember_foreground_window();
-        self.transition_machine(ShellInput::PanelShown);
-        self.quiet_idle_since = None;
-        self.standby_background_dirty_since = None;
-        self.close_hover_preview(cx);
-        self.close_tray_menu(cx);
-        self.close_external_context_menu(cx);
-        self.queue_focus(FocusInput::BlurSuppressedUntil(
-            Instant::now() + Duration::from_millis(OPEN_BLUR_SUPPRESS_MS),
-        ));
+        if !start_in_capsule {
+            self.ports.capture().remember_foreground_window();
+            self.transition_machine(ShellInput::PanelShown);
+            self.quiet_idle_since = None;
+            self.standby_background_dirty_since = None;
+            self.close_hover_preview(cx);
+            self.close_tray_menu(cx);
+            self.close_external_context_menu(cx);
+            self.queue_focus(FocusInput::BlurSuppressedUntil(
+                Instant::now() + Duration::from_millis(OPEN_BLUR_SUPPRESS_MS),
+            ));
+        }
 
         let cfg = self.ports.config().snapshot_config();
         let effective_popup_mode = if cursor_summon_override.is_some() {
@@ -124,6 +150,7 @@ impl ShellController {
             settings_target,
             cursor_summon_override,
             open_settings_immediately,
+            start_in_capsule,
         };
         if self.active_window.is_some() && self.present_existing_window(&request, &env, cx) {
             return;
@@ -182,8 +209,10 @@ impl ShellController {
             view.update(cx, |ws, cx| {
                 is_favorite = ws.is_window_pinned();
                 let started_in_capsule = ws.stage != FloatingStage::FullPanel;
-                if reposition_to_cursor && started_in_capsule {
+                let mut freshly_mounted = false;
+                if (reposition_to_cursor || was_hidden) && started_in_capsule {
                     let _ = ws.cancel_pending_geometry();
+                    freshly_mounted = ws.mount_workspace(window, cx);
                     ws.stage = FloatingStage::FullPanel;
                 }
                 was_capsule_standby = !was_hidden && !reposition_to_cursor && started_in_capsule;
@@ -195,11 +224,13 @@ impl ShellController {
                     if let Some(target) = req.settings_target {
                         ws.open_settings_target(target, window, cx);
                     } else {
-                        if (was_hidden || started_in_capsule) && !was_capsule_standby {
+                        if freshly_mounted {
+                            ws.history_snapshot_dirty = false;
+                        } else if (was_hidden || started_in_capsule) && !was_capsule_standby {
                             ws.reset_history_for_panel_summon(cx);
                         } else if ws.history_snapshot_dirty && !was_capsule_standby {
                             ws.history_snapshot_dirty = false;
-                            ws.history.update(cx, |h, cx| {
+                            ws.update_history(cx, |h, cx| {
                                 h.apply_nonblocking_summon_projection(cx, false);
                             });
                         }
@@ -207,7 +238,7 @@ impl ShellController {
                             && !ws.is_on_settings()
                             && !use_passive_key_hook
                         {
-                            ws.history.update(cx, |h, cx| {
+                            ws.update_history(cx, |h, cx| {
                                 h.focus_for_trigger(
                                     SearchFocusTrigger::PanelSummonOrRestore,
                                     window,
@@ -341,58 +372,91 @@ impl ShellController {
     /// Opens the first borderless floating window and defers placement until the view exists.
     fn open_fresh_window(&mut self, req: &PanelOpenRequest, env: &PanelOpenEnv, cx: &mut App) {
         if self.main_window_opening {
-            self.summon_input(summon_kind(req.open_settings_immediately), cx);
-            self.pending_open_settings = req.settings_target;
-            self.pending_open_standby = false;
+            if !req.start_in_capsule {
+                if self.pending_open_standby {
+                    self.ports.engine().set_ui_visible(true);
+                    self.ports.sync().notify_panel_summoned_for_sync();
+                }
+                self.summon_input(summon_kind(req.open_settings_immediately), cx);
+            }
+            self.pending_open_target = (req.settings_target, req.cursor_summon_override);
+            self.pending_open_standby = req.start_in_capsule;
             return;
         }
 
         let platform = Arc::clone(&env.platform);
         let caps = env.caps;
         let cfg = &env.cfg;
-        self.ports.capture().remember_foreground_window();
-        self.ports.engine().set_ui_visible(true);
-        self.ports.sync().notify_panel_summoned_for_sync();
-        self.summon_input(summon_kind(req.open_settings_immediately), cx);
+        if !req.start_in_capsule {
+            self.ports.capture().remember_foreground_window();
+            self.ports.engine().set_ui_visible(true);
+            self.ports.sync().notify_panel_summoned_for_sync();
+            self.summon_input(summon_kind(req.open_settings_immediately), cx);
+        } else {
+            self.ports.engine().set_ui_visible(false);
+        }
         let initial_focus_mode = self.panel_focus_mode();
         self.main_window_opening = true;
-        self.pending_open_settings = req.settings_target;
-        self.pending_open_standby = false;
+        self.pending_open_target = (req.settings_target, req.cursor_summon_override);
+        let start_in_capsule = req.start_in_capsule;
+        self.pending_open_standby = start_in_capsule;
 
-        let visual_w = if req.open_settings_immediately || !cfg.window.is_compact_mode {
-            cfg.effective_dual_width()
+        let shadow = window_shadow_margin();
+        let pad = shadow * 2.0;
+        let bounds = if start_in_capsule {
+            env.platform
+                .display
+                .main_window_monitor_work_area()
+                .or_else(|| env.platform.display.cursor_monitor_work_area())
+                .map(|work| {
+                    let work_rect = ScreenRect::from_tuple(work);
+                    let (x, y) = (work_rect.center_x(), work_rect.center_y());
+                    let scale = platform
+                        .display
+                        .monitor_scale_factor_at(x, y)
+                        .unwrap_or_else(|| estimate_display_scale_factor(work, env.primary_logical))
+                        .clamp(0.5, 8.0);
+                    WindowBounds::Windowed(initial_capsule_bounds(work_rect, scale, shadow))
+                })
+                .unwrap_or_else(|| {
+                    WindowBounds::centered(
+                        None,
+                        size(px(CAPSULE_IDLE_WIDTH + pad), px(CAPSULE_IDLE_HEIGHT + pad)),
+                        cx,
+                    )
+                })
         } else {
-            cfg.effective_slim_width()
+            let visual_w = if req.open_settings_immediately || !cfg.window.is_compact_mode {
+                cfg.effective_dual_width()
+            } else {
+                cfg.effective_slim_width()
+            };
+            let placement = resolve_panel_placement_with_platform(
+                platform.as_ref(),
+                env.effective_popup_mode,
+                cfg.portable.follow_cursor_monitor,
+                cfg.window.remembered_window_origin,
+                visual_w,
+                cfg.effective_window_height(),
+                req.cursor_summon_override,
+                1.0,
+                env.primary_logical,
+            );
+            compute_initial_popup_window_bounds(placement)
+                .map(WindowBounds::Windowed)
+                .unwrap_or_else(|| {
+                    WindowBounds::centered(
+                        None,
+                        size(px(placement.logical_w + pad), px(placement.logical_h + pad)),
+                        cx,
+                    )
+                })
         };
-        let initial_placement = resolve_panel_placement_with_platform(
-            platform.as_ref(),
-            env.effective_popup_mode,
-            cfg.portable.follow_cursor_monitor,
-            cfg.window.remembered_window_origin,
-            visual_w,
-            cfg.effective_window_height(),
-            req.cursor_summon_override,
-            1.0,
-            env.primary_logical,
-        );
-        let pad = window_shadow_margin() * 2.0;
-        let bounds = compute_initial_popup_window_bounds(initial_placement)
-            .map(WindowBounds::Windowed)
-            .unwrap_or_else(|| {
-                WindowBounds::centered(
-                    None,
-                    size(
-                        px(initial_placement.logical_w + pad),
-                        px(initial_placement.logical_h + pad),
-                    ),
-                    cx,
-                )
-            });
         let compositor = cx.compositor_name();
         let mut options = window_options_for_role(
             WindowRole::Main,
             bounds,
-            initial_focus_mode == PanelFocusMode::ActiveInput,
+            !start_in_capsule && initial_focus_mode == PanelFocusMode::ActiveInput,
             compositor,
         );
         options.inactive_frame_interval = None;
@@ -402,7 +466,6 @@ impl ShellController {
         ));
 
         let workspace_ports = self.ports.workspace.clone();
-        let images = Rc::clone(&self.images);
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
         let plat_open = Arc::clone(&platform);
@@ -424,10 +487,9 @@ impl ShellController {
             let act_tx = tx.clone();
             let wake = Rc::clone(&wake_actions);
             let view = cx.new(|cx| {
-                let mut ws = AppWorkspaceView::new(
+                let mut ws = AppWorkspaceView::new_capsule(
                     workspace_ports,
                     plat_ws,
-                    Rc::clone(&images),
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);
                         wake();
@@ -435,6 +497,11 @@ impl ShellController {
                     window,
                     cx,
                 );
+                if !start_in_capsule {
+                    ws.stage = FloatingStage::FullPanel;
+                    ws.is_focused = true;
+                    ws.mount_workspace(window, cx);
+                }
                 if let Some(target) = settings_target {
                     ws.open_settings_target(target, window, cx);
                 }
@@ -447,8 +514,6 @@ impl ShellController {
         let opened_env = OpenedWindowEnv {
             platform: Arc::clone(&platform),
             caps,
-            open_settings_immediately: req.open_settings_immediately,
-            cursor_summon_override: req.cursor_summon_override,
             primary_logical: env.primary_logical,
         };
         let weak_ctrl = self.weak_self.clone();
@@ -474,7 +539,8 @@ impl ShellController {
                 };
                 let mut shell = ctrl.borrow_mut();
                 shell.main_window_opening = false;
-                let latest_settings = shell.pending_open_settings.take();
+                let (latest_settings, cursor_summon_override) =
+                    std::mem::take(&mut shell.pending_open_target);
                 let should_standby = shell.pending_open_standby;
                 shell.pending_open_standby = false;
 
@@ -487,6 +553,7 @@ impl ShellController {
                                 view,
                                 native: opened_native,
                                 latest_settings,
+                                cursor_summon_override,
                                 should_standby,
                             },
                             &opened_env,
@@ -530,6 +597,7 @@ impl ShellController {
             view,
             native: opened_native,
             latest_settings,
+            cursor_summon_override,
             should_standby,
         } = opened;
         let platform = &env.platform;
@@ -553,6 +621,14 @@ impl ShellController {
         let _ = any_handle.update(cx, |_, window, cx| {
             scale = window.scale_factor().max(0.5);
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+            if should_standby {
+                return;
+            }
+            view.update(cx, |ws, cx| {
+                ws.stage = FloatingStage::FullPanel;
+                ws.is_focused = settled_focus_mode == PanelFocusMode::ActiveInput;
+                ws.mount_workspace(window, cx);
+            });
             if let Some(target) = latest_settings {
                 view.update(cx, |ws, cx| ws.open_settings_target(target, window, cx));
             } else {
@@ -560,8 +636,7 @@ impl ShellController {
                     if settled_passive_key_hook {
                         ws.is_focused = false;
                     }
-                    ws.history
-                        .update(cx, |h, cx| h.focus_panel_host(window, cx));
+                    ws.update_history(cx, |h, cx| h.focus_panel_host(window, cx));
                 });
             }
         });
@@ -577,15 +652,12 @@ impl ShellController {
             return;
         }
 
-        let effective_w = if latest_settings.is_some()
-            || env.open_settings_immediately
-            || !latest_cfg.window.is_compact_mode
-        {
+        let effective_w = if latest_settings.is_some() || !latest_cfg.window.is_compact_mode {
             latest_cfg.effective_dual_width()
         } else {
             latest_cfg.effective_slim_width()
         };
-        let post_open_mode = if env.cursor_summon_override.is_some() {
+        let post_open_mode = if cursor_summon_override.is_some() {
             WindowPopupPosition::FollowCursor
         } else {
             latest_cfg.portable.popup_position
@@ -597,11 +669,11 @@ impl ShellController {
             latest_cfg.window.remembered_window_origin,
             effective_w,
             latest_cfg.effective_window_height(),
-            env.cursor_summon_override,
+            cursor_summon_override,
             scale,
             env.primary_logical,
         );
-        let target_on_settings = latest_settings.is_some() || env.open_settings_immediately;
+        let target_on_settings = latest_settings.is_some();
         let keep_topmost = resolve_visible_panel_topmost(
             target_on_settings,
             self.ports.shell().has_active_modal_dialog(),
@@ -619,9 +691,7 @@ impl ShellController {
                 )
             }
         };
-        let target_is_dual = latest_settings.is_some()
-            || env.open_settings_immediately
-            || !latest_cfg.window.is_compact_mode;
+        let target_is_dual = latest_settings.is_some() || !latest_cfg.window.is_compact_mode;
         let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
             false,
             target_is_dual,
@@ -674,5 +744,26 @@ const fn summon_kind(opening_settings: bool) -> SummonKind {
         SummonKind::Active
     } else {
         SummonKind::Passive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_capsule_uses_docked_dimensions_without_the_history_panel_height_floor() {
+        let work = ScreenRect::new(300, 100, 1500, 900);
+        let shadow = 14.0;
+        for scale in [1.0, 1.5, 2.0] {
+            let bounds = initial_capsule_bounds(work, scale, shadow);
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            assert_eq!(width - 2.0 * shadow, CAPSULE_IDLE_WIDTH);
+            assert_eq!(height - 2.0 * shadow, CAPSULE_IDLE_HEIGHT);
+            let right = (f32::from(bounds.origin.x) + width - shadow) * scale;
+            let dock_margin = (crate::CAPSULE_DOCK_MARGIN_LOGICAL * scale).round();
+            assert!((right - (work.right as f32 - dock_margin)).abs() < 1.0);
+        }
     }
 }

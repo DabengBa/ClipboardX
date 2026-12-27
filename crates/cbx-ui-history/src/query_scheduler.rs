@@ -744,7 +744,8 @@ impl HistoryPanel {
         self.rows = Rc::from([]);
         self.multi_selection.clear();
         self.item_cache.clear();
-        self.undo_stack.clear();
+        self.undo_stack
+            .invalidate_for_epochs(self.ports.query().live_epochs());
         if self.toast_banner.as_ref().is_some_and(|b| b.undoable) {
             self.toast_banner = None;
         }

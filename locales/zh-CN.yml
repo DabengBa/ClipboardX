@@ -257,6 +257,7 @@ tray:
   settings: "打开设置"
   quit: "退出 ClipboardX"
 toast:
+  pin_sticker_queue_full: "正在打开的桌面贴纸过多，请稍后重试。"
   ignore_next_copy_armed: "已启用隐私单次跳过：下一次复制不会写入历史"
   paste_elevated_blocked: "目标为管理员权限窗口，已写入剪贴板，请手动 Ctrl+V 粘贴"
   paste_secure_input_blocked: "系统处于安全密码输入模式，已写入剪贴板，请手动粘贴"

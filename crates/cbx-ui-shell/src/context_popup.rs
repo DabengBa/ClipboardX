@@ -745,7 +745,7 @@ impl ShellController {
         self.context_hovered_preview_req = None;
         if let Some((_, ws_view)) = self.active_window.as_ref().cloned() {
             ws_view.update(cx, |ws, cx| {
-                ws.history.update(cx, |h, cx| {
+                ws.update_history(cx, |h, cx| {
                     h.set_external_context_anchor_row(None, cx);
                 });
             });
@@ -769,7 +769,7 @@ impl ShellController {
         let mut next_req = None;
         if let Some((_, ws_view)) = self.active_window.as_ref().cloned() {
             ws_view.update(cx, |ws, cx| {
-                ws.history.update(cx, |h, cx| {
+                ws.update_history(cx, |h, cx| {
                     next_req = h.apply_external_context_hover_switch(target_row, cx);
                 });
             });
@@ -801,9 +801,8 @@ impl ShellController {
         };
         let Some(built_menu) = ws_view
             .read(cx)
-            .history
-            .read(cx)
-            .build_context_menu_for_row(row_index)
+            .history()
+            .and_then(|history| history.read(cx).build_context_menu_for_row(row_index))
         else {
             return;
         };
@@ -811,7 +810,7 @@ impl ShellController {
             return;
         }
         ws_view.update(cx, |ws, cx| {
-            ws.history.update(cx, |h, cx| {
+            ws.update_history(cx, |h, cx| {
                 h.set_external_context_anchor_row(Some(row_index), cx);
             });
         });

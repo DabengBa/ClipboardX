@@ -349,9 +349,8 @@ mod tests {
         let old = cx.update(|cx| {
             let mut shell = controller.borrow_mut();
             assert_eq!(shell.pin_stickers.len(), 2);
-            let first = shell.pin_stickers[0]
-                .3
-                .read(cx)
+            let first_view = shell.pin_stickers[0].3.read(cx);
+            let first = first_view
                 .payload
                 .image
                 .as_ref()
@@ -364,6 +363,16 @@ mod tests {
                 .as_ref()
                 .expect("second sticker image");
             assert!(first.ptr_eq(second));
+            let (data, _, privacy) = shell.ports.query().live_epochs();
+            assert!(
+                first_view
+                    .reusable_image_for(
+                        &first_view.payload.item,
+                        (data, cbx_domain::PrivacyEpoch(privacy.0.wrapping_add(1))),
+                    )
+                    .is_none(),
+                "an open sticker must not lend pixels across authorization epochs",
+            );
             let (old, _) = shell.active_window.as_ref().expect("history window");
             let old = *old;
             shell.main_window_hidden = true;

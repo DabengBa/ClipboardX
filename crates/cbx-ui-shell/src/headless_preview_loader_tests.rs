@@ -1114,7 +1114,6 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     vcx.update(|window, cx| {
         popup.update(cx, |v, cx| {
             v.test_step_zoom(1, window, cx);
-            v.clear_pointer_inside();
             let _ = v.clear_for_standby_or_lock(window, cx);
             let spec = crate::hover_preview::HoverPreviewSpec {
                 content: img_content.clone(),
@@ -1400,9 +1399,9 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
 
     // Hiding the panel releases the preview handle while the selection survives; the next frame
     // must reload the file image cleanly instead of leaving the canvas stuck on "loading".
-    vcx.update(|_, cx| {
+    vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            let _ = ws.release_full_preview_image(cx);
+            ws.release_window_preview_images(window, cx);
             cx.notify();
         });
     });
@@ -1415,9 +1414,9 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     // instead of retrying the read every frame.
     let _ = std::fs::remove_file(&shot);
     let _ = images.drain_image_cache();
-    vcx.update(|_, cx| {
+    vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            let _ = ws.release_full_preview_image(cx);
+            ws.release_window_preview_images(window, cx);
             cx.notify();
         });
     });

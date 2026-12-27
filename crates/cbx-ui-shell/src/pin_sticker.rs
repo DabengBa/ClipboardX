@@ -1,13 +1,14 @@
 //! Always-on-top frameless desktop pin-sticker ("Pin to Screen") state, sizing geometry,
 //! zoom/opacity stepping, derived soft-tint hex calculation, and GPU texture lifecycle cleanup.
 
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cbx_content::{decode_base64_bytes, parse_data_image_uri};
 use cbx_domain::{
-    ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, OVERLAY_CARD_SHADOW_MARGIN,
-    SmartSubtype,
+    ClipItem, ClipItemId, ClipKind, ClipboardPayload, DatasetEpoch, LayoutSpec,
+    OVERLAY_CARD_SHADOW_MARGIN, PrivacyEpoch, SmartSubtype,
 };
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
@@ -28,6 +29,96 @@ use cbx_ui_core::image_registry::{
 use cbx_ui_core::platform_bridge::start_sticker_window_drag;
 use cbx_ui_core::view_ports::PinStickerPort;
 use cbx_ui_history::preview::PreparedPreview;
+
+const MAX_PENDING_STICKERS: usize = 2;
+const MAX_QUEUED_STICKERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PinStickerLoad {
+    pub(super) item: ClipItemId,
+    pub(super) epochs: (DatasetEpoch, PrivacyEpoch),
+    generation: u64,
+    sequence: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PinStickerLoads {
+    pending: HashMap<ClipItemId, PinStickerLoad>,
+    queued: VecDeque<PinStickerLoad>,
+    generation: u64,
+    sequence: u64,
+}
+
+pub(super) enum PinStickerAdmission {
+    Start(PinStickerLoad),
+    Queued,
+    Duplicate,
+    Full,
+}
+
+impl PinStickerLoads {
+    pub(super) fn enqueue(
+        &mut self,
+        item: ClipItemId,
+        epochs: (DatasetEpoch, PrivacyEpoch),
+    ) -> PinStickerAdmission {
+        if self
+            .pending
+            .get(&item)
+            .is_some_and(|load| self.is_current(*load))
+            || self.queued.iter().any(|load| load.item == item)
+        {
+            return PinStickerAdmission::Duplicate;
+        }
+        if self.queued.len() >= MAX_QUEUED_STICKERS {
+            return PinStickerAdmission::Full;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let load = PinStickerLoad {
+            item,
+            epochs,
+            generation: self.generation,
+            sequence: self.sequence,
+        };
+        self.queued.push_back(load);
+        self.start_next()
+            .map_or(PinStickerAdmission::Queued, PinStickerAdmission::Start)
+    }
+
+    pub(super) fn start_next(&mut self) -> Option<PinStickerLoad> {
+        if self.pending.len() >= MAX_PENDING_STICKERS {
+            return None;
+        }
+        if self
+            .queued
+            .front()
+            .is_some_and(|next| self.pending.contains_key(&next.item))
+        {
+            return None;
+        }
+        let load = self.queued.pop_front()?;
+        self.pending.insert(load.item, load);
+        Some(load)
+    }
+
+    pub(super) fn is_current(&self, load: PinStickerLoad) -> bool {
+        load.generation == self.generation && self.pending.get(&load.item) == Some(&load)
+    }
+
+    pub(super) fn finish(&mut self, load: PinStickerLoad) -> bool {
+        let current = self.is_current(load);
+        if self.pending.get(&load.item) == Some(&load) {
+            self.pending.remove(&load.item);
+        }
+        current
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        // Retiring jobs continue occupying slots until the background work acknowledges them.
+        self.generation = self.generation.wrapping_add(1);
+        self.queued.clear();
+    }
+}
 
 /// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
 pub const PIN_WINDOW_MARGIN: f32 = OVERLAY_CARD_SHADOW_MARGIN;
@@ -439,6 +530,13 @@ pub struct PinStickerView {
     pub(super) toolbar_hovered: bool,
     pub(super) code_selecting: bool,
     pub(super) copied_feedback: Option<(String, Instant)>,
+    image_source: Option<PinStickerImageSource>,
+}
+
+struct PinStickerImageSource {
+    hash: String,
+    epochs: (DatasetEpoch, PrivacyEpoch),
+    dims: (u32, u32),
 }
 
 fn initial_pin_note_text(payload: &PinStickerPayload) -> String {
@@ -499,6 +597,39 @@ impl PinStickerView {
             toolbar_hovered: false,
             code_selecting: false,
             copied_feedback: None,
+            image_source: None,
+        }
+    }
+
+    pub(super) fn mark_reusable_image(
+        &mut self,
+        epochs: (DatasetEpoch, PrivacyEpoch),
+        dims: (u32, u32),
+    ) {
+        self.image_source = Some(PinStickerImageSource {
+            hash: self.payload.item.summary.content_hash.clone(),
+            epochs,
+            dims,
+        });
+    }
+
+    pub(super) fn reusable_image_for(
+        &self,
+        item: &ClipItem,
+        epochs: (DatasetEpoch, PrivacyEpoch),
+    ) -> Option<(CachedGpuImage, (u32, u32))> {
+        let source = self.image_source.as_ref()?;
+        if source.epochs == epochs
+            && source.hash == item.summary.content_hash
+            && self
+                .payload
+                .item
+                .summary
+                .same_persisted_state(&item.summary)
+        {
+            self.payload.image.clone().map(|image| (image, source.dims))
+        } else {
+            None
         }
     }
 
@@ -838,6 +969,56 @@ mod tests {
     use cbx_domain::{ClipItemId, ClipSummary};
 
     use super::*;
+
+    #[test]
+    fn retiring_sticker_loads_keep_their_slots_until_completion() {
+        let mut loads = PinStickerLoads::default();
+        let epochs = (DatasetEpoch(10), PrivacyEpoch(20));
+        let PinStickerAdmission::Start(first) = loads.enqueue(ClipItemId(1), epochs) else {
+            panic!("first job");
+        };
+        let PinStickerAdmission::Start(second) = loads.enqueue(ClipItemId(2), epochs) else {
+            panic!("second job");
+        };
+        assert!(matches!(
+            loads.enqueue(ClipItemId(1), epochs),
+            PinStickerAdmission::Duplicate
+        ));
+        for id in 3..11 {
+            assert!(matches!(
+                loads.enqueue(ClipItemId(id), epochs),
+                PinStickerAdmission::Queued
+            ));
+        }
+        assert!(matches!(
+            loads.enqueue(ClipItemId(11), epochs),
+            PinStickerAdmission::Full
+        ));
+        assert!(loads.start_next().is_none());
+        loads.invalidate();
+        assert!(!loads.is_current(first));
+        assert!(!loads.is_current(second));
+        assert!(loads.queued.is_empty());
+        assert!(matches!(
+            loads.enqueue(ClipItemId(1), epochs),
+            PinStickerAdmission::Queued
+        ));
+        assert!(matches!(
+            loads.enqueue(ClipItemId(3), epochs),
+            PinStickerAdmission::Queued
+        ));
+        assert!(!loads.finish(first));
+        let replacement = loads.start_next().expect("slot acknowledged");
+        assert_eq!(replacement.item, ClipItemId(1));
+        assert!(!loads.finish(first));
+        assert!(loads.is_current(replacement));
+        assert!(loads.finish(replacement));
+        assert_eq!(
+            loads.start_next().expect("next queued job").item,
+            ClipItemId(3)
+        );
+        assert!(!loads.finish(second));
+    }
 
     fn make_text_item(text: &str, subtype: SmartSubtype) -> ClipItem {
         ClipItem {

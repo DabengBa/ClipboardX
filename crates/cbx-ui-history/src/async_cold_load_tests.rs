@@ -1026,16 +1026,20 @@ mod tests {
 
         // 5. Closing panel cancels all background tasks with zero leaks and zero UI cold reads.
         faults.in_ui_sync_call.store(true, Ordering::Release);
-        vcx.update(|_window, cx| {
-            panel.update(cx, |p, _cx| {
-                let _ = p.release_full_preview_image();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.reclaim_deep_idle_caches(window, cx);
             });
+            window.remove_window();
         });
         faults.in_ui_sync_call.store(false, Ordering::Release);
+        vcx.run_until_parked();
         vcx.read(|cx| {
             let p = panel.read(cx);
             assert_eq!(p.test_active_async_cold_task_count(), 0);
             assert!(!p.is_lan_drop_open());
+            assert!(p.images.cached_image_thumb(img_id).is_none());
+            assert!(p.images.cached_image_full(img_id).is_none());
         });
 
         assert_eq!(

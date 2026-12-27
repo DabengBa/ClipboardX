@@ -80,11 +80,11 @@ impl AppWorkspaceView {
         window: &Window,
         cx: &App,
     ) -> HoverExpandLockState {
-        let history = self.history.read(cx);
+        let history = self.history().map(|history| history.read(cx));
         HoverExpandLockState {
             hover_expanded: self.hover_expanded_panel,
-            search_focused: history.is_search_focused(window, cx),
-            editing_inline: history.is_editing_inline(),
+            search_focused: history.is_some_and(|history| history.is_search_focused(window, cx)),
+            editing_inline: history.is_some_and(|history| history.is_editing_inline()),
             on_settings: self.is_on_settings(),
             window_pinned: self.window_pinned,
         }
@@ -184,6 +184,7 @@ impl AppWorkspaceView {
             return;
         }
         self.commit_user_resize_if_armed(window, cx);
+        self.update_history(cx, |history, cx| history.focus_panel_host(window, cx));
         self.is_focused = false;
         self.hover_entered_at = None;
         self.hover_left_at = None;
@@ -193,11 +194,6 @@ impl AppWorkspaceView {
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
-        self.history.update(cx, |h, cx| {
-            h.dismiss_transient_popovers(cx);
-            h.focus_panel_host(window, cx);
-            h.set_drawer_transition(None, cx);
-        });
         if self.platform.window_focus.is_own_process_foreground() {
             let host = self.ports.clone();
             cx.spawn(async move |_, _| {
@@ -210,7 +206,7 @@ impl AppWorkspaceView {
         let now = Instant::now();
         let scale = window.scale_factor().max(0.5);
         let cur_h = self.current_visual_height(window);
-        let fallback_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let fallback_w = if self.page == ActivePage::Settings || !self.workspace_is_slim(cx) {
             self.dual_width()
         } else {
             self.slim_width()
@@ -303,6 +299,7 @@ impl AppWorkspaceView {
             self.page = ActivePage::History;
         }
         self.stage = FloatingStage::MiniCapsuleIdle;
+        self.retire_workspace(window, cx);
         self.is_focused = false;
         self.hover_expanded_panel = false;
         self.hover_entered_at = None;
@@ -310,11 +307,6 @@ impl AppWorkspaceView {
         self.capsule_hover_pop_start = None;
         self.capsule_scale_spring = None;
         self.page_transition = None;
-        self.history.update(cx, |h, cx| {
-            h.dismiss_transient_popovers(cx);
-            h.focus_panel_host(window, cx);
-            h.set_drawer_transition(None, cx);
-        });
         (self.on_action)(ShellAction::Input(InputEvent::Hide));
         self.platform
             .window_frame
@@ -437,11 +429,12 @@ impl AppWorkspaceView {
                     phys_h,
                 );
                 let mut still_valid = false;
-                let _ = win_handle.update(cx, |_, _, cx| {
+                let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         still_valid = ws.apply_non_atomic_shrink_pre(
                             geom_token,
                             predicted_cursor_on_capsule,
+                            window,
                             cx,
                         );
                     });
@@ -513,7 +506,7 @@ impl AppWorkspaceView {
             let mut post_resize_baseline = 0u64;
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
-                    if let Some(baseline) = ws.apply_atomic_shrink_pre(geom_token, cx) {
+                    if let Some(baseline) = ws.apply_atomic_shrink_pre(geom_token, window, cx) {
                         still_valid = true;
                         post_resize_baseline = baseline;
                     }
@@ -572,6 +565,7 @@ impl AppWorkspaceView {
         &mut self,
         geom_token: u64,
         predicted_cursor_on_capsule: bool,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
         if self.geom_gen != geom_token {
@@ -589,6 +583,7 @@ impl AppWorkspaceView {
             self.page = ActivePage::History;
         }
         self.stage = FloatingStage::MiniCapsuleIdle;
+        self.retire_workspace(window, cx);
         self.locked_shell_rect = None;
         self.locked_shell_hide_content = false;
         self.pending_stage_transition = false;
@@ -632,6 +627,7 @@ impl AppWorkspaceView {
     fn apply_atomic_shrink_pre(
         &mut self,
         geom_token: u64,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<u64> {
         if self.geom_gen != geom_token {
@@ -649,6 +645,7 @@ impl AppWorkspaceView {
             self.page = ActivePage::History;
         }
         self.stage = FloatingStage::MiniCapsuleIdle;
+        self.retire_workspace(window, cx);
         self.locked_shell_rect = None;
         self.locked_shell_hide_content = false;
         let baseline = self.render_count;
@@ -710,8 +707,7 @@ impl AppWorkspaceView {
             return;
         }
         let dirty = std::mem::replace(&mut self.history_snapshot_dirty, false);
-        self.history
-            .update(cx, |h, cx| h.reset_to_top_on_summon(dirty, cx));
+        self.update_history(cx, |h, cx| h.reset_to_top_on_summon(dirty, cx));
     }
 
     /// Expands cleanly from the floating mini-capsule directly into the full slim or dual-pane
@@ -754,10 +750,14 @@ impl AppWorkspaceView {
         let geom_token = self.cancel_pending_geometry();
         self.pending_stage_transition = true;
         self.hover_expanded_panel = from_hover;
-        self.reset_history_for_panel_summon(cx);
+        if self.mount_workspace(window, cx) {
+            self.history_snapshot_dirty = false;
+        } else {
+            self.reset_history_for_panel_summon(cx);
+        }
         self.ports.shell().mark_trigger_shown();
 
-        let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
+        let target_w = if self.page == ActivePage::Settings || !self.workspace_is_slim(cx) {
             self.dual_width()
         } else {
             self.slim_width()
@@ -821,7 +821,7 @@ impl AppWorkspaceView {
                     ws.stage = FloatingStage::FullPanel;
                     if ws.page == ActivePage::History && ws.history_snapshot_dirty {
                         ws.history_snapshot_dirty = false;
-                        ws.history.update(cx, |h, cx| {
+                        ws.update_history(cx, |h, cx| {
                             h.apply_nonblocking_summon_projection(cx, false);
                         });
                     }
@@ -868,11 +868,11 @@ impl AppWorkspaceView {
                     }
                     active_gen = true;
                     if opening_settings {
-                        if let Some(settings) = &ws.settings {
+                        if let Some(settings) = ws.settings_view() {
                             settings.update(cx, |s, cx| s.focus_self(window, cx));
                         }
                     } else if !from_hover && !use_passive_key_hook {
-                        ws.history.update(cx, |h, cx| {
+                        ws.update_history(cx, |h, cx| {
                             h.focus_for_trigger(
                                 SearchFocusTrigger::PanelSummonOrRestore,
                                 window,
@@ -918,7 +918,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.was_slim_before_settings = self.history.read(cx).is_slim();
+        self.was_slim_before_settings = self.workspace_is_slim(cx);
         self.pre_settings_origin = None;
         self.settings_settled_origin = None;
         let rendered_palette = self.rendered_palette.clone();
@@ -943,7 +943,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if self.page == ActivePage::Settings {
-            if let Some(settings_view) = &self.settings {
+            if let Some(settings_view) = self.settings_view() {
                 settings_view.update(cx, |s, cx| match target {
                     SettingsOpenTarget::Default => s.refresh_platform_capabilities(cx),
                     SettingsOpenTarget::Tab(tab) => s.select_tab(tab, cx),
@@ -954,7 +954,7 @@ impl AppWorkspaceView {
         }
         self.commit_user_resize_if_armed(window, cx);
         request_active_input_promotion();
-        let slim_now = self.history.read(cx).is_slim();
+        let slim_now = self.workspace_is_slim(cx);
         self.was_slim_before_settings = slim_now;
         let geom_token = self.cancel_pending_geometry();
         self.is_focused = true;
@@ -1023,11 +1023,11 @@ impl AppWorkspaceView {
         self.stage = FloatingStage::FullPanel;
 
         let cur_h = self.current_visual_height(window);
-        let slim_restore = self.history.read(cx).is_slim();
+        let slim_restore = self.workspace_is_slim(cx);
         let need_refresh = self.history_snapshot_dirty;
         self.history_snapshot_dirty = false;
         let palette = self.rendered_palette.clone();
-        self.history.update(cx, |h, cx| {
+        self.update_history(cx, |h, cx| {
             h.set_animated_palette(palette, cx);
             if need_refresh {
                 h.apply_nonblocking_summon_projection(cx, false);

@@ -294,13 +294,16 @@ impl HistoryPanel {
     /// Deletes a single clip item after capturing a lossless in-memory undo snapshot (`<= 30s` TTL)
     /// and displays a bottom Toast capsule with an interactive Undo button.
     pub(super) fn delete_clip_with_undo(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        let expected_epochs = self.ports.query().live_epochs();
+        self.undo_stack.invalidate_for_epochs(expected_epochs);
+        let generation = self.undo_stack.generation();
         let snapshot = self
             .ports
             .commands()
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
             .ok()
             .flatten();
-        let (dataset_epoch, _, _) = self.ports.query().live_epochs();
+        let (dataset_epoch, _, _) = expected_epochs;
         let cmd = cbx_domain::DeleteItemCommand::new(id).with_dataset_epoch(dataset_epoch);
         match self.ports.commands().execute_delete_item(cmd) {
             cbx_domain::WriteOutcome::Committed { .. } => {}
@@ -355,10 +358,13 @@ impl HistoryPanel {
         if let Some(snap) = snapshot {
             let now = Instant::now();
             let live_epochs = self.ports.query().live_epochs();
-            if self
-                .undo_stack
-                .push_at(UndoBatch::new(vec![snap], now, live_epochs), now)
-            {
+            if self.undo_stack.retain(
+                generation,
+                UndoBatch::new(vec![snap], now, expected_epochs),
+                now,
+                live_epochs,
+                cx,
+            ) {
                 let modifier = primary_shortcut_modifier_label();
                 self.show_undo_toast(
                     cbx_config::t!("toast.deleted_undo_single", modifier = modifier).to_string(),
@@ -384,16 +390,21 @@ impl HistoryPanel {
         let reclaim_disk = self.ports.reclaim_disk_space_fn();
         let rebuild_proj = self.ports.rebuild_projections_fn();
         let expected_epochs = query.live_epochs();
+        let owner = self.undo_stack.clone();
+        owner.invalidate_for_epochs(expected_epochs);
+        let generation = owner.generation();
+        let paste_commands = self.ports.commands.clone();
         let (dataset_epoch, _, _) = expected_epochs;
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
         let cmd = cbx_domain::BatchDeleteCommand::new(ids, Some(budget))
             .with_dataset_epoch(dataset_epoch);
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (mut outcome, deleted_at) = cx
                 .background_executor()
                 .spawn(async move {
                     let out = commands.execute_delete_items_batch(cmd);
+                    let deleted_at = Instant::now();
                     if let Some((deleted_count, snaps)) = out.value()
                         && *deleted_count > 0
                         && snaps.is_empty()
@@ -416,23 +427,50 @@ impl HistoryPanel {
                     if out.needs_projection_rebuild() {
                         let _ = rebuild_proj();
                     }
-                    out
+                    (out, deleted_at)
                 })
                 .await;
+            let live_epochs = query.live_epochs();
+            let retained = match &mut outcome {
+                cbx_domain::WriteOutcome::Committed {
+                    value: (_, snapshots),
+                    ..
+                }
+                | cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    value: (_, snapshots),
+                    ..
+                } => {
+                    if live_epochs.0 == expected_epochs.0 {
+                        paste_commands.paste().reconcile_paste_queue();
+                    }
+                    let now = Instant::now();
+                    let batch =
+                        UndoBatch::new(std::mem::take(snapshots), deleted_at, expected_epochs);
+                    cx.update(|cx| owner.retain(generation, batch, now, live_epochs, cx))
+                }
+                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                    tracing::warn!(reason = %reason.description(), "{log_context}");
+                    false
+                }
+                cbx_domain::WriteOutcome::NotCommitted { reason, .. }
+                | cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                    tracing::warn!(reason = %reason, "{log_context}");
+                    false
+                }
+            };
             let _ = this.update(cx, |panel, cx| {
                 match outcome {
                     cbx_domain::WriteOutcome::Committed {
-                        value: (deleted_count, snapshots),
+                        value: (deleted_count, _),
                         ..
                     }
                     | cbx_domain::WriteOutcome::CommittedProjectionPending {
-                        value: (deleted_count, snapshots),
+                        value: (deleted_count, _),
                         ..
                     } => {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
-                        panel.ports.paste().reconcile_paste_queue();
                         if reset_scroll {
                             panel.refresh_items_with_scroll(cx, true);
                         } else {
@@ -441,41 +479,20 @@ impl HistoryPanel {
                         if exit_batch_if_empty && panel.rows.is_empty() {
                             panel.batch_manage_mode = false;
                         }
-                        if !snapshots.is_empty() {
-                            let now = Instant::now();
-                            let live_epochs = panel.ports.query().live_epochs();
-                            let retained = live_epochs == expected_epochs
-                                && panel.undo_stack.push_at(
-                                    UndoBatch::new(snapshots, now, live_epochs),
-                                    now,
-                                );
-                            if retained {
-                                let modifier = primary_shortcut_modifier_label();
-                                let msg = if deleted_count == 1 {
-                                    cbx_config::t!(
-                                        "toast.deleted_undo_single",
-                                        modifier = modifier
-                                    )
+                        if retained {
+                            let modifier = primary_shortcut_modifier_label();
+                            let msg = if deleted_count == 1 {
+                                cbx_config::t!("toast.deleted_undo_single", modifier = modifier)
                                     .to_string()
-                                } else {
-                                    cbx_config::t!(
-                                        "toast.deleted_undo_batch",
-                                        count = deleted_count,
-                                        modifier = modifier
-                                    )
-                                    .to_string()
-                                };
-                                panel.show_undo_toast(msg, cx);
-                            } else if deleted_count > 0 || reset_scroll {
-                                panel.show_toast(
-                                    cbx_config::t!(
-                                        "settings.storage.clear_unpinned_msg",
-                                        count = deleted_count as u64
-                                    )
-                                    .to_string(),
-                                    cx,
-                                );
-                            }
+                            } else {
+                                cbx_config::t!(
+                                    "toast.deleted_undo_batch",
+                                    count = deleted_count,
+                                    modifier = modifier
+                                )
+                                .to_string()
+                            };
+                            panel.show_undo_toast(msg, cx);
                         } else if deleted_count > 0 || reset_scroll {
                             panel.show_toast(
                                 cbx_config::t!(
@@ -488,15 +505,12 @@ impl HistoryPanel {
                         }
                     }
                     cbx_domain::WriteOutcome::Rejected { reason, .. } => {
-                        tracing::warn!(reason = %reason.description(), "{log_context}");
                         panel.show_toast(reason.description(), cx);
                     }
                     cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
-                        tracing::warn!(reason = %reason, "{log_context}");
                         panel.show_toast(reason, cx);
                     }
                     cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
-                        tracing::warn!(reason = %reason, "{log_context} (unknown outcome; reconciling without replay)");
                         panel.show_toast(reason, cx);
                         panel.refresh_items(cx);
                     }
@@ -530,60 +544,60 @@ impl HistoryPanel {
     /// [`cbx_domain::BatchRestoreOutcome`] contract, retaining any failed or not-executed items on
     /// the undo stack for follow-up retry while preventing concurrent duplicate submissions.
     pub(super) fn undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
-        if self.undo_restore_in_flight {
+        let owner = self.undo_stack.clone();
+        if owner.is_restoring() {
             return;
         }
         let now = Instant::now();
-        let live_epochs = self.ports.query().live_epochs();
-        let Some(peeked) = self.undo_stack.peek_valid_at(now, live_epochs) else {
+        let query = self.ports.query();
+        let live_epochs = query.live_epochs();
+        let Some((ticket, submitted_snapshots)) = owner.begin_restore(now, live_epochs) else {
             self.toast_banner = None;
             cx.notify();
             return;
         };
-        let batch_deleted_at = peeked.deleted_at;
-        let submitted_snapshots: Vec<_> = peeked.items.iter().rev().cloned().collect();
-        self.undo_restore_in_flight = true;
         self.toast_banner = None;
         cx.notify();
 
         let engine = self.ports.commands();
         let rebuild = self.ports.rebuild_projections_fn();
         let (dataset_epoch, _, _) = live_epochs;
-        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(submitted_snapshots.clone())
+        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(submitted_snapshots)
             .with_dataset_epoch(dataset_epoch);
+        let worker_query = query.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    if worker_query.live_epochs() != live_epochs {
+                        return None;
+                    }
                     let out = engine.execute_restore_deleted_batch(cmd);
                     if out.needs_projection_rebuild() {
                         let _ = rebuild();
                     }
-                    out
+                    Some(out)
                 })
                 .await;
+            let settle_epochs = query.live_epochs();
+            let remaining = match &outcome {
+                Some(cbx_domain::WriteOutcome::Committed { value, .. }
+                    | cbx_domain::WriteOutcome::CommittedProjectionPending { value, .. }) => {
+                    Some(value.remaining_indices())
+                }
+                Some(cbx_domain::WriteOutcome::Rejected { .. }) => Some(Vec::new()),
+                _ => None,
+            };
+            let remaining_count = owner.finish_restore(
+                ticket, remaining.as_deref(), live_epochs, settle_epochs,
+            );
+            let (Some(outcome), Some(remaining_count)) = (outcome, remaining_count) else {
+                return;
+            };
             let _ = this.update(cx, |panel, cx| {
-                panel.undo_restore_in_flight = false;
-                let settle_now = Instant::now();
-                let settle_epochs = panel.ports.query().live_epochs();
                 match outcome {
                     cbx_domain::WriteOutcome::Committed { value: report, .. }
-                    | cbx_domain::WriteOutcome::CommittedProjectionPending {
-                        value: report, ..
-                    } => {
-                        let remaining_indices = report.remaining_indices();
-                        let remaining_in_stack_order: Vec<_> = remaining_indices
-                            .into_iter()
-                            .rev()
-                            .filter_map(|idx| submitted_snapshots.get(idx).cloned())
-                            .collect();
-                        let remaining_count = remaining_in_stack_order.len();
-                        panel.undo_stack.reconcile_top_after_restore(
-                            batch_deleted_at,
-                            remaining_in_stack_order,
-                            settle_now,
-                            settle_epochs,
-                        );
+                    | cbx_domain::WriteOutcome::CommittedProjectionPending { value: report, .. } => {
                         panel.item_cache.clear();
                         panel.refresh_items(cx);
                         if let Some(restored_id) = report.first_restored_id {
@@ -631,21 +645,23 @@ impl HistoryPanel {
                     }
                     cbx_domain::WriteOutcome::Rejected { reason, .. } => {
                         tracing::warn!(reason = %reason.description(), "restore deleted clip batch rejected");
-                        panel.undo_stack.reconcile_top_after_restore(
-                            batch_deleted_at,
-                            Vec::new(),
-                            settle_now,
-                            settle_epochs,
-                        );
                         panel.show_toast(reason.description(), cx);
                     }
                     cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
                         tracing::warn!(reason = %reason, "restore deleted clip batch rolled back; retaining batch for retry");
-                        panel.show_undo_toast(reason, cx);
+                        if owner.has_valid_at(Instant::now(), settle_epochs) {
+                            panel.show_undo_toast(reason, cx);
+                        } else {
+                            panel.show_toast(reason, cx);
+                        }
                     }
                     cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
                         tracing::warn!(reason = %reason, "restore deleted clip batch unknown outcome; retaining batch for reconciliation");
-                        panel.show_undo_toast(reason, cx);
+                        if owner.has_valid_at(Instant::now(), settle_epochs) {
+                            panel.show_undo_toast(reason, cx);
+                        } else {
+                            panel.show_toast(reason, cx);
+                        }
                         panel.refresh_items(cx);
                     }
                 }
