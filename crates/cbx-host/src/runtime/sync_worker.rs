@@ -74,12 +74,28 @@ impl AutoSyncWorkerHandle {
     }
 
     pub(super) fn attach_and_start(&self, deps: PeriodicWebDavSyncDeps) {
+        if !auto_sync_configured(&deps.config.load()) {
+            self.actor.attach(deps);
+            return;
+        }
         self.actor.attach_and_start(
             AUTO_SYNC_WORKER_NAME,
             deps,
             run_periodic_webdav_sync_loop,
             report_initial_auto_sync_spawn_error,
         );
+    }
+
+    pub(super) fn close(&self) {
+        self.actor.close();
+    }
+
+    pub(super) fn wait_until_stopped(&self) {
+        self.actor.wait_until_stopped();
+    }
+
+    pub(super) fn notify_disabled(&self) {
+        self.actor.send_existing(AutoSyncSignal::ConfigChanged);
     }
 
     #[cfg(test)]
@@ -126,6 +142,10 @@ impl AutoSyncWorkerHandle {
         self.actor
             .poll_health(AUTO_SYNC_WORKER_NAME, run_periodic_webdav_sync_loop)
     }
+}
+
+pub(super) fn auto_sync_configured(config: &AppConfig) -> bool {
+    config.local.webdav_sync_enabled && !config.local.webdav_endpoint_url.trim().is_empty()
 }
 
 fn report_initial_auto_sync_spawn_error(deps: &PeriodicWebDavSyncDeps, err: &std::io::Error) {

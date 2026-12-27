@@ -4,8 +4,8 @@
 use std::io::{Cursor, Read, Write};
 use std::net::TcpStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
@@ -216,7 +216,7 @@ fn read_bounded_body(
 pub(super) fn handle_http_connection(
     stream: &mut TcpStream,
     expected_token: &str,
-    shared_clip: &Arc<Mutex<Option<LanSharedClip>>>,
+    shared_clip: &Mutex<Option<LanSharedClip>>,
     callback: &LanDropReceiveCallback,
     conn_deadline: Instant,
     stop_flag: &AtomicBool,
@@ -373,6 +373,9 @@ fn handle_post_text(
         return;
     }
 
+    if stop_flag.load(Ordering::Acquire) || Instant::now() >= conn_deadline {
+        return;
+    }
     if let Err(err) = callback(LanReceivedItem::Text {
         plain: decoded_text,
     }) {
@@ -445,6 +448,9 @@ fn handle_post_image(
         return;
     };
 
+    if stop_flag.load(Ordering::Acquire) || Instant::now() >= conn_deadline {
+        return;
+    }
     if let Err(err) = callback(LanReceivedItem::Image {
         png_bytes,
         width,
@@ -468,7 +474,7 @@ fn handle_get_current(
     expected_token: &str,
     head: &ParsedHttpHead,
     tail_route: &str,
-    shared_clip: &Arc<Mutex<Option<LanSharedClip>>>,
+    shared_clip: &Mutex<Option<LanSharedClip>>,
 ) {
     let snapshot = shared_clip.lock().ok().and_then(|g| g.clone());
     let wants_raw_png = tail_route == "current/image.png"

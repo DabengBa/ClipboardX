@@ -34,6 +34,7 @@ const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     "wakeup.signal",
     "clipboardx-instance.lock",
     "update-session.lock",
+    "update-msi-handoff.lock",
     "webdav_sync_status.json",
     "webdav_sync_cache.json",
     "webdav_sync.lock",
@@ -45,11 +46,8 @@ const DISPOSABLE_SOURCE_DIRS: &[&str] = &["logs", "updates", "paste_staging", "e
 /// Disposable transient signal/lock files cleaned from `from_dir` once migration has committed.
 const DISPOSABLE_SOURCE_FILES: &[&str] = &[
     "wakeup.signal",
-    "clipboardx-instance.lock",
-    "update-session.lock",
     "webdav_sync_status.json",
     "webdav_sync_cache.json",
-    "webdav_sync.lock",
 ];
 
 /// Core marker files indicating that a directory already holds an initialized ClipboardX dataset.
@@ -612,10 +610,24 @@ fn cleanup_migrated_source_entries(
 pub fn reconcile_pending_storage_migration_in(
     bootstrap_dir: &Path,
 ) -> Result<Option<MigrationNotice>, ClipboardXError> {
+    reconcile_pending_storage_migration_with(bootstrap_dir, |_| Ok(()))
+}
+
+pub(crate) fn reconcile_pending_storage_migration_with(
+    bootstrap_dir: &Path,
+    mut lock_dir: impl FnMut(&Path) -> Result<(), ClipboardXError>,
+) -> Result<Option<MigrationNotice>, ClipboardXError> {
     let mut cfg = load_storage_location_config(bootstrap_dir)?;
     let Some(pending) = cfg.pending_migration.take() else {
         return Ok(None);
     };
+
+    if pending.from_dir.try_exists().map_err(|err| {
+        ClipboardXError::config(format!("cannot inspect source data directory: {err}"))
+    })? {
+        lock_dir(&pending.from_dir)?;
+    }
+    lock_dir(&pending.to_dir)?;
 
     let target_custom = if pending.target_is_default {
         None

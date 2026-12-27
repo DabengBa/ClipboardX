@@ -26,8 +26,8 @@ pub use crate::catalog::{
 };
 use crate::catalog::{
     MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION, find_file_recursive,
-    is_7z_archive, read_file_with_limit, replace_plugin_dir_atomically, validate_plugin_id,
-    verify_file_sha256,
+    is_7z_archive, plugin_backup_dir, read_file_with_limit, replace_plugin_dir_atomically,
+    validate_plugin_id, verify_file_sha256,
 };
 #[cfg(feature = "network")]
 use crate::catalog::{
@@ -240,6 +240,8 @@ fn find_rapidocr_executable(root: &Path) -> Option<(PathBuf, String)> {
 pub struct OcrPluginManager {
     plugins_dir: PathBuf,
     command_configurator: Option<ChildCommandConfigurator>,
+    cancellation: crate::OcrCancellation,
+    commit: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for OcrPluginManager {
@@ -259,7 +261,26 @@ impl OcrPluginManager {
         Self {
             plugins_dir,
             command_configurator: None,
+            cancellation: crate::OcrCancellation::default(),
+            commit: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn commit_install(&self, staged: &Path, target: &Path) -> Result<(), OcrError> {
+        let _guard = self
+            .commit
+            .lock()
+            .map_err(|_| OcrError::plugin_invalid("OCR install commit unavailable".to_owned()))?;
+        self.cancellation.check()?;
+        replace_plugin_dir_atomically(staged, target)
     }
 
     /// Attaches an optional child command configurator propagated to spawned helper tools and workers.
@@ -284,7 +305,7 @@ impl OcrPluginManager {
         let mut list = Vec::new();
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let manifest_path = dir.join("plugin.json");
@@ -296,10 +317,20 @@ impl OcrPluginManager {
                 && validate_plugin_id(&manifest.id).is_ok()
                 && validate_plugin_executable(&dir, &manifest.executable).is_ok()
             {
-                list.push(InstalledOcrPlugin {
+                let installed = InstalledOcrPlugin {
                     manifest,
                     install_dir: dir,
-                });
+                };
+                let target = self.plugins_dir.join(&installed.manifest.id);
+                let backup = plugin_backup_dir(&target);
+                if installed.install_dir == target
+                    || (installed.install_dir == backup
+                        && fs::symlink_metadata(target)
+                            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                        && verify_installed_plugin_integrity(&installed).is_ok())
+                {
+                    list.push(installed);
+                }
             }
         }
         list.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
@@ -342,6 +373,7 @@ impl OcrPluginManager {
         zip_path: &Path,
         expected_sha256: Option<&str>,
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        self.cancellation.check()?;
         if !zip_path.exists() {
             return Err(OcrError::plugin_invalid(format!(
                 "plugin archive not found: {}",
@@ -399,6 +431,7 @@ impl OcrPluginManager {
         expected_plugin_id: Option<&str>,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        self.cancellation.check()?;
         let expected = validate_sha256_hex(expected_sha256)?;
 
         fs::create_dir_all(&self.plugins_dir)
@@ -411,9 +444,15 @@ impl OcrPluginManager {
 
         on_progress(0, None, "connecting");
 
-        let downloaded =
-            stream_download_to_file(agent, url, tmp_zip.path(), expected, &mut on_progress)
-                .map_err(OcrError::plugin_invalid)?;
+        let downloaded = stream_download_to_file(
+            agent,
+            url,
+            tmp_zip.path(),
+            expected,
+            &mut on_progress,
+            &self.cancellation,
+        )
+        .map_err(OcrError::plugin_invalid)?;
 
         on_progress(downloaded, Some(downloaded), "verifying");
         if !is_zip_archive(tmp_zip.path())? {
@@ -463,6 +502,7 @@ impl OcrPluginManager {
         &self,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        self.cancellation.check()?;
         let env_manifest_url = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL").ok();
         let (allow_custom_pub_key, env_custom_pub_key): (bool, Option<String>) = {
             #[cfg(test)]
@@ -543,6 +583,7 @@ impl OcrPluginManager {
         let mut downloaded_ok = false;
 
         for source in &candidate_sources {
+            self.cancellation.check()?;
             on_progress(0, None, "connecting");
             match stream_download_to_file(
                 &agent,
@@ -550,6 +591,7 @@ impl OcrPluginManager {
                 tmp_archive.path(),
                 &source.expected_sha256,
                 &mut on_progress,
+                &self.cancellation,
             ) {
                 Ok(total) => {
                     on_progress(total, Some(total), "verifying");
@@ -659,6 +701,7 @@ impl OcrPluginManager {
         &self,
         archive_path: &Path,
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        self.cancellation.check()?;
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
@@ -678,6 +721,7 @@ impl OcrPluginManager {
             MAX_ZIP_ENTRIES,
             MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
             self.command_configurator.as_ref(),
+            &self.cancellation,
         )?;
         audit_extracted_plugin_tree(
             staging_root.path(),
@@ -724,7 +768,7 @@ impl OcrPluginManager {
         record_installed_executable_sha256(&package_root, &manifest.executable)?;
 
         let target_dir = self.plugins_dir.join(RAPIDOCR_PLUGIN_ID);
-        replace_plugin_dir_atomically(&package_root, &target_dir, "previous")?;
+        self.commit_install(&package_root, &target_dir)?;
 
         Ok(InstalledOcrPlugin {
             manifest,
@@ -734,11 +778,21 @@ impl OcrPluginManager {
 
     /// Removes an installed plugin directory cleanly.
     pub fn uninstall(&self, plugin_id: &str) -> Result<(), OcrError> {
+        let _guard = self
+            .commit
+            .lock()
+            .map_err(|_| OcrError::plugin_invalid("OCR install commit unavailable".to_owned()))?;
+        self.cancellation.check()?;
         validate_plugin_id(plugin_id)?;
         let target = self.plugins_dir.join(plugin_id);
-        if target.exists() {
-            fs::remove_dir_all(&target)
-                .map_err(|err| OcrError::plugin_invalid(format!("remove plugin failed: {err}")))?;
+        for path in [plugin_backup_dir(&target), target] {
+            if let Err(err) = fs::remove_dir_all(path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(OcrError::plugin_invalid(format!(
+                    "remove plugin failed: {err}"
+                )));
+            }
         }
         Ok(())
     }
@@ -772,6 +826,7 @@ impl OcrPluginManager {
         max_entries: usize,
         max_total_bytes: u64,
     ) -> Result<InstalledOcrPlugin, OcrError> {
+        self.cancellation.check()?;
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
@@ -833,6 +888,7 @@ impl OcrPluginManager {
         let mut total_extracted = 0u64;
         let mut seen_normalized_paths = HashSet::new();
         for i in 0..zip.len() {
+            self.cancellation.check()?;
             let entry = zip
                 .by_index(i)
                 .map_err(|err| OcrError::plugin_invalid(format!("read zip entry failed: {err}")))?;
@@ -867,7 +923,9 @@ impl OcrPluginManager {
                     OcrError::plugin_invalid(format!("create file failed: {err}"))
                 })?;
                 let remaining = max_total_bytes.saturating_sub(total_extracted);
-                let mut limited = entry.take(remaining.saturating_add(1));
+                let mut limited = self
+                    .cancellation
+                    .reader(entry.take(remaining.saturating_add(1)));
                 let written = io::copy(&mut limited, &mut out).map_err(|err| {
                     OcrError::plugin_invalid(format!("extract file failed: {err}"))
                 })?;
@@ -899,7 +957,7 @@ impl OcrPluginManager {
         let _ = staged_exe;
         record_installed_executable_sha256(staging_dir.path(), &manifest.executable)?;
 
-        replace_plugin_dir_atomically(staging_dir.path(), &target_dir, "previous")?;
+        self.commit_install(staging_dir.path(), &target_dir)?;
         staging_dir.disarm();
 
         Ok(InstalledOcrPlugin {

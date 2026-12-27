@@ -177,11 +177,37 @@ pub fn handoff(
         cmd.arg(dir);
     }
     system.configure_background_child_command(&mut cmd);
-    if let Err(err) = cmd.spawn() {
-        release_claim(staged);
-        return Err(install_error(err));
-    }
-    Ok(())
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            release_claim(staged);
+            return Err(install_error(err));
+        }
+    };
+    let expected = crate::macos_verify::normalize_bundle_path(staged);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break install_error(format!("update helper exited before handoff ({status})"));
+            }
+            Err(err) => break install_error(err),
+            Ok(None) => {}
+        }
+        if active_staged_bundle(&installed).is_ok_and(|active| {
+            active.is_some_and(|path| crate::macos_verify::normalize_bundle_path(&path) == expected)
+        }) && crate::macos_stage::installer_is_running(staged).unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            break install_error("ClipboardX update helper did not reserve the handoff");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    crate::fault_log::terminate_child(&mut child, "macOS helper reservation failure");
+    discard_failed_stage(&installed, staged);
+    Err(failure)
 }
 
 /// Executes the detached macOS `.app` bundle replacement transaction using the startup session
@@ -200,7 +226,7 @@ pub fn run_installer(
         data_dir,
         system,
         || match data_dir {
-            Some(dir) => crate::lifecycle::try_acquire_session_lock(dir).map(Some),
+            Some(dir) => crate::lifecycle::try_acquire_update_session_lock(dir).map(Some),
             None => Some(None),
         },
     )
@@ -313,28 +339,26 @@ pub(crate) fn install_and_launch_with<T>(
     let installed = target.installed;
     let staged = target.staged;
     let version = target.version;
+    let installer = activate_stage(installed, staged)?;
     let Some(guard) = wait_for_instance_lock(&mut acquire_lock, INSTANCE_LOCK_TIMEOUT) else {
-        release_claim(staged);
+        drop(installer);
+        discard_failed_stage(installed, staged);
         return Err(install_error("ClipboardX did not quit before the update timeout").into());
     };
     let replace = validate_stage_path(installed, staged)
         .and_then(|()| verify_pre_swap(installed, staged, version))
-        .and_then(|()| activate_stage(installed, staged))
-        .and_then(|installer| {
+        .and_then(|()| {
             system
                 .atomic_swap_directories(installed, staged)
-                .map_err(install_error)?;
-            Ok(installer)
+                .map_err(install_error)
         });
-    let installer = match replace {
-        Ok(installer) => installer,
-        Err(err) => {
-            release_claim(staged);
-            drop(guard);
-            relaunch_after_failure(installed, &launch);
-            return Err(err.into());
-        }
-    };
+    if let Err(err) = replace {
+        drop(installer);
+        discard_failed_stage(installed, staged);
+        drop(guard);
+        relaunch_after_failure(installed, &launch);
+        return Err(err.into());
+    }
     let verification = verify_post_swap(installed, version)
         .and_then(|()| set_startup_state(staged, StartupState::Waiting));
     if let Err(err) = verification {
@@ -376,6 +400,18 @@ pub(crate) fn install_and_launch_with<T>(
 fn release_claim(staged: &Path) {
     if let Err(err) = unclaim_stage(staged) {
         tracing::warn!(error = %err, "could not release staged ClipboardX update");
+    }
+}
+
+fn discard_failed_stage(installed: &Path, staged: &Path) {
+    if let Err(err) = remove_claimed_stage(installed, staged) {
+        tracing::warn!(error = %err, "could not remove failed ClipboardX update stage");
+        if active_staged_bundle(installed).is_ok_and(|active| active.as_deref() == Some(staged))
+            && let Err(err) = deactivate_stage(installed)
+        {
+            tracing::warn!(error = %err, "could not clear failed ClipboardX update reference");
+        }
+        release_claim(staged);
     }
 }
 
@@ -431,6 +467,14 @@ fn launch_bundle(installed: &Path, previous: Option<&Path>) -> Result<(), Launch
 }
 
 pub(crate) fn wait_for_startup(mut child: Child, previous: &Path) -> Result<(), LaunchFailure> {
+    let result = observe_startup(&mut child, previous);
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        crate::fault_log::terminate_child(&mut child, "macOS startup observer cleanup");
+    }
+    result
+}
+
+fn observe_startup(child: &mut Child, previous: &Path) -> Result<(), LaunchFailure> {
     let deadline = Instant::now() + STARTUP_CONFIRM_TIMEOUT;
     loop {
         let exited = child
@@ -438,10 +482,6 @@ pub(crate) fn wait_for_startup(mut child: Child, previous: &Path) -> Result<(), 
             .map_err(|err| LaunchFailure::unconfirmed(install_error(err)))?;
         let phase = startup_state(previous).map_err(LaunchFailure::unconfirmed)?;
         if phase == StartupState::Ready {
-            if exited.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
             return Ok(());
         }
         if let Some(status) = exited {
@@ -456,8 +496,6 @@ pub(crate) fn wait_for_startup(mut child: Child, previous: &Path) -> Result<(), 
             });
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(LaunchFailure::unconfirmed(install_error(format!(
                 "ClipboardX did not confirm startup within {}s ({phase:?})",
                 STARTUP_CONFIRM_TIMEOUT.as_secs()
@@ -591,8 +629,8 @@ mod tests {
             .ok()
         }
 
-        fn lock(&self) -> Option<crate::lifecycle::SessionFileLock> {
-            crate::lifecycle::try_acquire_session_lock(&self.root)
+        fn lock(&self) -> Option<crate::lifecycle::UpdateSessionLock> {
+            crate::lifecycle::try_acquire_update_session_lock(&self.root)
         }
     }
 
@@ -757,6 +795,14 @@ mod tests {
                 let lock = fixture.lock();
                 if lock.is_none() && !observed_lock {
                     assert!(verify_bundle_metadata(&fixture.installed, "1.0.0").is_ok());
+                    assert_eq!(
+                        crate::lifecycle::authorize_macos_startup(Some(&fixture.installed), None),
+                        (None, true)
+                    );
+                    assert!(
+                        crate::macos_stage::installer_is_running(staged.path())
+                            .is_ok_and(|running| running)
+                    );
                     observed_lock = true;
                     let _ = release.send(());
                 }
@@ -764,6 +810,14 @@ mod tests {
             },
             |installed, previous| {
                 assert_eq!(previous, Some(staged.path()));
+                assert_eq!(
+                    crate::lifecycle::authorize_macos_startup(Some(installed), None),
+                    (None, true)
+                );
+                assert_eq!(
+                    crate::lifecycle::authorize_macos_startup(Some(installed), previous),
+                    (previous.map(Path::to_path_buf), false)
+                );
                 verify_bundle_metadata(installed, "2.0.0").map_err(LaunchFailure::unconfirmed)?;
                 verify_bundle_metadata(staged.path(), "1.0.0")
                     .map_err(LaunchFailure::unconfirmed)?;

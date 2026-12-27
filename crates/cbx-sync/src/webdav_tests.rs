@@ -3,6 +3,85 @@ use cbx_domain::encode_base64_standard;
 use super::*;
 
 #[test]
+fn shutdown_flag_rejects_webdav_requests_without_connecting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let transport = WebDavTransport::new(
+        format!("http://{}", listener.local_addr()?),
+        "synthetic",
+        Zeroizing::new("synthetic".to_owned()),
+        "fixture",
+    )?
+    .with_shutdown_flag(Arc::clone(&shutdown));
+    shutdown.store(true, Ordering::Release);
+    assert!(
+        matches!(transport.exists("unused"), Err(SyncError::Transport(message)) if message.contains("shutting down"))
+    );
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("shutdown must not connect")
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn shutdown_allows_in_flight_webdav_reply_but_blocks_the_next_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let transport = WebDavTransport::new(
+        format!("http://{}", listener.local_addr()?),
+        "synthetic",
+        Zeroizing::new("synthetic".to_owned()),
+        "fixture",
+    )?
+    .with_shutdown_flag(Arc::clone(&shutdown));
+    std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+        let first = scope.spawn(|| transport.exists("in-flight"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        shutdown.store(true, Ordering::Release);
+        stream.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        assert!(!first.join().expect("request task")?);
+        assert!(matches!(
+            transport.exists("blocked"),
+            Err(SyncError::Transport(_))
+        ));
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("shutdown must not connect again")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn propfind_xml_parser_handles_diverse_webdav_namespace_dialects() {
     let sample_xml = r#"
             <?xml version="1.0" encoding="utf-8"?>

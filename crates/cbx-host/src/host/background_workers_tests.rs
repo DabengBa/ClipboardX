@@ -409,6 +409,37 @@ fn counterexample_lazy_ocr_worker_spawns_on_demand_exits_after_idle_and_respawns
     assert_eq!(recorded, vec![10, 20, 30]);
 }
 
+#[test]
+fn ocr_shutdown_cancels_active_request_and_discards_pending_work() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    let worker = LazyOcrWorker::with_runner(
+        Duration::from_secs(2),
+        Arc::new(move |cache, id| {
+            let _ = started_tx.send(id);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cache.cancellation.is_cancelled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = cancelled_tx.send(cache.cancellation.is_cancelled());
+        }),
+    );
+    assert!(worker.enqueue(ClipItemId(7)));
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(2)).ok(),
+        Some(ClipItemId(7))
+    );
+    assert!(worker.enqueue_automatic(ClipItemId(8)));
+    assert!(worker.shutdown());
+    assert_eq!(
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).ok(),
+        Some(true)
+    );
+    assert!(!worker.is_worker_running());
+    assert!(!worker.enqueue(ClipItemId(9)));
+    assert!(started_rx.try_recv().is_err());
+}
+
 struct CaptureTestDirectory(std::path::PathBuf);
 
 impl CaptureTestDirectory {

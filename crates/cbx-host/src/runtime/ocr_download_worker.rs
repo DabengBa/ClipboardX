@@ -66,6 +66,12 @@ where
             ocr_worker.release_warm_worker();
             let result =
                 download_rapidocr_manifest_and_install(&manager, &status_arc, &ui_tx, &ui_wakeup);
+            if manager.is_cancelled() {
+                if let Ok(mut status) = status_arc.lock() {
+                    *status = OcrDownloadStatus::Idle;
+                }
+                return;
+            }
             match result {
                 Ok(installed) => {
                     let plugin_id = installed.manifest.id;

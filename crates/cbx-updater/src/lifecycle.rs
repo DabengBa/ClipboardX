@@ -7,7 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{OsKind, SelfUpdateStrategy, UpdaterError};
@@ -76,16 +76,28 @@ impl UpdateRecoveryNotice {
 /// Holds the open [`File`] descriptor and explicitly calls [`File::unlock`] on [`Drop`] so the
 /// kernel lock releases immediately even when background threads spawn child processes.
 #[derive(Debug)]
-pub(crate) struct SessionFileLock(File);
+pub struct UpdateSessionLock {
+    data_dir: PathBuf,
+    file: File,
+}
 
-impl Drop for SessionFileLock {
+impl Drop for UpdateSessionLock {
     fn drop(&mut self) {
-        crate::fault_log::unlock(&self.0, "startup session lock drop");
+        crate::fault_log::unlock(&self.file, "startup session lock drop");
     }
 }
 
-pub(crate) fn try_acquire_session_lock(data_dir: &Path) -> Option<SessionFileLock> {
-    open_and_lock_session_file(data_dir).map(SessionFileLock)
+pub fn try_acquire_update_session_lock(data_dir: &Path) -> Option<UpdateSessionLock> {
+    let lock = acquire_installer_session_lock(data_dir)?;
+    (!crate::windows_msi::startup_blocked(data_dir)).then_some(lock)
+}
+
+pub(crate) fn acquire_installer_session_lock(data_dir: &Path) -> Option<UpdateSessionLock> {
+    let file = open_and_lock_session_file(data_dir)?;
+    Some(UpdateSessionLock {
+        data_dir: data_dir.to_path_buf(),
+        file,
+    })
 }
 
 /// Detects the active self-update installation strategy for the currently running executable.
@@ -216,6 +228,9 @@ fn is_writable_appimage_target(appimage_path: &Path) -> bool {
 ///   the caller must exit immediately with that code.
 /// - Returns `None` for normal application launches.
 pub fn handle_updater_cli_args(args: &[String], system: &dyn SystemBackend) -> Option<ExitCode> {
+    if let Some(exit) = crate::windows_msi::handle_cli(args, system) {
+        return Some(exit);
+    }
     let parsed = macos_bundle::parse_install_cli_args(args)?;
     if !OsKind::from_std_env().is_macos() {
         tracing::error!("macOS bundle installer helper invoked on non-macOS platform");
@@ -280,7 +295,7 @@ pub struct UpdateStartupGuard {
     finalized: bool,
     previous_bundle: Option<PathBuf>,
     pending_backup_cleanup_paths: Vec<PathBuf>,
-    session_lock: Option<File>,
+    session_lock: Option<UpdateSessionLock>,
     started_at: Instant,
 }
 
@@ -303,9 +318,7 @@ impl UpdateStartupGuard {
 
     /// Explicitly unlocks and closes the session lock file before exiting for a helper handoff.
     pub fn release_session_lock(&mut self) {
-        if let Some(lock_file) = self.session_lock.take() {
-            crate::fault_log::unlock(&lock_file, "startup session lock release");
-        }
+        drop(self.session_lock.take());
     }
 
     /// Marks the boundary right before opening encrypted databases and running schema migrations.
@@ -313,9 +326,9 @@ impl UpdateStartupGuard {
     /// Transitions any active bundle transaction to `StartupState::OpeningData`, preventing
     /// automatic rollback after database migrations have started.
     pub fn mark_opening_data(&mut self) -> Result<(), UpdaterError> {
-        if self.abort_startup {
+        if self.abort_startup || self.session_lock.is_none() {
             return Err(UpdaterError::install(
-                "invalid ClipboardX update startup request".to_owned(),
+                "ClipboardX update session is unavailable for data initialization".to_owned(),
             ));
         }
         if self.is_startup_timed_out() {
@@ -344,7 +357,7 @@ impl UpdateStartupGuard {
     /// are reclaimed only here—after storage, core engine, and UI initialization succeed—
     /// so an early startup failure preserves `.old` intact for recovery.
     pub fn confirm_startup_ready(&mut self) {
-        if self.finalized {
+        if self.finalized || self.abort_startup || self.session_lock.is_none() {
             return;
         }
         self.finalized = true;
@@ -362,7 +375,7 @@ impl UpdateStartupGuard {
     /// Reports a fatal startup error so an active update transaction can either roll back safely
     /// (if databases have not yet been opened) or retain the recovery copy with diagnostics.
     pub fn mark_startup_failed(&mut self, reason: &str) {
-        if self.finalized {
+        if self.finalized || self.abort_startup || self.session_lock.is_none() {
             return;
         }
         self.finalized = true;
@@ -385,6 +398,9 @@ impl UpdateStartupGuard {
     /// Consumes any pending crash-recovery notice recorded by a previous failed update,
     /// clearing the persisted marker file so it is shown only once.
     pub fn take_recovery_notice(&mut self) -> Option<UpdateRecoveryNotice> {
+        if self.abort_startup || self.session_lock.is_none() {
+            return None;
+        }
         let notice = self.recovery_notice.take()?;
         crate::fault_log::remove_file(
             &recovery_notice_path(&self.data_dir),
@@ -412,26 +428,71 @@ impl Drop for UpdateStartupGuard {
 ///   in-flight bundle replacement transaction, and validates `--start-macos-update` arguments.
 /// - All platforms: loads any persisted crash-recovery notice from `data_dir`.
 pub fn begin_startup_session(data_dir: &Path) -> UpdateStartupGuard {
+    begin_startup_session_for_runtime(data_dir, try_acquire_update_session_lock(data_dir))
+}
+
+/// Initializes startup using the lock already acquired before data-directory reconciliation.
+pub fn begin_locked_startup_session(
+    data_dir: &Path,
+    lock: UpdateSessionLock,
+) -> UpdateStartupGuard {
+    let lock = (lock.data_dir == data_dir).then_some(lock);
+    begin_startup_session_for_runtime(data_dir, lock)
+}
+
+fn begin_startup_session_for_runtime(
+    data_dir: &Path,
+    lock: Option<UpdateSessionLock>,
+) -> UpdateStartupGuard {
     let os = OsKind::from_std_env();
     let current_exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    begin_startup_session_with_paths(
+    build_startup_guard(
         data_dir,
         os,
         current_exe.as_deref(),
         appimage_env.as_deref(),
+        lock,
     )
 }
 
+#[cfg(test)]
 fn begin_startup_session_with_paths(
     data_dir: &Path,
     os: OsKind,
     current_exe: Option<&Path>,
     appimage_env: Option<&Path>,
 ) -> UpdateStartupGuard {
-    let session_lock = open_and_lock_session_file(data_dir);
+    build_startup_guard(
+        data_dir,
+        os,
+        current_exe,
+        appimage_env,
+        try_acquire_update_session_lock(data_dir),
+    )
+}
+
+fn build_startup_guard(
+    data_dir: &Path,
+    os: OsKind,
+    current_exe: Option<&Path>,
+    appimage_env: Option<&Path>,
+    session_lock: Option<UpdateSessionLock>,
+) -> UpdateStartupGuard {
+    if session_lock.is_none() {
+        return UpdateStartupGuard {
+            data_dir: data_dir.to_path_buf(),
+            recovery_notice: None,
+            abort_startup: true,
+            finalized: false,
+            previous_bundle: None,
+            pending_backup_cleanup_paths: Vec::new(),
+            session_lock,
+            started_at: Instant::now(),
+        };
+    }
     let recovery_notice = load_recovery_notice(data_dir);
 
     if !os.is_macos() {
@@ -478,24 +539,8 @@ fn begin_startup_session_with_paths(
         tracing::warn!(error = %err, "could not check for abandoned ClipboardX updates");
     }
 
-    let previous_bundle = installed.as_deref().and_then(|installed| {
-        match macos_bundle::active_staged_bundle(installed) {
-            Ok(staged) => staged.filter(|staged| {
-                matches!(
-                    macos_bundle::startup_state(staged),
-                    Ok(macos_bundle::StartupState::Waiting
-                        | macos_bundle::StartupState::OpeningData
-                        | macos_bundle::StartupState::FailedBeforeData)
-                )
-            }),
-            Err(err) => {
-                tracing::warn!(error = %err, "could not locate the active ClipboardX update");
-                None
-            }
-        }
-    });
-
-    let abort_startup = requested_stage.is_some() && requested_stage != previous_bundle;
+    let (previous_bundle, abort_startup) =
+        authorize_macos_startup(installed.as_deref(), requested_stage.as_deref());
     if abort_startup {
         tracing::error!("invalid ClipboardX update startup request");
     }
@@ -509,6 +554,51 @@ fn begin_startup_session_with_paths(
         pending_backup_cleanup_paths: Vec::new(),
         session_lock,
         started_at: Instant::now(),
+    }
+}
+
+/// Checks a pending macOS helper handoff before the startup path may migrate data directories.
+pub fn allows_update_startup_handoff() -> bool {
+    if !OsKind::from_std_env().is_macos() {
+        return true;
+    }
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let requested = macos_bundle::parse_start_cli_arg(&args);
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| macos_bundle::installed_bundle(&exe).ok());
+    !authorize_macos_startup(installed.as_deref(), requested.as_deref()).1
+}
+
+pub(crate) fn authorize_macos_startup(
+    installed: Option<&Path>,
+    requested_stage: Option<&Path>,
+) -> (Option<PathBuf>, bool) {
+    let Some(installed) = installed else {
+        return (None, requested_stage.is_some());
+    };
+    let stage = match macos_bundle::active_staged_bundle(installed) {
+        Ok(stage) => stage,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not locate the active ClipboardX update");
+            return (None, true);
+        }
+    };
+    let Some(stage) = stage else {
+        return (None, requested_stage.is_some());
+    };
+    match crate::macos_stage::installer_is_running(&stage) {
+        Ok(false) => (None, requested_stage.is_some()),
+        Ok(true)
+            if requested_stage == Some(stage.as_path())
+                && matches!(
+                    macos_bundle::startup_state(&stage),
+                    Ok(macos_bundle::StartupState::Waiting)
+                ) =>
+        {
+            (Some(stage), false)
+        }
+        Ok(true) | Err(_) => (None, true),
     }
 }
 
@@ -578,74 +668,85 @@ fn apply_staged_update_with(
     let current_exe = env.current_exe;
     let strategy = env.strategy;
     let appimage_path = env.appimage_path;
-    match strategy {
-        SelfUpdateStrategy::ExternalManual => {
-            let release_url = staged.release_url().trim().to_owned();
-            if release_url.is_empty() {
-                return Err(UpdaterError::install(
-                    "current installation is read-only and no release URL is available".to_owned(),
-                ));
+    let result = (|| {
+        if !matches!(strategy, SelfUpdateStrategy::ExternalManual) {
+            staged.verify_executable_integrity()?;
+        }
+        match strategy {
+            SelfUpdateStrategy::ExternalManual => {
+                let release_url = staged.release_url().trim().to_owned();
+                if release_url.is_empty() {
+                    return Err(UpdaterError::install(
+                        "current installation is read-only and no release URL is available"
+                            .to_owned(),
+                    ));
+                }
+                open_url(&release_url)?;
+                Ok(UpdateApplyOutcome::OpenedExternalDownload { release_url })
             }
-            open_url(&release_url)?;
-            Ok(UpdateApplyOutcome::OpenedExternalDownload { release_url })
-        }
-        SelfUpdateStrategy::MacOsAppBundleTransaction => {
-            let bundle = staged.macos_bundle().ok_or_else(|| {
-                UpdaterError::install(
-                    "staged update does not contain a macOS .app bundle".to_owned(),
-                )
-            })?;
-            let locale = staged.locale().unwrap_or("en-US");
-            macos_bundle::handoff(
-                current_exe,
-                bundle.path(),
-                staged.version(),
-                locale,
-                Some(data_dir),
-                system,
-            )?;
-            Ok(UpdateApplyOutcome::HandoffToHelper)
-        }
-        SelfUpdateStrategy::LinuxAppImageSwap => {
-            let target_appimage = appimage_path
-                .filter(|p| !p.as_os_str().is_empty())
-                .ok_or_else(|| {
+            SelfUpdateStrategy::MacOsAppBundleTransaction => {
+                let bundle = staged.macos_bundle().ok_or_else(|| {
                     UpdaterError::install(
-                        "APPIMAGE environment variable is missing for AppImage update".to_owned(),
+                        "staged update does not contain a macOS .app bundle".to_owned(),
                     )
                 })?;
-            let staged_binary = staged.executable_path().ok_or_else(|| {
-                UpdaterError::install("staged update is missing AppImage binary payload".to_owned())
-            })?;
-            apply_atomic_binary_replacement(staged_binary, target_appimage)?;
-            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: target_appimage.to_path_buf(),
-            })
-        }
-        SelfUpdateStrategy::LinuxTarballSwap => {
-            let staged_binary = staged.executable_path().ok_or_else(|| {
-                UpdaterError::install("staged update is missing tarball executable".to_owned())
-            })?;
-            let target_exe = crate::installer::canonical_linux_tarball_target(current_exe);
-            apply_atomic_binary_replacement(staged_binary, &target_exe)?;
-            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: target_exe,
-            })
-        }
-        SelfUpdateStrategy::AtomicBinarySwap => {
-            let staged_binary = staged.executable_path().ok_or_else(|| {
-                UpdaterError::install("staged update is missing executable payload".to_owned())
-            })?;
-            if OsKind::from_std_env().is_windows() && is_windows_msi_installer(staged_binary) {
-                launch_windows_msi_installer(staged_binary, system)?;
-                return Ok(UpdateApplyOutcome::HandoffToHelper);
+                let locale = staged.locale().unwrap_or("en-US");
+                macos_bundle::handoff(
+                    current_exe,
+                    bundle.path(),
+                    staged.version(),
+                    locale,
+                    Some(data_dir),
+                    system,
+                )?;
+                Ok(UpdateApplyOutcome::HandoffToHelper)
             }
-            apply_atomic_binary_replacement(staged_binary, current_exe)?;
-            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: current_exe.to_path_buf(),
-            })
+            SelfUpdateStrategy::LinuxAppImageSwap => {
+                let target_appimage = appimage_path
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        UpdaterError::install(
+                            "APPIMAGE environment variable is missing for AppImage update"
+                                .to_owned(),
+                        )
+                    })?;
+                let staged_binary = staged.executable_path().ok_or_else(|| {
+                    UpdaterError::install(
+                        "staged update is missing AppImage binary payload".to_owned(),
+                    )
+                })?;
+                apply_atomic_binary_replacement(staged_binary, target_appimage)?;
+                Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                    relaunch_target: target_appimage.to_path_buf(),
+                })
+            }
+            SelfUpdateStrategy::LinuxTarballSwap => {
+                let staged_binary = staged.executable_path().ok_or_else(|| {
+                    UpdaterError::install("staged update is missing tarball executable".to_owned())
+                })?;
+                let target_exe = crate::installer::canonical_linux_tarball_target(current_exe);
+                apply_atomic_binary_replacement(staged_binary, &target_exe)?;
+                Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                    relaunch_target: target_exe,
+                })
+            }
+            SelfUpdateStrategy::AtomicBinarySwap => {
+                let staged_binary = staged.executable_path().ok_or_else(|| {
+                    UpdaterError::install("staged update is missing executable payload".to_owned())
+                })?;
+                if OsKind::from_std_env().is_windows() && is_windows_msi_installer(staged_binary) {
+                    crate::windows_msi::handoff(&staged, current_exe, data_dir, system)?;
+                    return Ok(UpdateApplyOutcome::HandoffToHelper);
+                }
+                apply_atomic_binary_replacement(staged_binary, current_exe)?;
+                Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                    relaunch_target: current_exe.to_path_buf(),
+                })
+            }
         }
-    }
+    })();
+    staged.discard_executable_stage();
+    result
 }
 
 fn is_windows_msi_installer(path: &Path) -> bool {
@@ -653,18 +754,6 @@ fn is_windows_msi_installer(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
         || crate::installer::has_msi_ole2_magic(path)
-}
-
-fn launch_windows_msi_installer(
-    msi_path: &Path,
-    system: &dyn SystemBackend,
-) -> Result<(), UpdaterError> {
-    let mut cmd = Command::new("msiexec");
-    cmd.arg("/i").arg(msi_path);
-    system.configure_background_child_command(&mut cmd);
-    cmd.spawn()
-        .map_err(|err| UpdaterError::install(format!("failed to launch MSI installer: {err}")))?;
-    Ok(())
 }
 
 fn recovery_notice_path(data_dir: &Path) -> PathBuf {
@@ -702,553 +791,5 @@ fn load_recovery_notice(data_dir: &Path) -> Option<UpdateRecoveryNotice> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::io;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use cbx_domain::{PlatformCapabilities, PlatformError};
-
-    use super::*;
-
-    struct TestSystem {
-        revealed: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl TestSystem {
-        fn new() -> Self {
-            Self {
-                revealed: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl SystemBackend for TestSystem {
-        fn detect_capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::windows_desktop()
-        }
-
-        fn local_utc_offset_seconds(&self) -> i32 {
-            0
-        }
-
-        fn trim_allocator_caches(&self) {}
-
-        fn show_native_confirm_dialog(&self, _: &str, _: &str, _: &str) -> io::Result<bool> {
-            Ok(false)
-        }
-
-        fn open_external_url(&self, _: &str) -> Result<(), PlatformError> {
-            Ok(())
-        }
-
-        fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
-            if let Ok(mut g) = self.revealed.lock() {
-                g.push(raw_path.to_owned());
-            }
-            Ok(())
-        }
-    }
-
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "cbx-lifecycle-{tag}-{}-{stamp}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn detects_linux_sandbox_appimage_package_manager_and_writable_strategies() {
-        let root = temp_test_dir("linux-strategy");
-        let appimage = root.join("ClipboardX.AppImage");
-        let exe = root.join("clipboardx-app");
-        let _ = fs::write(&appimage, b"appimage");
-        let _ = fs::write(&exe, b"bin");
-
-        assert_eq!(
-            detect_linux_strategy(&exe, true, None, None, Some(&appimage)),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(
-                &exe,
-                false,
-                Some(OsStr::new("dev.clipboardx.app")),
-                None,
-                Some(&appimage)
-            ),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(
-                &exe,
-                false,
-                None,
-                Some(OsStr::new("/snap/clipboardx/current")),
-                Some(&appimage)
-            ),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(&exe, false, None, None, Some(&appimage)),
-            SelfUpdateStrategy::LinuxAppImageSwap
-        );
-        let missing_appimage = root.join("missing.AppImage");
-        assert_eq!(
-            detect_linux_strategy(&exe, false, None, None, Some(&missing_appimage)),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(
-                Path::new("/tmp/.mount_Clipbo1234/usr/bin/clipboardx-app"),
-                false,
-                None,
-                None,
-                None
-            ),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(Path::new("/usr/bin/clipboardx"), false, None, None, None),
-            SelfUpdateStrategy::ExternalManual
-        );
-        assert_eq!(
-            detect_linux_strategy(&exe, false, None, None, None),
-            SelfUpdateStrategy::LinuxTarballSwap
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn detects_macos_translocation_and_windows_writable_strategies() {
-        let root = temp_test_dir("macos-win-strategy");
-        let bundle = root.join("ClipboardX.app");
-        let macos_exe = bundle.join("Contents").join("MacOS").join("ClipboardX");
-        let _ = fs::create_dir_all(bundle.join("Contents").join("MacOS"));
-        let _ = fs::write(&macos_exe, b"bin");
-
-        assert_eq!(
-            detect_macos_bundle_strategy(&bundle),
-            SelfUpdateStrategy::MacOsAppBundleTransaction
-        );
-        assert_eq!(
-            detect_self_update_strategy_for_os(OsKind::MacOs, &macos_exe),
-            SelfUpdateStrategy::MacOsAppBundleTransaction
-        );
-        assert_eq!(
-            detect_macos_bundle_strategy(Path::new(
-                "/private/var/folders/aa/bb/T/AppTranslocation/UUID/d/ClipboardX.app"
-            )),
-            SelfUpdateStrategy::ExternalManual
-        );
-
-        let exe = root.join("ClipboardX.exe");
-        let _ = fs::write(&exe, b"exe");
-        assert_eq!(
-            detect_self_update_strategy_for_os(OsKind::Windows, &exe),
-            SelfUpdateStrategy::AtomicBinarySwap
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_guard_holds_flock_unlocks_on_drop_and_consumes_recovery_notice_once() {
-        let data_dir = temp_test_dir("recovery-flock");
-        let retained = data_dir.join("PreviousClipboardX.app");
-        persist_recovery_notice(&data_dir, "migration failed", &retained);
-
-        let mut guard = begin_startup_session(&data_dir);
-        assert!(guard.holds_session_lock());
-        assert!(!guard.should_abort_startup());
-        assert!(!guard.is_startup_timed_out());
-        assert!(guard.mark_opening_data().is_ok());
-
-        // While guard is alive, a competing try_acquire_session_lock must fail with WouldBlock.
-        assert!(try_acquire_session_lock(&data_dir).is_none());
-
-        let system = TestSystem::new();
-        let notice = guard.take_recovery_notice();
-        assert_eq!(
-            notice.as_ref().map(|n| n.error_message.as_str()),
-            Some("migration failed")
-        );
-        if let Some(n) = notice {
-            assert!(n.reveal_retained_backup(&system).is_ok());
-            assert_eq!(system.revealed.lock().map(|g| g.len()).unwrap_or(0), 1);
-        }
-        assert!(guard.take_recovery_notice().is_none());
-        assert!(!recovery_notice_path(&data_dir).exists());
-
-        guard.confirm_startup_ready();
-        drop(guard);
-
-        // Once guard drops and invokes File::unlock(), the lock can be acquired immediately.
-        let reacquired = try_acquire_session_lock(&data_dir);
-        assert!(reacquired.is_some());
-        drop(reacquired);
-
-        let _ = fs::remove_dir_all(&data_dir);
-    }
-
-    #[test]
-    fn handle_updater_cli_args_ignores_normal_startup() {
-        let system = TestSystem::new();
-        let normal = vec!["ClipboardX".to_owned(), "--minimized".to_owned()];
-        assert!(handle_updater_cli_args(&normal, &system).is_none());
-    }
-
-    #[test]
-    fn apply_staged_update_handles_appimage_swap_atomic_swap_and_external_manual() {
-        let root = temp_test_dir("apply");
-        let data_dir = root.join("data");
-        let _ = fs::create_dir_all(&data_dir);
-        let system = TestSystem::new();
-
-        let staged_ai = root.join("staged.AppImage");
-        let target_ai = root.join("ClipboardX.AppImage");
-        let fake_mount_exe = root.join("mount-exe");
-        let _ = fs::write(&staged_ai, b"NEW-APPIMAGE-V2");
-        let _ = fs::write(&target_ai, b"OLD-APPIMAGE-V1");
-        let _ = fs::write(&fake_mount_exe, b"MOUNTED-INNER");
-
-        let staged_update = StagedUpdate::from_executable_for_test(
-            "0.7.0",
-            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0",
-            staged_ai,
-        );
-        let outcome = apply_staged_update_with(
-            staged_update,
-            ApplyEnv {
-                data_dir: &data_dir,
-                current_exe: &fake_mount_exe,
-                strategy: SelfUpdateStrategy::LinuxAppImageSwap,
-                appimage_path: Some(&target_ai),
-            },
-            &system,
-            |_| Ok(()),
-        );
-        assert_eq!(
-            outcome.ok(),
-            Some(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: target_ai.clone(),
-            })
-        );
-        assert!(
-            UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: target_ai.clone(),
-            }
-            .should_exit_current_process()
-        );
-        assert!(!UpdateApplyOutcome::NoStagedUpdateReady.should_exit_current_process());
-        assert_eq!(
-            fs::read(&target_ai).ok().as_deref(),
-            Some(b"NEW-APPIMAGE-V2".as_slice())
-        );
-        assert_eq!(
-            fs::read(&fake_mount_exe).ok().as_deref(),
-            Some(b"MOUNTED-INNER".as_slice())
-        );
-
-        let staged_bin = root.join("staged-bin");
-        let target_bin = root.join("clipboardx-app");
-        let _ = fs::write(&staged_bin, b"NEW-BIN");
-        let _ = fs::write(&target_bin, b"OLD-BIN");
-        let staged_update = StagedUpdate::from_executable_for_test(
-            "0.7.0",
-            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0",
-            staged_bin,
-        );
-        let outcome = apply_staged_update_with(
-            staged_update,
-            ApplyEnv {
-                data_dir: &data_dir,
-                current_exe: &target_bin,
-                strategy: SelfUpdateStrategy::AtomicBinarySwap,
-                appimage_path: None,
-            },
-            &system,
-            |_| Ok(()),
-        );
-        assert_eq!(
-            outcome.ok(),
-            Some(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: target_bin.clone(),
-            })
-        );
-        assert_eq!(
-            fs::read(&target_bin).ok().as_deref(),
-            Some(b"NEW-BIN".as_slice())
-        );
-
-        let opened = RefCell::new(String::new());
-        let staged_readonly = StagedUpdate::from_executable_for_test(
-            "0.7.0",
-            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0",
-            root.join("unused"),
-        );
-        let outcome = apply_staged_update_with(
-            staged_readonly,
-            ApplyEnv {
-                data_dir: &data_dir,
-                current_exe: &target_bin,
-                strategy: SelfUpdateStrategy::ExternalManual,
-                appimage_path: None,
-            },
-            &system,
-            |url| {
-                *opened.borrow_mut() = url.to_owned();
-                Ok(())
-            },
-        );
-        assert_eq!(
-            outcome.ok(),
-            Some(UpdateApplyOutcome::OpenedExternalDownload {
-                release_url: "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0".to_owned(),
-            })
-        );
-        assert_eq!(
-            opened.borrow().as_str(),
-            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn counterexample_linux_tarball_install_selects_tarball_swap_and_replaces_the_binary() {
-        let root = std::env::temp_dir().join(format!(
-            "cbx_updater_tarball_{}_{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        assert!(fs::create_dir_all(&root).is_ok());
-
-        let exe = root.join("clipboardx");
-        assert!(fs::write(&exe, b"OLD").is_ok());
-        assert_eq!(
-            detect_self_update_strategy_for_os(OsKind::Linux, &exe),
-            SelfUpdateStrategy::LinuxTarballSwap
-        );
-        assert_eq!(
-            crate::release_asset_platform_key("linux-x86_64", SelfUpdateStrategy::LinuxTarballSwap),
-            "linux-x86_64-tarball"
-        );
-        assert_eq!(
-            crate::release_asset_platform_key(
-                "linux-x86_64",
-                SelfUpdateStrategy::LinuxAppImageSwap
-            ),
-            "linux-x86_64"
-        );
-
-        let stage_dir = root.join("staged-tar-0.9.0");
-        assert!(fs::create_dir_all(&stage_dir).is_ok());
-        let staged_bin = stage_dir.join("clipboardx");
-        assert!(fs::write(&staged_bin, b"NEW").is_ok());
-        let staged = StagedUpdate::from_tarball_for_test(
-            "0.9.0",
-            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.9.0",
-            stage_dir,
-            staged_bin,
-        );
-        let data_dir = root.join("data");
-        assert!(fs::create_dir_all(&data_dir).is_ok());
-        let system = TestSystem::new();
-        let outcome = apply_staged_update_with(
-            staged,
-            ApplyEnv {
-                data_dir: &data_dir,
-                current_exe: &exe,
-                strategy: SelfUpdateStrategy::LinuxTarballSwap,
-                appimage_path: None,
-            },
-            &system,
-            |_| Ok(()),
-        );
-        assert_eq!(
-            outcome,
-            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: exe.clone(),
-            })
-        );
-        assert_eq!(fs::read(&exe).ok().as_deref(), Some(b"NEW".as_slice()));
-
-        // The `.old` backup survives early startup and is reclaimed only on `confirm_startup_ready`.
-        let backup = root.join("clipboardx.old");
-        assert!(backup.exists());
-        let mut guard =
-            begin_startup_session_with_paths(&data_dir, OsKind::Linux, Some(&exe), None);
-        assert!(backup.exists());
-        guard.confirm_startup_ready();
-        assert!(!backup.exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn counterexample_windows_msi_magic_never_overwrites_exe_via_atomic_binary_swap() {
-        let root = std::env::temp_dir().join(format!(
-            "cbx_updater_msi_guard_{}_{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        assert!(fs::create_dir_all(&root).is_ok());
-
-        let fake_msi = root.join("verified-release-0.8.13.bin");
-        let ole2_payload = [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x01];
-        assert!(fs::write(&fake_msi, ole2_payload).is_ok());
-        assert!(crate::installer::is_windows_msi_artifact(
-            &fake_msi,
-            "https://github.com/GXSZone/ClipboardX/releases/download/v0.8.13/ClipboardX.msi"
-        ));
-        assert!(is_windows_msi_installer(&fake_msi));
-
-        let target_exe = root.join("ClipboardX.exe");
-        assert!(fs::write(&target_exe, b"MZ-ORIGINAL-EXE").is_ok());
-        let replace_res = apply_atomic_binary_replacement(&fake_msi, &target_exe);
-        assert!(
-            replace_res.is_err(),
-            "atomic binary replacement must refuse writing an OLE2 MSI over an .exe"
-        );
-        assert_eq!(
-            fs::read(&target_exe).ok().as_deref(),
-            Some(b"MZ-ORIGINAL-EXE".as_slice())
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn counterexample_non_macos_old_backup_survives_startup_failure_and_cleans_only_on_ready() {
-        for os in [OsKind::Windows, OsKind::Linux] {
-            let root = std::env::temp_dir().join(format!(
-                "cbx_updater_deferred_old_{}_{:?}_{}",
-                std::process::id(),
-                os,
-                rand::random::<u64>()
-            ));
-            let _ = fs::remove_dir_all(&root);
-            let data_dir = root.join("data");
-            assert!(fs::create_dir_all(&data_dir).is_ok());
-
-            let exe_name = if os == OsKind::Windows {
-                "ClipboardX.exe"
-            } else {
-                "clipboardx"
-            };
-            let target_exe = root.join(exe_name);
-            let staged_exe = root.join("staged.bin");
-            assert!(fs::write(&target_exe, b"old-working-binary").is_ok());
-            assert!(fs::write(&staged_exe, b"new-updated-binary").is_ok());
-            let backup_path = apply_atomic_binary_replacement(&staged_exe, &target_exe)
-                .expect("atomic replacement creates .old backup");
-            assert!(backup_path.is_file());
-
-            // Startup begins, then fails before confirm_startup_ready() -> .old must stay intact.
-            {
-                let mut guard =
-                    begin_startup_session_with_paths(&data_dir, os, Some(&target_exe), None);
-                assert!(
-                    guard.has_pending_backup_cleanup(),
-                    "startup guard must detect on-disk .old backup before confirmation ({os:?})"
-                );
-                assert!(
-                    backup_path.is_file(),
-                    ".old backup must NOT be deleted inside begin_startup_session"
-                );
-                guard.mark_startup_failed("simulated storage migration failure");
-                assert!(
-                    backup_path.is_file(),
-                    ".old backup must remain available after startup failure"
-                );
-            }
-            assert!(backup_path.is_file());
-
-            // Control: subsequent healthy startup removes .old only when confirm_startup_ready runs.
-            let mut ready_guard =
-                begin_startup_session_with_paths(&data_dir, os, Some(&target_exe), None);
-            assert!(backup_path.is_file());
-            ready_guard.confirm_startup_ready();
-            assert!(
-                !backup_path.exists(),
-                ".old backup must be reclaimed once startup is confirmed ready"
-            );
-
-            drop(ready_guard);
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
-
-    #[test]
-    fn counterexample_linux_startup_ready_cleans_legacy_daemon_backup_and_normalizes_target() {
-        let root = std::env::temp_dir().join(format!(
-            "cbx-legacy-daemon-cleanup-ce-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let bin_dir = root.join("bin");
-        let data_dir = root.join("data");
-        assert!(fs::create_dir_all(&bin_dir).is_ok());
-        assert!(fs::create_dir_all(&data_dir).is_ok());
-
-        let primary_exe = bin_dir.join("clipboardx");
-        let legacy_daemon = bin_dir.join("clipboardx-daemon");
-        let legacy_backup = crate::installer::backup_path_for(&legacy_daemon);
-        assert!(fs::write(&primary_exe, b"new-bin").is_ok());
-        assert!(fs::write(&legacy_backup, b"old-daemon").is_ok());
-
-        assert_eq!(
-            crate::installer::canonical_linux_tarball_target(&legacy_daemon),
-            primary_exe,
-            "legacy daemon launch must normalize tarball updates to the sibling primary binary"
-        );
-
-        let mut guard =
-            begin_startup_session_with_paths(&data_dir, OsKind::Linux, Some(&primary_exe), None);
-        assert!(legacy_backup.is_file());
-        guard.confirm_startup_ready();
-        assert!(
-            !legacy_backup.exists(),
-            "legacy clipboardx-daemon.old must be removed once startup is confirmed ready"
-        );
-
-        drop(guard);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn property_canonical_linux_tarball_target_never_points_to_legacy_daemon_when_primary_exists() {
-        for dir in ["/usr/local/bin", "/opt/clipboardx", "/home/user/.local/bin"] {
-            let legacy = Path::new(dir).join("clipboardx-daemon");
-            let primary = Path::new(dir).join("clipboardx");
-            assert_eq!(
-                crate::installer::canonical_linux_tarball_target_with(&legacy, |p| p == primary),
-                primary
-            );
-            assert_eq!(
-                crate::installer::canonical_linux_tarball_target_with(&primary, |_| true),
-                primary
-            );
-            assert_eq!(
-                crate::installer::canonical_linux_tarball_target_with(&legacy, |_| false),
-                legacy
-            );
-        }
-    }
-}
+#[path = "lifecycle_tests.rs"]
+mod tests;

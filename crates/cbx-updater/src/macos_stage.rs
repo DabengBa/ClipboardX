@@ -422,6 +422,26 @@ fn discard_confirmed(directory: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn installer_is_running(staged: &Path) -> Result<bool, UpdaterError> {
+    let lock = match File::options()
+        .read(true)
+        .write(true)
+        .open(stage_directory(staged)?.join(INSTALLER_LOCK))
+    {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(install_error(err)),
+    };
+    match lock.try_lock() {
+        Ok(()) => {
+            let _guard = InstallerLock(lock);
+            Ok(false)
+        }
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(err)) => Err(install_error(err)),
+    }
+}
+
 fn open_installer_lock(directory: &Path) -> io::Result<File> {
     File::options()
         .read(true)

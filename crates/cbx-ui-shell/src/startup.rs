@@ -15,7 +15,7 @@ use cbx_config::AppPaths;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
 use cbx_host::cli;
 use cbx_host::launch;
-use cbx_host::launch::{begin_startup_session, handle_updater_cli_args};
+use cbx_host::launch::handle_updater_cli_args;
 use cbx_host::logging;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
@@ -485,33 +485,33 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
-        Ok((paths, _notice)) => paths,
-        Err(err) => {
-            let err_text = err.to_string();
-            let _ = writeln!(
-                std::io::stderr(),
-                "ClipboardX failed to resolve data directory: {err_text}"
-            );
-            if !launch::is_update_handoff_launch(&cli_args)
-                && let Ok(fallback) =
-                    AppPaths::resolve_for_os(platform.capabilities().os_kind(), |k| {
-                        std::env::var_os(k)
-                    })
-            {
-                launch::present_bootstrap_failure_dialog(
-                    platform.system.as_ref(),
-                    &fallback,
-                    &err_text,
+    let (paths, mut startup_guard) =
+        match launch::prepare_startup_storage(launch::is_update_handoff_launch(&cli_args)) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let err_text = err.to_string();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ClipboardX failed to resolve data directory: {err_text}"
                 );
+                if !launch::is_update_handoff_launch(&cli_args)
+                    && let Ok(fallback) =
+                        AppPaths::resolve_for_os(platform.capabilities().os_kind(), |k| {
+                            std::env::var_os(k)
+                        })
+                {
+                    launch::present_bootstrap_failure_dialog(
+                        platform.system.as_ref(),
+                        &fallback,
+                        &err_text,
+                    );
+                }
+                return ExitCode::FAILURE;
             }
-            return ExitCode::FAILURE;
-        }
-    };
+        };
 
     let log_guard = helper_log_guard.or_else(|| logging::init_logging_at(&paths.logs_dir));
 
-    let mut startup_guard = begin_startup_session(&paths.data_dir);
     if startup_guard.should_abort_startup() {
         tracing::error!("invalid ClipboardX update startup request");
         return ExitCode::FAILURE;

@@ -841,7 +841,7 @@ impl SyncPort for AppRuntime {
     ) -> Result<Box<dyn LanDropSession>, String> {
         let engine = self.engine.clone();
         let sink = self.event_sink();
-        let server = LanDropServer::start(config, move |item| {
+        let server = self.lan_drop.start(config, move |item| {
             let is_image = matches!(&item, LanReceivedItem::Image { .. });
             match engine.ingest_lan_drop_item(item) {
                 Ok(_) => {
@@ -856,12 +856,12 @@ impl SyncPort for AppRuntime {
                     Ok(())
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "rejected or failed LAN quick-drop item");
+                    let (status, _) = err.http_status();
+                    tracing::warn!(status, "rejected or failed LAN quick-drop item");
                     Err(err)
                 }
             }
-        })
-        .map_err(|err| err.to_string())?;
+        })?;
         Ok(Box::new(RuntimeLanDropSession(server)))
     }
 }

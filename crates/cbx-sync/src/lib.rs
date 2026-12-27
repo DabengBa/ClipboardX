@@ -37,7 +37,7 @@ pub use engine::{
 };
 pub use error::SyncError;
 pub use lan_drop::{
-    LanDropIngestError, LanDropReceiveCallback, LanDropServer, LanReceivedItem,
+    LanDropIngestError, LanDropReceiveCallback, LanDropServer, LanDropShutdown, LanReceivedItem,
     MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq, detect_lan_ipv4,
 };
 pub use plan_budget::{

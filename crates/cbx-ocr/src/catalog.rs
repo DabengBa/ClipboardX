@@ -297,6 +297,8 @@ pub(crate) fn validate_plugin_id(id: &str) -> Result<(), OcrError> {
     let valid = allowed_chars
         && single_normal_component
         && !id.ends_with('.')
+        && !id.to_ascii_lowercase().starts_with(".backup_")
+        && !id.to_ascii_lowercase().starts_with(".staging_")
         && !is_windows_reserved_device_name(id);
     if !valid {
         return Err(OcrError::plugin_invalid(format!("invalid plugin id: {id}")));
@@ -330,6 +332,7 @@ pub(crate) fn build_http_agent(
     let mut builder = Agent::config_builder()
         .https_only(https_only)
         .timeout_connect(Some(connect_timeout))
+        .timeout_per_read(Some(Duration::from_secs(10)))
         .timeout_global(Some(total_timeout))
         .tls_config(tls_config)
         .proxy(proxy);
@@ -418,13 +421,15 @@ pub(crate) fn stream_download_to_file(
     dest: &Path,
     expected_sha256: &str,
     on_progress: &mut impl FnMut(u64, Option<u64>, &'static str),
+    cancellation: &crate::OcrCancellation,
 ) -> Result<u64, String> {
+    cancellation.check().map_err(|err| err.to_string())?;
     let mut resp = agent.get(url).call().map_err(|err| match err {
         UreqError::StatusCode(code) => format!("HTTP {code} from {url}"),
         other => format!("request {url} failed: {other}"),
     })?;
     let total_bytes = resp.body().content_length();
-    let mut reader = resp.body_mut().as_reader();
+    let mut reader = cancellation.reader(resp.body_mut().as_reader());
     copy_limited_download_stream(
         &mut reader,
         total_bytes,
@@ -481,14 +486,8 @@ pub(crate) fn resolve_rapidocr_manifest_override(
 pub(crate) fn replace_plugin_dir_atomically(
     staged_dir: &Path,
     target_dir: &Path,
-    backup_suffix: &str,
 ) -> Result<(), OcrError> {
-    let base_name = target_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("plugin");
-    let backup_dir = target_dir.with_file_name(format!(".backup_{base_name}_{backup_suffix}"));
+    let backup_dir = plugin_backup_dir(target_dir);
     replace_plugin_dir_with_ops(
         staged_dir,
         target_dir,
@@ -497,6 +496,15 @@ pub(crate) fn replace_plugin_dir_atomically(
         |from, to| fs::rename(from, to),
         |dir| fs::remove_dir_all(dir),
     )
+}
+
+pub(crate) fn plugin_backup_dir(target_dir: &Path) -> std::path::PathBuf {
+    let base_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("plugin");
+    target_dir.with_file_name(format!(".backup_{base_name}_previous"))
 }
 
 fn replace_plugin_dir_with_ops(
@@ -534,7 +542,9 @@ fn replace_plugin_dir_with_ops(
         )));
     }
 
-    if had_existing && let Err(err) = remove_dir(backup_dir) {
+    if (had_existing || backup_dir.exists())
+        && let Err(err) = remove_dir(backup_dir)
+    {
         tracing::warn!(
             error = %err,
             backup = %backup_dir.display(),

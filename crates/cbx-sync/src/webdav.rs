@@ -3,7 +3,7 @@
 //! WebDAV client ([`WebDavTransport`]) built on `ureq 3.5`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -657,6 +657,7 @@ pub struct WebDavTransport {
     watermark_scope: String,
     auth_header: Zeroizing<String>,
     registry_preconditions: Mutex<Option<bool>>,
+    shutdown: Option<Arc<AtomicBool>>,
     agent: Agent,
 }
 
@@ -718,8 +719,15 @@ impl WebDavTransport {
             watermark_scope,
             auth_header,
             registry_preconditions: Mutex::new(None),
+            shutdown: None,
             agent,
         })
+    }
+
+    /// Shares the host's admission flag so a shutting-down host starts no further requests.
+    pub fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     /// Verifies WebDAV reachability, authentication credentials, and collection creation permission.
@@ -776,6 +784,15 @@ impl WebDavTransport {
         extra_headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<ureq::http::Response<ureq::Body>, SyncError> {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(SyncError::Transport(
+                "WebDAV synchronization is shutting down".to_owned(),
+            ));
+        }
         let mut builder = ureq::http::Request::builder()
             .method(method)
             .uri(url)

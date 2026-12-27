@@ -32,6 +32,40 @@ enum StagedPayload {
     },
 }
 
+#[derive(Debug)]
+struct ExecutableStageCleanup {
+    path: PathBuf,
+    directory: bool,
+}
+
+impl ExecutableStageCleanup {
+    fn new(path: &Path, directory: bool) -> Arc<Self> {
+        Arc::new(Self {
+            path: path.to_owned(),
+            directory,
+        })
+    }
+}
+
+impl PartialEq for ExecutableStageCleanup {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for ExecutableStageCleanup {}
+
+impl Drop for ExecutableStageCleanup {
+    fn drop(&mut self) {
+        if self.directory {
+            fl::remove_dir_all(&self.path, "abandoned staged directory cleanup");
+        } else {
+            fl::remove_file(&self.path, "abandoned staged binary cleanup");
+        }
+        forget_staged_marker_entry(&self.path);
+    }
+}
+
 /// Opaque, platform-neutral handle representing a downloaded and cryptographically verified
 /// update payload ready to be applied via [`crate::apply_staged_update`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +74,9 @@ pub struct StagedUpdate {
     release_url: String,
     locale: Option<String>,
     payload: StagedPayload,
+    executable_sha256: Option<String>,
+    cleanup: Option<Arc<ExecutableStageCleanup>>,
+    msi_signature: Option<(String, String)>,
 }
 
 impl StagedUpdate {
@@ -87,6 +124,34 @@ impl StagedUpdate {
         }
     }
 
+    pub(crate) fn verify_executable_integrity(&self) -> Result<(), UpdaterError> {
+        if let Some(path) = self.executable_path() {
+            let expected = self
+                .executable_sha256
+                .as_deref()
+                .ok_or(UpdaterError::VerificationFailed)?;
+            if compute_file_sha256(path)? != expected {
+                return Err(UpdaterError::VerificationFailed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn signed_msi_metadata(&self) -> Option<(&str, &str, &str)> {
+        let (platform, signature) = self.msi_signature.as_ref()?;
+        Some((platform, self.executable_sha256.as_deref()?, signature))
+    }
+
+    pub(crate) fn discard_executable_stage(&self) {
+        match &self.payload {
+            StagedPayload::Executable(path) => fl::remove_file(path, "staged executable cleanup"),
+            StagedPayload::LinuxTarball { staging_root, .. } => {
+                fl::remove_dir_all(staging_root, "staged tarball cleanup");
+            }
+            StagedPayload::MacAppBundle(_) => {}
+        }
+    }
+
     pub(crate) fn macos_bundle(&self) -> Option<Arc<StagedBundle>> {
         match &self.payload {
             StagedPayload::MacAppBundle(bundle) => Some(Arc::clone(bundle)),
@@ -104,6 +169,9 @@ impl StagedUpdate {
             version: version.into(),
             release_url: release_url.into(),
             locale: None,
+            executable_sha256: compute_file_sha256(&path).ok(),
+            cleanup: None,
+            msi_signature: None,
             payload: StagedPayload::Executable(path),
         }
     }
@@ -119,6 +187,9 @@ impl StagedUpdate {
             version: version.into(),
             release_url: release_url.into(),
             locale: None,
+            executable_sha256: compute_file_sha256(&binary).ok(),
+            cleanup: None,
+            msi_signature: None,
             payload: StagedPayload::LinuxTarball {
                 staging_root,
                 binary,
@@ -160,6 +231,49 @@ pub fn download_and_verify_release_with_progress(
     current_exe: &Path,
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<StagedUpdate, UpdaterError> {
+    download_and_verify_release_cancellable(
+        info,
+        staging_dir,
+        public_key_hex,
+        platform_key,
+        current_exe,
+        on_progress,
+        || true,
+    )
+}
+
+#[cfg(feature = "network")]
+struct CancellableReader<R, C> {
+    reader: R,
+    continue_download: C,
+}
+
+#[cfg(feature = "network")]
+impl<R: Read, C: Fn() -> bool> Read for CancellableReader<R, C> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !(self.continue_download)() {
+            return Err(std::io::Error::other("update download cancelled"));
+        }
+        self.reader.read(buf)
+    }
+}
+
+/// Verifies and stages an update while its caller still owns the download operation.
+#[cfg(feature = "network")]
+pub fn download_and_verify_release_cancellable(
+    info: &UpdateReleaseInfo,
+    staging_dir: &Path,
+    public_key_hex: &str,
+    platform_key: &str,
+    current_exe: &Path,
+    on_progress: impl FnMut(u64, Option<u64>),
+    continue_download: impl Fn() -> bool,
+) -> Result<StagedUpdate, UpdaterError> {
+    if !continue_download() {
+        return Err(UpdaterError::network(
+            "update download cancelled".to_owned(),
+        ));
+    }
     if !info
         .download_url
         .trim()
@@ -188,7 +302,10 @@ pub fn download_and_verify_release_with_progress(
     )?;
 
     let total_bytes = response.body().content_length();
-    let mut reader = response.body_mut().as_reader();
+    let mut reader = CancellableReader {
+        reader: response.body_mut().as_reader(),
+        continue_download: &continue_download,
+    };
     stream_download_and_verify_sha256_with_limit(
         &mut reader,
         &unverified_part,
@@ -199,13 +316,19 @@ pub fn download_and_verify_release_with_progress(
         on_progress,
     )?;
 
-    let staged_res = stage_verified_artifact(
-        &verified_archive,
-        info,
-        staging_dir,
-        platform_key,
-        current_exe,
-    );
+    let staged_res = if continue_download() {
+        stage_verified_artifact(
+            &verified_archive,
+            info,
+            staging_dir,
+            platform_key,
+            current_exe,
+        )
+    } else {
+        Err(UpdaterError::network(
+            "update download cancelled".to_owned(),
+        ))
+    };
     fl::remove_file(&verified_archive, "verified archive cleanup");
     staged_res
 }
@@ -278,6 +401,9 @@ fn stage_verified_artifact(
             release_url: info.release_url.clone(),
             locale: None,
             payload: StagedPayload::MacAppBundle(bundle),
+            executable_sha256: None,
+            cleanup: None,
+            msi_signature: None,
         });
     }
 
@@ -293,10 +419,16 @@ fn stage_verified_artifact(
             &info.version,
             binary_name,
         )?;
+        let sha256 = compute_file_sha256(&binary).inspect_err(|_| {
+            fl::remove_dir_all(&staging_root, "failed tarball staging cleanup");
+        })?;
         let staged = StagedUpdate {
             version: info.version.clone(),
             release_url: info.release_url.clone(),
             locale: None,
+            executable_sha256: Some(sha256),
+            cleanup: Some(ExecutableStageCleanup::new(&staging_root, true)),
+            msi_signature: None,
             payload: StagedPayload::LinuxTarball {
                 staging_root,
                 binary,
@@ -324,21 +456,29 @@ fn stage_verified_artifact(
     let staged_binary = unique_staged_binary_path(staging_dir, &info.version, staged_name);
     fl::remove_file(&staged_binary, "stale staged binary cleanup");
 
-    if is_zip {
-        extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
-    } else {
-        fs::copy(artifact_path, &staged_binary)
-            .map_err(|err| UpdaterError::install(err.to_string()))?;
-    }
-
-    if !is_win_msi {
-        ensure_executable_permissions(&staged_binary, None)?;
-    }
+    let prepare = || {
+        if is_zip {
+            extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
+        } else {
+            fs::copy(artifact_path, &staged_binary)
+                .map_err(|err| UpdaterError::install(err.to_string()))?;
+        }
+        if !is_win_msi {
+            ensure_executable_permissions(&staged_binary, None)?;
+        }
+        compute_file_sha256(&staged_binary)
+    };
+    let sha256 = prepare().inspect_err(|_| {
+        fl::remove_file(&staged_binary, "failed executable staging cleanup");
+    })?;
     let staged = StagedUpdate {
         version: info.version.clone(),
         release_url: info.release_url.clone(),
         locale: None,
+        cleanup: Some(ExecutableStageCleanup::new(&staged_binary, false)),
+        msi_signature: is_win_msi.then(|| (platform_key.to_owned(), info.signature_hex.clone())),
         payload: StagedPayload::Executable(staged_binary),
+        executable_sha256: Some(sha256),
     };
     mark_staged_update_protected(staging_dir, &staged);
     Ok(staged)
@@ -460,6 +600,7 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
 }
 
 const ACTIVE_STAGED_UPDATE_MARKER: &str = ".active-staged-update.json";
+static STAGING_MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ActiveStagedMarker {
@@ -478,11 +619,40 @@ pub fn mark_staged_update_protected(updates_dir: &Path, staged: &StagedUpdate) {
     let Some(entry_name) = top_level_entry_name_under(updates_dir, staged.staged_path()) else {
         return;
     };
-    let marker_path = updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER);
+    let Ok(_guard) = STAGING_MARKER_LOCK.lock() else {
+        return;
+    };
     let mut entries = load_protected_staging_entries(updates_dir);
     if !entries.contains(&entry_name) {
         entries.push(entry_name);
+        write_staged_marker(updates_dir, entries);
     }
+}
+
+fn forget_staged_marker_entry(path: &Path) {
+    let Some(updates_dir) = path.parent() else {
+        return;
+    };
+    let Some(entry) = top_level_entry_name_under(updates_dir, path) else {
+        return;
+    };
+    let Ok(_guard) = STAGING_MARKER_LOCK.lock() else {
+        return;
+    };
+    let mut entries = load_protected_staging_entries(updates_dir);
+    let prior = entries.len();
+    entries.retain(|name| name != &entry);
+    if entries.len() != prior {
+        if entries.is_empty() {
+            fl::clear_staged_marker(updates_dir);
+        } else {
+            write_staged_marker(updates_dir, entries);
+        }
+    }
+}
+
+fn write_staged_marker(updates_dir: &Path, entries: Vec<String>) {
+    let marker_path = updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER);
     let payload = ActiveStagedMarker { entries };
     if let Ok(raw) = serde_json::to_vec(&payload) {
         fl::create_dir_all(updates_dir, "staged marker dir");
@@ -502,7 +672,9 @@ pub fn mark_staged_update_protected(updates_dir: &Path, staged: &StagedUpdate) {
 
 /// Clears the active staged-update protection marker under `updates_dir`.
 pub fn clear_staged_update_protection(updates_dir: &Path) {
-    fl::clear_staged_marker(updates_dir);
+    if let Ok(_guard) = STAGING_MARKER_LOCK.lock() {
+        fl::clear_staged_marker(updates_dir);
+    }
 }
 
 fn load_protected_staging_entries(updates_dir: &Path) -> Vec<String> {
@@ -788,7 +960,7 @@ pub(crate) fn existing_unix_mode(path: &Path) -> Option<u32> {
     }
 }
 
-fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
+pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
     let mut file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];

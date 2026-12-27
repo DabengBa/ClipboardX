@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use cbx_domain::{
@@ -19,7 +19,7 @@ use cbx_engine::{
     ClipboardCoalescer, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
 };
-use cbx_ocr::OcrRuntimeRegistry;
+use cbx_ocr::{OcrCancellation, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
     load_image_file_as_png_bytes, single_image_file_path_from_payload,
@@ -566,7 +566,11 @@ fn handle_captured_clipboard_event(ctx: &ClipboardWatchEventCtx, event: Captured
                 if let Ok(mut set) = ocr_in_flight.lock() {
                     set.insert(id);
                 }
-                ocr_worker.enqueue(id);
+                if !ocr_worker.enqueue_automatic(id)
+                    && let Ok(mut set) = ocr_in_flight.lock()
+                {
+                    set.remove(&id);
+                }
             }
             if should_trim_capture {
                 platform_for_watch.system.trim_allocator_caches();
@@ -722,6 +726,8 @@ pub struct OcrWorkerDeps {
 struct OcrProviderCache {
     active_key: Option<(Option<String>, u64)>,
     provider: Option<Arc<dyn OcrProvider>>,
+    cancellation: OcrCancellation,
+    automatic: bool,
 }
 
 impl OcrProviderCache {
@@ -754,9 +760,11 @@ impl OcrProviderCache {
 type OcrTaskRunner = Arc<dyn Fn(&mut OcrProviderCache, ClipItemId) + Send + Sync + 'static>;
 
 struct LazyOcrQueueState {
-    pending: VecDeque<ClipItemId>,
+    pending: VecDeque<(ClipItemId, bool)>,
     worker_running: bool,
     release_requested: bool,
+    closing: bool,
+    cancellation: OcrCancellation,
 }
 
 struct LazyOcrWorkerInner {
@@ -802,9 +810,29 @@ impl LazyOcrWorker {
         if let Ok(mut state) = inner.queue.lock()
             && state.worker_running
         {
+            state.cancellation.cancel();
             state.release_requested = true;
             inner.wake.notify_one();
         }
+    }
+
+    pub fn shutdown(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return true;
+        };
+        let Ok(mut state) = inner.queue.lock() else {
+            return false;
+        };
+        state.closing = true;
+        state.pending.clear();
+        state.cancellation.cancel();
+        inner.wake.notify_all();
+        inner
+            .wake
+            .wait_timeout_while(state, Duration::from_millis(750), |state| {
+                state.worker_running
+            })
+            .is_ok_and(|(state, _)| !state.worker_running)
     }
 
     fn with_runner(idle_timeout: Duration, runner: OcrTaskRunner) -> Self {
@@ -814,6 +842,8 @@ impl LazyOcrWorker {
                     pending: VecDeque::new(),
                     worker_running: false,
                     release_requested: false,
+                    closing: false,
+                    cancellation: OcrCancellation::default(),
                 }),
                 wake: Condvar::new(),
                 idle_timeout,
@@ -823,16 +853,26 @@ impl LazyOcrWorker {
     }
 
     /// Enqueues a clip item for background OCR, lazily spawning the worker thread on demand.
-    pub fn enqueue(&self, item_id: ClipItemId) {
+    pub fn enqueue(&self, item_id: ClipItemId) -> bool {
+        self.enqueue_job(item_id, false)
+    }
+
+    fn enqueue_automatic(&self, item_id: ClipItemId) -> bool {
+        self.enqueue_job(item_id, true)
+    }
+
+    fn enqueue_job(&self, item_id: ClipItemId, automatic: bool) -> bool {
         let Some(inner) = self.inner.as_ref() else {
-            return;
+            return false;
         };
         let should_spawn = {
             let Ok(mut state) = inner.queue.lock() else {
-                return;
+                return false;
             };
-            state.release_requested = false;
-            state.pending.push_back(item_id);
+            if state.closing {
+                return false;
+            }
+            state.pending.push_back((item_id, automatic));
             if state.worker_running {
                 inner.wake.notify_one();
                 false
@@ -846,12 +886,17 @@ impl LazyOcrWorker {
             let spawned = thread::Builder::new()
                 .name("clipboardx-ocr-worker".to_owned())
                 .spawn(move || run_lazy_ocr_loop(worker_inner));
-            if spawned.is_err()
-                && let Ok(mut state) = inner.queue.lock()
-            {
-                state.worker_running = false;
+            if let Err(err) = spawned {
+                tracing::warn!(error = %err, "failed to start OCR worker");
+                if let Ok(mut state) = inner.queue.lock() {
+                    state.pending.retain(|(id, _)| *id != item_id);
+                    state.worker_running = false;
+                    inner.wake.notify_all();
+                }
+                return false;
             }
         }
+        true
     }
 
     #[cfg(test)]
@@ -874,6 +919,7 @@ impl Drop for WorkerRunningGuard<'_> {
             && let Ok(mut state) = self.inner.queue.lock()
         {
             state.worker_running = false;
+            self.inner.wake.notify_all();
         }
     }
 }
@@ -886,48 +932,48 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
     let mut provider_cache = OcrProviderCache::default();
     loop {
         let next_item = {
-            let Ok(mut state) = inner.queue.lock() else {
+            let Ok(state) = inner.queue.lock() else {
                 return;
             };
-            if let Some(id) = state.pending.pop_front() {
-                Some(id)
-            } else if state.release_requested {
-                state.release_requested = false;
-                state.worker_running = false;
-                guard.armed = false;
+            let Ok((mut state, _)) =
+                inner
+                    .wake
+                    .wait_timeout_while(state, inner.idle_timeout, |state| {
+                        !state.closing && !state.release_requested && state.pending.is_empty()
+                    })
+            else {
+                return;
+            };
+            if state.closing || state.release_requested {
                 None
             } else {
-                let deadline = Instant::now() + inner.idle_timeout;
-                loop {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() || state.release_requested {
-                        state.release_requested = false;
-                        state.worker_running = false;
-                        guard.armed = false;
-                        break None;
-                    }
-                    let Ok((next_guard, wait_res)) = inner.wake.wait_timeout(state, remaining)
-                    else {
-                        return;
-                    };
-                    state = next_guard;
-                    if let Some(id) = state.pending.pop_front() {
-                        break Some(id);
-                    }
-                    if state.release_requested || wait_res.timed_out() {
-                        state.release_requested = false;
-                        state.worker_running = false;
-                        guard.armed = false;
-                        break None;
-                    }
-                }
+                state
+                    .pending
+                    .pop_front()
+                    .map(|id| (id, state.cancellation.clone()))
             }
         };
 
-        let Some(item_id) = next_item else {
+        if let Some(((item_id, automatic), cancellation)) = next_item {
+            provider_cache.cancellation = cancellation;
+            provider_cache.automatic = automatic;
+            (inner.runner)(&mut provider_cache, item_id);
+            continue;
+        }
+
+        // Report release only after the cached provider has reaped its subprocess.
+        provider_cache = OcrProviderCache::default();
+        let Ok(mut state) = inner.queue.lock() else {
             return;
         };
-        (inner.runner)(&mut provider_cache, item_id);
+        state.release_requested = false;
+        state.cancellation = OcrCancellation::default();
+        if state.closing || state.pending.is_empty() {
+            state.worker_running = false;
+            guard.armed = false;
+            inner.wake.notify_all();
+            return;
+        }
     }
 }
 
@@ -937,6 +983,15 @@ fn process_ocr_item(
     last_logged_unavailable: &Mutex<Option<Option<String>>>,
     item_id: ClipItemId,
 ) {
+    if provider_cache.cancellation.is_cancelled()
+        || (provider_cache.automatic && !deps.config.load().portable.auto_ocr_native)
+    {
+        if let Ok(mut set) = deps.ocr_in_flight.lock() {
+            set.remove(&item_id);
+        }
+        (deps.on_history_updated)();
+        return;
+    }
     let mut touched_payload = false;
     {
         // Gate on engine availability BEFORE loading or decoding any image bytes.
@@ -945,10 +1000,11 @@ fn process_ocr_item(
         let lang_hint = cfg.portable.ocr_language_strategy.ocr_lang_hint();
         let native = deps.platform.system.native_ocr_provider();
         let registry_gen = deps.ocr_registry.generation();
+        let cancellation = provider_cache.cancellation.clone();
         let resolved_provider =
             provider_cache.resolve_or_reuse(active_plugin.as_deref(), registry_gen, || {
                 deps.ocr_registry
-                    .resolve_provider_for_worker(active_plugin.as_deref())
+                    .resolve_provider_for_worker(active_plugin.as_deref(), cancellation.clone())
             });
         let plugin_available =
             resolved_provider.is_available() && resolved_provider.id() != native.id();
@@ -1014,6 +1070,7 @@ fn process_ocr_item(
             set.remove(&item_id);
         }
         if let Some(full_text) = recognized
+            && !cancellation.is_cancelled()
             && !full_text.trim().is_empty()
             && let Err(err) = deps.engine.update_ocr_text(item_id, full_text)
         {

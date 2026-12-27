@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use cbx_domain::{ClipboardXError, OsKind};
 
 use crate::storage_migration::{
-    MigrationNotice, load_storage_location_config, reconcile_pending_storage_migration_in,
+    MigrationNotice, load_storage_location_config, reconcile_pending_storage_migration_with,
 };
 
 /// Bootstrap pointer file stored inside the OS default data directory when using a custom path.
@@ -86,10 +86,10 @@ impl AppPaths {
         )
     }
 
-    /// Executes any staged lock-free storage directory migration (when not externally locked by
-    /// CLI/env/portable mode) and returns the resulting active [`AppPaths`].
-    pub fn reconcile_startup_migration_and_resolve()
-    -> Result<(Self, Option<MigrationNotice>), ClipboardXError> {
+    /// Resolves storage and acquires the caller's session locks before any migration writes.
+    pub fn reconcile_startup_migration_and_resolve(
+        lock_dir: impl FnMut(&Path) -> Result<(), ClipboardXError>,
+    ) -> Result<(Self, Option<MigrationNotice>), ClipboardXError> {
         let cli_args: Vec<String> = env::args().collect();
         let current_exe = env::current_exe().ok();
         Self::reconcile_and_resolve_with_inputs(
@@ -97,6 +97,7 @@ impl AppPaths {
             &cli_args,
             current_exe.as_deref(),
             |key| env::var_os(key),
+            lock_dir,
         )
     }
 
@@ -106,14 +107,29 @@ impl AppPaths {
         cli_args: &[String],
         current_exe: Option<&Path>,
         get_env: impl Fn(&str) -> Option<OsString>,
+        mut lock_dir: impl FnMut(&Path) -> Result<(), ClipboardXError>,
     ) -> Result<(Self, Option<MigrationNotice>), ClipboardXError> {
         // High-priority external overrides never touch the OS default bootstrap directory.
         if let Some(external) = resolve_external_override(cli_args, current_exe, &get_env) {
+            lock_dir(&external.data_dir)?;
             return Ok((external, None));
         }
 
         let bootstrap_dir = resolve_os_data_root(os, &get_env)?;
-        let notice = reconcile_pending_storage_migration_in(&bootstrap_dir)?;
+        let current = load_storage_location_config(&bootstrap_dir)?;
+        let active_root = current.custom_data_dir.as_deref().unwrap_or(&bootstrap_dir);
+        let migrating_current = current
+            .pending_migration
+            .as_ref()
+            .is_some_and(|pending| pending.from_dir == active_root);
+        if !migrating_current
+            || active_root.try_exists().map_err(|err| {
+                ClipboardXError::config(format!("cannot inspect startup data directory: {err}"))
+            })?
+        {
+            lock_dir(active_root)?;
+        }
+        let notice = reconcile_pending_storage_migration_with(&bootstrap_dir, &mut lock_dir)?;
         let ptr_cfg = load_storage_location_config(&bootstrap_dir)?;
         let paths = match ptr_cfg.custom_data_dir {
             Some(custom) if custom != bootstrap_dir => {
@@ -125,6 +141,7 @@ impl AppPaths {
                 DataDirSource::OsDefault,
             ),
         };
+        lock_dir(&paths.data_dir)?;
         Ok((paths, notice))
     }
 

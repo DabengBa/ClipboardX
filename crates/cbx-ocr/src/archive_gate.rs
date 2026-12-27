@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -425,58 +425,59 @@ fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {
 const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARCHIVE_LIST_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Terminates the archive tool together with every grandchild it spawned so no orphan can keep
-/// the inherited stdout pipe open and pin the collector thread after a timeout.
-fn terminate_archive_tool_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id();
-        // The tool runs as its own process-group leader (`process_group(0)`), so a negative pid
-        // signals the entire group including grandchildren that inherited stdout.
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .status();
+#[derive(Debug)]
+enum ArchiveToolError {
+    Missing,
+    Failed(OcrError),
+}
+
+impl From<ArchiveToolError> for OcrError {
+    fn from(error: ArchiveToolError) -> Self {
+        match error {
+            ArchiveToolError::Missing => Self::plugin_invalid(
+                "required archive tool is missing; install 7-Zip or libarchive tar".to_owned(),
+            ),
+            ArchiveToolError::Failed(error) => error,
+        }
     }
-    #[cfg(windows)]
-    {
-        let pid = child.id();
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn run_archive_tool_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     max_stdout: usize,
-) -> Result<(ExitStatus, Vec<u8>), OcrError> {
+    cancellation: &crate::OcrCancellation,
+) -> Result<(ExitStatus, Vec<u8>), ArchiveToolError> {
+    cancellation.check().map_err(ArchiveToolError::Failed)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| OcrError::plugin_invalid(format!("spawn archive tool failed: {err}")))?;
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ArchiveToolError::Missing
+        } else {
+            ArchiveToolError::Failed(OcrError::plugin_invalid(format!(
+                "spawn archive tool failed: {err}"
+            )))
+        }
+    })?;
     let stdout = child.stdout.take();
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match out.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if buf.len().saturating_add(n) > max_stdout {
-                            let _ =
-                                tx.send(Err("archive tool stdout exceeded byte limit".to_owned()));
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
+    let reader = thread::Builder::new()
+        .name("cbx-ocr-archive-stdout".to_owned())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout {
+                match out
+                    .take(max_stdout.saturating_add(1) as u64)
+                    .read_to_end(&mut buf)
+                {
+                    Ok(_) if buf.len() <= max_stdout => {}
+                    Ok(_) => {
+                        let _ = tx.send(Err("archive tool stdout exceeded byte limit".to_owned()));
+                        return;
                     }
                     Err(err) => {
                         let _ = tx.send(Err(err.to_string()));
@@ -484,163 +485,187 @@ fn run_archive_tool_with_timeout(
                     }
                 }
             }
-        }
-        let _ = tx.send(Ok(buf));
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_archive_tool_tree(&mut child);
-                    // The group is dead so the inherited pipe reaches EOF; join the collector
-                    // briefly so it cannot outlive this call and leak a thread per timeout.
-                    let _ = reader.join();
-                    return Err(OcrError::plugin_invalid(
-                        "archive tool timed out during listing/extraction".to_owned(),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                terminate_archive_tool_tree(&mut child);
-                let _ = reader.join();
-                return Err(OcrError::plugin_invalid(format!(
-                    "wait for archive tool failed: {err}"
-                )));
-            }
+            let _ = tx.send(Ok(buf));
+        });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            crate::process::terminate_owned_child(&mut child);
+            return Err(ArchiveToolError::Failed(OcrError::plugin_invalid(format!(
+                "start archive collector failed: {err}"
+            ))));
         }
     };
-    let stdout = match rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            let _ = reader.join();
-            return Err(OcrError::plugin_invalid(err));
+
+    let deadline = Instant::now() + timeout;
+    let mut output = None;
+    let mut reaped = None;
+    let result = loop {
+        if let Err(err) = cancellation.check() {
+            break Err(err);
         }
-        Err(_) => {
-            // A descendant escaped the process group and still holds the pipe; kill the group
-            // again and do not leave the reader blocked forever on a detached thread.
-            terminate_archive_tool_tree(&mut child);
-            let _ = reader.join();
-            return Err(OcrError::plugin_invalid(
-                "archive tool stdout collector timed out".to_owned(),
+        if Instant::now() >= deadline {
+            break Err(OcrError::plugin_invalid(
+                "archive tool timed out during listing/extraction".to_owned(),
             ));
         }
+        if output.is_none() {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(bytes)) => output = Some(bytes),
+                Ok(Err(err)) => break Err(OcrError::plugin_invalid(err)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(OcrError::plugin_invalid(
+                        "archive output collector disconnected".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => reaped = Some(status),
+                Ok(None) => {}
+                Err(err) => {
+                    break Err(OcrError::plugin_invalid(format!(
+                        "wait for archive tool failed: {err}"
+                    )));
+                }
+            }
+            if reaped.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(status) = reaped
+            && let Some(bytes) = output.take()
+        {
+            break Ok((status, bytes));
+        }
     };
-    let _ = reader.join();
-    Ok((status, stdout))
+    if result.is_err() {
+        crate::process::terminate_owned_child(&mut child);
+    }
+    // Trusted tools should release the pipe after termination. Observe completion without
+    // waiting indefinitely on a descriptor inherited by an unrelated process.
+    if reader.is_finished() || rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+        let _ = reader.join();
+    }
+    result.map_err(ArchiveToolError::Failed)
 }
 
-/// Inspects an external `.7z` archive's central header via `7z l -slt` or `tar -tvf` to enforce
-/// zero-symlink, zero-traversal, and bounded-byte invariants *before* spawning disk extraction.
+/// Audits external archive metadata before allowing extraction into private staging.
 pub(crate) fn verify_and_extract_7z_archive(
     archive_path: &Path,
     dest_dir: &Path,
     max_entries: usize,
     max_total_bytes: u64,
     configurator: Option<&ChildCommandConfigurator>,
+    cancellation: &crate::OcrCancellation,
 ) -> Result<(), OcrError> {
     let list_args = build_7z_list_args(archive_path);
-    for bin in SEVEN_ZIP_CANDIDATES {
-        let mut list_cmd = Command::new(bin);
-        list_cmd
-            .args(&list_args)
-            .stdin(Stdio::null())
+    let tools = SEVEN_ZIP_CANDIDATES
+        .iter()
+        .copied()
+        .map(|tool| (tool, false))
+        .chain(std::iter::once(("tar", true)));
+    let mut found_tool = false;
+    for (tool, is_tar) in tools {
+        let mut list = Command::new(tool);
+        if is_tar {
+            list.arg("-tvf").arg(archive_path);
+        } else {
+            list.args(&list_args);
+        }
+        list.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        apply_default_background_flags(&mut list_cmd, configurator);
+        apply_default_background_flags(&mut list, configurator);
 
-        if let Ok((status, stdout)) = run_archive_tool_with_timeout(
-            &mut list_cmd,
+        let (status, stdout) = match run_archive_tool_with_timeout(
+            &mut list,
             ARCHIVE_TOOL_TIMEOUT,
             MAX_ARCHIVE_LIST_STDOUT_BYTES,
-        ) && status.success()
-        {
-            let manifest_text = decode_7z_manifest_entries_utf8(&stdout)?;
-            // Fail closed immediately on any security violation without falling through to tar.
-            audit_7z_slt_manifest(&manifest_text, max_entries, max_total_bytes)?;
+            cancellation,
+        ) {
+            Ok(output) => output,
+            Err(ArchiveToolError::Missing) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        found_tool = true;
+        if !status.success() {
+            continue;
+        }
 
-            let mut extract_cmd = Command::new(bin);
-            extract_cmd
+        let mut extract = Command::new(tool);
+        if is_tar {
+            let manifest = String::from_utf8(stdout).map_err(|_| {
+                OcrError::plugin_invalid("tar manifest contains non-UTF-8 entry paths".to_owned())
+            })?;
+            audit_tar_verbose_manifest(&manifest, max_entries, max_total_bytes)?;
+            extract
+                .args(["--no-same-owner", "--no-same-permissions", "-xf"])
+                .arg(archive_path)
+                .arg("-C")
+                .arg(dest_dir);
+        } else {
+            let manifest = decode_7z_manifest_entries_utf8(&stdout)?;
+            audit_7z_slt_manifest(&manifest, max_entries, max_total_bytes)?;
+            extract
                 .args(["x", "-y", "-bd", "-snl"])
                 .arg(format!("-o{}", dest_dir.display()))
-                .arg(archive_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_default_background_flags(&mut extract_cmd, configurator);
-
-            let (status, _) = run_archive_tool_with_timeout(
-                &mut extract_cmd,
-                ARCHIVE_TOOL_TIMEOUT,
-                MAX_ARCHIVE_LIST_STDOUT_BYTES,
-            )
-            .map_err(|err| {
-                OcrError::plugin_invalid(format!("failed to run 7z extraction: {err}"))
-            })?;
-            if status.success() {
-                return Ok(());
-            }
-            return Err(OcrError::plugin_invalid(
-                "7z extraction exited with failure after manifest audit".to_owned(),
-            ));
+                .arg(archive_path);
         }
-    }
-
-    let mut tar_list = Command::new("tar");
-    tar_list
-        .arg("-tvf")
-        .arg(archive_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    apply_default_background_flags(&mut tar_list, configurator);
-
-    if let Ok((status, stdout)) = run_archive_tool_with_timeout(
-        &mut tar_list,
-        ARCHIVE_TOOL_TIMEOUT,
-        MAX_ARCHIVE_LIST_STDOUT_BYTES,
-    ) && status.success()
-    {
-        let manifest_text = String::from_utf8(stdout).map_err(|_| {
-            OcrError::plugin_invalid("tar manifest contains non-UTF-8 entry paths".to_owned())
-        })?;
-        audit_tar_verbose_manifest(&manifest_text, max_entries, max_total_bytes)?;
-
-        let mut tar_extract = Command::new("tar");
-        tar_extract
-            .args(["--no-same-owner", "--no-same-permissions", "-xf"])
-            .arg(archive_path)
-            .arg("-C")
-            .arg(dest_dir)
+        extract
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        apply_default_background_flags(&mut tar_extract, configurator);
-
-        if let Ok((status, _)) = run_archive_tool_with_timeout(
-            &mut tar_extract,
+        apply_default_background_flags(&mut extract, configurator);
+        let (status, _) = run_archive_tool_with_timeout(
+            &mut extract,
             ARCHIVE_TOOL_TIMEOUT,
             MAX_ARCHIVE_LIST_STDOUT_BYTES,
-        ) && status.success()
-        {
-            return Ok(());
-        }
-        return Err(OcrError::plugin_invalid(
-            "tar extraction exited with failure after manifest audit".to_owned(),
-        ));
+            cancellation,
+        )?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(OcrError::plugin_invalid(
+                "archive extraction failed after manifest audit".to_owned(),
+            ))
+        };
     }
-
-    Err(OcrError::plugin_invalid(
-        "failed to verify and extract .7z archive: ensure 7-Zip or libarchive tar is available"
-            .to_owned(),
-    ))
+    if found_tool {
+        Err(OcrError::plugin_invalid("installed archive tools could not read the .7z archive; check that it is valid and supported".to_owned()))
+    } else {
+        Err(ArchiveToolError::Missing.into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_archive_tool_has_distinct_diagnostic() {
+        let nonexistent = std::env::temp_dir().join(format!(
+            "cbx-nonexistent-tool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        ));
+        let error = run_archive_tool_with_timeout(
+            &mut Command::new(nonexistent),
+            Duration::from_secs(1),
+            4096,
+            &crate::OcrCancellation::default(),
+        );
+        assert!(matches!(error, Err(ArchiveToolError::Missing)));
+        assert!(
+            OcrError::from(ArchiveToolError::Missing)
+                .to_string()
+                .contains("required archive tool is missing")
+        );
+    }
 
     #[test]
     fn counterexample_7z_slt_manifest_blocks_cve_2025_55188_symlinks_traversal_and_bombs() {
@@ -856,7 +881,12 @@ mod archive_path_validation_tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &script]).stdout(Stdio::piped());
         let started = Instant::now();
-        let result = run_archive_tool_with_timeout(&mut cmd, Duration::from_millis(250), 4096);
+        let result = run_archive_tool_with_timeout(
+            &mut cmd,
+            Duration::from_millis(250),
+            4096,
+            &crate::OcrCancellation::default(),
+        );
         let elapsed = started.elapsed();
         assert!(result.is_err(), "timed-out archive tool must fail");
         assert!(

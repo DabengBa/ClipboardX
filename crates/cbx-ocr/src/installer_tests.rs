@@ -83,6 +83,67 @@ fn build_test_plugin_zip(path: &Path, id: &str, traversal_entry: bool) -> Result
 }
 
 #[test]
+fn failed_install_and_cancel_preserve_old_install_and_leave_no_files() -> Result<(), String> {
+    let sandbox = TempDirGuard::new(make_test_dir("cbx_install_failure"));
+    let plugins = sandbox.path().join("plugins");
+    let manager = OcrPluginManager::new(plugins.clone());
+    let good = sandbox.path().join("good.zip");
+    let old_sha = build_test_plugin_zip(&good, "fixture.ocr", false)?;
+    let old = manager
+        .install_from_local_zip(&good, Some(&old_sha))
+        .map_err(|err| err.to_string())?;
+    let bin = old.install_dir.join("runner.bin");
+    let before = fs::read(&bin).map_err(|err| err.to_string())?;
+    let corrupt = sandbox.path().join("corrupt.zip");
+    fs::write(&corrupt, b"PK synthetic malformed archive").map_err(|err| err.to_string())?;
+    assert!(manager.install_from_local_zip(&corrupt, None).is_err());
+    assert!(
+        manager
+            .extract_verified_zip_with_limits(&good, None, 1024, 10, 1)
+            .is_err()
+    );
+    let staged = sandbox.path().join("replacement");
+    fs::create_dir(&staged).map_err(|err| err.to_string())?;
+    manager.cancel();
+    assert!(manager.commit_install(&staged, &old.install_dir).is_err());
+    assert_eq!(fs::read(&bin).map_err(|err| err.to_string())?, before);
+    let entries: Vec<_> = fs::read_dir(plugins)
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, ["fixture.ocr"]);
+    Ok(())
+}
+
+#[test]
+fn provider_discovery_ignores_staging_and_recovers_interrupted_backup() -> Result<(), String> {
+    let sandbox = TempDirGuard::new(make_test_dir("cbx_install_discovery"));
+    let manager = OcrPluginManager::new(sandbox.path().join("plugins"));
+    let package = sandbox.path().join("good.zip");
+    let sha = build_test_plugin_zip(&package, "fixture.ocr", false)?;
+    let installed = manager
+        .install_from_local_zip(&package, Some(&sha))
+        .map_err(|err| err.to_string())?;
+    let backup = plugin_backup_dir(&installed.install_dir);
+    let staging = installed.install_dir.with_file_name(".staging_fixture");
+    fs::rename(&installed.install_dir, &staging).map_err(|err| err.to_string())?;
+    assert!(
+        manager
+            .list_installed()
+            .map_err(|err| err.to_string())?
+            .is_empty()
+    );
+    fs::rename(&staging, &backup).map_err(|err| err.to_string())?;
+    assert!(manager.load_provider("fixture.ocr").is_ok());
+    assert!(manager.uninstall("fixture.ocr").is_ok());
+    assert!(!backup.exists());
+    Ok(())
+}
+
+#[test]
 fn plugin_installer_verifies_sha256_prevents_traversal_and_uninstalls() {
     let dir = make_test_dir("cbx_plugin_test");
 

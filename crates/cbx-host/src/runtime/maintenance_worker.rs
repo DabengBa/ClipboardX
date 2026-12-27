@@ -6,9 +6,11 @@
 
 use cbx_ipc::host::UiEvent;
 use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -24,12 +26,10 @@ use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::host::retention::{RetentionPruneReason, RetentionPruneTracker};
 use crate::host::shared::should_poll_wakeup_fallback;
 use crate::runtime::update_worker::{
-    next_periodic_update_delay, trigger_periodic_update_check_once,
+    UpdateWork, next_periodic_update_delay, trigger_periodic_update_check_once,
 };
 use crate::runtime::worker_supervisor::{ActorWeakSender, SelfHealingActor};
-use crate::runtime::{
-    PendingToastSlot, UiWakeupSlot, UpdateState, push_toast_to_slot, trigger_ui_wakeup,
-};
+use crate::runtime::{PendingToastSlot, UiWakeupSlot, push_toast_to_slot, trigger_ui_wakeup};
 
 const WAKEUP_SIGNAL_FALLBACK_POLL: Duration = Duration::from_millis(280);
 const VAULT_TIMEOUT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -84,7 +84,7 @@ pub struct MaintenanceDeps {
     pub confidential_scrubber: ConfidentialClipboardScrubber,
     pub pending_toast: PendingToastSlot,
     pub clipboard_only: bool,
-    pub update_status: Arc<Mutex<UpdateState>>,
+    pub update_status: Arc<UpdateWork>,
     pub data_dir: PathBuf,
     pub has_native_wakeup_listener: bool,
     pub writes_since_prune: Arc<AtomicUsize>,
@@ -142,6 +142,14 @@ impl MaintenanceWorkerHandle {
                 tracing::warn!(error = %err, "failed to spawn background maintenance worker thread");
             },
         );
+    }
+
+    pub(super) fn close(&self) {
+        self.actor.close();
+    }
+
+    pub(super) fn wait_until_stopped(&self) {
+        self.actor.wait_until_stopped();
     }
 
     #[cfg(test)]
@@ -471,6 +479,7 @@ fn apply_signal(
 
 #[cfg(test)]
 mod tests {
+    use super::super::UpdateState;
     use super::*;
 
     #[test]
@@ -535,7 +544,7 @@ mod tests {
             confidential_scrubber: scrubber.clone(),
             pending_toast: Arc::new(Mutex::new(None)),
             clipboard_only: false,
-            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
@@ -614,7 +623,7 @@ mod tests {
             confidential_scrubber: scrubber,
             pending_toast: Arc::new(Mutex::new(None)),
             clipboard_only: false,
-            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
@@ -678,7 +687,7 @@ mod tests {
             confidential_scrubber: scrubber,
             pending_toast: Arc::new(Mutex::new(None)),
             clipboard_only: false,
-            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
+            update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),

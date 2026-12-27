@@ -15,6 +15,15 @@ pub(crate) fn remove_file(path: &Path, context: &str) {
     }
 }
 
+/// Logs a failed best-effort directory removal, ignoring an already-absent path.
+pub(crate) fn remove_dir_all(path: &Path, context: &str) {
+    if let Err(err) = std::fs::remove_dir_all(path)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err, path = %path.display(), context, "best-effort directory removal failed");
+    }
+}
+
 /// Logs a failed best-effort file rename.
 pub(crate) fn rename(from: &Path, to: &Path, context: &str) {
     if let Err(err) = std::fs::rename(from, to) {
@@ -33,6 +42,18 @@ pub(crate) fn create_dir_all(path: &Path, context: &str) {
 pub(crate) fn unlock(file: &std::fs::File, context: &str) {
     if let Err(err) = file.unlock() {
         tracing::warn!(error = %err, context, "best-effort file unlock failed");
+    }
+}
+
+/// Terminates and reaps a subprocess owned by the updater.
+pub(crate) fn terminate_child(child: &mut std::process::Child, context: &str) {
+    if let Err(err) = child.kill()
+        && err.kind() != ErrorKind::InvalidInput
+    {
+        tracing::warn!(error = %err, context, "updater child termination failed");
+    }
+    if let Err(err) = child.wait() {
+        tracing::warn!(error = %err, context, "updater child reap failed");
     }
 }
 

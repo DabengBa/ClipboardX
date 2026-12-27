@@ -550,3 +550,71 @@ fn property_interrupted_migration_sentinel_overrides_every_dataset_marker() -> T
     }
     Ok(())
 }
+
+#[test]
+fn migration_declines_locked_target_without_consuming_the_pointer_or_copying() -> TestResult {
+    let root = unique_temp_dir("locked_target");
+    let _cleanup = TempCleanup(root.clone());
+    let source = root.join("source");
+    let destination = root.join("destination");
+    fs::create_dir(&source)?;
+    fs::write(source.join("history.db"), b"synthetic dataset")?;
+    let config = StorageLocationConfig {
+        custom_data_dir: Some(source.clone()),
+        pending_migration: Some(PendingStorageMigration {
+            from_dir: source.clone(),
+            to_dir: destination.clone(),
+            target_is_default: false,
+            mode: StorageSwitchMode::MigrateCurrent,
+        }),
+        ..StorageLocationConfig::default()
+    };
+    save_storage_location_config_atomic(&root, &config)?;
+    let snapshot = fs::read(storage_location_pointer_path(&root))?;
+    let result = reconcile_pending_storage_migration_with(&root, |dir| {
+        if dir == destination {
+            return Err(ClipboardXError::config("simulated held update session"));
+        }
+        assert_eq!(dir, source);
+        Ok(())
+    });
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(storage_location_pointer_path(&root))?, snapshot);
+    assert_eq!(fs::read(source.join("history.db"))?, b"synthetic dataset");
+    assert!(!destination.exists());
+    Ok(())
+}
+
+#[test]
+fn migration_lock_does_not_recreate_missing_source_or_copy_lock_files() -> TestResult {
+    let root = unique_temp_dir("missing_source_lock");
+    let _cleanup = TempCleanup(root.clone());
+    let source = root.join("absent-source");
+    let destination = root.join("destination");
+    save_storage_location_config_atomic(
+        &root,
+        &StorageLocationConfig {
+            custom_data_dir: Some(source.clone()),
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: source.clone(),
+                to_dir: destination.clone(),
+                target_is_default: false,
+                mode: StorageSwitchMode::MigrateCurrent,
+            }),
+            ..StorageLocationConfig::default()
+        },
+    )?;
+    let notice = reconcile_pending_storage_migration_with(&root, |dir| {
+        assert_eq!(dir, destination);
+        fs::create_dir(dir).map_err(|err| ClipboardXError::config(err.to_string()))?;
+        fs::write(dir.join("update-session.lock"), b"")
+            .map_err(|err| ClipboardXError::config(err.to_string()))
+    })?
+    .ok_or("expected migration notice")?;
+
+    assert_eq!(notice.kind, MigrationNoticeKind::Migrated);
+    assert!(!source.exists());
+    assert!(destination.join("update-session.lock").is_file());
+    Ok(())
+}

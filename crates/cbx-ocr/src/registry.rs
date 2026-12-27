@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use cbx_domain::OcrProvider;
 
+use crate::OcrCancellation;
 use crate::installer::{OcrPluginManager, verify_installed_plugin_integrity};
 use crate::plugin::{ChildCommandConfigurator, JsonRpcOcrProvider};
 use cbx_domain::InstalledOcrPlugin;
@@ -133,20 +134,24 @@ impl OcrRuntimeRegistry {
     /// Builds a fresh [`OcrProvider`] for background worker execution using cached verified
     /// plugin metadata when `active_plugin` matches the current clean snapshot, refreshing
     /// on disk only on cache miss or explicit invalidation.
-    pub fn resolve_provider_for_worker(&self, active_plugin: Option<&str>) -> Arc<dyn OcrProvider> {
+    pub fn resolve_provider_for_worker(
+        &self,
+        active_plugin: Option<&str>,
+        cancellation: OcrCancellation,
+    ) -> Arc<dyn OcrProvider> {
         let normalized = normalize_plugin_id(active_plugin);
         if let Ok(guard) = self.state.read()
             && !guard.stale
             && guard.active_plugin == normalized
         {
-            return self.build_provider_from_verified(guard.verified_plugin.as_ref());
+            return self.build_provider_from_verified(guard.verified_plugin.as_ref(), cancellation);
         }
 
         self.refresh(normalized.as_deref());
         if let Ok(guard) = self.state.read()
             && guard.active_plugin == normalized
         {
-            return self.build_provider_from_verified(guard.verified_plugin.as_ref());
+            return self.build_provider_from_verified(guard.verified_plugin.as_ref(), cancellation);
         }
         Arc::clone(&self.native_fallback)
     }
@@ -154,6 +159,7 @@ impl OcrRuntimeRegistry {
     fn build_provider_from_verified(
         &self,
         verified: Option<&InstalledOcrPlugin>,
+        cancellation: OcrCancellation,
     ) -> Arc<dyn OcrProvider> {
         let Some(plugin) = verified else {
             return Arc::clone(&self.native_fallback);
@@ -163,6 +169,7 @@ impl OcrRuntimeRegistry {
         };
         let mut provider =
             JsonRpcOcrProvider::new(plugin.manifest.clone(), plugin.install_dir.clone())
+                .with_cancellation(cancellation)
                 .with_expected_executable_sha256(verified_sha256);
         if let Some(configurator) = self.command_configurator.as_ref() {
             provider = provider.with_command_configurator(Arc::clone(configurator));
@@ -266,7 +273,8 @@ mod tests {
             assert!(registry.is_available_fast());
         }
         for _ in 0..20 {
-            let provider = registry.resolve_provider_for_worker(Some("demo.ocr"));
+            let provider =
+                registry.resolve_provider_for_worker(Some("demo.ocr"), OcrCancellation::default());
             assert_eq!(provider.id(), "demo.ocr");
         }
         assert_eq!(
@@ -282,7 +290,8 @@ mod tests {
         assert!(!registry.is_available_fast());
         assert_eq!(registry.verify_count(), 2);
         assert!(registry.generation() > gen_before);
-        let downgraded = registry.resolve_provider_for_worker(Some("demo.ocr"));
+        let downgraded =
+            registry.resolve_provider_for_worker(Some("demo.ocr"), OcrCancellation::default());
         assert_eq!(downgraded.id(), "native.unavailable");
 
         let _ = fs::remove_dir_all(&root);
@@ -318,7 +327,8 @@ mod tests {
                 None,
             ] {
                 let refreshed = registry.refresh(candidate);
-                let provider = registry.resolve_provider_for_worker(candidate);
+                let provider =
+                    registry.resolve_provider_for_worker(candidate, OcrCancellation::default());
                 assert_eq!(refreshed, provider.is_available());
                 assert_eq!(registry.is_available_fast(), provider.is_available());
             }

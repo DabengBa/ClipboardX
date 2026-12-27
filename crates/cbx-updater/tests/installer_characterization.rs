@@ -339,8 +339,9 @@ fn characterization_prune_stale_updates_respects_age_and_protection_markers() ->
         "protected staging via verify_staged_file must succeed: {res:?}"
     );
     // Protection marker is only honoured for non-zero min_age; age the protected entry and prune.
-    let protected_staged = res.map(|s| s.staged_path().to_path_buf())?;
-    let file = fs::OpenOptions::new().write(true).open(&protected_staged)?;
+    let protected_stage = res?;
+    let protected_staged = protected_stage.staged_path();
+    let file = fs::OpenOptions::new().write(true).open(protected_staged)?;
     file.set_modified(old)?;
     drop(file);
     // The aged source `.part` is pruned, but the protected staged copy survives.
@@ -358,6 +359,34 @@ fn characterization_prune_stale_updates_respects_age_and_protection_markers() ->
     );
     assert!(!protected_staged.exists());
     assert!(unrelated.exists());
+    Ok(())
+}
+
+#[test]
+fn dropping_last_stage_handle_reclaims_its_payload_and_marker() -> TestResult {
+    let dir = TempDirGuard::new("stage_cleanup");
+    let staging = dir.path().join("updates");
+    let artifact = dir.path().join("fixture.bin");
+    let payload = b"V02-SYNTHETIC-UPDATE";
+    fs::write(&artifact, payload)?;
+    let (info, pub_hex) = signed_info(payload, "0.9.1", "linux-x86_64");
+    let staged = verify_staged_file(
+        &artifact,
+        &info,
+        &staging,
+        &pub_hex,
+        "linux-x86_64",
+        &dir.path().join("clipboardx"),
+    )?;
+    let staged_path = staged.staged_path().to_owned();
+    let retained = staged.clone();
+    drop(staged);
+    assert!(staged_path.exists());
+    assert!(staging.join(".active-staged-update.json").exists());
+    drop(retained);
+    assert!(!staged_path.exists());
+    assert!(!staging.join(".active-staged-update.json").exists());
+    assert_eq!(fs::read(artifact)?, payload);
     Ok(())
 }
 

@@ -41,6 +41,8 @@
 
 - **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，CLI 解析与启动辅助位于 [daemon/mod.rs](../../crates/cbx-host/src/cli.rs) 与 [launch.rs](../../crates/cbx-host/src/launch.rs)，GPUI 启动位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)；三端只构建一个 `clipboardx` 二进制，`cbx-app/src` 仅保留 `main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-host/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
 - **单进程宿主**：三端都只运行一个进程，没有守护进程、UI 子进程或管道协议；[cbx-ipc](../../crates/cbx-ipc/src/host/mod.rs) 只定义进程内端口 trait，剪贴板写入、自动粘贴与保险箱代填统一经 [clipboard_dispatch.rs](../../crates/cbx-host/src/runtime/clipboard_dispatch.rs) 在串行粘贴执行器上完成，保险箱 DEK 不离开宿主。
+- **局域网分享与退出**：[宿主管理会话](../../crates/cbx-host/src/runtime/lan_drop.rs)只在用户打开分享时创建一个活动会话。同一会话的取消、超时和应用退出关闭监听器与所有已接连接，关闭界面不等待已接收的存储回调。应用正常退出时先停止接收，并在引擎仍可处理已接受请求时等待回调结束。关闭期间拒绝新会话。WebDAV 自动同步仅在启用并设置端点时启动，退出时阻止新的同步和网络请求，已发出的同步请求按其超时预算结束。
+- **更新与存储迁移**：第二实例仍优先转发命令。首实例在迁移写入前核验更新交接并持有现有数据目录与迁移端点的更新会话锁，随后将有效数据目录的锁交给启动守卫。更新交接启动暂缓待处理的数据目录迁移。迁移不会复制或删除仍可能被其他进程使用的锁文件。
 - **受管线程、自愈与配置一致性**：
   - [worker_supervisor.rs](../../crates/cbx-host/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；
   - 单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-host/src/runtime/maintenance_worker.rs) 统一调度器，经外壳心跳静置自愈；机密剪贴板写入前须过 `ensure_running()` 门禁（Fail-Closed）；
@@ -55,7 +57,8 @@
 - **自更新与 Clean-Room 重启**：
   - [github.rs](../../crates/cbx-updater/src/github.rs) 拒绝缺顶层 `manifest_signature_hex` 的 schema v1 manifest；
   - [tarball.rs](../../crates/cbx-updater/src/tarball.rs) 从 Linux `.tar.gz` 只提取正在运行的 `clipboardx`（校验和、路径穿越、链接与解压炸弹防护，其余条目跳过），再经原子替换与 `.old` 备份更新，备份在启动确认后清理；
+  - [Windows 安装交接](../../crates/cbx-updater/src/windows_msi.rs) 由复制到更新暂存区的 helper 接管更新会话和移交锁。原进程交出会话后才开始安装。失败或取消删除可回收的阶段文件，仍被占用的 helper 在安全时机清理。正常退出关闭检查、下载和应用操作的准入，发送取消并等待已启动的任务清理阶段文件。
   - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-host/src/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
 - **OCR 插件与归档闸门**：
   - [validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 仅允许单个 `Component::Normal` 且不含路径分隔符或保留设备名；
-  - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP/7z/tar 唯一路径入口，拒绝绝对路径、`..`、控制字符、保留名及大小写归一化重复条目；7z/tar 解压走有界超时与 stdout 上限；OCR worker 以独立进程组运行，失败时终止整个进程组。
+  - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP/7z/tar 唯一路径入口，拒绝绝对路径、`..`、控制字符、保留名及大小写归一化重复条目；7z/tar 解压走有界超时与 stdout 上限；OCR 外部进程和提取工具使用受管运行器，取消或超时回收自己启动的进程。Unix 使用独立进程组，Windows 限时尝试终止受管进程树并回收直接子进程。自动识别在接收和执行时检查配置，退出时关闭队列、取消外部请求并忽略迟到结果。

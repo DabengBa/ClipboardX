@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{
@@ -33,6 +34,7 @@ pub(crate) struct EngineSyncSessionState {
     transport_sig: Option<(String, String, String, String)>,
     transport: Option<Arc<WebDavTransport>>,
     cache: Option<SyncRuntimeCache>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl EngineSyncSessionState {
@@ -40,6 +42,15 @@ impl EngineSyncSessionState {
         self.transport_sig = None;
         self.transport = None;
         self.cache = None;
+    }
+
+    fn ensure_open(&self) -> Result<(), SyncError> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(SyncError::Transport(
+                "WebDAV synchronization is shutting down".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn get_or_build_transport(
@@ -60,12 +71,10 @@ impl EngineSyncSessionState {
         {
             return Ok(Arc::clone(existing));
         }
-        let fresh = Arc::new(WebDavTransport::new(
-            endpoint_url,
-            username,
-            password,
-            remote_dir,
-        )?);
+        let fresh = Arc::new(
+            WebDavTransport::new(endpoint_url, username, password, remote_dir)?
+                .with_shutdown_flag(Arc::clone(&self.shutdown)),
+        );
         self.transport_sig = Some(sig);
         self.transport = Some(Arc::clone(&fresh));
         Ok(fresh)
@@ -397,13 +406,27 @@ impl CoreEngineActor {
         self.sync_with_transport(&transport, &e2ee_passphrase)
     }
 
+    /// Stops admission of further WebDAV work and cancels subsequent transport requests.
+    pub fn close_webdav_sync(&self) {
+        self.lock_sync_session()
+            .shutdown
+            .store(true, Ordering::Release);
+    }
+
+    /// Waits for the current WebDAV cycle to release its process lock while the engine is live.
+    pub fn wait_for_webdav_sync(&self) {
+        let _sync_guard = self.lock_sync_pipeline();
+    }
+
     /// Runs a cached, direction-aware, cross-process locked E2EE WebDAV synchronization cycle
     /// reusing long-lived `WebDavTransport` connection pools and verified `E2eeMasterKey` sessions.
     pub fn sync_webdav_with_options(
         &self,
         opts: WebDavSyncOptions<'_>,
     ) -> Result<WebDavSyncExecutionResult, SyncError> {
+        self.lock_sync_session().ensure_open()?;
         let _sync_guard = self.lock_sync_pipeline();
+        self.lock_sync_session().ensure_open()?;
         let Some(_process_lock) =
             WebDavSyncProcessLock::acquire_with_timeout(opts.data_dir, SYNC_LOCK_ACQUIRE_TIMEOUT)?
         else {
@@ -415,6 +438,7 @@ impl CoreEngineActor {
             .map_err(|error| SyncError::Transport(error.to_string()))?;
         let (transport, mut runtime_cache) = {
             let mut session = self.lock_sync_session();
+            session.ensure_open()?;
             let transport = session.get_or_build_transport(
                 &opts.endpoint_url,
                 &opts.username,
@@ -496,6 +520,7 @@ impl CoreEngineActor {
             max_stage_bytes,
         );
 
+        self.lock_sync_session().ensure_open()?;
         let plan = match stage_res {
             Ok(SyncNetworkPhaseResult::ReadyToCommit(plan)) => plan,
             Ok(SyncNetworkPhaseResult::NeedsFullRescan) => {
@@ -537,6 +562,7 @@ impl CoreEngineActor {
             }
         };
 
+        self.lock_sync_session().ensure_open()?;
         let committed_repo_epoch = plan.repo_epoch;
         let was_repo_reset = plan.repo_reset;
         let needs_sqlite_commit = plan.repo_reset

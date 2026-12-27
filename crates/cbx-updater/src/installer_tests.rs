@@ -534,3 +534,39 @@ fn property_binary_replacement_preserves_live_or_backup_across_all_fault_combina
         }
     }
 }
+
+#[cfg(feature = "network")]
+#[test]
+fn cancellation_after_first_chunk_discards_owned_partial_staging() {
+    let root = make_installer_test_dir("download-cancelled");
+    let part = unique_part_path(&root, "9.0.0");
+    let verified = unique_verified_archive_path(&root, "9.0.0");
+    let unrelated = root.join("unrelated.fixture");
+    fs::write(&unrelated, b"PRESERVE").expect("fixture sentinel");
+    let payload = vec![b'A'; 48 * 1024];
+    let digest = hex::encode(Sha256::digest(&payload));
+    let continuing = std::cell::Cell::new(true);
+    let mut reader = CancellableReader {
+        reader: std::io::Cursor::new(payload),
+        continue_download: || continuing.get(),
+    };
+    let result = stream_download_and_verify_sha256_with_limit(
+        &mut reader,
+        &part,
+        &verified,
+        &digest,
+        None,
+        MAX_UPDATE_ARCHIVE_BYTES,
+        |read, _| {
+            assert!(read > 0);
+            assert!(part.exists());
+            continuing.set(false);
+        },
+    );
+    assert!(!continuing.get());
+    assert!(matches!(result, Err(UpdaterError::Network(_))));
+    assert!(!part.exists());
+    assert!(!verified.exists());
+    assert_eq!(fs::read(unrelated).expect("unrelated fixture"), b"PRESERVE");
+    fs::remove_dir_all(root).expect("fixture cleanup");
+}

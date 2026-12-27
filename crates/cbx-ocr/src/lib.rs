@@ -10,10 +10,12 @@ mod archive_gate;
 mod catalog;
 pub mod installer;
 pub mod plugin;
+mod process;
 pub mod registry;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_domain::{OcrError, OcrOutput, OcrProvider};
 
@@ -28,6 +30,49 @@ pub use plugin::{
     cleanup_stale_ocr_temp_pngs_in, validate_plugin_executable,
 };
 pub use registry::OcrRuntimeRegistry;
+
+/// Cancellation shared by the owner of an OCR operation and its subprocess waits.
+#[derive(Clone, Debug, Default)]
+pub struct OcrCancellation(Arc<AtomicBool>);
+
+impl OcrCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), OcrError> {
+        if self.is_cancelled() {
+            Err(OcrError::unavailable(
+                "OCR operation was cancelled".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn reader<R: std::io::Read>(&self, reader: R) -> impl std::io::Read {
+        struct CheckedRead<'a, R> {
+            cancellation: &'a OcrCancellation,
+            inner: R,
+        }
+        impl<R: std::io::Read> std::io::Read for CheckedRead<'_, R> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                if self.cancellation.is_cancelled() {
+                    return Err(std::io::Error::other("OCR operation was cancelled"));
+                }
+                self.inner.read(output)
+            }
+        }
+        CheckedRead {
+            cancellation: self,
+            inner: reader,
+        }
+    }
+}
 
 /// Fallback no-op native OCR provider on platforms without built-in OS OCR APIs,
 /// guiding users toward downloadable JSON-RPC plugins in Settings.

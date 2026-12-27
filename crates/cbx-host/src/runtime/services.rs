@@ -466,12 +466,16 @@ impl AppRuntime {
     /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
     /// Automatically attempts to respawn the worker in-process if a prior spawn failed.
     pub fn notify_panel_summoned_for_sync(&self) {
-        if let Some(ref worker) = self.auto_sync_worker {
+        if let Some(ref worker) = self.auto_sync_worker
+            && super::sync_worker::auto_sync_configured(&self.config.load())
+        {
             let _ = worker.send(super::sync_worker::AutoSyncSignal::SummonPull);
         }
     }
     pub fn notify_sync_recovery(&self) {
-        if let Some(worker) = &self.auto_sync_worker {
+        if let Some(worker) = &self.auto_sync_worker
+            && super::sync_worker::auto_sync_configured(&self.config.load())
+        {
             let _ = worker.send(super::sync_worker::AutoSyncSignal::Recovery);
         }
     }
@@ -517,7 +521,11 @@ impl AppRuntime {
     pub fn notify_sync_config_changed(&self) {
         self.engine.invalidate_sync_session_cache();
         if let Some(ref worker) = self.auto_sync_worker {
-            let _ = worker.send(super::sync_worker::AutoSyncSignal::ConfigChanged);
+            if super::sync_worker::auto_sync_configured(&self.config.load()) {
+                let _ = worker.send(super::sync_worker::AutoSyncSignal::ConfigChanged);
+            } else {
+                worker.notify_disabled();
+            }
         }
     }
 
@@ -794,12 +802,14 @@ impl AppRuntime {
     }
 
     pub fn check_updates_manual(&self) {
-        if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateState::Checking | UpdateState::Downloading(_)) {
-                return;
-            }
-            *s = UpdateState::Checking;
+        let Ok(mut state) = self.update_status.lock() else {
+            return;
+        };
+        if matches!(*state, UpdateState::Checking | UpdateState::Downloading(_)) {
+            return;
         }
+        *state = UpdateState::Checking;
+        drop(state);
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
@@ -832,6 +842,9 @@ impl AppRuntime {
     }
 
     pub fn download_update_async(&self, info: UpdateReleaseInfo) {
+        if self.update_status.lock().is_err() {
+            return;
+        }
         if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &info.version) {
             tracing::warn!(
                 current = env!("CARGO_PKG_VERSION"),
@@ -852,12 +865,14 @@ impl AppRuntime {
             let _ = self.open_external_release_page(&info.release_url);
             return;
         }
-        if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateState::Downloading(_)) {
-                return;
-            }
-            *s = UpdateState::Downloading(info.clone());
+        let Ok(mut state) = self.update_status.lock() else {
+            return;
+        };
+        if matches!(*state, UpdateState::Downloading(_)) {
+            return;
         }
+        *state = UpdateState::Downloading(info.clone());
+        drop(state);
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
@@ -871,6 +886,9 @@ impl AppRuntime {
     }
 
     pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
+        let Some(_lease) = self.update_status.begin() else {
+            return Ok(UpdateApplyOutcome::NoStagedUpdateReady);
+        };
         let (version, staged) = match self.update_status() {
             UpdateState::ReadyToRestart { info, staged } => (info.version, staged),
             _ => return Ok(UpdateApplyOutcome::NoStagedUpdateReady),
@@ -886,7 +904,7 @@ impl AppRuntime {
         }
 
         let locale = self.snapshot_config().portable.locale.code().to_owned();
-        let staged = staged.with_locale(locale);
+        let staged = (*staged).with_locale(locale);
         match cbx_updater::apply_staged_update(
             staged,
             &self.paths.data_dir,

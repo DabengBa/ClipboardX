@@ -3,17 +3,72 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cbx_domain::{AppConfig, UpdateChannel, UpdateClient, UpdateReleaseInfo};
 use cbx_platform::PlatformBundle;
-use cbx_updater::{GitHubUpdateClient, download_and_verify_release};
+use cbx_updater::{GitHubUpdateClient, download_and_verify_release_cancellable};
 use serde::{Deserialize, Serialize};
 
 use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task, spawn_tracked_task_with};
 use super::{UiEvent, UiWakeupSlot, UpdateState, trigger_ui_wakeup};
+
+/// Owns the publication state and leases for the update service's active work.
+pub(crate) struct UpdateWork {
+    state: Mutex<UpdateState>,
+    tasks: Mutex<UpdateTasks>,
+    drained: Condvar,
+}
+
+#[derive(Default)]
+struct UpdateTasks {
+    closed: bool,
+    active: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct UpdateWorkClosed;
+
+impl UpdateWork {
+    pub(crate) fn new(state: UpdateState) -> Self {
+        Self {
+            state: Mutex::new(state),
+            tasks: Mutex::new(UpdateTasks::default()),
+            drained: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, UpdateState>, UpdateWorkClosed> {
+        let tasks = self.tasks.lock().map_err(|_| UpdateWorkClosed)?;
+        if tasks.closed {
+            return Err(UpdateWorkClosed);
+        }
+        self.state.lock().map_err(|_| UpdateWorkClosed)
+    }
+
+    pub(crate) fn begin(&self) -> Option<ActiveUpdate<'_>> {
+        let mut tasks = self.tasks.lock().ok()?;
+        if tasks.closed {
+            return None;
+        }
+        tasks.active += 1;
+        Some(ActiveUpdate(self))
+    }
+}
+
+pub(crate) struct ActiveUpdate<'a>(&'a UpdateWork);
+
+impl Drop for ActiveUpdate<'_> {
+    fn drop(&mut self) {
+        let mut tasks = self.0.tasks.lock().unwrap_or_else(|err| err.into_inner());
+        tasks.active -= 1;
+        if tasks.active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
 
 const PENDING_UPDATE_CACHE_FILE: &str = "pending_update.json";
 const PENDING_UPDATE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
@@ -91,7 +146,7 @@ pub(super) fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -
 pub(super) fn trigger_periodic_update_check_once<F>(
     platform: Arc<PlatformBundle>,
     config: Arc<ArcSwap<AppConfig>>,
-    status_arc: Arc<Mutex<UpdateState>>,
+    status_arc: Arc<UpdateWork>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     on_done: F,
@@ -106,24 +161,27 @@ where
         cfg.local.ignored_update_version.clone(),
     );
 
-    let already_actionable = status_arc.lock().is_ok_and(|s| {
-        matches!(
-            *s,
-            UpdateState::Checking
-                | UpdateState::Available(_)
-                | UpdateState::Downloading(_)
-                | UpdateState::ReadyToRestart { .. }
-        )
-    });
-
-    if !enabled || already_actionable {
+    if !enabled {
         on_done(false);
         return false;
     }
-
-    if let Ok(mut s) = status_arc.lock() {
-        *s = UpdateState::Checking;
+    let Ok(mut state) = status_arc.lock() else {
+        on_done(false);
+        return false;
+    };
+    if matches!(
+        *state,
+        UpdateState::Checking
+            | UpdateState::Available(_)
+            | UpdateState::Downloading(_)
+            | UpdateState::ReadyToRestart { .. }
+    ) {
+        drop(state);
+        on_done(false);
+        return false;
     }
+    *state = UpdateState::Checking;
+    drop(state);
     let _ = ui_tx.send(UiEvent::UpdateStateChanged);
     trigger_ui_wakeup(&ui_wakeup);
     let on_done = Arc::new(Mutex::new(Some(on_done)));
@@ -134,48 +192,51 @@ where
     spawn_tracked_task(
         "clipboardx-periodic-update",
         move || {
-            let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-            let failed = match client.check_latest(channel) {
-                Ok(Some(info)) => {
-                    let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
-                    let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
-                        ign.trim()
-                            .trim_start_matches(['v', 'V'])
-                            .eq_ignore_ascii_case(clean_found)
-                    });
-                    if !is_ignored {
-                        if let Ok(mut s) = status_arc.lock() {
-                            *s = UpdateState::Available(info);
-                        }
-                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    } else {
-                        if let Ok(mut s) = status_arc.lock() {
-                            *s = UpdateState::UpToDate;
-                        }
-                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                    false
+            let Some(_lease) = status_arc.begin() else {
+                if let Ok(mut callback) = on_done.lock()
+                    && let Some(finish) = callback.take()
+                {
+                    finish(false);
                 }
-                Ok(None) => {
-                    if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateState::UpToDate;
-                    }
-                    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                    trigger_ui_wakeup(&ui_wakeup);
-                    false
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "background update check skipped");
-                    if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateState::Error(err.to_string());
-                    }
-                    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                    trigger_ui_wakeup(&ui_wakeup);
-                    true
-                }
+                return;
             };
+            let (next, failed) = if status_arc
+                .lock()
+                .is_ok_and(|state| matches!(*state, UpdateState::Checking))
+            {
+                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+                match client.check_latest(channel) {
+                    Ok(Some(info)) => {
+                        let version = info.version.trim().trim_start_matches(['v', 'V']);
+                        let ignored = ignored_version.as_deref().is_some_and(|candidate| {
+                            candidate
+                                .trim()
+                                .trim_start_matches(['v', 'V'])
+                                .eq_ignore_ascii_case(version)
+                        });
+                        if ignored {
+                            (UpdateState::UpToDate, false)
+                        } else {
+                            (UpdateState::Available(info), false)
+                        }
+                    }
+                    Ok(None) => (UpdateState::UpToDate, false),
+                    Err(err) => {
+                        tracing::debug!(error = %err, "background update check skipped");
+                        (UpdateState::Error(err.to_string()), true)
+                    }
+                }
+            } else {
+                (UpdateState::Idle, false)
+            };
+            if let Ok(mut state) = status_arc.lock()
+                && matches!(*state, UpdateState::Checking)
+            {
+                *state = next;
+                drop(state);
+                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup);
+            }
             platform.system.trim_allocator_caches();
             if let Ok(mut cb) = on_done.lock()
                 && let Some(finish) = cb.take()
@@ -192,9 +253,10 @@ where
                 && matches!(*s, UpdateState::Checking)
             {
                 *s = UpdateState::Idle;
+                drop(s);
+                let _ = ui_tx_err.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup_err);
             }
-            let _ = ui_tx_err.send(UiEvent::UpdateStateChanged);
-            trigger_ui_wakeup(&ui_wakeup_err);
             if let Ok(mut cb) = on_done_err.lock()
                 && let Some(finish) = cb.take()
             {
@@ -206,7 +268,7 @@ where
 
 pub(super) fn spawn_manual_update_check(
     channel: UpdateChannel,
-    status_arc: Arc<Mutex<UpdateState>>,
+    status_arc: Arc<UpdateWork>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
 ) {
@@ -217,7 +279,7 @@ pub(super) fn spawn_manual_update_check(
 
 fn spawn_manual_update_check_with<F>(
     channel: UpdateChannel,
-    status_arc: Arc<Mutex<UpdateState>>,
+    status_arc: Arc<UpdateWork>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     spawn_worker: F,
@@ -230,33 +292,67 @@ fn spawn_manual_update_check_with<F>(
     let _ = spawn_tracked_task_with(
         "clipboardx-update-check",
         move || {
+            let Some(_lease) = status_arc.begin() else {
+                return;
+            };
+            if !status_arc
+                .lock()
+                .is_ok_and(|state| matches!(*state, UpdateState::Checking))
+            {
+                return;
+            }
             let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
             let next = match client.check_latest(channel) {
                 Ok(Some(info)) => UpdateState::Available(info),
                 Ok(None) => UpdateState::UpToDate,
                 Err(err) => UpdateState::Error(err.to_string()),
             };
-            if let Ok(mut s) = status_arc.lock() {
-                *s = next;
+            if let Ok(mut state) = status_arc.lock()
+                && matches!(*state, UpdateState::Checking)
+            {
+                *state = next;
+                drop(state);
+                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup);
             }
-            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-            trigger_ui_wakeup(&ui_wakeup);
         },
         spawn_worker,
         move |err| {
-            if let Ok(mut s) = status_on_err.lock() {
-                *s = UpdateState::Error(format!("failed to start update check worker: {err}"));
+            if let Ok(mut state) = status_on_err.lock()
+                && matches!(*state, UpdateState::Checking)
+            {
+                *state = UpdateState::Error(format!("failed to start update check worker: {err}"));
+                drop(state);
+                let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup_on_err);
             }
-            let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
-            trigger_ui_wakeup(&ui_wakeup_on_err);
         },
     );
+}
+
+pub(super) fn close_update_work(work: &UpdateWork) {
+    let previous = {
+        let mut tasks = work.tasks.lock().unwrap_or_else(|err| err.into_inner());
+        tasks.closed = true;
+        let mut state = work.state.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::replace(&mut *state, UpdateState::Idle)
+    };
+    drop(previous);
+}
+
+pub(super) fn cancel_update_work(work: &UpdateWork) {
+    close_update_work(work);
+    let tasks = work.tasks.lock().unwrap_or_else(|err| err.into_inner());
+    let _drained = work
+        .drained
+        .wait_while(tasks, |tasks| tasks.active != 0)
+        .unwrap_or_else(|err| err.into_inner());
 }
 
 pub(super) fn spawn_update_download(
     info: UpdateReleaseInfo,
     staging_dir: PathBuf,
-    status_arc: Arc<Mutex<UpdateState>>,
+    status_arc: Arc<UpdateWork>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
 ) {
@@ -268,7 +364,7 @@ pub(super) fn spawn_update_download(
 fn spawn_update_download_with<F>(
     info: UpdateReleaseInfo,
     staging_dir: PathBuf,
-    status_arc: Arc<Mutex<UpdateState>>,
+    status_arc: Arc<UpdateWork>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     spawn_worker: F,
@@ -276,40 +372,63 @@ fn spawn_update_download_with<F>(
     F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 {
     let status_on_err = Arc::clone(&status_arc);
+    let expected_on_err = info.clone();
     let ui_tx_on_err = ui_tx.clone();
     let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
     let _ = spawn_tracked_task_with(
         "clipboardx-update-download",
         move || {
+            let Some(_lease) = status_arc.begin() else {
+                return;
+            };
+            let active = || {
+                status_arc.lock().is_ok_and(|state| {
+                matches!(&*state, UpdateState::Downloading(current) if current == &info)
+            })
+            };
+            if !active() {
+                return;
+            }
             let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
             let staged = std::env::current_exe()
                 .map_err(|err| cbx_domain::UpdaterError::install(err.to_string()))
                 .and_then(|current_exe| {
-                    download_and_verify_release(
+                    download_and_verify_release_cancellable(
                         &info,
                         &staging_dir,
                         client.public_key_hex(),
                         client.platform_key(),
                         &current_exe,
+                        |_, _| {},
+                        active,
                     )
                 });
-            let next = match staged {
-                Ok(staged) => UpdateState::ReadyToRestart { info, staged },
-                Err(err) => UpdateState::Error(err.to_string()),
-            };
-            if let Ok(mut s) = status_arc.lock() {
-                *s = next;
+            if let Ok(mut state) = status_arc.lock()
+                && matches!(&*state, UpdateState::Downloading(current) if current == &info)
+            {
+                *state = match staged {
+                    Ok(staged) => UpdateState::ReadyToRestart {
+                        info,
+                        staged: Box::new(staged),
+                    },
+                    Err(err) => UpdateState::Error(err.to_string()),
+                };
+                drop(state);
+                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup);
             }
-            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-            trigger_ui_wakeup(&ui_wakeup);
         },
         spawn_worker,
         move |err| {
-            if let Ok(mut s) = status_on_err.lock() {
-                *s = UpdateState::Error(format!("failed to start update download worker: {err}"));
+            if let Ok(mut state) = status_on_err.lock()
+                && matches!(&*state, UpdateState::Downloading(current) if current == &expected_on_err)
+            {
+                *state =
+                    UpdateState::Error(format!("failed to start update download worker: {err}"));
+                drop(state);
+                let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup_on_err);
             }
-            let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
-            trigger_ui_wakeup(&ui_wakeup_on_err);
         },
     );
 }
@@ -454,7 +573,7 @@ mod tests {
 
     #[test]
     fn counterexample_manual_update_check_spawn_failure_exits_checking_state() {
-        let status_arc = Arc::new(Mutex::new(UpdateState::Checking));
+        let status_arc = Arc::new(UpdateWork::new(UpdateState::Checking));
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
@@ -480,6 +599,100 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_queued_download_never_publishes_or_creates_staging() {
+        let info = UpdateReleaseInfo {
+            version: "9.0.0".to_owned(),
+            published_at: String::new(),
+            release_url: String::new(),
+            notes: String::new(),
+            download_url: "file:///non-network-test-fixture".to_owned(),
+            sha256_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
+        let status = Arc::new(UpdateWork::new(UpdateState::Downloading(info.clone())));
+        let staging = std::env::temp_dir().join(format!(
+            "cbx-v02-cancelled-update-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        ));
+        let mut queued = None;
+        spawn_update_download_with(
+            info,
+            staging.clone(),
+            Arc::clone(&status),
+            ui_tx,
+            ui_wakeup,
+            |task| {
+                queued = Some(task);
+                Ok(())
+            },
+        );
+        cancel_update_work(&status);
+        queued.expect("queued update task")();
+        assert!(status.lock().is_err());
+        assert!(status.begin().is_none());
+        assert!(ui_rx.try_recv().is_err());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn shutdown_waits_for_active_update_cleanup_and_permanently_refuses_work() {
+        let work = Arc::new(UpdateWork::new(UpdateState::Checking));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let staging = std::env::temp_dir().join(format!(
+            "cbx-v02-update-drain-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos()),
+        ));
+        let stage = staging.clone();
+        let worker = Arc::clone(&work);
+        let running = std::thread::spawn(move || {
+            let _lease = worker.begin().expect("active operation");
+            std::fs::write(&stage, b"synthetic partial stage").expect("stage fixture");
+            started_tx.send(()).expect("worker running");
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("release worker");
+            assert!(worker.lock().is_err(), "late publication must be rejected");
+            std::fs::remove_file(stage).expect("stage cleanup");
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("active operation started");
+        close_update_work(&work);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown_work = Arc::clone(&work);
+        let shutdown = std::thread::spawn(move || {
+            cancel_update_work(&shutdown_work);
+            done_tx.send(()).expect("shutdown completed");
+        });
+        assert!(
+            work.begin().is_none(),
+            "new work must not reopen after shutdown"
+        );
+        assert!(
+            work.lock().is_err(),
+            "even a new request cannot restore Checking"
+        );
+        assert!(staging.exists());
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).expect("allow cancellation cleanup");
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shutdown must drain");
+        running.join().expect("worker reaped");
+        shutdown.join().expect("shutdown waiter reaped");
+        assert!(!staging.exists());
+    }
+
+    #[test]
     fn counterexample_update_download_spawn_failure_exits_downloading_state() {
         let info = UpdateReleaseInfo {
             version: "0.9.9".into(),
@@ -490,7 +703,7 @@ mod tests {
             sha256_hex: "00".repeat(32),
             signature_hex: "11".repeat(64),
         };
-        let status_arc = Arc::new(Mutex::new(UpdateState::Downloading(info.clone())));
+        let status_arc = Arc::new(UpdateWork::new(UpdateState::Downloading(info.clone())));
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 

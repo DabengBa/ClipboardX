@@ -9,6 +9,8 @@ pub mod config_persister;
 pub mod external_editor;
 mod host_ports;
 mod host_ports_shell;
+mod lan_drop;
+mod lifecycle;
 mod maintenance_worker;
 mod ocr_download_worker;
 mod ocr_methods;
@@ -50,7 +52,7 @@ use cbx_platform::{
     HotkeyTriggerStateMachine, PlatformBundle, SelfWriteSuppressor, TrayController, TriggerOutcome,
     cleanup_stale_temp_drag_pngs, is_reserved_system_hotkey, parse_hotkey,
 };
-use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
+use cbx_platform_shared::ShutdownHookGuard;
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 
@@ -63,13 +65,14 @@ use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
 
+use self::lan_drop::LanDropRegistry;
 use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWorkerHandle};
 use self::paste_executor::PasteExecutor;
 pub use self::services::RuntimeEventSink;
 use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
 pub use self::ui_event_routes::{UiEventRoute, classify_ui_event};
-use self::update_worker::load_fresh_pending_update;
 pub use self::update_worker::save_or_clear_pending_update;
+use self::update_worker::{UpdateWork, load_fresh_pending_update};
 pub use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::background_workers::{
     ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
@@ -102,7 +105,7 @@ pub enum UpdateState {
     Downloading(UpdateReleaseInfo),
     ReadyToRestart {
         info: UpdateReleaseInfo,
-        staged: StagedUpdate,
+        staged: Box<StagedUpdate>,
     },
     AppliedPendingRelaunch(String),
     Error(String),
@@ -168,13 +171,14 @@ pub struct AppRuntime {
     pub(super) ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
-    update_status: Arc<Mutex<UpdateState>>,
+    update_status: Arc<UpdateWork>,
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
     pub(super) external_editor_depth: Arc<AtomicUsize>,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
     pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     auto_sync_worker: Option<AutoSyncWorkerHandle>,
+    lan_drop: LanDropRegistry,
     maintenance_worker: Option<MaintenanceWorkerHandle>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
@@ -421,16 +425,9 @@ impl AppRuntime {
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
-        let (shared_config, config_persister, shutdown_hook_guard) =
-            spawn_config_persister_with_shutdown(
-                &platform,
-                config_store,
-                config,
-                sync_os_autostart,
-                register_shutdown_hook,
-                &engine,
-                &confidential_scrubber,
-            );
+        let lan_drop = LanDropRegistry::new(isolated_local_secret);
+        let (shared_config, config_persister) =
+            spawn_config_persister(&platform, config_store, config, sync_os_autostart);
 
         let ocr_bundle = build_ocr_and_watcher_bundle(&BootstrapOcrCtx {
             paths: &paths,
@@ -453,7 +450,7 @@ impl AppRuntime {
             cfg_now.local.ignored_update_version.as_deref(),
         )
         .map_or(UpdateState::Idle, UpdateState::Available);
-        let update_status = Arc::new(Mutex::new(initial_update_status));
+        let update_status = Arc::new(UpdateWork::new(initial_update_status));
         let sync_in_flight_depth = Arc::new(AtomicUsize::new(0));
         let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
             &paths.data_dir,
@@ -488,6 +485,24 @@ impl AppRuntime {
             ui_wakeup: Arc::clone(&ui_wakeup),
         };
 
+        let shutdown_hook_guard = if register_shutdown_hook {
+            lifecycle::ShutdownServices {
+                platform: Arc::clone(&platform),
+                config: config_persister.clone(),
+                engine: engine.clone(),
+                lan_drop: lan_drop.clone(),
+                clipboard: confidential_scrubber.clone(),
+                sync: auto_sync_worker.clone(),
+                maintenance: maintenance_worker.clone(),
+                update_status: Arc::clone(&update_status),
+                ocr_plugins: ocr_bundle.ocr_plugins.clone(),
+                ocr_worker: ocr_bundle.ocr_worker.clone(),
+            }
+            .register()
+        } else {
+            ShutdownHookGuard::noop()
+        };
+
         let runtime_paths = RuntimePaths::from_app_paths(&paths);
         let runtime = Rc::new(Self {
             paths: runtime_paths,
@@ -509,6 +524,7 @@ impl AppRuntime {
             sync_in_flight_depth,
             last_webdav_sync_status,
             auto_sync_worker,
+            lan_drop,
             maintenance_worker,
             platform,
             cached_capabilities: caps,
@@ -560,7 +576,18 @@ impl AppRuntime {
     /// 4. Checkpoint SQLite WAL and shut down the single-writer engine (draining every
     ///    already-accepted interactive write to a terminal reply before joining).
     pub fn shutdown_gracefully(&self) {
+        self.lan_drop.close();
+        self.engine.close_webdav_sync();
         self.dispatch.confidential_scrubber.begin_shutdown();
+        update_worker::close_update_work(&self.update_status);
+        self.ocr_plugins.cancel();
+        if let Some(worker) = &self.auto_sync_worker {
+            worker.close();
+        }
+        if let Some(worker) = &self.maintenance_worker {
+            worker.close();
+        }
+        self.engine.cancel_background_work();
         self.dispatch.paste_executor.shutdown();
         let _ = self.lifecycle_guards.startup_audit.cancel_and_join();
         if let Ok(mut guard) = self._watcher.lock() {
@@ -579,7 +606,16 @@ impl AppRuntime {
         if let Err(err) = self.dispatch.confidential_scrubber.shutdown(&self.platform) {
             tracing::warn!(error = %err, "confidential clipboard cleanup failed during shutdown");
         }
-        self.engine.cancel_background_work();
+        self.shutdown_ocr();
+        update_worker::cancel_update_work(&self.update_status);
+        self.lan_drop.drain();
+        self.engine.wait_for_webdav_sync();
+        if let Some(worker) = &self.auto_sync_worker {
+            worker.wait_until_stopped();
+        }
+        if let Some(worker) = &self.maintenance_worker {
+            worker.wait_until_stopped();
+        }
         if let Err(err) = self.config_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
         }
@@ -963,16 +999,13 @@ fn build_engine_wakeup(
     })
 }
 
-/// Spawns the config persister, wraps config in an `ArcSwap`, and registers the shutdown flush hook.
-fn spawn_config_persister_with_shutdown(
+/// Spawns the config persister and wraps config in an `ArcSwap`.
+fn spawn_config_persister(
     platform: &Arc<PlatformBundle>,
     config_store: ConfigStore,
     config: AppConfig,
     sync_os_autostart: bool,
-    register_shutdown_hook: bool,
-    engine: &CoreEngineActor,
-    confidential_scrubber: &ConfidentialClipboardScrubber,
-) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister, ShutdownHookGuard) {
+) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister) {
     let shared_config = Arc::new(ArcSwap::from_pointee(config));
     let desktop_for_autostart = Arc::clone(&platform.desktop);
     let config_persister = ConfigPersister::spawn(
@@ -987,27 +1020,7 @@ fn spawn_config_persister_with_shutdown(
                 .map_err(|err| err.to_string())
         }),
     );
-    if !register_shutdown_hook {
-        return (shared_config, config_persister, ShutdownHookGuard::noop());
-    }
-
-    let shutdown_persister = config_persister.clone();
-    let shutdown_engine = engine.clone();
-    let shutdown_scrubber = confidential_scrubber.clone();
-    let shutdown_platform = Arc::clone(platform);
-    let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
-        if let Err(err) = shutdown_scrubber.shutdown(&shutdown_platform) {
-            tracing::warn!(error = %err, "confidential clipboard cleanup failed during OS shutdown");
-        }
-        if let Err(err) = shutdown_persister.flush_now() {
-            tracing::warn!(error = %err, "shutdown config flush failed");
-        }
-        shutdown_engine.checkpoint_wal_truncate();
-    });
-    let shutdown_hook_guard = platform
-        .desktop
-        .register_shutdown_flush(shutdown_flush_hook);
-    (shared_config, config_persister, shutdown_hook_guard)
+    (shared_config, config_persister)
 }
 
 struct BootstrapOcrCtx<'a> {
@@ -1113,7 +1126,7 @@ struct BootstrapWorkersCtx<'a> {
     auto_sync_worker: &'a Option<AutoSyncWorkerHandle>,
     maintenance_worker: &'a Option<MaintenanceWorkerHandle>,
     confidential_scrubber: &'a ConfidentialClipboardScrubber,
-    update_status: &'a Arc<Mutex<UpdateState>>,
+    update_status: &'a Arc<UpdateWork>,
     writes_since_prune: Arc<AtomicUsize>,
     sync_in_flight_depth: &'a Arc<AtomicUsize>,
     last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,

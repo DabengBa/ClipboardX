@@ -11,9 +11,9 @@ mod http;
 mod network;
 
 use cbx_domain::{LanDropConfig, LanSharedClip};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -118,10 +118,7 @@ pub struct LanDropServer {
     qr_matrix: QrMatrix,
     qr_png_bytes: Vec<u8>,
     expires_at: Instant,
-    stop_flag: Arc<AtomicBool>,
-    running_flag: Arc<AtomicBool>,
-    shared_clip: Arc<Mutex<Option<LanSharedClip>>>,
-    worker_handle: Option<JoinHandle<()>>,
+    shutdown: LanDropShutdown,
 }
 
 impl LanDropServer {
@@ -169,30 +166,24 @@ impl LanDropServer {
         let qr_matrix = encode_qr_code(pairing_url.as_bytes())?;
         let qr_png_bytes = qr_matrix.to_rgba_png_bytes(config.qr_module_px)?;
 
-        let expires_at = Instant::now() + config.ttl;
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let running_flag = Arc::new(AtomicBool::new(true));
-        let shared_clip: Arc<Mutex<Option<LanSharedClip>>> = Arc::new(Mutex::new(None));
-
-        let thread_stop = Arc::clone(&stop_flag);
-        let thread_running = Arc::clone(&running_flag);
-        let thread_shared = Arc::clone(&shared_clip);
+        let expires_at = Instant::now()
+            .checked_add(config.ttl)
+            .ok_or_else(|| SyncError::LanDrop("invalid LAN session lifetime".to_owned()))?;
+        let state = Arc::new(SessionState {
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            network: Mutex::new(SessionNetwork {
+                listener: Some(listener),
+                clients: std::array::from_fn(|_| None),
+            }),
+            shared_clip: Mutex::new(None),
+        });
+        let thread_state = Arc::clone(&state);
         let thread_token = token.clone();
         let callback: LanDropReceiveCallback = Arc::new(event_callback);
-
         let worker = thread::Builder::new()
             .name("cbx-lan-drop".to_owned())
-            .spawn(move || {
-                run_accept_loop(
-                    listener,
-                    thread_token,
-                    expires_at,
-                    thread_stop,
-                    thread_running,
-                    thread_shared,
-                    callback,
-                );
-            })
+            .spawn(move || run_accept_loop(thread_state, thread_token, expires_at, callback))
             .map_err(|err| SyncError::LanDrop(format!("spawn LAN drop thread failed: {err}")))?;
 
         Ok(Self {
@@ -202,10 +193,10 @@ impl LanDropServer {
             qr_matrix,
             qr_png_bytes,
             expires_at,
-            stop_flag,
-            running_flag,
-            shared_clip,
-            worker_handle: Some(worker),
+            shutdown: LanDropShutdown {
+                state,
+                worker: Arc::new(Mutex::new(Some(worker))),
+            },
         })
     }
 
@@ -238,30 +229,25 @@ impl LanDropServer {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running_flag.load(Ordering::Acquire) && Instant::now() < self.expires_at
+        !self.shutdown.state.stopped.load(Ordering::Acquire) && Instant::now() < self.expires_at
     }
 
-    /// Updates the desktop clipboard item snapshot exposed at `GET /d/<token>/current`.
+    /// Updates the desktop clipboard item exposed by the active session.
     pub fn set_shared_clip(&self, clip: Option<LanSharedClip>) {
-        if let Ok(mut guard) = self.shared_clip.lock() {
+        if let Ok(mut guard) = self.shutdown.state.shared_clip.lock()
+            && self.is_running()
+        {
             *guard = clip;
         }
     }
 
-    /// Returns a cloneable handle to the shared desktop clip slot.
-    pub fn shared_clip_handle(&self) -> Arc<Mutex<Option<LanSharedClip>>> {
-        Arc::clone(&self.shared_clip)
+    pub fn shutdown_handle(&self) -> LanDropShutdown {
+        self.shutdown.clone()
     }
 
-    /// Immediately terminates the accept loop and joins the worker thread so the OS TCP port is
-    /// guaranteed closed and unbound before this call returns.
+    /// Closes the listener and all accepted sockets before returning.
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.worker_handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-        self.running_flag.store(false, Ordering::Release);
+        self.shutdown.close();
     }
 }
 
@@ -271,53 +257,137 @@ impl Drop for LanDropServer {
     }
 }
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
+struct SessionNetwork {
+    listener: Option<TcpListener>,
+    clients: [Option<TcpStream>; MAX_LAN_DROP_CONCURRENT_CONNS],
+}
 
-impl Drop for ActiveConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+struct SessionState {
+    stopped: AtomicBool,
+    finished: AtomicBool,
+    network: Mutex<SessionNetwork>,
+    shared_clip: Mutex<Option<LanSharedClip>>,
+}
+
+impl SessionState {
+    fn close(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let mut network = self
+            .network
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        network.listener.take();
+        for client in &mut network.clients {
+            if let Some(stream) = client.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        drop(network);
+        if let Ok(mut clip) = self.shared_clip.lock() {
+            clip.take();
+        }
     }
 }
 
-fn try_acquire_conn_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
-    let mut cur = active.load(Ordering::Acquire);
-    while cur < MAX_LAN_DROP_CONCURRENT_CONNS {
-        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(ActiveConnGuard(Arc::clone(active))),
-            Err(observed) => cur = observed,
+/// Cross-thread shutdown handle retained by the host while the view owns session metadata.
+#[derive(Clone)]
+pub struct LanDropShutdown {
+    state: Arc<SessionState>,
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl LanDropShutdown {
+    pub fn close(&self) {
+        self.state.close();
+        if let Ok(worker) = self.worker.lock()
+            && let Some(worker) = worker.as_ref()
+        {
+            worker.thread().unpark();
         }
     }
-    None
+
+    pub fn is_closed(&self) -> bool {
+        self.state
+            .network
+            .lock()
+            .is_ok_and(|state| state.listener.is_none())
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.state.finished.load(Ordering::Acquire)
+    }
+
+    /// Joins the accept loop and its admitted callbacks. Call only off the UI's modal-close path.
+    pub fn drain(&self) {
+        self.close();
+        let worker = self.worker.lock().ok().and_then(|mut worker| worker.take());
+        if let Some(worker) = worker
+            && worker.join().is_err()
+        {
+            tracing::warn!("LAN drop listener worker panicked");
+        }
+    }
 }
 
 fn run_accept_loop(
-    listener: TcpListener,
+    state: Arc<SessionState>,
     expected_token: String,
     expires_at: Instant,
-    stop_flag: Arc<AtomicBool>,
-    running_flag: Arc<AtomicBool>,
-    shared_clip: Arc<Mutex<Option<LanSharedClip>>>,
     callback: LanDropReceiveCallback,
 ) {
-    let active_conns = Arc::new(AtomicUsize::new(0));
-    while !stop_flag.load(Ordering::Acquire) && Instant::now() < expires_at {
-        match listener.accept() {
-            Ok((mut stream, peer)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
-
-                if !is_lan_peer_allowed(peer.ip()) {
-                    let _ = write_http_response(
-                        &mut stream,
-                        403,
-                        "Forbidden",
-                        "text/plain; charset=utf-8",
-                        b"LAN peers only",
-                    );
-                    continue;
+    let mut workers: [Option<JoinHandle<()>>; MAX_LAN_DROP_CONCURRENT_CONNS] =
+        std::array::from_fn(|_| None);
+    while !state.stopped.load(Ordering::Acquire) && Instant::now() < expires_at {
+        for (idx, worker) in workers.iter_mut().enumerate() {
+            if worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Ok(mut network) = state.network.lock() {
+                    network.clients[idx].take();
                 }
-                let Some(slot_guard) = try_acquire_conn_slot(&active_conns) else {
+                if let Some(worker) = worker.take()
+                    && worker.join().is_err()
+                {
+                    tracing::warn!("LAN drop connection worker panicked");
+                }
+            }
+        }
+        let Ok(mut network) = state.network.lock() else {
+            break;
+        };
+        let Some(listener) = network.listener.as_ref() else {
+            break;
+        };
+        if let Ok((stream, peer)) = listener.accept() {
+            if let Some(idx) = workers.iter().position(Option::is_none) {
+                match stream.try_clone() {
+                    Ok(control_socket) => {
+                        network.clients[idx] = Some(control_socket);
+                        drop(network);
+                        match spawn_connection(
+                            stream,
+                            peer,
+                            Arc::clone(&state),
+                            expected_token.clone(),
+                            expires_at,
+                            Arc::clone(&callback),
+                        ) {
+                            Ok(worker) => workers[idx] = Some(worker),
+                            Err(err) => {
+                                if let Ok(mut network) = state.network.lock() {
+                                    network.clients[idx].take();
+                                }
+                                tracing::warn!(error = %err, "LAN drop connection worker unavailable");
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "LAN drop connection control unavailable")
+                    }
+                }
+            } else {
+                // An overloaded peer cannot delay shutdown or occupy an additional worker.
+                let mut stream = stream;
+                if stream.set_nonblocking(true).is_ok() {
                     let _ = write_http_response(
                         &mut stream,
                         503,
@@ -325,49 +395,68 @@ fn run_accept_loop(
                         "text/plain; charset=utf-8",
                         b"Too many concurrent LAN drop connections",
                     );
-                    continue;
-                };
-
-                let tok = expected_token.clone();
-                let shared = Arc::clone(&shared_clip);
-                let cb = Arc::clone(&callback);
-                let conn_stop = Arc::clone(&stop_flag);
-                let _ = stream.set_read_timeout(Some(STREAM_POLL_READ_TIMEOUT));
-                let spawn_res = thread::Builder::new()
-                    .name("cbx-lan-conn".to_owned())
-                    .spawn(move || {
-                        let _guard = slot_guard;
-                        let deadline = Instant::now() + MAX_LAN_CONN_TOTAL_DURATION;
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            handle_http_connection(
-                                &mut stream,
-                                &tok,
-                                &shared,
-                                &cb,
-                                deadline,
-                                &conn_stop,
-                            );
-                        }));
-                    });
-                if spawn_res.is_err() {
-                    // Thread spawn failure drops `slot_guard` automatically; ignore connection.
                 }
-            }
-            Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                if now >= expires_at || stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                let remaining = expires_at.saturating_duration_since(now);
-                thread::park_timeout(remaining.min(ACCEPT_POLL_INTERVAL));
-            }
-            Err(_) => {
-                thread::park_timeout(ACCEPT_POLL_INTERVAL);
+                drop(stream);
+                drop(network);
+                continue;
             }
         }
+        drop(network);
+        thread::park_timeout(
+            expires_at
+                .saturating_duration_since(Instant::now())
+                .min(ACCEPT_POLL_INTERVAL),
+        );
     }
-    drop(listener);
-    running_flag.store(false, Ordering::Release);
+
+    state.close();
+    for worker in workers.into_iter().flatten() {
+        if worker.join().is_err() {
+            tracing::warn!("LAN drop connection worker panicked");
+        }
+    }
+    state.finished.store(true, Ordering::Release);
+}
+
+fn spawn_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<SessionState>,
+    token: String,
+    expires_at: Instant,
+    callback: LanDropReceiveCallback,
+) -> std::io::Result<JoinHandle<()>> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(STREAM_POLL_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(STREAM_IO_TIMEOUT))?;
+    thread::Builder::new()
+        .name("cbx-lan-conn".to_owned())
+        .spawn(move || {
+            if !state.stopped.load(Ordering::Acquire) {
+                if is_lan_peer_allowed(peer.ip()) {
+                    let deadline = expires_at.min(Instant::now() + MAX_LAN_CONN_TOTAL_DURATION);
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        handle_http_connection(
+                            &mut stream,
+                            &token,
+                            &state.shared_clip,
+                            &callback,
+                            deadline,
+                            &state.stopped,
+                        );
+                    }));
+                } else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        "text/plain; charset=utf-8",
+                        b"LAN peers only",
+                    );
+                }
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+        })
 }
 
 #[cfg(test)]
@@ -400,6 +489,112 @@ mod tests {
         let status_line = head.lines().next()?;
         let code = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
         Some((code, &raw[split + 4..]))
+    }
+
+    fn loopback_config(ttl: Duration) -> LanDropConfig {
+        LanDropConfig {
+            bind_ip: "127.0.0.1".to_owned(),
+            ttl,
+            ..LanDropConfig::default()
+        }
+    }
+
+    #[test]
+    fn stop_closes_accepted_socket_before_blocked_ingestion_finishes() -> TestResult {
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let wait_release = Mutex::new(wait_release);
+        let mut server =
+            LanDropServer::start(loopback_config(Duration::from_secs(30)), move |_| {
+                entered
+                    .send(())
+                    .map_err(|_| LanDropIngestError::Rejected("fixture closed".into()))?;
+                wait_release
+                    .lock()
+                    .map_err(|_| LanDropIngestError::Rejected("fixture unavailable".into()))?
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| LanDropIngestError::Rejected("fixture timed out".into()))
+            })?;
+        let address = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        let mut client = TcpStream::connect(address)?;
+        client.set_read_timeout(Some(Duration::from_millis(500)))?;
+        write!(
+            client,
+            "POST /d/{}/text HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+            server.token()
+        )?;
+        wait_entered.recv_timeout(Duration::from_secs(2))?;
+
+        server.stop();
+        server.stop();
+        let accepted_is_closed = socket_closed(&mut client);
+        let listener_is_closed =
+            TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err();
+        let callback_still_blocked = !shutdown.is_finished();
+        release.send(())?;
+        shutdown.drain();
+
+        assert!(accepted_is_closed);
+        assert!(listener_is_closed);
+        assert!(
+            callback_still_blocked,
+            "closing the sockets must not wait for the callback"
+        );
+        assert!(shutdown.is_finished());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_session_closes_partial_upload_and_drops_shared_content() -> TestResult {
+        let mut server = LanDropServer::start(loopback_config(Duration::from_secs(1)), |_| {
+            panic!("partial body must never reach ingestion")
+        })?;
+        let address = server.local_addr();
+        let shutdown = server.shutdown_handle();
+        server.set_shared_clip(Some(LanSharedClip::Text {
+            plain: "synthetic clip".to_owned(),
+        }));
+        let mut client = TcpStream::connect(address)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            client,
+            "POST /d/{}/text HTTP/1.1\r\nContent-Length: 9999\r\n\r\nincomplete",
+            server.token()
+        )?;
+        let mut response = Vec::new();
+        let read = client.read_to_end(&mut response);
+        assert!(
+            read.is_ok()
+                || read.is_err_and(|err| matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                ))
+        );
+        assert!(!response.starts_with(b"HTTP/1.1 200"));
+        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+        shutdown.drain();
+        assert!(
+            shutdown
+                .state
+                .shared_clip
+                .lock()
+                .expect("shared content")
+                .is_none()
+        );
+        server.stop();
+        Ok(())
+    }
+
+    fn socket_closed(stream: &mut TcpStream) -> bool {
+        match stream.read(&mut [0]) {
+            Ok(0) => true,
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+            ),
+            Ok(_) => false,
+        }
     }
 
     #[test]

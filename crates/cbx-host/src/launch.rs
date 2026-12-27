@@ -1,5 +1,6 @@
 //! Process startup and relaunch paths for the desktop binary.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,10 +12,51 @@ use cbx_config::{AppPaths, paths::cli_options};
 use cbx_domain::SingleInstanceWakeup;
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
-pub use cbx_updater::{begin_startup_session, handle_updater_cli_args};
+pub use cbx_updater::{
+    UpdateSessionLock, allows_update_startup_handoff, begin_locked_startup_session,
+    begin_startup_session, handle_updater_cli_args, try_acquire_update_session_lock,
+};
 
 use crate::cli;
 use crate::diagnose;
+
+/// Locks storage before migration and defers migration during update handoffs.
+pub fn prepare_startup_storage(
+    update_handoff: bool,
+) -> Result<(AppPaths, UpdateStartupGuard), cbx_domain::ClipboardXError> {
+    let mut locks = BTreeMap::new();
+    let mut lock_dir = |data_dir: &Path| acquire_startup_root_lock(&mut locks, data_dir);
+    let paths = if update_handoff {
+        let paths = AppPaths::resolve_default()?;
+        lock_dir(&paths.data_dir)?;
+        paths
+    } else {
+        AppPaths::reconcile_startup_migration_and_resolve(lock_dir)?.0
+    };
+    let lock = locks.remove(&paths.data_dir).ok_or_else(|| {
+        cbx_domain::ClipboardXError::config("active storage update session lock is missing")
+    })?;
+    let startup = begin_locked_startup_session(&paths.data_dir, lock);
+    Ok((paths, startup))
+}
+
+fn acquire_startup_root_lock(
+    locks: &mut BTreeMap<PathBuf, UpdateSessionLock>,
+    data_dir: &Path,
+) -> Result<(), cbx_domain::ClipboardXError> {
+    if !locks.contains_key(data_dir) {
+        let lock = try_acquire_update_session_lock(data_dir).ok_or_else(|| {
+            cbx_domain::ClipboardXError::config("data directory update session is unavailable")
+        })?;
+        if !allows_update_startup_handoff() {
+            return Err(cbx_domain::ClipboardXError::config(
+                "invalid ClipboardX update startup request",
+            ));
+        }
+        locks.insert(data_dir.to_owned(), lock);
+    }
+    Ok(())
+}
 
 pub fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -411,6 +453,66 @@ mod relaunch_tests {
     use cbx_platform::PlatformBundle;
 
     use super::*;
+
+    #[test]
+    fn held_update_lock_preserves_the_pending_storage_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use cbx_config::{PendingStorageMigration, StorageLocationConfig, StorageSwitchMode};
+        use std::fs;
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "cbx-startup-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&base)?;
+        let fixture = Fixture(base);
+        let bootstrap = fixture.0.join("ClipboardX");
+        let source = fixture.0.join("source");
+        let target = fixture.0.join("target");
+        fs::create_dir(&source)?;
+        fs::write(source.join("history.db"), b"synthetic history")?;
+        cbx_config::save_storage_location_config_atomic(
+            &bootstrap,
+            &StorageLocationConfig {
+                custom_data_dir: Some(source.clone()),
+                pending_migration: Some(PendingStorageMigration {
+                    from_dir: source.clone(),
+                    to_dir: target.clone(),
+                    target_is_default: false,
+                    mode: StorageSwitchMode::MigrateCurrent,
+                }),
+                ..StorageLocationConfig::default()
+            },
+        )?;
+        let pointer = cbx_config::storage_location_pointer_path(&bootstrap);
+        let saved = fs::read(&pointer)?;
+        let competing =
+            try_acquire_update_session_lock(&target).ok_or("failed to reserve test lock")?;
+        let mut locks = BTreeMap::new();
+        let result = AppPaths::reconcile_and_resolve_with_inputs(
+            cbx_domain::OsKind::Windows,
+            &[],
+            None,
+            |key| (key == "LOCALAPPDATA").then(|| fixture.0.as_os_str().to_owned()),
+            |dir| acquire_startup_root_lock(&mut locks, dir),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(pointer)?, saved);
+        assert_eq!(fs::read(source.join("history.db"))?, b"synthetic history");
+        assert!(!target.join("history.db").exists());
+        drop(locks);
+        drop(competing);
+        assert!(try_acquire_update_session_lock(&target).is_some());
+        Ok(())
+    }
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {

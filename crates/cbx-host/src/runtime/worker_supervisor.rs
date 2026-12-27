@@ -91,10 +91,17 @@ impl<Msg: Send + 'static> ActorWeakSender<Msg> {
 /// Tracks `needs_respawn` atomically so idle UI heartbeats can check health in O(1) without
 /// locking and automatically respawn the worker once OS thread quota recovers, while
 /// [`Self::ensure_running`] provides a fail-closed gate for security-critical callers.
+#[derive(Default)]
+struct WorkerLifecycle {
+    closed: bool,
+    completion: Option<Receiver<()>>,
+}
+
 pub struct SelfHealingActor<Msg, Deps> {
     deps: Arc<Mutex<Option<Deps>>>,
     tx: Arc<Mutex<Option<Sender<Msg>>>>,
     needs_respawn: Arc<AtomicBool>,
+    lifecycle: Arc<Mutex<WorkerLifecycle>>,
 }
 
 impl<Msg, Deps> Clone for SelfHealingActor<Msg, Deps> {
@@ -103,6 +110,7 @@ impl<Msg, Deps> Clone for SelfHealingActor<Msg, Deps> {
             deps: Arc::clone(&self.deps),
             tx: Arc::clone(&self.tx),
             needs_respawn: Arc::clone(&self.needs_respawn),
+            lifecycle: Arc::clone(&self.lifecycle),
         }
     }
 }
@@ -113,6 +121,7 @@ impl<Msg, Deps> Default for SelfHealingActor<Msg, Deps> {
             deps: Arc::new(Mutex::new(None)),
             tx: Arc::new(Mutex::new(None)),
             needs_respawn: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(Mutex::new(WorkerLifecycle::default())),
         }
     }
 }
@@ -139,6 +148,46 @@ where
         }
     }
 
+    /// Stores dependencies without creating an idle worker.
+    pub fn attach(&self, deps: Deps) {
+        if let Ok(state) = self.lifecycle.lock()
+            && !state.closed
+            && let Ok(mut slot) = self.deps.lock()
+        {
+            *slot = Some(deps);
+        }
+    }
+
+    /// Closes admission and wakes the actor by disconnecting the last sender.
+    pub fn close(&self) {
+        let mut state = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.closed = true;
+        if let Ok(mut slot) = self.tx.lock() {
+            slot.take();
+        }
+        self.needs_respawn.store(false, Ordering::Release);
+    }
+
+    pub fn wait_until_stopped(&self) {
+        self.close();
+        let completion = self
+            .lifecycle
+            .lock()
+            .ok()
+            .and_then(|mut state| state.completion.take());
+        if let Some(completion) = completion {
+            let _ = completion.recv();
+        }
+    }
+
+    /// Wakes a running worker without ever spawning it.
+    pub fn send_existing(&self, msg: Msg) -> bool {
+        self.weak_sender().try_send(msg)
+    }
+
     pub fn attach_and_start<L, E>(&self, name: &str, deps: Deps, run_loop: L, on_err: E)
     where
         L: FnOnce(Deps, Receiver<Msg>) + Send + 'static,
@@ -163,12 +212,20 @@ where
         S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
         E: FnOnce(&Deps, &std::io::Error),
     {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return;
+        };
+        if lifecycle.closed {
+            return;
+        }
         if let Ok(mut slot) = self.deps.lock() {
             *slot = Some(deps.clone());
         }
         let (tx, rx) = mpsc::channel();
         let deps_for_thread = deps.clone();
-        match spawn_worker(Box::new(move || run_loop(deps_for_thread, rx))) {
+        match spawn_observed_worker(&mut lifecycle, spawn_worker, move || {
+            run_loop(deps_for_thread, rx)
+        }) {
             Ok(()) => {
                 if let Ok(mut slot) = self.tx.lock() {
                     *slot = Some(tx);
@@ -198,6 +255,16 @@ where
         L: FnOnce(Deps, Receiver<Msg>) + Send + 'static,
         S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| std::io::Error::other("actor lifecycle poisoned"))?;
+        if lifecycle.closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "supervised actor closed",
+            ));
+        }
         let mut slot = self
             .tx
             .lock()
@@ -212,7 +279,7 @@ where
             ));
         };
         let (tx, rx) = mpsc::channel();
-        spawn_worker(Box::new(move || run_loop(deps, rx)))?;
+        spawn_observed_worker(&mut lifecycle, spawn_worker, move || run_loop(deps, rx))?;
         *slot = Some(tx);
         self.needs_respawn.store(false, Ordering::Release);
         Ok(())
@@ -237,6 +304,12 @@ where
         S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
         E: FnOnce(&Deps, &std::io::Error),
     {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.closed {
+            return false;
+        }
         let mut msg = Some(msg);
         if let Ok(mut slot) = self.tx.lock()
             && let Some(existing) = slot.as_ref()
@@ -259,7 +332,9 @@ where
         };
         let (tx, rx) = mpsc::channel();
         let deps_for_thread = deps.clone();
-        match spawn_worker(Box::new(move || run_loop(deps_for_thread, rx))) {
+        match spawn_observed_worker(&mut lifecycle, spawn_worker, move || {
+            run_loop(deps_for_thread, rx)
+        }) {
             Ok(()) => {
                 let delivered = tx.send(pending).is_ok();
                 if delivered {
@@ -294,6 +369,12 @@ where
         L: FnOnce(Deps, Receiver<Msg>) + Send + 'static,
         S: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
+        let Ok(mut lifecycle) = self.lifecycle.lock() else {
+            return false;
+        };
+        if lifecycle.closed {
+            return false;
+        }
         if !self.needs_respawn.load(Ordering::Acquire) {
             return false;
         }
@@ -308,7 +389,7 @@ where
             return false;
         };
         let (tx, rx) = mpsc::channel();
-        match spawn_worker(Box::new(move || run_loop(deps, rx))) {
+        match spawn_observed_worker(&mut lifecycle, spawn_worker, move || run_loop(deps, rx)) {
             Ok(()) => {
                 *slot = Some(tx);
                 self.needs_respawn.store(false, Ordering::Release);
@@ -324,10 +405,57 @@ where
     }
 }
 
+fn spawn_observed_worker(
+    lifecycle: &mut WorkerLifecycle,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    let (done, completion) = mpsc::channel();
+    spawn(Box::new(move || {
+        let _completion_guard = done;
+        run();
+    }))?;
+    lifecycle.completion = Some(completion);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn closing_supervisor_disables_signal_and_heartbeat_respawn() {
+        let actor = SelfHealingActor::<u32, ()>::new_unattached();
+        let (exited, wait_exited) = mpsc::channel();
+        actor.attach_and_start(
+            "test-close-supervisor",
+            (),
+            move |(), receiver| {
+                while receiver.recv().is_ok() {}
+                let _ = exited.send(());
+            },
+            |_, err| panic!("worker failed to start: {err}"),
+        );
+        let weak = actor.weak_sender();
+        assert!(weak.try_send(1));
+        actor.close();
+        actor.close();
+        actor.wait_until_stopped();
+        assert!(
+            wait_exited
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok()
+        );
+        assert!(!weak.try_send(2));
+        assert!(!actor.needs_respawn());
+        assert!(!actor.poll_health("test-close-supervisor", |(), _| unreachable!()));
+        assert!(
+            actor
+                .ensure_running("test-close-supervisor", |(), _| unreachable!())
+                .is_err()
+        );
+    }
 
     #[test]
     fn counterexample_self_healing_actor_recovers_via_idle_poll_without_external_signals() {

@@ -27,7 +27,22 @@ impl AppRuntime {
             set.insert(id);
         }
         self.notify_ui(UiEvent::HistoryUpdated);
-        self.ocr_worker.enqueue(id);
+        if !self.ocr_worker.enqueue(id)
+            && let Ok(mut set) = self.ocr_in_flight.lock()
+        {
+            set.remove(&id);
+            self.notify_ui(UiEvent::HistoryUpdated);
+        }
+    }
+
+    pub(super) fn shutdown_ocr(&self) {
+        self.ocr_plugins.cancel();
+        if !self.ocr_worker.shutdown() {
+            tracing::warn!("OCR worker shutdown was not confirmed");
+        }
+        if let Ok(mut set) = self.ocr_in_flight.lock() {
+            set.clear();
+        }
     }
 
     pub fn is_ocr_running(&self, id: ClipItemId) -> bool {
