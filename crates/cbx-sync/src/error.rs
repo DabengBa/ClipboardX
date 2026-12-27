@@ -32,6 +32,16 @@ pub enum SyncError {
         retry_after_secs: u64,
         message: String,
     },
+    /// A WebDAV operation exceeded its timeout.
+    RemoteTimeout,
+    /// A Multi-Status response reports a failure for a resource or required property.
+    RemotePartial {
+        status: u16,
+        property: bool,
+        resource_index: usize,
+    },
+    /// A write may have reached the server, and read-back did not confirm it.
+    RemoteWriteUnknown,
     /// QR Code capacity, encoding, or PNG rasterization error.
     QrEncode(String),
     /// LAN quick-drop socket binding or payload validation failure.
@@ -82,6 +92,19 @@ impl fmt::Display for SyncError {
                 f,
                 "WebDAV rate limited (retry after {retry_after_secs}s): {message}"
             ),
+            Self::RemoteTimeout => f.write_str("WebDAV request timed out"),
+            Self::RemotePartial {
+                status,
+                property,
+                resource_index,
+            } => {
+                let kind = if *property { "property" } else { "resource" };
+                write!(
+                    f,
+                    "WebDAV listing incomplete: response #{resource_index}, {kind} HTTP {status}"
+                )
+            }
+            Self::RemoteWriteUnknown => f.write_str("WebDAV write result is unknown"),
             Self::QrEncode(msg) => write!(f, "QR encoding error: {msg}"),
             Self::LanDrop(msg) => write!(f, "LAN quick-drop error: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid sync configuration: {msg}"),
@@ -128,6 +151,9 @@ impl From<SyncError> for ClipboardXError {
             } => Self::Storage(StorageError::blob_io(format!(
                 "WebDAV rate limited (retry after {retry_after_secs}s): {message}"
             ))),
+            SyncError::RemotePartial { .. }
+            | SyncError::RemoteWriteUnknown
+            | SyncError::RemoteTimeout => Self::Storage(StorageError::blob_io(err.to_string())),
             SyncError::QrEncode(msg) => Self::validation(msg),
             SyncError::LanDrop(msg) => Self::validation(msg),
             SyncError::InvalidConfig(msg) => Self::config(msg),

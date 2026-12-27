@@ -14,15 +14,19 @@ fn propfind_xml_parser_handles_diverse_webdav_namespace_dialects() {
                     <D:href>/dav/ClipboardX-Sync/nodes/0123456789abcdef.cxs</D:href>
                 </D:response>
                 <d:response xmlns:d="DAV:">
-                    <d:href>https://cloud.example.com/remote.php/dav/files/user/ClipboardX-Sync/nodes/fedcba9876543210.cxs</d:href>
+                    <d:href>https://cloud.example.com/dav/ClipboardX-Sync/nodes/fedcba9876543210.cxs</d:href>
                 </d:response>
                 <response>
-                    <href>/ClipboardX-Sync/nodes/subcollection/</href>
+                    <href>/dav/ClipboardX-Sync/nodes/subcollection/</href>
                 </response>
             </D:multistatus>
         "#;
 
-    let names = extract_webdav_propfind_filenames(sample_xml, "nodes");
+    let names = extract_webdav_propfind_filenames(
+        sample_xml,
+        "https://cloud.example.com/dav/ClipboardX-Sync/nodes/",
+    )
+    .unwrap();
     assert_eq!(
         names,
         vec![
@@ -222,7 +226,11 @@ fn counterexample_propfind_entries_extract_etag_mtime_length_and_skip_collection
                 </d:response>
             </D:multistatus>
         "#;
-    let entries = extract_webdav_propfind_entries(sample_xml, "nodes");
+    let entries = extract_webdav_propfind_entries(
+        sample_xml,
+        "https://cloud.example.com/dav/ClipboardX-Sync/nodes/",
+    )
+    .unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].name, "node-a.cxs");
     assert_eq!(entries[0].etag.as_deref(), Some("\"abc-123\""));
@@ -237,13 +245,14 @@ fn counterexample_propfind_entries_extract_etag_mtime_length_and_skip_collection
 }
 
 fn propfind_against_loopback(
-    response: &'static str,
+    response: &str,
 ) -> Result<Result<Vec<RemoteFileMeta>, SyncError>, Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener};
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
+    let response = response.to_owned();
     let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -359,4 +368,193 @@ fn property_parse_retry_after_secs_always_clamps_to_safe_bounds() {
         Ok(())
     });
     assert!(result.is_ok(), "proptest failed: {result:?}");
+}
+
+fn directory_http_response(body: &str, extra_headers: &str) -> String {
+    format!(
+        "HTTP/1.1 207 Multi-Status\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn propfind_multistatus_rejects_failed_resources_and_truncated_xml()
+-> Result<(), Box<dyn std::error::Error>> {
+    let good = "<d:response><d:href>/dav/ClipboardX-Sync/nodes/good.cxs</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>";
+    let open = r#"<d:multistatus xmlns:d="DAV:">"#;
+    let denied = "<d:response><d:href>/dav/ClipboardX-Sync/nodes/private/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>";
+    let mixed = directory_http_response(&format!("{open}{good}{denied}</d:multistatus>"), "");
+    let failure = propfind_against_loopback(&mixed)?.unwrap_err();
+    assert!(matches!(failure, SyncError::Unauthorized(_)));
+    assert!(!failure.to_string().contains("private"));
+    let limited = "<d:response><d:href>/dav/ClipboardX-Sync/nodes/</d:href><d:status>HTTP/1.1 429 Too Many Requests</d:status></d:response>";
+    for errors in [format!("{limited}{denied}"), format!("{denied}{limited}")] {
+        let body = format!("{open}{good}{errors}</d:multistatus>");
+        let response = directory_http_response(&body, "Retry-After: 81\r\n");
+        assert!(matches!(
+            propfind_against_loopback(&response)?,
+            Err(SyncError::Unauthorized(_))
+        ));
+    }
+    let truncated = directory_http_response(&format!("{open}{good}"), "");
+    assert!(matches!(
+        propfind_against_loopback(&truncated)?,
+        Err(SyncError::Transport(_))
+    ));
+    let empty = directory_http_response(r#"<d:multistatus xmlns:d="DAV:"/>"#, "");
+    assert_eq!(
+        propfind_against_loopback(&empty)??,
+        Vec::<RemoteFileMeta>::new()
+    );
+    Ok(())
+}
+
+#[test]
+fn propfind_requires_valid_resource_identity_and_property_outcomes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let request = "https://dav.example.test/team/nodes/";
+    let root =
+        |content: &str| format!(r#"<d:multistatus xmlns:d="DAV:">{content}</d:multistatus>"#);
+    let make_response = |href: &str, content: &str| {
+        root(&format!(
+            "<d:response><d:href>{href}</d:href>{content}</d:response>"
+        ))
+    };
+    let property = |code: u16, name: &str| {
+        format!(
+            "<d:propstat><d:prop><d:{name}/></d:prop><d:status>HTTP/1.1 {code} status</d:status></d:propstat>"
+        )
+    };
+    let ok = property(200, "resourcetype");
+    let optional_missing = property(404, "getetag");
+    let success = make_response("/team/nodes/a.cxs", &format!("{ok}{optional_missing}"));
+    assert_eq!(
+        extract_webdav_propfind_filenames(&success, request)?,
+        ["a.cxs"]
+    );
+    for bad in [
+        make_response("/other/nodes/a.cxs", &ok),
+        make_response("https://evil.example.test/team/nodes/a.cxs", &ok),
+        make_response("/team/nodes/%2E%2E", &ok),
+        make_response("/team/nodes/deeper/a.cxs", &ok),
+        make_response("/team/nodes/a.cxs<!-- boundary -->/extra", &ok),
+        make_response(
+            "/team/nodes/a.cxs",
+            r#"<foreign:propstat xmlns:foreign="urn:foreign"><d:status>HTTP/1.1 403 Forbidden</d:status></foreign:propstat>"#,
+        ),
+        make_response(
+            "/team/nodes/a.cxs",
+            "<d:status>HTTP/1.1 200 OK<!-- boundary -->403</d:status>",
+        ),
+        make_response("/team/nodes/a.cxs<![CDATA[/extra]]>", &ok),
+        make_response("/team/nodes/a.cxs", &optional_missing),
+        make_response(
+            "/team/nodes/a.cxs",
+            &format!("{}{optional_missing}", property(404, "resourcetype")),
+        ),
+        make_response(
+            "/team/nodes/a.cxs",
+            &format!("{ok}{}", property(423, "getetag")),
+        ),
+    ] {
+        assert!(
+            extract_webdav_propfind_entries(&bad, request).is_err(),
+            "{bad}"
+        );
+    }
+    let incomplete = make_response(
+        "/team/nodes/unpublished-secret.cxs",
+        &format!(
+            "{}{optional_missing}",
+            property(200, "temporary").replace("<d:temporary/>", "")
+        ),
+    );
+    let failure = extract_webdav_propfind_entries(&incomplete, request).unwrap_err();
+    assert_eq!(
+        failure,
+        SyncError::RemotePartial {
+            status: 404,
+            property: true,
+            resource_index: 1
+        }
+    );
+    assert!(!failure.to_string().contains("unpublished-secret"));
+    assert!(extract_webdav_propfind_entries(&root("garbage"), request).is_err());
+    assert!(
+        extract_webdav_propfind_entries(
+            &make_response(
+                "/team/nodes/a.cxs",
+                r#"<x:status xmlns:x="urn:foreign">HTTP/1.1 403 Forbidden</x:status>"#
+            ),
+            request
+        )
+        .is_err()
+    );
+    let rate_limited = make_response(
+        "/dav/ClipboardX-Sync/nodes/a.cxs",
+        &property(503, "resourcetype"),
+    );
+    assert!(matches!(
+        propfind_against_loopback(&directory_http_response(
+            &rate_limited,
+            "Retry-After: 81\r\n"
+        ))?,
+        Err(SyncError::RateLimited {
+            retry_after_secs: 81,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn retry_after_http_dates_and_overflow() -> Result<(), Box<dyn std::error::Error>> {
+    let now = OffsetDateTime::parse("Sun, 06 Nov 1994 08:49:00 GMT", &Rfc2822)?;
+    for value in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(parse_retry_after_at(Some(value), now), 37, "{value}");
+    }
+    assert_eq!(
+        parse_retry_after_at(Some("Sun, 06 Nov 1994 08:48:37 GMT"), now),
+        1
+    );
+    assert_eq!(
+        parse_retry_after_at(Some("9999999999999999999999"), now),
+        3600
+    );
+    Ok(())
+}
+
+#[test]
+fn read_timeout_reports_a_sanitized_transport_class() -> Result<(), Box<dyn std::error::Error>> {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/token-canary", listener.local_addr()?);
+    let worker = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept()?;
+        std::thread::sleep(Duration::from_millis(250));
+        Ok::<_, std::io::Error>(())
+    });
+    let mut transport = WebDavTransport::new(
+        endpoint,
+        "user-canary",
+        Zeroizing::new("password-canary".into()),
+        "collection-canary",
+    )?;
+    transport.agent = Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_millis(100)))
+        .build()
+        .into();
+    let result = transport.exists("resource-canary");
+    worker.join().map_err(|_| "test server panicked")??;
+    let error = result.unwrap_err();
+    assert_eq!(error, SyncError::RemoteTimeout);
+    assert!(!error.to_string().contains("canary"));
+    Ok(())
 }

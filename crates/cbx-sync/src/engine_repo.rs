@@ -151,23 +151,21 @@ pub(super) fn verify_key_against_existing_repository_objects(
                 )
             });
     }
-    if let Ok(node_files) = transport.list_dir_files("nodes") {
-        for file in node_files.into_iter().take(8) {
-            let Some(node_id) = file.strip_suffix(".cxs") else {
-                continue;
-            };
-            let rel = format!("nodes/{node_id}.cxs");
-            if let Some(sealed) = transport.get_optional_bounded(&rel, MAX_WEBDAV_MANIFEST_BYTES)? {
-                let aad = format!("node:{node_id}");
-                return open_e2ee_payload(master_key, aad.as_bytes(), &sealed)
-                    .map(|_| ())
-                    .map_err(|_| {
-                        SyncError::InvalidPassphrase(
-                            "E2EE passphrase does not match the existing remote repository (node manifest)"
-                                .to_owned(),
-                        )
-                    });
-            }
+    for file in transport.list_dir_files("nodes")?.into_iter().take(8) {
+        let Some(node_id) = file.strip_suffix(".cxs") else {
+            continue;
+        };
+        let rel = format!("nodes/{node_id}.cxs");
+        if let Some(sealed) = transport.get_optional_bounded(&rel, MAX_WEBDAV_MANIFEST_BYTES)? {
+            let aad = format!("node:{node_id}");
+            return open_e2ee_payload(master_key, aad.as_bytes(), &sealed)
+                .map(|_| ())
+                .map_err(|_| {
+                    SyncError::InvalidPassphrase(
+                        "E2EE passphrase does not match the existing remote repository (node manifest)"
+                            .to_owned(),
+                    )
+                });
         }
     }
     Err(SyncError::InvalidPassphrase(

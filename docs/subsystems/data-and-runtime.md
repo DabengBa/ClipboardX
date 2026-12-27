@@ -21,7 +21,8 @@
 - **密码保险箱与主密钥**：[VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 初始化或信封写失败时清理新建 `vault.db`/WAL/SHM；[aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 口令下限 8 字节；[fs_atomic.rs](../../crates/cbx-config/src/fs_atomic.rs) 在 Unix 用 `0o600`、Windows 用 owner-only ACL。[FileMasterKeyMigration::resolve](../../crates/cbx-storage/src/keyring.rs) 以 create-if-absent 发布 `.master.key`，并发失败方重读获胜密钥而不覆盖；凭据清除失败必须向上报错（`NotFound` 视为已清除）。
 - **图像解码与查询上限**：图像解码统一走 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 后置过滤使用有界 overfetch；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载避免 N+1 查询。
 - **WebDAV 同步与凭据保存**：
-  - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 仅在 `404`/`405`/`501` 时回退根清单，限流、鉴权失败或读体失败严禁折为空目录；不缓存进程期 `ensured_dirs` 跳过 `MKCOL`；`test_connection` 执行真实写探测并清理；
+  - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 仅在外层 `404`/`405`/`501` 或完整空目录时由上层核对根清单。`207` 按完整目录身份校验资源和属性状态，允许有成功属性的可选属性缺失，遇到失败资源、必需属性失败、无效或截断 XML 时拒绝整份结果。诊断记录响应序号与状态类别，隐藏远端地址、认证和原始报文。鉴权拒绝优先于同一响应的可重试状态；不缓存进程期 `ensured_dirs` 跳过 `MKCOL`；`test_connection` 执行真实写探测并清理；
+  - 写请求结果不明时，使用有界读取核对同一路径的密封字节。首次核对不能确认时保留待上传水位，下一轮先验证已发布的节点清单，再决定是否重传。HTTP 退避支持秒数和 HTTP 日期。
   - [verify_existing_repository_meta](../../crates/cbx-sync/src/engine.rs) 在 `repo_meta.json` 存在而 `key_check.cxs` 缺失时，先认证已有加密对象证明口令，再以 `put_bytes_if_absent` 补写；`compact_local_batches_if_needed` 错误严禁吞掉；
   - [同步提交](../../crates/cbx-sync/src/engine_commit.rs) 分别维护正常拉取水位与分组时钟回放水位。只有所有回放批次都已确认才在同一事务内清除待办和回放水位；仓库换代与旧水位清理同事务。预算截断保留已确认前缀。[同步状态](../../crates/cbx-sync/src/status.rs) 仅在全部完成时刷新成功时间，旧状态文件缺少终态字段时仍可读取。
   - [引擎队列](../../crates/cbx-engine/src/actor_queue.rs) 在工作执行期间保留字节预算。有回执的工作先消费请求载荷并释放该请求的预留，再发送结果。调用方收到结果后可立即再次使用已释放的预算。

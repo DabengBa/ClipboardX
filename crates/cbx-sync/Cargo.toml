@@ -21,9 +21,11 @@ hex.workspace = true
 hkdf.workspace = true
 image.workspace = true
 rand.workspace = true
+roxmltree = "0.21.3"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+time = { version = "0.3", features = ["parsing"] }
 tracing.workspace = true
 ureq.workspace = true
 zeroize.workspace = true

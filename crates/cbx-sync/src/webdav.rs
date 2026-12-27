@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use ureq::Agent;
 use ureq::Proxy;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -54,13 +55,63 @@ pub enum ConditionalGetResult {
 
 /// Parses an HTTP `Retry-After` response header into a bounded backoff duration in seconds.
 pub fn parse_retry_after_secs(raw: Option<&str>) -> u64 {
+    parse_retry_after_at(raw, OffsetDateTime::now_utc())
+}
+
+fn parse_retry_after_at(raw: Option<&str>, now: OffsetDateTime) -> u64 {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_RATE_LIMIT_RETRY_SECS;
     };
-    if let Ok(secs) = text.parse::<u64>() {
-        return secs.clamp(MIN_RATE_LIMIT_RETRY_SECS, MAX_RATE_LIMIT_RETRY_SECS);
+    let secs = if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse::<u64>().unwrap_or(u64::MAX)
+    } else if let Some(deadline) = parse_http_date(text, now) {
+        u64::try_from((deadline - now).whole_seconds()).unwrap_or(0)
+    } else {
+        return DEFAULT_RATE_LIMIT_RETRY_SECS;
+    };
+    secs.clamp(MIN_RATE_LIMIT_RETRY_SECS, MAX_RATE_LIMIT_RETRY_SECS)
+}
+
+fn parse_http_date(text: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    if text.ends_with(" GMT")
+        && let Ok(date) = OffsetDateTime::parse(text, &Rfc2822)
+    {
+        return Some(date);
     }
-    DEFAULT_RATE_LIMIT_RETRY_SECS
+    // Obsolete dates use either a two-digit year or an asctime layout.
+    let fields: Vec<_> = text.split_ascii_whitespace().take(6).collect();
+    let normalized = match fields.as_slice() {
+        [weekday, date, time, "GMT"] if weekday.ends_with(',') => {
+            let mut parts = date.split('-');
+            let (day, month, year) = (parts.next()?, parts.next()?, parts.next()?);
+            if year.len() != 2 || parts.next().is_some() {
+                return None;
+            }
+            let mut year = now.year().div_euclid(100) * 100 + year.parse::<i32>().ok()?;
+            if year > now.year() + 50 {
+                year -= 100;
+            }
+            format!("{day} {month} {year:04} {time} GMT")
+        }
+        [_, month, day, time, year] => format!("{day} {month} {year} {time} GMT"),
+        _ => return None,
+    };
+    OffsetDateTime::parse(&normalized, &Rfc2822).ok()
+}
+
+pub(crate) fn webdav_status_error(op: &str, status: u16, retry_after: Option<&str>) -> SyncError {
+    match status {
+        401 | 403 => SyncError::Unauthorized(format!("{op} HTTP {status}")),
+        423 | 429 | 503 => SyncError::RateLimited {
+            retry_after_secs: parse_retry_after_secs(retry_after),
+            message: format!("{op} HTTP {status}"),
+        },
+        500..=599 if retry_after.is_some() => SyncError::RateLimited {
+            retry_after_secs: parse_retry_after_secs(retry_after),
+            message: format!("{op} HTTP {status}"),
+        },
+        _ => SyncError::Transport(format!("{op} unexpected HTTP {status}")),
+    }
 }
 
 /// Abstract remote byte-object transport supporting E2EE incremental synchronization.
@@ -647,14 +698,7 @@ impl WebDavTransport {
         headers: &ureq::http::HeaderMap,
     ) -> SyncError {
         let retry_after = headers.get("Retry-After").and_then(|v| v.to_str().ok());
-        match status {
-            401 | 403 => SyncError::Unauthorized(format!("{op} HTTP {status}")),
-            429 | 503 => SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("{op} HTTP {status}"),
-            },
-            other => SyncError::Transport(format!("{op} unexpected HTTP {other}")),
-        }
+        webdav_status_error(op, status, retry_after)
     }
 
     fn execute_webdav_request(
@@ -674,16 +718,48 @@ impl WebDavTransport {
         }
         let req = builder
             .body(body)
-            .map_err(|err| SyncError::Transport(format!("build WebDAV {op} failed: {err}")))?;
-        self.agent
-            .run(req)
-            .map_err(|err| SyncError::Transport(format!("WebDAV {op} failed: {err}")))
+            .map_err(|_| SyncError::Transport(format!("cannot build WebDAV {op} request")))?;
+        self.agent.run(req).map_err(|error| match error {
+            _ if method == "PUT" => SyncError::RemoteWriteUnknown,
+            ureq::Error::Timeout(_) => SyncError::RemoteTimeout,
+            _ => SyncError::Transport(format!("WebDAV {op} request failed")),
+        })
+    }
+
+    fn execute_put(
+        &self,
+        op: &str,
+        rel_path: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+    ) -> Result<Option<ureq::http::Response<ureq::Body>>, SyncError> {
+        match self.execute_webdav_request(op, "PUT", url, headers, bytes) {
+            Ok(response)
+                if !matches!(response.status().as_u16(), 202 | 207 | 500 | 502 | 504)
+                    || response.headers().contains_key("Retry-After") =>
+            {
+                Ok(Some(response))
+            }
+            Ok(_) | Err(SyncError::RemoteWriteUnknown) => {
+                // Exact read-back confirms the previously submitted sealed bytes.
+                let readback_limit = bytes.len().min(MAX_WEBDAV_OBJECT_BYTES);
+                match self.get_optional_bounded(rel_path, readback_limit) {
+                    Ok(Some(stored)) if stored == bytes => Ok(None),
+                    Err(error @ (SyncError::Unauthorized(_) | SyncError::RateLimited { .. })) => {
+                        Err(error)
+                    }
+                    _ => Err(SyncError::RemoteWriteUnknown),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn run_mkcol_url(&self, url: &str) -> Result<(), SyncError> {
         let resp = self.execute_webdav_request("MKCOL", "MKCOL", url, &[], &[])?;
         match resp.status().as_u16() {
-            200..=299 | 405 => Ok(()),
+            200 | 201 | 204 | 405 => Ok(()),
             status => Err(Self::map_webdav_error_status(
                 "MKCOL",
                 status,
@@ -815,15 +891,18 @@ impl SyncTransport for WebDavTransport {
         }
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-        let resp = self.execute_webdav_request(
+        let Some(resp) = self.execute_put(
             "PUT",
-            "PUT",
+            &norm,
             &url,
             &[("Content-Type", "application/octet-stream")],
             bytes,
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
         match resp.status().as_u16() {
-            200..=299 => Ok(()),
+            200 | 201 | 204 => Ok(()),
             status => Err(Self::map_webdav_error_status("PUT", status, resp.headers())),
         }
     }
@@ -832,15 +911,18 @@ impl SyncTransport for WebDavTransport {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-        let resp = self.execute_webdav_request(
+        let Some(resp) = self.execute_put(
             "PUT",
-            "PUT",
+            &norm,
             &url,
             &[("Content-Type", "application/octet-stream")],
             bytes,
-        )?;
+        )?
+        else {
+            return Ok(true);
+        };
         match resp.status().as_u16() {
-            200..=299 => Ok(true),
+            200 | 201 | 204 => Ok(true),
             404 | 409 => Ok(false),
             status => Err(Self::map_webdav_error_status("PUT", status, resp.headers())),
         }
@@ -855,18 +937,21 @@ impl SyncTransport for WebDavTransport {
         }
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-        let resp = self.execute_webdav_request(
+        let Some(resp) = self.execute_put(
             "conditional PUT",
-            "PUT",
+            &norm,
             &url,
             &[
                 ("Content-Type", "application/octet-stream"),
                 ("If-None-Match", "*"),
             ],
             bytes,
-        )?;
+        )?
+        else {
+            return Ok(true);
+        };
         match resp.status().as_u16() {
-            200..=299 => Ok(true),
+            200 | 201 | 204 => Ok(true),
             412 => Ok(false),
             status => Err(Self::map_webdav_error_status(
                 "conditional PUT",
@@ -887,7 +972,6 @@ impl SyncTransport for WebDavTransport {
     fn list_dir_entries(&self, rel_dir: &str) -> Result<Vec<RemoteFileMeta>, SyncError> {
         let segments = self.combined_rel_segments(rel_dir)?;
         let dir_url = self.build_url(&segments, true);
-        let dir_leaf = segments.last().map(String::as_str).unwrap_or("");
         let resp = self.execute_webdav_request(
             "PROPFIND",
             "PROPFIND",
@@ -901,13 +985,20 @@ impl SyncTransport for WebDavTransport {
         match resp.status().as_u16() {
             200 | 207 => {
                 let declared_length = response_content_length(resp.headers());
+                let retry_after = resp
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
                 let xml_bytes = read_bounded_body(
                     resp.into_body().into_reader(),
                     declared_length,
                     MAX_WEBDAV_MANIFEST_BYTES,
                 )?;
-                let xml = String::from_utf8_lossy(&xml_bytes);
-                Ok(extract_webdav_propfind_entries(&xml, dir_leaf))
+                let xml = std::str::from_utf8(&xml_bytes).map_err(|_| {
+                    SyncError::Transport("invalid UTF-8 in WebDAV directory response".into())
+                })?;
+                crate::webdav_xml::parse_listing(xml, &dir_url, retry_after.as_deref())
             }
             // Missing collections and servers without PROPFIND use root-manifest discovery.
             404 | 405 | 501 => Ok(Vec::new()),

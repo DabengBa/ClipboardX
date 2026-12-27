@@ -33,9 +33,13 @@ pub(crate) fn read_bounded_body(
     loop {
         let remaining = limit - bytes.len();
         let read_max = remaining.saturating_add(1).min(chunk.len());
-        let count = reader
-            .read(&mut chunk[..read_max])
-            .map_err(|err| SyncError::Transport(format!("read WebDAV body failed: {err}")))?;
+        let count = reader.read(&mut chunk[..read_max]).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                SyncError::RemoteTimeout
+            } else {
+                SyncError::Transport("read WebDAV body failed".into())
+            }
+        })?;
         if count == 0 {
             return Ok(bytes);
         }
