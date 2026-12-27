@@ -244,11 +244,11 @@ fn counterexample_upgraded_diverged_peer_recovers_missing_group_via_one_shot_rep
     let b_id = node_b.sync_oplog().local_sync_node_id().unwrap_or_default();
     let a_cursor = node_legacy
         .sync_oplog()
-        .get_sync_watermark(&format!("sync_remote_seq:{a_id}"))
+        .get_sync_watermark(&format!("sync_v2:fixture:sync_remote_seq:{a_id}"))
         .unwrap_or(0);
     let b_cursor = node_legacy
         .sync_oplog()
-        .get_sync_watermark(&format!("sync_remote_seq:{b_id}"))
+        .get_sync_watermark(&format!("sync_v2:fixture:sync_remote_seq:{b_id}"))
         .unwrap_or(0);
     assert!(a_cursor > 0 && b_cursor > 0);
     assert!(
@@ -288,7 +288,7 @@ fn counterexample_upgraded_diverged_peer_recovers_missing_group_via_one_shot_rep
     assert_eq!(
         upgraded_peer
             .sync_oplog()
-            .get_sync_watermark("sync_group_clock_replay_pending")
+            .get_sync_watermark("sync_v2:fixture:sync_group_clock_replay_pending")
             .unwrap_or(-1),
         0,
         "one-shot group clock replay flag must clear after convergence"

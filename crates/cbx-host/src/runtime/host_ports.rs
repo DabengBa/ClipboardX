@@ -727,36 +727,87 @@ impl SyncService for RuntimeSyncService {
     fn load_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
         self.credentials.load()
     }
-    fn save_credentials(
-        &self,
-        webdav_password: &str,
-        e2ee_passphrase: &[u8],
-    ) -> Result<(), StorageError> {
-        self.credentials.save(webdav_password, e2ee_passphrase)
+    fn save_credentials(&self, request: WebDavSyncRequest) -> Result<(), StorageError> {
+        let scope = cbx_sync::WebDavTransport::identity_for(
+            &request.endpoint_url,
+            &request.username,
+            &request.remote_dir,
+        )
+        .map_err(|error| StorageError::keyring(error.to_string()))?;
+        let Some(_lease) = cbx_sync::WebDavSyncProcessLock::acquire_with_timeout(
+            &self.data_dir,
+            std::time::Duration::from_secs(2),
+        )
+        .map_err(|error| StorageError::keyring(error.to_string()))?
+        else {
+            return Err(StorageError::keyring("synchronization is busy".to_owned()));
+        };
+        self.credentials
+            .save(&scope, &request.password, &request.e2ee_passphrase)
     }
     fn clear_credentials(&self) -> Result<(), StorageError> {
+        let Some(_lease) = cbx_sync::WebDavSyncProcessLock::acquire_with_timeout(
+            &self.data_dir,
+            std::time::Duration::from_secs(2),
+        )
+        .map_err(|error| StorageError::keyring(error.to_string()))?
+        else {
+            return Err(StorageError::keyring("synchronization is busy".to_owned()));
+        };
+        self.credentials.load()?;
         self.credentials.clear()
     }
     fn test_webdav_connection(
         &self,
         endpoint_url: String,
         username: String,
-        password: Zeroizing<String>,
+        mut password: Zeroizing<String>,
         remote_dir: String,
     ) -> Result<(), ClipboardXError> {
+        if password.is_empty() {
+            let scope =
+                cbx_sync::WebDavTransport::identity_for(&endpoint_url, &username, &remote_dir)?;
+            if let Some((saved, _, _)) = self.credentials.load_with_cache(&scope)? {
+                password = saved;
+            }
+        }
         self.engine
             .test_webdav_connection(endpoint_url, username, password, remote_dir)
     }
     fn run_manual_webdav_sync(
         &self,
-        request: WebDavSyncRequest,
+        mut request: WebDavSyncRequest,
     ) -> Result<SyncRunReport, SyncRunFailure> {
-        let seeded_derived_key = self
-            .credentials
-            .load_with_cache()
-            .ok()
-            .flatten()
-            .and_then(|(_, _, key)| key);
+        let map_failure = |err: cbx_sync::SyncError| SyncRunFailure {
+            message: err.to_string(),
+            rate_limit_secs: cbx_sync::extract_rate_limit_secs(&err),
+            completion_status: err.completion_status(),
+        };
+        let mut seeded_derived_key = None;
+        if request.password.is_empty() || request.e2ee_passphrase.is_empty() {
+            let scope = cbx_sync::WebDavTransport::identity_for(
+                &request.endpoint_url,
+                &request.username,
+                &request.remote_dir,
+            )
+            .map_err(map_failure)?;
+            let saved = self
+                .credentials
+                .load_with_cache(&scope)
+                .map_err(|_| map_failure(cbx_sync::SyncError::CredentialsUnreadable))?;
+            if let Some((saved_password, saved_passphrase, cached_key)) = saved {
+                if request.password.is_empty() {
+                    request.password = saved_password;
+                }
+                if request.e2ee_passphrase.is_empty() {
+                    request.e2ee_passphrase = saved_passphrase;
+                    seeded_derived_key = cached_key;
+                }
+            }
+        }
+        if request.e2ee_passphrase.is_empty() {
+            return Err(map_failure(cbx_sync::SyncError::CredentialsAbsent));
+        }
         let exec = self
             .engine
             .sync_webdav_with_options(WebDavSyncOptions {
@@ -765,20 +816,11 @@ impl SyncService for RuntimeSyncService {
                 password: request.password,
                 remote_dir: request.remote_dir,
                 e2ee_passphrase: request.e2ee_passphrase,
-                direction: SyncDirection::Bidirectional,
+                direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::Bidirectional),
                 data_dir: &self.data_dir,
                 seeded_derived_key,
             })
-            .map_err(|err| SyncRunFailure {
-                message: err.to_string(),
-                rate_limit_secs: cbx_sync::extract_rate_limit_secs(&err),
-                completion_status: err.completion_status(),
-            })?;
-        if let Some(ref new_key) = exec.updated_derived_key
-            && let Err(err) = self.credentials.update_cached_derived_key(Some(new_key))
-        {
-            tracing::warn!(error = %err, "failed to cache derived WebDAV sync key");
-        }
+            .map_err(map_failure)?;
         Ok(exec.report)
     }
 }
@@ -835,6 +877,10 @@ impl SyncPort for AppRuntime {
     fn notify_panel_summoned_for_sync(&self) {
         AppRuntime::notify_panel_summoned_for_sync(self);
     }
+    fn notify_sync_recovery(&self) {
+        AppRuntime::notify_sync_recovery(self);
+    }
+
     fn has_in_flight_sync(&self) -> bool {
         AppRuntime::has_in_flight_sync(self)
     }

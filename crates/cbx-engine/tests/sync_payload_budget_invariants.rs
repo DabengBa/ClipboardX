@@ -17,8 +17,8 @@ use std::time::Duration;
 use cbx_domain::{AppConfig, CapturedClipboardEvent, ClipboardPayload, SyncDirection};
 use cbx_engine::{CoreEngine, CoreEngineActor, EngineQueueLimits, WebDavSyncOptions};
 use cbx_sync::{
-    E2eeSyncCoordinator, SyncCommitPlan, SyncError, SyncNetworkPhaseResult, WebDavTransport,
-    checked_budget_sum, checked_estimate_sync_commit_plan_bytes,
+    E2eeSyncCoordinator, SyncCommitPlan, SyncError, SyncNetworkPhaseResult, SyncTransport,
+    WebDavTransport, checked_budget_sum, checked_estimate_sync_commit_plan_bytes,
     estimate_sync_commit_plan_bytes_or_overflow,
 };
 use common::TempDirGuard;
@@ -31,7 +31,6 @@ type DavFileMap = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
 
 const TEST_PASSPHRASE: &[u8] = b"sync-payload-budget-passphrase-2026";
 const REMOTE_DIR: &str = "/cbx-budget";
-const PEER_PREFIX: &str = "sync_remote_seq:";
 
 fn make_text_event(text: &str, ts_ms: i64) -> CapturedClipboardEvent {
     CapturedClipboardEvent {
@@ -287,7 +286,7 @@ fn webdav_opts<'a>(
         remote_dir: REMOTE_DIR.to_owned(),
         e2ee_passphrase: Zeroizing::new(TEST_PASSPHRASE.to_vec()),
         seeded_derived_key: None,
-        direction,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(direction),
     }
 }
 
@@ -303,11 +302,14 @@ fn active_preview_set(dir: &Path) -> Result<BTreeSet<String>, Box<dyn std::error
     Ok(set)
 }
 
-fn peer_watermarks(dir: &Path) -> Result<BTreeMap<String, i64>, Box<dyn std::error::Error>> {
+fn peer_watermarks(
+    dir: &Path,
+    scope: &str,
+) -> Result<BTreeMap<String, i64>, Box<dyn std::error::Error>> {
     let (store, _vault) = open_services(dir)?;
     Ok(store
         .sync_oplog()
-        .list_sync_watermarks_with_prefix(PEER_PREFIX)?)
+        .list_sync_watermarks_with_prefix(&format!("sync_v2:{scope}:sync_remote_seq:"))?)
 }
 
 fn probe_exact_unit_plan_bytes(
@@ -315,17 +317,18 @@ fn probe_exact_unit_plan_bytes(
 ) -> Result<(usize, SyncCommitPlan), Box<dyn std::error::Error>> {
     let probe_dir = TempDirGuard::new("budget_probe")?;
     let (store, _vault) = open_services(probe_dir.path())?;
-    let snapshot = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
-        &store,
-        None,
-        false,
-        SyncDirection::PullOnly,
-    )?;
     let transport = WebDavTransport::new(
         endpoint_url,
         "u",
         Zeroizing::new("p".to_owned()),
         REMOTE_DIR,
+    )?;
+    let snapshot = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
+        &store,
+        transport.watermark_scope(),
+        None,
+        false,
+        SyncDirection::PullOnly,
     )?;
     let mut ephemeral = cbx_sync::SyncRuntimeCache::default();
     let SyncNetworkPhaseResult::ReadyToCommit(plan) =
@@ -385,6 +388,7 @@ fn exact_budget_sync_commit_releases_its_reservation_before_reply() -> TestResul
 #[test]
 fn exact_boundary_b_minus_1_b_and_b_plus_1_for_webdav_and_transport_entrypoints() -> TestResult {
     let dav = LoopbackWebDav::spawn()?;
+    let scope = WebDavTransport::identity_for(&dav.endpoint_url, "u", REMOTE_DIR)?;
     let dir_src = TempDirGuard::new("budget_exact_src")?;
     let src = spawn_actor_with_budget(dir_src.path(), 64 * 1024 * 1024)?;
     let canary_secret = "SECRET_PLAINTEXT_CANARY_9911";
@@ -450,7 +454,7 @@ fn exact_boundary_b_minus_1_b_and_b_plus_1_for_webdav_and_transport_entrypoints(
                 unit_cost
             );
             assert_eq!(active_preview_set(dir_w.path())?.len(), 1);
-            assert!(!peer_watermarks(dir_w.path())?.is_empty());
+            assert!(!peer_watermarks(dir_w.path(), &scope)?.is_empty());
         } else {
             let err_str = res_w.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(
@@ -458,7 +462,7 @@ fn exact_boundary_b_minus_1_b_and_b_plus_1_for_webdav_and_transport_entrypoints(
                 "rejection error must never leak clipboard plaintext"
             );
             assert!(active_preview_set(dir_w.path())?.is_empty());
-            assert!(peer_watermarks(dir_w.path())?.is_empty());
+            assert!(peer_watermarks(dir_w.path(), &scope)?.is_empty());
         }
 
         // 2. Official abstract-transport entrypoint.
@@ -489,7 +493,7 @@ fn exact_boundary_b_minus_1_b_and_b_plus_1_for_webdav_and_transport_entrypoints(
                 unit_cost
             );
             assert_eq!(active_preview_set(dir_t.path())?.len(), 1);
-            assert!(!peer_watermarks(dir_t.path())?.is_empty());
+            assert!(!peer_watermarks(dir_t.path(), &scope)?.is_empty());
         } else {
             let err_str = res_t.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(
@@ -497,7 +501,7 @@ fn exact_boundary_b_minus_1_b_and_b_plus_1_for_webdav_and_transport_entrypoints(
                 "transport rejection error must never leak clipboard plaintext"
             );
             assert!(active_preview_set(dir_t.path())?.is_empty());
-            assert!(peer_watermarks(dir_t.path())?.is_empty());
+            assert!(peer_watermarks(dir_t.path(), &scope)?.is_empty());
         }
     }
 
@@ -616,12 +620,17 @@ fn multi_peer_cumulative_truncation_blocked_writer_and_overflow_rejection() -> T
     // Build the real Stage-2 plan for the new extra batch off-actor, then submit Stage 3 while
     // 6 KiB is already held in-flight on the blocked writer.
     let (snap_store, _v) = open_services(dir_dst.path())?;
-    let snap = E2eeSyncCoordinator::prepare_local_snapshot(&snap_store, None, false)?;
     let transport = WebDavTransport::new(
         &dav.endpoint_url,
         "u",
         Zeroizing::new("p".to_owned()),
         REMOTE_DIR,
+    )?;
+    let snap = E2eeSyncCoordinator::prepare_local_snapshot(
+        &snap_store,
+        transport.watermark_scope(),
+        None,
+        false,
     )?;
     let SyncNetworkPhaseResult::ReadyToCommit(extra_plan) =
         E2eeSyncCoordinator::execute_network_stage_with_budget(

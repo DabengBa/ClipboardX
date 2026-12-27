@@ -9,7 +9,7 @@ use cbx_domain::{
     CANONICAL_MIME_IMAGE_PNG, ClipKind, ClipLifecycleState, FormatTier, SmartSubtype, StorageError,
     SyncOpKind,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use serde_json::Value;
 
@@ -118,6 +118,15 @@ type SyncOplogWindow = (
 );
 
 impl SyncOplogRepo<'_> {
+    /// Returns the durable high sequence of the local oplog.
+    pub fn latest_sync_sequence(&self) -> Result<i64, StorageError> {
+        self.lock_conn()?
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_oplog", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| StorageError::database(format!("read sync sequence: {error}")))
+    }
+
     /// Exports incremental synchronization events from `sync_oplog WHERE seq > after_seq` up to
     /// `limit` oplog rows, coalescing multiple mutations of the same `sync_uuid` into its latest
     /// authoritative state and stripping all OS-specific `NativeRaw` formats.
@@ -127,6 +136,8 @@ impl SyncOplogRepo<'_> {
     pub fn export_sync_events_since(
         &self,
         after_seq: i64,
+        through_seq: i64,
+        confirmed_seq: i64,
         limit: usize,
     ) -> Result<(Vec<SyncBatchEvent>, i64), StorageError> {
         if limit == 0 {
@@ -135,13 +146,14 @@ impl SyncOplogRepo<'_> {
 
         let conn = self.lock_conn()?;
         let (by_uuid, group_events, max_seq) =
-            self.query_sync_oplog_window(&conn, after_seq, limit)?;
+            self.query_sync_oplog_window(&conn, after_seq, through_seq, limit)?;
 
         if by_uuid.is_empty() && group_events.is_empty() {
             return Ok((Vec::new(), max_seq));
         }
 
-        let previously_synced_uuids = self.load_previously_synced_uuids(&conn, &by_uuid)?;
+        let previously_synced_uuids =
+            self.load_previously_synced_uuids(&conn, &by_uuid, confirmed_seq)?;
 
         let mut ordered_entries: Vec<CoalescedOplogEntry> = by_uuid.into_values().collect();
         ordered_entries.sort_by(|a, b| {
@@ -202,20 +214,21 @@ impl SyncOplogRepo<'_> {
         &self,
         conn: &Connection,
         after_seq: i64,
+        through_seq: i64,
         limit: usize,
     ) -> Result<SyncOplogWindow, StorageError> {
         let mut stmt = conn
             .prepare(
                 "SELECT seq, sync_uuid, op_kind, hlc_clock, payload_json, created_at
                  FROM sync_oplog
-                 WHERE seq > ?1
+                 WHERE seq > ?1 AND seq <= ?2
                  ORDER BY seq ASC
-                 LIMIT ?2",
+                 LIMIT ?3",
             )
             .map_err(|err| StorageError::database(format!("prepare export_sync_events: {err}")))?;
 
         let rows = stmt
-            .query_map(params![after_seq, limit as i64], |r| {
+            .query_map(params![after_seq, through_seq, limit as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -294,6 +307,7 @@ impl SyncOplogRepo<'_> {
         &self,
         conn: &Connection,
         by_uuid: &BTreeMap<String, CoalescedOplogEntry>,
+        prior_pushed_seq: i64,
     ) -> Result<BTreeMap<String, bool>, StorageError> {
         // An item is "previously synced" only when an Upsert row for its `sync_uuid` was already
         // covered by the local push watermark in an earlier successful sync run. Later oplog rows
@@ -301,18 +315,6 @@ impl SyncOplogRepo<'_> {
         // on the current window's `saw_upsert`/`latest_op`; newly captured OTP items (Upsert after
         // the watermark) must stay local-only.
         //
-        // Read the watermark through the already-locked `conn` (get_sync_watermark would try to
-        // re-lock the same non-reentrant connection mutex).
-        let prior_pushed_seq: i64 = conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = 'sync_local_pushed_seq'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|err| StorageError::database(format!("read local push watermark: {err}")))?
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(0);
         let mut previously_synced_uuids: BTreeMap<String, bool> = BTreeMap::new();
         if prior_pushed_seq > 0 {
             let mut exists_stmt = conn

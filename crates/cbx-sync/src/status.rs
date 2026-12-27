@@ -234,7 +234,10 @@ pub fn persist_webdav_sync_attempt(
             let mut record =
                 sync_record_from_failure_with_rate_limit(prev_ref, now_ms, trigger, message, rl);
             record.completion_status = status;
-            record.has_more_pending |= status == SyncCompletionStatus::ReconciliationRequired;
+            record.has_more_pending |= matches!(
+                status,
+                SyncCompletionStatus::ReconciliationRequired | SyncCompletionStatus::Busy
+            );
             (record, rl)
         }
     };

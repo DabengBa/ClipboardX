@@ -322,7 +322,7 @@ fn manual_and_background_sync_hit_authoritative_apply_batch_without_blocking_wri
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-123".to_vec()),
-        direction: SyncDirection::PushOnly,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PushOnly),
         data_dir: dir_a.path(),
         seeded_derived_key: None,
     })?;
@@ -344,7 +344,7 @@ fn manual_and_background_sync_hit_authoritative_apply_batch_without_blocking_wri
             password: Zeroizing::new("p".to_owned()),
             remote_dir: "ClipboardX-Sync".to_owned(),
             e2ee_passphrase: Zeroizing::new(b"sync-passphrase-123".to_vec()),
-            direction: SyncDirection::PullOnly,
+            direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PullOnly),
             data_dir: &path_b,
             seeded_derived_key: None,
         })
@@ -379,7 +379,7 @@ fn manual_and_background_sync_hit_authoritative_apply_batch_without_blocking_wri
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-123".to_vec()),
-        direction: SyncDirection::PushOnly,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PushOnly),
         data_dir: dir_a.path(),
         seeded_derived_key: None,
     })?;
@@ -389,7 +389,7 @@ fn manual_and_background_sync_hit_authoritative_apply_batch_without_blocking_wri
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-123".to_vec()),
-        direction: SyncDirection::Bidirectional,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::Bidirectional),
         data_dir: dir_b.path(),
         seeded_derived_key: None,
     })?;
@@ -515,6 +515,9 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
     //    batch seq=20 fails midway -> peer watermark stays pinned at 10 (never 20);
     //    batch seq=30 is not executed for that peer -> peer watermark stays pinned at 10.
     let plan = SyncCommitPlan {
+        watermark_scope: "fixture".to_owned(),
+        push_remaining: false,
+        manifest_watermark_seq: None,
         repo_epoch: 1,
         repo_reset: false,
         replayed_group_clocks: false,
@@ -577,7 +580,7 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
     assert_eq!(
         store
             .sync_oplog()
-            .get_sync_watermark("sync_remote_seq:peer-gap")?,
+            .get_sync_watermark("sync_v2:fixture:sync_remote_seq:peer-gap")?,
         10,
         "peer watermark MUST NOT cross the batch-20 failure gap"
     );
@@ -638,7 +641,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-c".to_vec()),
-        direction: SyncDirection::PushOnly,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PushOnly),
         data_dir: dir_a.path(),
         seeded_derived_key: None,
     })?;
@@ -657,7 +660,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-c".to_vec()),
-        direction: SyncDirection::PullOnly,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PullOnly),
         data_dir: dir_ctrl.path(),
         seeded_derived_key: None,
     })?;
@@ -667,18 +670,21 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
 
     // Faulty Peer B: inject trigger blocking ONLY `sync_remote_seq:*` watermark write after items
     // have already been applied cleanly by `execute_sync_apply_batch`.
+    let scope =
+        cbx_sync::WebDavTransport::identity_for(&server.endpoint_url, "u", "ClipboardX-Sync")?;
+    let peer_prefix = format!("sync_v2:{scope}:sync_remote_seq:");
     let db_b = dir_b.path().join("history.db");
     {
         let (store_b, vault_b) = open_services(dir_b.path())?;
         let raw = Connection::open(&db_b)?;
-        raw.execute_batch(
+        raw.execute_batch(&format!(
             "CREATE TRIGGER fail_remote_watermark
              BEFORE INSERT ON schema_meta
-             WHEN NEW.key LIKE 'sync_remote_seq:%'
+             WHEN NEW.key LIKE '{peer_prefix}%'
              BEGIN
                  SELECT RAISE(ABORT, 'injected_watermark_persist_failure');
              END;",
-        )?;
+        ))?;
         let actor_b = CoreEngineActor::spawn(CoreEngine::new(
             store_b.clone(),
             vault_b,
@@ -691,7 +697,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
                 password: Zeroizing::new("p".to_owned()),
                 remote_dir: "ClipboardX-Sync".to_owned(),
                 e2ee_passphrase: Zeroizing::new(b"sync-passphrase-c".to_vec()),
-                direction: SyncDirection::PullOnly,
+                direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PullOnly),
                 data_dir: dir_b.path(),
                 seeded_derived_key: None,
             })
@@ -703,7 +709,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
         assert!(
             store_b
                 .sync_oplog()
-                .list_sync_watermarks_with_prefix("sync_remote_seq:")?
+                .list_sync_watermarks_with_prefix(&peer_prefix)?
                 .is_empty()
         );
         actor_b.shutdown();
@@ -729,7 +735,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "ClipboardX-Sync".to_owned(),
         e2ee_passphrase: Zeroizing::new(b"sync-passphrase-c".to_vec()),
-        direction: SyncDirection::PullOnly,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::PullOnly),
         data_dir: dir_b.path(),
         seeded_derived_key: None,
     })?;
@@ -746,7 +752,7 @@ fn dropped_receipt_and_watermark_persist_failure_converge_idempotently_after_res
     assert!(
         !store_b2
             .sync_oplog()
-            .list_sync_watermarks_with_prefix("sync_remote_seq:")?
+            .list_sync_watermarks_with_prefix(&peer_prefix)?
             .is_empty(),
         "watermark must advance cleanly once confirmation succeeds"
     );

@@ -246,7 +246,9 @@ fn pin_sync_honors_each_target_rank_in_both_directions() -> TestResult {
     let dst = dir.open("dst.db")?;
     let mut seq = 0;
     let mut transfer = || -> TestResult {
-        let (events, next) = src.sync_oplog().export_sync_events_since(seq, 100)?;
+        let (events, next) = src
+            .sync_oplog()
+            .export_sync_events_since(seq, i64::MAX, seq, 100)?;
         seq = next;
         for event in events {
             assert!(dst.sync_oplog().apply_remote_sync_event(&event, 2_000)?);
@@ -288,7 +290,9 @@ fn pin_sync_retires_a_conflicting_pinned_hash_without_leaving_a_gap() -> TestRes
     let src = dir.open("src.db")?;
     let dst = dir.open("dst.db")?;
     let src_id = src.clips().upsert_item(&record(0))?;
-    let (events, seq) = src.sync_oplog().export_sync_events_since(0, 10)?;
+    let (events, seq) = src
+        .sync_oplog()
+        .export_sync_events_since(0, i64::MAX, 0, 10)?;
     dst.sync_oplog()
         .apply_remote_sync_event(&events[0], 2_000)?;
     let conflicting = dst.clips().upsert_item(&record(1))?;
@@ -296,7 +300,9 @@ fn pin_sync_retires_a_conflicting_pinned_hash_without_leaving_a_gap() -> TestRes
     dst.clips().pin_item(conflicting)?;
     dst.clips().pin_item(surviving)?;
     src.clips().update_text_record(src_id, &record(1))?;
-    let (events, _) = src.sync_oplog().export_sync_events_since(seq, 10)?;
+    let (events, _) = src
+        .sync_oplog()
+        .export_sync_events_since(seq, i64::MAX, seq, 10)?;
     assert!(
         dst.sync_oplog()
             .apply_remote_sync_event(&events[0], 3_000)?

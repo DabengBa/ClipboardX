@@ -27,7 +27,7 @@ use cbx_domain::{SyncDirection, SyncRunReport};
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use cbx_sync::{
     E2EE_ENVELOPE_MAGIC, E2eeMasterKey, E2eeSyncCoordinator, InMemorySyncTransport, SyncError,
-    SyncRuntimeCache, SyncTransport, WebDavTransport, compute_sync_scope_hash,
+    SyncRuntimeCache, SyncTransport, WebDavTransport,
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
@@ -855,6 +855,10 @@ fn counterexample_concurrent_repo_bootstrap_converges_on_first_writer_salt() -> 
     }
 
     impl SyncTransport for RacingBootstrapTransport {
+        fn watermark_scope(&self) -> &str {
+            "fixture"
+        }
+
         fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
             self.inner.ensure_dir(rel_dir)
         }
@@ -1183,9 +1187,8 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
     let store_b = open_device_store(&dir_b)?;
     let transport = InMemorySyncTransport::new();
     let pass = b"cached-fast-sync-passphrase";
-    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
-    let mut cache_a = SyncRuntimeCache::for_scope(&scope);
-    let mut cache_b = SyncRuntimeCache::for_scope(&scope);
+    let mut cache_a = SyncRuntimeCache::default();
+    let mut cache_b = SyncRuntimeCache::default();
 
     // Cold handshake: A pushes one clip, B pulls it, A learns B's fingerprint.
     store_a
@@ -1220,8 +1223,7 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
         &mut cache_a,
     )?;
 
-    // Measure steady-state idle probes across 4 consecutive cycles: each idle probe must issue
-    // EXACTLY 1 HTTP request (PROPFIND nodes/) and ZERO Argon2id derivations.
+    // Four idle probes each issue one PROPFIND without deriving a new key.
     let kdf_before = E2eeMasterKey::argon2_derive_count();
     for step in 0..4i64 {
         transport.reset_call_counts();
@@ -1251,7 +1253,7 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
         "steady-state cached sync must run zero Argon2id derivations"
     );
 
-    // PushOnly after a local copy must issue ZERO PROPFIND and ZERO GET calls.
+    // PushOnly after a local copy reconciles the authenticated local manifest with one GET and no PROPFIND.
     store_a
         .clips()
         .upsert_item(&make_plain_text_record("push-only-fast-clip", 10_000))?;
@@ -1268,10 +1270,9 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
     assert_eq!(push_a.pushed_events, 1);
     assert_eq!(transport.propfind_call_count(), 0);
     assert_eq!(transport.mkcol_call_count(), 0);
-    assert_eq!(transport.get_call_count(), 0);
+    assert_eq!(transport.get_call_count(), 1);
     assert_eq!(transport.put_call_count(), 2);
 
-    // Device B pulls the newly pushed clip via 1 PROPFIND + peer manifest GET + batch GET.
     let pull_b = E2eeSyncCoordinator::sync_once_cached(
         &store_b,
         &transport,
@@ -1321,9 +1322,8 @@ fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatic
     let store_b = open_device_store(&dir_b)?;
     let transport = InMemorySyncTransport::new();
     let pass = b"salt-rotation-passphrase";
-    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
-    let mut cache_a = SyncRuntimeCache::for_scope(&scope);
-    let mut cache_b = SyncRuntimeCache::for_scope(&scope);
+    let mut cache_a = SyncRuntimeCache::default();
+    let mut cache_b = SyncRuntimeCache::default();
 
     store_a
         .clips()
@@ -1350,7 +1350,7 @@ fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatic
 
     // Simulate server wipe + fresh repository initialization with a brand-new random repo_salt.
     transport.clear_all();
-    let mut fresh_cache_a = SyncRuntimeCache::for_scope(&scope);
+    let mut fresh_cache_a = SyncRuntimeCache::default();
     store_a
         .clips()
         .upsert_item(&make_plain_text_record("after-wipe-new-salt", 5_000))?;

@@ -318,7 +318,10 @@ impl SyncService for FakeSyncService {
     fn load_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
         Ok(None)
     }
-    fn save_credentials(&self, _pw: &str, _e2ee: &[u8]) -> Result<(), StorageError> {
+    fn save_credentials(
+        &self,
+        _request: cbx_ipc::host::WebDavSyncRequest,
+    ) -> Result<(), StorageError> {
         Ok(())
     }
     fn clear_credentials(&self) -> Result<(), StorageError> {
@@ -361,6 +364,7 @@ impl SyncPort for FakePortsImpl {
     fn notify_sync_config_changed(&self) {}
     fn invalidate_webdav_sync_caches(&self) {}
     fn notify_panel_summoned_for_sync(&self) {}
+    fn notify_sync_recovery(&self) {}
     fn has_in_flight_sync(&self) -> bool {
         false
     }

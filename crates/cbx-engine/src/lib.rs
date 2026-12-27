@@ -81,6 +81,6 @@ pub use search::{
 #[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
-pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
+pub use service_sync::{WebDavSyncDirection, WebDavSyncExecutionResult, WebDavSyncOptions};
 pub use snapshot::{RevocationEpochs, SnapshotReadHandle, SnapshotRevocationGate};
 pub use vault_service::VaultService;

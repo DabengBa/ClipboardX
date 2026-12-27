@@ -197,7 +197,9 @@ fn fast_audit_budget() -> CasAuditBudget {
 }
 
 fn oplog_state(store: &HistoryStore) -> Result<(usize, i64), Box<dyn std::error::Error>> {
-    let (events, max_seq) = store.sync_oplog().export_sync_events_since(0, 10_000)?;
+    let (events, max_seq) = store
+        .sync_oplog()
+        .export_sync_events_since(0, i64::MAX, 0, 10_000)?;
     Ok((events.len(), max_seq))
 }
 

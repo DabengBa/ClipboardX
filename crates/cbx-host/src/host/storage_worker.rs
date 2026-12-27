@@ -512,14 +512,24 @@ pub fn run_webdav_sync_once_headless(
         caps.secret_store_policy,
         paths.data_dir.as_path(),
     ));
+    let remote_dir = if config.local.webdav_remote_dir.trim().is_empty() {
+        "ClipboardX-Sync".to_owned()
+    } else {
+        config.local.webdav_remote_dir.trim().to_owned()
+    };
+    let scope = cbx_sync::WebDavTransport::identity_for(
+        endpoint,
+        &config.local.webdav_username,
+        &remote_dir,
+    )?;
     let Some((webdav_password, e2ee_passphrase, cached_key)) = secret_store
-        .load_sync_credentials_with_cache()
-        .map_err(cbx_sync::SyncError::Storage)?
+        .load_sync_credentials_for_remote(&scope)
+        .map_err(|_| cbx_sync::SyncError::CredentialsUnreadable)?
     else {
-        return Ok(None);
+        return Err(cbx_sync::SyncError::CredentialsAbsent);
     };
     if e2ee_passphrase.is_empty() {
-        return Ok(None);
+        return Err(cbx_sync::SyncError::CredentialsAbsent);
     }
 
     let blobs =
@@ -538,34 +548,20 @@ pub fn run_webdav_sync_once_headless(
         cbx_sync::SyncError::Storage(cbx_domain::StorageError::database(err.to_string()))
     })?;
 
-    let remote_dir = if config.local.webdav_remote_dir.trim().is_empty() {
-        "ClipboardX-Sync".to_owned()
-    } else {
-        config.local.webdav_remote_dir.trim().to_owned()
-    };
-
     let exec_res = actor.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
         endpoint_url: endpoint.to_owned(),
         username: config.local.webdav_username.trim().to_owned(),
         password: webdav_password,
         remote_dir,
         e2ee_passphrase,
-        direction,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(direction),
         data_dir: &paths.data_dir,
         seeded_derived_key: cached_key,
     });
     actor.shutdown();
 
     let report_res = match exec_res {
-        Ok(exec) => {
-            if let Some(ref new_key) = exec.updated_derived_key {
-                let _ = secret_store.update_cached_sync_derived_key(Some(new_key));
-            }
-            if exec.skipped_busy {
-                return Ok(None);
-            }
-            Ok(exec.report)
-        }
+        Ok(exec) => Ok(exec.report),
         Err(err) => Err(err),
     };
 

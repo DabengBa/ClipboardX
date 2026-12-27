@@ -23,31 +23,14 @@ impl AutoSyncTriggerKind {
     }
 }
 
-/// Direction plan emitted by [`AutoWebDavSyncScheduler::mark_started_plan`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoSyncDirectionToken {
-    PushOnly,
-    PullOnly,
-    Bidirectional,
-}
-
-impl AutoSyncDirectionToken {
-    pub const fn cli_token(self) -> &'static str {
-        match self {
-            Self::PushOnly => "push",
-            Self::PullOnly => "pull",
-            Self::Bidirectional => "both",
-        }
-    }
-}
-
 /// Pure low-power scheduler for background automatic E2EE WebDAV synchronization.
 #[derive(Debug, Clone, Copy)]
 pub struct AutoWebDavSyncScheduler {
     next_due_at: Option<Instant>,
+    retry_not_before: Option<Instant>,
     last_finished_at: Option<Instant>,
     in_flight: bool,
-    pending_local_mutation: bool,
+    suspended: bool,
     pending_trigger: AutoSyncTriggerKind,
 }
 
@@ -57,19 +40,19 @@ impl AutoWebDavSyncScheduler {
             next_due_at: cadence
                 .initial_delay_secs()
                 .map(|secs| now + Duration::from_secs(secs)),
+            retry_not_before: None,
             last_finished_at: None,
             in_flight: false,
-            pending_local_mutation: false,
+            suspended: false,
             pending_trigger: AutoSyncTriggerKind::Periodic,
         }
     }
 
     /// Accelerates the next automatic sync cycle after a local history mutation while preserving
     /// the configured cadence debounce window to prevent rapid WebDAV chatter.
-    /// In [`WebDavSyncCadence::OnDemand`] mode, records the local mutation without arming a timer.
+    /// In [`WebDavSyncCadence::OnDemand`] mode, the durable oplog needs no timer.
     pub fn note_local_mutation(&mut self, now: Instant, cadence: WebDavSyncCadence) {
-        self.pending_local_mutation = true;
-        if self.in_flight {
+        if self.in_flight || self.suspended {
             return;
         }
         let Some(debounce_secs) = cadence.mutation_debounce_secs() else {
@@ -85,7 +68,7 @@ impl AutoWebDavSyncScheduler {
     /// Arms an expedited initial check when the user enables automatic WebDAV sync at runtime
     /// (skipped in [`WebDavSyncCadence::OnDemand`] mode so zero background timer fires).
     pub fn arm_soon(&mut self, now: Instant, cadence: WebDavSyncCadence) {
-        if self.in_flight || cadence.periodic_interval_secs().is_none() {
+        if self.in_flight || self.suspended || cadence.periodic_interval_secs().is_none() {
             return;
         }
         let soon = now + Duration::from_secs(5);
@@ -97,13 +80,12 @@ impl AutoWebDavSyncScheduler {
 
     /// Re-evaluates the scheduled deadline whenever the user switches [`WebDavSyncCadence`].
     pub fn on_cadence_changed(&mut self, now: Instant, cadence: WebDavSyncCadence) {
-        if self.in_flight {
+        if self.in_flight || self.suspended {
             return;
         }
-        let next_cap = if self.pending_local_mutation {
-            cadence.mutation_debounce_secs()
-        } else {
-            cadence.periodic_interval_secs()
+        let next_cap = match self.pending_trigger {
+            AutoSyncTriggerKind::Mutation => cadence.mutation_debounce_secs(),
+            _ => cadence.periodic_interval_secs(),
         };
         match next_cap {
             None => {
@@ -116,11 +98,6 @@ impl AutoWebDavSyncScheduler {
                 let capped_due = now + Duration::from_secs(secs);
                 if self.next_due_at.is_none_or(|due| capped_due < due) {
                     self.next_due_at = Some(capped_due);
-                    self.pending_trigger = if self.pending_local_mutation {
-                        AutoSyncTriggerKind::Mutation
-                    } else {
-                        AutoSyncTriggerKind::Periodic
-                    };
                 }
             }
         }
@@ -136,7 +113,7 @@ impl AutoWebDavSyncScheduler {
         pull_on_summon: bool,
         cadence: WebDavSyncCadence,
     ) -> bool {
-        if !enabled || !endpoint_configured || !pull_on_summon || self.in_flight {
+        if !enabled || !endpoint_configured || !pull_on_summon || self.in_flight || self.suspended {
             return false;
         }
         let cooldown = Duration::from_secs(cadence.summon_pull_cooldown_secs());
@@ -161,15 +138,28 @@ impl AutoWebDavSyncScheduler {
         )
     }
 
-    pub fn is_in_flight(&self) -> bool {
-        self.in_flight
+    /// Stops background retries after missing/unreadable credentials or authorization failure.
+    pub fn suspend(&mut self) {
+        self.suspended = true;
+        self.in_flight = false;
+        self.next_due_at = None;
+    }
+
+    pub fn resume(&mut self) {
+        self.suspended = false;
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     pub fn should_trigger(&self, now: Instant, enabled: bool, endpoint_configured: bool) -> bool {
         enabled
             && endpoint_configured
             && !self.in_flight
+            && !self.suspended
             && self.next_due_at.is_some_and(|due| now >= due)
+            && self.retry_not_before.is_none_or(|retry| now >= retry)
     }
 
     pub fn next_due_in(
@@ -178,33 +168,21 @@ impl AutoWebDavSyncScheduler {
         enabled: bool,
         endpoint_configured: bool,
     ) -> Option<Duration> {
-        if !enabled || !endpoint_configured || self.in_flight {
+        if !enabled || !endpoint_configured || self.in_flight || self.suspended {
             return None;
         }
-        self.next_due_at
-            .map(|due| due.saturating_duration_since(now))
+        self.next_due_at.map(|due| {
+            self.retry_not_before
+                .map_or(due, |retry| due.max(retry))
+                .saturating_duration_since(now)
+        })
     }
 
-    /// Marks the pending sync cycle as in-flight and returns both the trigger origin and the
-    /// decoupled sync direction (`PushOnly` for write-debounced uploads, `PullOnly` for periodic/
-    /// summon checks when no local mutation is pending, or `Bidirectional` when both are due).
-    pub fn mark_started_plan(&mut self) -> (AutoSyncTriggerKind, AutoSyncDirectionToken) {
+    /// Takes the due wakeup. The coordinator reads persistent work under the lease.
+    pub fn start(&mut self) -> AutoSyncTriggerKind {
         self.in_flight = true;
-        let had_mutation = self.pending_local_mutation;
-        self.pending_local_mutation = false;
-        let trigger = self.pending_trigger;
-        self.pending_trigger = AutoSyncTriggerKind::Periodic;
-        let direction = match trigger {
-            AutoSyncTriggerKind::Mutation => AutoSyncDirectionToken::PushOnly,
-            AutoSyncTriggerKind::Periodic | AutoSyncTriggerKind::PanelSummon => {
-                if had_mutation {
-                    AutoSyncDirectionToken::Bidirectional
-                } else {
-                    AutoSyncDirectionToken::PullOnly
-                }
-            }
-        };
-        (trigger, direction)
+        self.next_due_at = None;
+        std::mem::replace(&mut self.pending_trigger, AutoSyncTriggerKind::Periodic)
     }
 
     /// Records completion of a background or manual sync cycle, respecting explicit HTTP `429/503`
@@ -216,41 +194,18 @@ impl AutoWebDavSyncScheduler {
         rate_limit_secs: Option<u64>,
         cadence: WebDavSyncCadence,
     ) {
-        let was_in_flight = self.in_flight;
         self.in_flight = false;
         self.last_finished_at = Some(now);
-        if !was_in_flight && succeeded {
-            self.pending_local_mutation = false;
-        }
-        if let Some(secs) = rate_limit_secs {
-            let backoff = Duration::from_secs(secs.max(1));
-            self.pending_trigger = AutoSyncTriggerKind::Periodic;
-            self.next_due_at =
-                if cadence.periodic_interval_secs().is_some() || self.pending_local_mutation {
-                    Some(now + backoff)
-                } else {
-                    None
-                };
-            return;
-        }
-        if !succeeded {
-            self.pending_trigger = AutoSyncTriggerKind::Periodic;
-            self.next_due_at = cadence
-                .periodic_interval_secs()
-                .map(|_| now + Duration::from_secs(cadence.retry_delay_secs()));
-            return;
-        }
-        if self.pending_local_mutation {
-            self.pending_trigger = AutoSyncTriggerKind::Mutation;
-            self.next_due_at = cadence
-                .mutation_debounce_secs()
-                .map(|secs| now + Duration::from_secs(secs));
-        } else {
-            self.pending_trigger = AutoSyncTriggerKind::Periodic;
-            self.next_due_at = cadence
-                .periodic_interval_secs()
-                .map(|secs| now + Duration::from_secs(secs));
-        }
+        self.retry_not_before = rate_limit_secs.map(|secs| now + Duration::from_secs(secs.max(1)));
+        self.pending_trigger = AutoSyncTriggerKind::Periodic;
+        self.next_due_at = cadence.periodic_interval_secs().map(|periodic| {
+            let delay = match rate_limit_secs {
+                Some(retry_after) => retry_after.max(1),
+                None if succeeded => periodic,
+                None => cadence.retry_delay_secs(),
+            };
+            now + Duration::from_secs(delay)
+        });
     }
 }
 
@@ -280,13 +235,7 @@ mod tests {
         assert!(sched.should_trigger(t0 + initial_delay, true, true));
 
         let t1 = t0 + initial_delay;
-        assert_eq!(
-            sched.mark_started_plan(),
-            (
-                AutoSyncTriggerKind::Periodic,
-                AutoSyncDirectionToken::PullOnly
-            )
-        );
+        assert_eq!(sched.start(), AutoSyncTriggerKind::Periodic);
         assert!(!sched.should_trigger(t1 + Duration::from_secs(600), true, true));
         sched.mark_finished_with_backoff(t1, true, None, power_saver);
         assert!(!sched.should_trigger(t1 + Duration::from_secs(599), true, true));
@@ -298,19 +247,13 @@ mod tests {
         assert!(sched.should_trigger(t_mut + mutation_debounce, true, true));
 
         let t_fail = t_mut + mutation_debounce;
-        assert_eq!(
-            sched.mark_started_plan(),
-            (
-                AutoSyncTriggerKind::Mutation,
-                AutoSyncDirectionToken::PushOnly
-            )
-        );
+        assert_eq!(sched.start(), AutoSyncTriggerKind::Mutation);
         sched.mark_finished_with_backoff(t_fail, false, None, power_saver);
         assert!(!sched.should_trigger(t_fail + Duration::from_secs(179), true, true));
         assert!(sched.should_trigger(t_fail + retry_delay, true, true));
 
         let t_rl = t_fail + retry_delay;
-        let _ = sched.mark_started_plan();
+        let _ = sched.start();
         sched.mark_finished_with_backoff(t_rl, false, Some(95), power_saver);
         assert!(!sched.should_trigger(t_rl + Duration::from_secs(94), true, true));
         assert!(sched.should_trigger(t_rl + Duration::from_secs(95), true, true));
@@ -318,7 +261,8 @@ mod tests {
         let t_enable = t_rl + Duration::from_secs(1);
         sched.arm_soon(t_enable, power_saver);
         assert!(!sched.should_trigger(t_enable + Duration::from_secs(4), true, true));
-        assert!(sched.should_trigger(t_enable + Duration::from_secs(5), true, true));
+        assert!(!sched.should_trigger(t_enable + Duration::from_secs(5), true, true));
+        assert!(sched.should_trigger(t_rl + Duration::from_secs(95), true, true));
     }
 
     #[test]
@@ -338,13 +282,7 @@ mod tests {
         let t_summon = t0 + Duration::from_secs(20);
         assert!(sched.request_summon_pull(t_summon, true, true, true, on_demand));
         assert!(sched.should_trigger(t_summon, true, true));
-        assert_eq!(
-            sched.mark_started_plan(),
-            (
-                AutoSyncTriggerKind::PanelSummon,
-                AutoSyncDirectionToken::Bidirectional
-            )
-        );
+        assert_eq!(sched.start(), AutoSyncTriggerKind::PanelSummon);
         sched.mark_finished_with_backoff(t_summon, true, None, on_demand);
         assert_eq!(sched.next_due_in(t_summon, true, true), None);
     }
@@ -359,7 +297,7 @@ mod tests {
         assert!(sched.should_trigger(t0 + Duration::from_secs(30), true, true));
 
         let t1 = t0 + Duration::from_secs(30);
-        let _ = sched.mark_started_plan();
+        let _ = sched.start();
         sched.mark_finished_with_backoff(t1, true, None, realtime);
         assert!(!sched.request_summon_pull(
             t1 + Duration::from_secs(2),
@@ -378,10 +316,7 @@ mod tests {
         let t2 = t1 + Duration::from_secs(3);
         assert!(sched.request_summon_pull(t2, true, true, true, realtime));
         assert!(sched.should_trigger(t2, true, true));
-        assert_eq!(
-            sched.mark_started_plan().0,
-            AutoSyncTriggerKind::PanelSummon
-        );
+        assert_eq!(sched.start(), AutoSyncTriggerKind::PanelSummon);
 
         sched.mark_finished_with_backoff(t2, true, None, realtime);
         let t3 = t2 + Duration::from_secs(1);
@@ -400,6 +335,37 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn retry_deadline_survives_other_wakeups_and_auth_suspension() {
+        let now = Instant::now();
+        let cadence = WebDavSyncCadence::Realtime;
+        let mut scheduler = AutoWebDavSyncScheduler::new(now, cadence);
+        scheduler.start();
+        scheduler.mark_finished_with_backoff(now, false, Some(90), cadence);
+        let soon = now + Duration::from_secs(10);
+        scheduler.note_local_mutation(soon, cadence);
+        scheduler.arm_soon(soon, cadence);
+        let _ = scheduler.request_summon_pull(soon, true, true, true, cadence);
+        assert_eq!(
+            scheduler.next_due_in(soon, true, true),
+            Some(Duration::from_secs(80))
+        );
+        assert!(!scheduler.should_trigger(now + Duration::from_secs(89), true, true));
+        assert!(scheduler.should_trigger(now + Duration::from_secs(90), true, true));
+
+        scheduler.start();
+        scheduler.suspend();
+        scheduler.note_local_mutation(soon, cadence);
+        scheduler.arm_soon(soon, cadence);
+        assert_eq!(scheduler.next_due_in(soon, true, true), None);
+        assert!(!scheduler.request_summon_pull(soon, true, true, true, cadence));
+        scheduler.resume();
+        scheduler.arm_soon(now + Duration::from_secs(90), cadence);
+        assert_eq!(
+            scheduler.next_due_in(now + Duration::from_secs(90), true, true),
+            Some(Duration::from_secs(5))
+        );
+    }
     #[test]
     fn property_webdav_cadence_presets_are_strictly_ordered_from_on_demand_to_realtime() {
         let o = WebDavSyncCadence::OnDemand;

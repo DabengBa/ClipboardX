@@ -15,9 +15,9 @@ use cbx_storage::{HistoryStore, SyncEpochTransition};
 use crate::{cache::CachedNodeFingerprint, error::SyncError};
 
 use super::{
-    GROUP_CLOCK_REPLAY_PEER_PREFIX, GROUP_CLOCK_REPLAY_PENDING_KEY, LOCAL_PUSHED_WATERMARK_KEY,
-    LOCAL_REPO_SALT_WATERMARK_PREFIX, PulledPeerBatch, REMOTE_PEER_WATERMARK_PREFIX,
-    SyncCommitPlan,
+    GROUP_CLOCK_REPLAY_PEER_PREFIX, GROUP_CLOCK_REPLAY_PENDING_KEY, LOCAL_MANIFEST_WATERMARK_KEY,
+    LOCAL_PUSHED_WATERMARK_KEY, PulledPeerBatch, REMOTE_PEER_WATERMARK_PREFIX, SyncCommitPlan,
+    watermark_key,
 };
 
 /// Per-batch commit summary returned by [`super::E2eeSyncCoordinator::commit_remote_stage_with_applier`].
@@ -55,22 +55,24 @@ pub(super) fn commit_remote_stage_with_applier<F>(
 where
     F: FnMut(&PulledPeerBatch) -> Result<SyncApplyReceipt, SyncError>,
 {
-    let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
+    let scope = &plan.watermark_scope;
+    let repo_epoch_key = watermark_key(scope, "sync_repo_epoch:current");
+    let remote_prefix = watermark_key(scope, REMOTE_PEER_WATERMARK_PREFIX);
+    let replay_prefix = watermark_key(scope, GROUP_CLOCK_REPLAY_PEER_PREFIX);
+    let replay_pending = watermark_key(scope, GROUP_CLOCK_REPLAY_PENDING_KEY);
     let transition = SyncEpochTransition {
         repo_epoch_key,
         repo_epoch: plan.repo_epoch,
-        reset_remote_prefix: plan
-            .repo_reset
-            .then(|| REMOTE_PEER_WATERMARK_PREFIX.to_owned()),
-        reset_replay_prefix: plan
-            .repo_reset
-            .then(|| GROUP_CLOCK_REPLAY_PEER_PREFIX.to_owned()),
-        clear_replay_pending_key: plan
-            .repo_reset
-            .then(|| GROUP_CLOCK_REPLAY_PENDING_KEY.to_owned()),
-        local_pushed_key: LOCAL_PUSHED_WATERMARK_KEY.to_owned(),
+        reset_remote_prefix: plan.repo_reset.then(|| remote_prefix.clone()),
+        reset_replay_prefix: plan.repo_reset.then(|| replay_prefix.clone()),
+        clear_replay_pending_key: plan.repo_reset.then(|| replay_pending.clone()),
+        local_pushed_key: watermark_key(scope, LOCAL_PUSHED_WATERMARK_KEY),
         local_pushed_seq: plan.pushed_watermark_seq,
         force_local_pushed_reset: plan.repo_reset,
+        manifest_watermark: plan
+            .manifest_watermark_seq
+            .or(plan.repo_reset.then_some(0))
+            .map(|seq| (watermark_key(scope, LOCAL_MANIFEST_WATERMARK_KEY), seq)),
     };
     store
         .sync_oplog()
@@ -177,7 +179,7 @@ where
 
         let wm_res = (|| -> Result<bool, SyncError> {
             if batch.is_group_clock_replay {
-                let replay_key = format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{}", batch.peer_node_id);
+                let replay_key = format!("{replay_prefix}{}", batch.peer_node_id);
                 let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
                 if batch.max_seq > current_replay_seq {
                     store
@@ -188,7 +190,7 @@ where
                     Ok(false)
                 }
             } else {
-                let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
+                let wm_key = format!("{remote_prefix}{}", batch.peer_node_id);
                 let current_peer_seq = store.sync_oplog().get_sync_watermark(&wm_key)?;
                 let advanced = if batch.max_seq > current_peer_seq || plan.repo_reset {
                     store
@@ -199,8 +201,7 @@ where
                     false
                 };
                 if plan.replayed_group_clocks && !plan.repo_reset {
-                    let replay_key =
-                        format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{}", batch.peer_node_id);
+                    let replay_key = format!("{replay_prefix}{}", batch.peer_node_id);
                     let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
                     if batch.max_seq > current_replay_seq {
                         store
@@ -247,7 +248,7 @@ where
             if failed_peers.contains(peer_id) {
                 continue;
             }
-            let replay_key = format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{peer_id}");
+            let replay_key = format!("{replay_prefix}{peer_id}");
             let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
             if *skipped_seq > current_replay_seq {
                 store
@@ -266,10 +267,9 @@ where
             "sync_commit_before_clear_replay_pending",
             &format!("epoch={}", plan.repo_epoch),
         );
-        store.sync_oplog().complete_sync_watermark_replay(
-            GROUP_CLOCK_REPLAY_PENDING_KEY,
-            GROUP_CLOCK_REPLAY_PEER_PREFIX,
-        )?;
+        store
+            .sync_oplog()
+            .complete_sync_watermark_replay(&replay_pending, &replay_prefix)?;
         cbx_config::fault_point::notify_and_park_if_armed(
             "sync_commit_after_clear_replay_pending",
             &format!("epoch={}", plan.repo_epoch),
@@ -277,9 +277,10 @@ where
     }
 
     let replay_remaining = plan.replayed_group_clocks && !plan.repo_reset && !replay_completed;
-    let has_more_pending = plan.truncated_by_budget || replay_remaining;
+    let has_more_pending = plan.push_remaining || plan.truncated_by_budget || replay_remaining;
     let made_progress = pulled_events > 0
         || plan.pushed_events > 0
+        || plan.pushed_watermark_seq.is_some()
         || !batch_summaries.is_empty()
         || !plan.replay_skipped_peers.is_empty();
     let status = if !failed_peers.is_empty() || first_error.is_some() {

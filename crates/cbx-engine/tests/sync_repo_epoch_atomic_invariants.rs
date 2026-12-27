@@ -37,11 +37,10 @@ use zeroize::Zeroizing;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type DavFileMap = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
 
-const REPO_EPOCH_KEY: &str = "sync_repo_epoch:current";
-const LOCAL_PUSHED_KEY: &str = "sync_local_pushed_seq";
-const PEER_PREFIX: &str = "sync_remote_seq:";
-const PEER_A_KEY: &str = "sync_remote_seq:aaaaaaaaaaaaaaaa";
-const PEER_B_KEY: &str = "sync_remote_seq:bbbbbbbbbbbbbbbb";
+const REPO_EPOCH_KEY: &str = "sync_v2:fixture:sync_repo_epoch:current";
+const LOCAL_PUSHED_KEY: &str = "sync_v2:fixture:sync_local_pushed_seq";
+const PEER_A_KEY: &str = "sync_v2:fixture:sync_remote_seq:aaaaaaaaaaaaaaaa";
+const PEER_B_KEY: &str = "sync_v2:fixture:sync_remote_seq:bbbbbbbbbbbbbbbb";
 const TEST_PASSPHRASE: &[u8] = b"atomic-epoch-transition-passphrase-2026";
 const REMOTE_DIR: &str = "/cbx-sync";
 
@@ -294,7 +293,7 @@ fn sync_actor(
         remote_dir: REMOTE_DIR.to_owned(),
         e2ee_passphrase: Zeroizing::new(TEST_PASSPHRASE.to_vec()),
         seeded_derived_key: None,
-        direction,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(direction),
     };
     Ok(actor.sync_webdav_with_options(opts)?)
 }
@@ -318,16 +317,23 @@ struct WatermarkSnapshot {
     local_pushed: i64,
 }
 
-fn read_watermark_snapshot(dir: &Path) -> Result<WatermarkSnapshot, Box<dyn std::error::Error>> {
+fn read_watermark_snapshot(
+    dir: &Path,
+    scope: &str,
+) -> Result<WatermarkSnapshot, Box<dyn std::error::Error>> {
     let db_path = dir.join("history.db");
     let blobs_dir = dir.join("blobs");
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir)?);
     let store = HistoryStore::open(&db_path, blobs)?;
-    let repo_epoch = store.sync_oplog().get_sync_watermark(REPO_EPOCH_KEY)?;
+    let repo_epoch = store
+        .sync_oplog()
+        .get_sync_watermark(&format!("sync_v2:{scope}:sync_repo_epoch:current"))?;
     let peer_watermarks = store
         .sync_oplog()
-        .list_sync_watermarks_with_prefix(PEER_PREFIX)?;
-    let local_pushed = store.sync_oplog().get_sync_watermark(LOCAL_PUSHED_KEY)?;
+        .list_sync_watermarks_with_prefix(&format!("sync_v2:{scope}:sync_remote_seq:"))?;
+    let local_pushed = store
+        .sync_oplog()
+        .get_sync_watermark(&format!("sync_v2:{scope}:sync_local_pushed_seq"))?;
     Ok(WatermarkSnapshot {
         repo_epoch,
         peer_watermarks,
@@ -349,7 +355,7 @@ fn seed_old_watermarks(dir: &Path) -> Result<WatermarkSnapshot, Box<dyn std::err
         .sync_oplog()
         .set_sync_watermark(LOCAL_PUSHED_KEY, 19)?;
     drop(store);
-    read_watermark_snapshot(dir)
+    read_watermark_snapshot(dir, "fixture")
 }
 
 fn set_forced_node_id(dir: &Path, node_id: &str) -> TestResult {
@@ -409,6 +415,9 @@ fn sql_fault_during_repo_reset_rolls_back_entire_watermark_group() -> TestResult
         let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
         let plan = SyncCommitPlan {
+            watermark_scope: "fixture".to_owned(),
+            push_remaining: false,
+            manifest_watermark_seq: None,
             repo_epoch: 222_002,
             repo_reset: true,
             replayed_group_clocks: false,
@@ -430,7 +439,7 @@ fn sql_fault_during_repo_reset_rolls_back_entire_watermark_group() -> TestResult
             "case {label}: injected SQL failure must prevent commit from reporting success"
         );
 
-        let after = read_watermark_snapshot(dir.path())?;
+        let after = read_watermark_snapshot(dir.path(), "fixture")?;
         assert_eq!(
             after, before,
             "case {label}: failed repo_reset must atomically roll back all watermarks; before={before:?}, after={after:?}"
@@ -494,7 +503,10 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
         &dav.endpoint_url,
         SyncDirection::Bidirectional,
     )?;
-    let wm_old = read_watermark_snapshot(dir_local.path())?;
+    let wm_old = read_watermark_snapshot(
+        dir_local.path(),
+        &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+    )?;
     assert_ne!(wm_old.repo_epoch, 0);
     assert!(*wm_old.peer_watermarks.get(peer_a_id).unwrap_or(&0) >= 4);
     assert!(*wm_old.peer_watermarks.get(peer_b_id).unwrap_or(&0) >= 3);
@@ -543,7 +555,10 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
     assert!(local_texts.contains("local-pending-before-reset"));
     assert!(local_texts.contains("local-initial-item"));
 
-    let wm_after_reset = read_watermark_snapshot(dir_local.path())?;
+    let wm_after_reset = read_watermark_snapshot(
+        dir_local.path(),
+        &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+    )?;
     assert_ne!(wm_after_reset.repo_epoch, wm_old.repo_epoch);
     assert_eq!(wm_after_reset.peer_watermarks.get(peer_a_id), Some(&1));
     assert_eq!(wm_after_reset.peer_watermarks.get(peer_b_id), Some(&0));
@@ -590,7 +605,10 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
     assert_eq!(inc_res.report.pulled_events, 1);
     assert_eq!(inc_res.report.pushed_events, 1);
 
-    let wm_after_inc = read_watermark_snapshot(dir_local.path())?;
+    let wm_after_inc = read_watermark_snapshot(
+        dir_local.path(),
+        &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+    )?;
     assert_eq!(wm_after_inc.repo_epoch, wm_after_reset.repo_epoch);
     assert_eq!(wm_after_inc.peer_watermarks.get(peer_a_id), Some(&2));
     assert_eq!(wm_after_inc.peer_watermarks.get(peer_b_id), Some(&0));
@@ -605,7 +623,13 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
     )?;
     assert_eq!(steady.report.pulled_events, 0);
     assert_eq!(steady.report.pushed_events, 0);
-    assert_eq!(read_watermark_snapshot(dir_local.path())?, wm_after_inc);
+    assert_eq!(
+        read_watermark_snapshot(
+            dir_local.path(),
+            &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?
+        )?,
+        wm_after_inc
+    );
 
     // Step 4: Reset to a completely empty remote repository.
     dav.wipe_repo();
@@ -617,7 +641,10 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
     )?;
     assert_eq!(empty_reset.report.pulled_events, 0);
     assert!(empty_reset.report.pushed_events >= 1);
-    let wm_after_empty = read_watermark_snapshot(dir_local.path())?;
+    let wm_after_empty = read_watermark_snapshot(
+        dir_local.path(),
+        &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+    )?;
     assert_ne!(wm_after_empty.repo_epoch, wm_after_inc.repo_epoch);
     assert_eq!(wm_after_empty.peer_watermarks.get(peer_a_id), Some(&0));
     assert_eq!(wm_after_empty.peer_watermarks.get(peer_b_id), Some(&0));
@@ -812,7 +839,10 @@ mod crash_boundary_suite {
             )?;
             actor_local.shutdown();
 
-            let old_wm = read_watermark_snapshot(dir_local.path())?;
+            let old_wm = read_watermark_snapshot(
+                dir_local.path(),
+                &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+            )?;
             assert_ne!(old_wm.repo_epoch, 0);
             assert!(*old_wm.peer_watermarks.get(peer_a_id).unwrap_or(&0) >= 3);
             assert!(*old_wm.peer_watermarks.get(peer_b_id).unwrap_or(&0) >= 3);
@@ -831,7 +861,11 @@ mod crash_boundary_suite {
                 &dav.endpoint_url,
                 SyncDirection::PushOnly,
             )?;
-            let new_repo_epoch = read_watermark_snapshot(dir_peer_a_new.path())?.repo_epoch;
+            let new_repo_epoch = read_watermark_snapshot(
+                dir_peer_a_new.path(),
+                &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+            )?
+            .repo_epoch;
             actor_a_new.shutdown();
             assert_ne!(new_repo_epoch, old_wm.repo_epoch);
 
@@ -840,7 +874,10 @@ mod crash_boundary_suite {
             let (hit, exit_str) =
                 spawn_and_kill_at_stage(dir_local.path(), &dav.endpoint_url, stage, &run_id)?;
 
-            let after_kill_wm = read_watermark_snapshot(dir_local.path())?;
+            let after_kill_wm = read_watermark_snapshot(
+                dir_local.path(),
+                &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+            )?;
             println!(
                 "[CRASH-BOUNDARY] stage={} pid={} detail={} exit={} old_wm={:?} after_kill_wm={:?}",
                 hit.stage, hit.pid, hit.detail, exit_str, old_wm, after_kill_wm
@@ -869,8 +906,18 @@ mod crash_boundary_suite {
                     Some(&1),
                     "post-commit kill at {stage} must have peer A at new repo seq 1"
                 );
-                let scope_hash = cbx_sync::compute_sync_scope_hash(&dav.endpoint_url, REMOTE_DIR);
-                let stale_disk_cache = load_persisted_sync_cache(dir_local.path(), &scope_hash);
+                let scope = cbx_sync::WebDavTransport::identity_for(
+                    &dav.endpoint_url,
+                    "tester",
+                    REMOTE_DIR,
+                )?;
+                let local_db = HistoryStore::open(
+                    &dir_local.path().join("history.db"),
+                    Arc::new(BlobStore::new(dir_local.path().join("blobs"))?),
+                )?;
+                let dataset = local_db.sync_oplog().local_sync_node_id()?;
+                let stale_disk_cache =
+                    load_persisted_sync_cache(dir_local.path(), &format!("{dataset}:{scope}"));
                 assert_eq!(
                     stale_disk_cache.repo_epoch, old_wm.repo_epoch,
                     "disk cache must still hold old epoch before cache save"
@@ -912,7 +959,10 @@ mod crash_boundary_suite {
                     "stage {stage} recovery pass 1 must pull follow-up event despite stale disk cache"
                 );
             }
-            let wm_rec_1 = read_watermark_snapshot(dir_local.path())?;
+            let wm_rec_1 = read_watermark_snapshot(
+                dir_local.path(),
+                &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+            )?;
             assert_eq!(wm_rec_1.repo_epoch, new_repo_epoch);
             let expected_peer_a = if expect_committed { 2 } else { 1 };
             assert_eq!(
@@ -932,7 +982,10 @@ mod crash_boundary_suite {
             )?;
             assert_eq!(rec2.report.pulled_events, 0);
             assert_eq!(rec2.report.pushed_events, 0);
-            let wm_rec_2 = read_watermark_snapshot(dir_local.path())?;
+            let wm_rec_2 = read_watermark_snapshot(
+                dir_local.path(),
+                &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "tester", REMOTE_DIR)?,
+            )?;
             assert_eq!(wm_rec_2, wm_rec_1);
             println!(
                 "[RECOVERY] stage={} pass1_pulled={} pass1_pushed={} pass2_pulled={} pass2_pushed={} final_wm={:?}",

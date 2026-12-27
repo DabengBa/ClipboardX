@@ -33,6 +33,7 @@ pub struct SyncEpochTransition {
     pub local_pushed_key: String,
     pub local_pushed_seq: Option<i64>,
     pub force_local_pushed_reset: bool,
+    pub manifest_watermark: Option<(String, i64)>,
 }
 
 fn clear_sync_replay(
@@ -240,6 +241,11 @@ impl SyncOplogRepo<'_> {
     /// Reads a monotonic synchronization sequence watermark from `schema_meta`, defaulting to `0`
     /// when `key` has not been recorded yet.
     pub fn get_sync_watermark(&self, key: &str) -> Result<i64, StorageError> {
+        Ok(self.find_sync_watermark(key)?.unwrap_or_default())
+    }
+
+    /// Reads a watermark while preserving the distinction between absent and confirmed zero.
+    pub fn find_sync_watermark(&self, key: &str) -> Result<Option<i64>, StorageError> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
             return Err(StorageError::database(
@@ -258,12 +264,14 @@ impl SyncOplogRepo<'_> {
                 StorageError::database(format!("read sync watermark {trimmed}: {err}"))
             })?;
 
-        match raw {
-            None => Ok(0),
-            Some(val) => val.trim().parse::<i64>().map_err(|err| {
-                StorageError::database(format!("invalid sync watermark {trimmed}={val:?}: {err}"))
-            }),
-        }
+        raw.map(|value| {
+            value.trim().parse::<i64>().map_err(|error| {
+                StorageError::database(format!(
+                    "invalid sync watermark {trimmed}={value:?}: {error}"
+                ))
+            })
+        })
+        .transpose()
     }
 
     /// Lists all integer synchronization watermarks in `schema_meta` whose keys start with
@@ -464,6 +472,16 @@ impl SyncOplogRepo<'_> {
             }
         }
 
+        if let Some((manifest_key, seq)) = &spec.manifest_watermark {
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![manifest_key, seq.to_string()],
+            )
+            .map_err(|error| {
+                StorageError::database(format!("write sync manifest watermark: {error}"))
+            })?;
+        }
+
         if is_reset {
             cbx_config::fault_point::notify_and_park_if_armed(
                 "sync_reset_before_tx_commit",
@@ -601,7 +619,10 @@ mod tests {
             .set_item_tags(id_a, &["#sync".to_owned(), "#rust".to_owned()], 1_020)?;
         store_a.clips().update_alias(id_a, "important note")?;
 
-        let (exported, max_seq) = store_a.sync_oplog().export_sync_events_since(0, 100)?;
+        let (exported, max_seq) =
+            store_a
+                .sync_oplog()
+                .export_sync_events_since(0, i64::MAX, 0, 100)?;
         assert!(max_seq >= 4);
         assert_eq!(exported.len(), 2);
         assert!(exported.iter().any(|e| {
@@ -751,7 +772,9 @@ mod tests {
         };
         let _ = store.retention().prune_retention(&policy, 200_000_000)?;
 
-        let (exported, _) = store.sync_oplog().export_sync_events_since(0, 100)?;
+        let (exported, _) = store
+            .sync_oplog()
+            .export_sync_events_since(0, i64::MAX, 0, 100)?;
         assert_eq!(
             exported.len(),
             1,
@@ -788,7 +811,9 @@ mod tests {
         };
 
         // Exporting a corrupt group op must return Err so callers never advance the pushed cursor.
-        let bad = store.sync_oplog().export_sync_events_since(0, 50);
+        let bad = store
+            .sync_oplog()
+            .export_sync_events_since(0, i64::MAX, 0, 50);
         assert!(
             bad.is_err(),
             "corrupt outbound group op JSON must fail closed instead of skipping"
@@ -802,7 +827,9 @@ mod tests {
                 rusqlite::params![orig_payload, &like_pattern],
             )?;
         }
-        let (events, max_seq) = store.sync_oplog().export_sync_events_since(0, 50)?;
+        let (events, max_seq) = store
+            .sync_oplog()
+            .export_sync_events_since(0, i64::MAX, 0, 50)?;
         assert_eq!(events.len(), 1);
         assert!(max_seq > 0);
         assert!(events[0].group_op.is_some());
@@ -871,7 +898,9 @@ mod tests {
         let id_a = store
             .clips()
             .upsert_item(&plain_rec("482910-secret-code", "{}", 1_000))?;
-        let (events, wm1) = store.sync_oplog().export_sync_events_since(0, 100)?;
+        let (events, wm1) = store
+            .sync_oplog()
+            .export_sync_events_since(0, i64::MAX, 0, 100)?;
         assert!(events.iter().any(|e| e.clip.is_some()));
         assert!(wm1 > 0);
         store
@@ -886,7 +915,9 @@ mod tests {
                 2_000,
             ),
         )?;
-        let (events, _) = store.sync_oplog().export_sync_events_since(wm1, 100)?;
+        let (events, _) = store
+            .sync_oplog()
+            .export_sync_events_since(wm1, i64::MAX, wm1, 100)?;
         assert!(
             events
                 .iter()
@@ -899,7 +930,9 @@ mod tests {
         let id_b = store
             .clips()
             .upsert_item(&plain_rec("111222-third-party-code", "{}", 3_000))?;
-        let (_, wm2) = store.sync_oplog().export_sync_events_since(wm1, 100)?;
+        let (_, wm2) = store
+            .sync_oplog()
+            .export_sync_events_since(wm1, i64::MAX, wm1, 100)?;
         assert!(wm2 > wm1);
         store
             .sync_oplog()
@@ -915,7 +948,9 @@ mod tests {
                 3_300,
             ),
         )?;
-        let (events, wm3) = store.sync_oplog().export_sync_events_since(wm2, 100)?;
+        let (events, wm3) = store
+            .sync_oplog()
+            .export_sync_events_since(wm2, i64::MAX, wm2, 100)?;
         assert!(
             events
                 .iter()
@@ -929,7 +964,9 @@ mod tests {
             &json!({ "is_otp": true, "otp_code": "999000" }).to_string(),
             4_000,
         ))?;
-        let (events, _) = store.sync_oplog().export_sync_events_since(wm3, 100)?;
+        let (events, _) = store
+            .sync_oplog()
+            .export_sync_events_since(wm3, i64::MAX, wm3, 100)?;
         assert!(
             events
                 .iter()

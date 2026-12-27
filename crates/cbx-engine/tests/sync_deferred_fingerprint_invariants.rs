@@ -355,7 +355,7 @@ fn run_webdav_sync(
         password: Zeroizing::new("p".to_owned()),
         remote_dir: "/cbx".to_owned(),
         e2ee_passphrase: Zeroizing::new(passphrase.to_vec()),
-        direction: SyncDirection::Bidirectional,
+        direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::Bidirectional),
         seeded_derived_key: None,
     })
 }
@@ -550,13 +550,15 @@ fn confirmed_peer_skips_while_watermark_failed_peer_retries_idempotently_then_co
     let _ = run_webdav_sync(&actor_first, dir_first.path(), &dav.endpoint_url, pass)?;
     let _ = run_webdav_sync(&actor_second, dir_second.path(), &dav.endpoint_url, pass)?;
 
+    let scope = cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "u", "/cbx")?;
+
     // Install a SQLite trigger that blocks ONLY peer_second's watermark confirmation while
     // allowing peer_first's batch and watermark to commit and confirm normally.
     {
         let conn = Connection::open(dir_c.path().join("history.db"))?;
         conn.execute_batch(&format!(
             "CREATE TRIGGER block_peer2_wm BEFORE INSERT ON schema_meta
-             WHEN NEW.key = 'sync_remote_seq:{id_second}'
+             WHEN NEW.key = 'sync_v2:{scope}:sync_remote_seq:{id_second}'
              BEGIN
                  SELECT RAISE(ABORT, 'injected peer2 watermark write failure');
              END;"

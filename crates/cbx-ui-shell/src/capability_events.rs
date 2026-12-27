@@ -44,11 +44,14 @@ impl CapabilityChangeWatch {
 impl ShellController {
     pub(super) fn consume_capability_changes(&self, cx: &mut App) {
         // Clear before probing so a concurrent notification can request a fresh probe.
-        if self
-            .capability_changes
-            .as_ref()
-            .is_some_and(CapabilityChangeWatch::take_pending)
-            && self.is_full_panel_visible(cx)
+        let Some(watch) = self.capability_changes.as_ref() else {
+            return;
+        };
+        if !watch.take_pending() {
+            return;
+        }
+        self.ports.sync().notify_sync_recovery();
+        if self.is_full_panel_visible(cx)
             && let Some((_, workspace)) = &self.active_window
         {
             workspace.update(cx, |view, cx| {

@@ -17,6 +17,8 @@ pub enum SyncCompletionStatus {
     Failed,
     /// Repository epoch mismatch or structural divergence requires a full reconciliation pass.
     ReconciliationRequired,
+    /// Another synchronization run owns the lease.
+    Busy,
 }
 
 impl SyncCompletionStatus {
@@ -28,6 +30,7 @@ impl SyncCompletionStatus {
             Self::DeferredByBudget => "deferred_by_budget",
             Self::Failed => "failed",
             Self::ReconciliationRequired => "reconciliation_required",
+            Self::Busy => "busy",
         }
     }
 }

@@ -103,14 +103,13 @@ impl VaultPageState {
     }
 }
 
-/// WebDAV and E2EE sync card inputs, lazy-loaded secret state, and in-flight operation state.
+/// WebDAV and E2EE sync card inputs and in-flight operation state.
 pub(super) struct SyncPageState {
     pub(super) endpoint_input: Entity<InputState>,
     pub(super) username_input: Entity<InputState>,
     pub(super) remote_dir_input: Entity<InputState>,
     pub(super) webdav_pass_input: Entity<InputState>,
     pub(super) e2ee_pass_input: Entity<InputState>,
-    pub(super) credentials_loaded: bool,
     pub(super) in_progress: bool,
     pub(super) busy_action: Option<SyncBusyAction>,
     pub(super) activity_guard: Option<ModalDialogGuard>,
@@ -128,7 +127,6 @@ impl SyncPageState {
     pub(super) fn clear_secrets(&mut self, window: &mut Window, cx: &mut App) {
         clear_input_if_non_empty(&self.webdav_pass_input, window, cx);
         clear_input_if_non_empty(&self.e2ee_pass_input, window, cx);
-        self.credentials_loaded = false;
     }
 
     pub(super) fn inputs(&self) -> [&Entity<InputState>; 5] {
@@ -192,7 +190,7 @@ mod tests {
     use cbx_host::runtime::AppRuntime;
 
     #[gpui_kit::test]
-    fn counterexample_tab_switch_clears_color_error_tracks_all_inputs_and_lazy_loads_sync_secrets(
+    fn counterexample_tab_switch_clears_color_error_and_never_prefills_sync_secrets(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let _lock = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
@@ -207,9 +205,16 @@ mod tests {
         let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
             return;
         };
-        let _ = runtime
-            .sync_credentials_store()
-            .save("webdav-secret-123", b"e2ee-passphrase-123");
+        assert!(
+            runtime
+                .sync_credentials_store()
+                .save(
+                    "fixture-remote",
+                    "webdav-secret-123",
+                    b"e2ee-passphrase-123"
+                )
+                .is_ok()
+        );
 
         let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
         let view_capture = Rc::clone(&view_slot);
@@ -234,10 +239,6 @@ mod tests {
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
             let v = view.read(cx);
-            assert!(
-                !v.sync.credentials_loaded,
-                "opening Settings must not eagerly load sync credentials"
-            );
             assert!(v.sync.webdav_pass_input.read(cx).value().is_empty());
             assert!(v.sync.e2ee_pass_input.read(cx).value().is_empty());
             let ids: HashSet<_> = v.all_inputs().into_iter().map(Entity::entity_id).collect();
@@ -256,15 +257,8 @@ mod tests {
             });
             let _ = window.draw(cx);
             let v = view.read(cx);
-            assert!(v.sync.credentials_loaded);
-            assert_eq!(
-                v.sync.webdav_pass_input.read(cx).value().as_ref(),
-                "webdav-secret-123"
-            );
-            assert_eq!(
-                v.sync.e2ee_pass_input.read(cx).value().as_ref(),
-                "e2ee-passphrase-123"
-            );
+            assert!(v.sync.webdav_pass_input.read(cx).value().is_empty());
+            assert!(v.sync.e2ee_pass_input.read(cx).value().is_empty());
         });
 
         vcx.update(|window, cx| {
@@ -276,7 +270,6 @@ mod tests {
             });
             let _ = window.draw(cx);
             let v = view.read(cx);
-            assert!(!v.sync.credentials_loaded);
             assert!(v.sync.webdav_pass_input.read(cx).value().is_empty());
             assert!(v.sync.e2ee_pass_input.read(cx).value().is_empty());
             assert!(v.storage.cbx_pass_input.read(cx).value().is_empty());

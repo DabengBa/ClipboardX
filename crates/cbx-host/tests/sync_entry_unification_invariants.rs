@@ -233,7 +233,11 @@ fn manual_host_port_and_cli_headless_sync_both_pull_through_unified_engine_recei
     let paths_c = AppPaths::from_root(dir_c.path());
     std::fs::create_dir_all(&paths_c.blobs_dir)?;
     let secret_c = OsSecretStore::local_file_only(&paths_c.data_dir);
-    secret_c.save_sync_credentials("pass", b"host-cli-e2ee-secret")?;
+    secret_c.save_sync_credentials(
+        &cbx_sync::WebDavTransport::identity_for(&dav.endpoint_url, "user", "ClipboardX-Sync")?,
+        "pass",
+        b"host-cli-e2ee-secret",
+    )?;
     let mut cfg_c = AppConfig::default();
     cfg_c.local.webdav_sync_enabled = true;
     cfg_c.local.webdav_endpoint_url = dav.endpoint_url.clone();
@@ -241,6 +245,37 @@ fn manual_host_port_and_cli_headless_sync_both_pull_through_unified_engine_recei
     cfg_c.local.webdav_remote_dir = "ClipboardX-Sync".to_owned();
     let mut caps_c = PlatformCapabilities::windows_desktop();
     caps_c.secret_store_policy = SecretStorePolicy::LocalProtectedFileWithKeyringMigration;
+
+    // A different account cannot borrow the persisted password, even on the same URL.
+    cfg_c.local.webdav_username = "different-user".to_owned();
+    let rejected = run_webdav_sync_once_headless(
+        &paths_c,
+        &cfg_c,
+        &caps_c,
+        WebDavSyncTrigger::Manual,
+        SyncDirection::PullOnly,
+    );
+    assert!(matches!(
+        rejected,
+        Err(cbx_sync::SyncError::CredentialsAbsent)
+    ));
+    cfg_c.local.webdav_username = "user".to_owned();
+
+    // A held dataset lease is reported as Busy, never a clean no-op.
+    let process_lease = cbx_sync::WebDavSyncProcessLock::acquire_with_timeout(
+        &paths_c.data_dir,
+        std::time::Duration::from_secs(1),
+    )?
+    .ok_or("missing fixture process lease")?;
+    let busy = run_webdav_sync_once_headless(
+        &paths_c,
+        &cfg_c,
+        &caps_c,
+        WebDavSyncTrigger::Manual,
+        SyncDirection::PullOnly,
+    );
+    assert!(matches!(busy, Err(cbx_sync::SyncError::Busy)));
+    drop(process_lease);
 
     let cli_report = run_webdav_sync_once_headless(
         &paths_c,

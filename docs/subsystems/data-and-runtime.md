@@ -26,7 +26,9 @@
   - [同步提交](../../crates/cbx-sync/src/engine_commit.rs) 分别维护正常拉取水位与分组时钟回放水位。只有所有回放批次都已确认才在同一事务内清除待办和回放水位；仓库换代与旧水位清理同事务。预算截断保留已确认前缀。[同步状态](../../crates/cbx-sync/src/status.rs) 仅在全部完成时刷新成功时间，旧状态文件缺少终态字段时仍可读取。
   - [引擎队列](../../crates/cbx-engine/src/actor_queue.rs) 在工作执行期间保留字节预算。有回执的工作先消费请求载荷并释放该请求的预留，再发送结果。调用方收到结果后可立即再次使用已释放的预算。
   - [响应读取](../../crates/cbx-sync/src/webdav_body.rs) 在读取前检查已知报头长度，并持续约束无长度和分块响应。[批次解码](../../crates/cbx-sync/src/batch_decode.rs) 按事件准入，提交后将候选指纹转移到确认缓存，省去同时驻留的指纹副本。
-  - [sync_card.rs](../../crates/cbx-ui-settings/src/sync_card.rs) 在连接测试或手动同步成功后持久化有效凭据并通知后台 worker 重载，连接测试表单口令为空时保留旧值。
+  - [同步调度](../../crates/cbx-host/src/runtime/sync_worker.rs) 将写入提醒、周期、唤出和桌面恢复交给同一引擎同步协调器，手动与命令行使用同一数据集租约。调度信号只负责唤醒，待上传由本地 oplog 序号与当前远端连续确认水位比较得出。按需模式不安排周期任务，凭据缺失、不可读或鉴权拒绝时暂停无效自动重试。服务端退避限制可提前唤醒的最早执行时间。
+  - [同步批次](../../crates/cbx-sync/src/engine.rs) 按数据集及 WebDAV 端点、账号、集合隔离水位和缓存，每轮冻结 oplog 上界。远端 manifest 确认序号和本地已核对的连续序号分别保存，避免将有意过滤的序号当成上传回执。已验证 manifest 超前时先提交确认，再按新水位重新导出。旧版未绑定远端的确认水位不直接复用，历史分组回放请求由每个远端独立完成。
+  - [同步凭据](../../crates/cbx-ui-settings/src/sync_card.rs) 仅由显式保存绑定到当前端点、账号与集合。测试连接和手动同步可用临时输入，空表单仅解析匹配远端的已保存凭据。旧凭据无远端归属记录时提示重新保存。凭据不可读时保持原文件，清除后同步清空表单与宿主缓存。
 
 ---
 
@@ -37,7 +39,7 @@
 - **受管线程、自愈与配置一致性**：
   - [worker_supervisor.rs](../../crates/cbx-host/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；
   - 单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-host/src/runtime/maintenance_worker.rs) 统一调度器，经外壳心跳静置自愈；机密剪贴板写入前须过 `ensure_running()` 门禁（Fail-Closed）；
-  - 热键重注册失败时回退到原注册；[sync_worker.rs](../../crates/cbx-host/src/runtime/sync_worker.rs) 并发同步阻塞等待不自旋；
+  - 热键重注册失败时回退到原注册，WebDAV 同步以租约串行执行。
   - [ConfigPersister](../../crates/cbx-host/src/runtime/config_persister.rs) 仅在配置落盘与自启同步均成功后清除待办；配置变更由 [config_methods.rs](../../crates/cbx-host/src/runtime/config_methods.rs) 排程落盘并通知维护 worker；启用开机自启时，每次启动都会把自启项改写为当前可执行文件。
   - [config.rs](../../crates/cbx-config/src/config.rs) 的 `load_existing_readonly_for_os` 缺失返回 `Ok(None)`、损坏返回 `ErrorCode::Config` 且不改写文件（Fail-Closed）；`load_or_default` 损坏先备份 `.bak` 再重置；`window-state.toml` 与 `config.toml` 独立隔离。
 

@@ -488,7 +488,9 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
         .assign_group_batch(&[clip_a, clip_b], Some(work_id))?;
 
     // Advance watermark past initial creation/assignment.
-    let (_, baseline_seq) = store.sync_oplog().export_sync_events_since(0, 100)?;
+    let (_, baseline_seq) = store
+        .sync_oplog()
+        .export_sync_events_since(0, i64::MAX, 0, 100)?;
 
     // Reject empty, whitespace, control characters, overlong names, conflicts, and unknown IDs.
     assert!(matches!(
@@ -515,9 +517,10 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
 
     // Idempotent rename with surrounding whitespace emits zero extra oplog rows.
     assert_eq!(store.taxonomy().rename_group(work_id, "  Work  ")?, "Work");
-    let (idempotent_events, idempotent_seq) = store
-        .sync_oplog()
-        .export_sync_events_since(baseline_seq, 100)?;
+    let (idempotent_events, idempotent_seq) =
+        store
+            .sync_oplog()
+            .export_sync_events_since(baseline_seq, i64::MAX, baseline_seq, 100)?;
     assert!(idempotent_events.is_empty());
     assert_eq!(idempotent_seq, baseline_seq);
 
@@ -546,9 +549,10 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
         Some(work_id)
     );
 
-    let (rename_events, after_rename_seq) = store
-        .sync_oplog()
-        .export_sync_events_since(baseline_seq, 100)?;
+    let (rename_events, after_rename_seq) =
+        store
+            .sync_oplog()
+            .export_sync_events_since(baseline_seq, i64::MAX, baseline_seq, 100)?;
     assert_eq!(rename_events.len(), 3);
     assert!(rename_events.iter().any(|ev| {
         ev.group_op
@@ -581,9 +585,12 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
     assert_eq!(store.clips().get_item(clip_a)?.summary.group_id, None);
     assert_eq!(store.clips().get_item(clip_b)?.summary.group_id, None);
 
-    let (delete_events, _) = store
-        .sync_oplog()
-        .export_sync_events_since(after_rename_seq, 100)?;
+    let (delete_events, _) = store.sync_oplog().export_sync_events_since(
+        after_rename_seq,
+        i64::MAX,
+        after_rename_seq,
+        100,
+    )?;
     assert_eq!(delete_events.len(), 3);
     assert!(delete_events.iter().any(|ev| {
         ev.group_op

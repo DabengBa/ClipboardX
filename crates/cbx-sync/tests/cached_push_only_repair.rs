@@ -73,7 +73,7 @@ fn counterexample_cached_push_only_repairs_missing_remote_node_manifest() -> Tes
     let store_b = open_device_store(&dir_b)?;
     let transport = InMemorySyncTransport::new();
     let pass = b"push-only-remote-wipe-pass";
-    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
+    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "alice", "ClipboardX-Sync");
     let mut cache_a = SyncRuntimeCache::for_scope(&scope);
     let mut cache_b = SyncRuntimeCache::for_scope(&scope);
 
@@ -99,7 +99,7 @@ fn counterexample_cached_push_only_repairs_missing_remote_node_manifest() -> Tes
 
     // Simulate external loss of this device's remote node manifest while the in-memory cache
     // still believes it was loaded. The next cached PushOnly with new events must detect the
-    // absence via HEAD/exists instead of trusting the cache, rewrite the manifest, and allow a
+    // absence via an authenticated manifest read instead of trusting the cache, rewrite the manifest, and allow a
     // fresh peer to discover every previously pushed batch.
     assert!(transport.remove_file(&local_manifest_rel)?);
     store_a
@@ -116,8 +116,8 @@ fn counterexample_cached_push_only_repairs_missing_remote_node_manifest() -> Tes
         &mut cache_a,
     )?;
     assert!(
-        transport.exists_call_count() >= 1,
-        "cached push-only must verify remote node manifest existence with a zero-body probe"
+        transport.get_call_count() >= 1,
+        "cached push-only must fetch the current remote node manifest before pushing"
     );
     assert_eq!(
         second.pushed_events, 2,

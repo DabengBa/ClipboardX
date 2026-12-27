@@ -57,6 +57,8 @@ pub type StoredSyncCredentialsWithCache = (
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredSyncCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote_scope: Option<String>,
     webdav_password: String,
     e2ee_passphrase_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,10 +139,13 @@ impl OsSecretStore {
     /// plaintext secrets to `config.toml`.
     pub fn save_sync_credentials(
         &self,
+        remote_scope: &str,
         webdav_password: &str,
         e2ee_passphrase: &[u8],
     ) -> Result<(), StorageError> {
+        self.load_sync_credentials()?;
         let record = StoredSyncCredentials {
+            remote_scope: Some(remote_scope.to_owned()),
             webdav_password: webdav_password.to_owned(),
             e2ee_passphrase_hex: hex::encode(e2ee_passphrase),
             cached_passphrase_sha256_hex: None,
@@ -204,7 +209,12 @@ impl OsSecretStore {
                 let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
                 match entry.get_secret() {
                     Ok(bytes) if !bytes.is_empty() => Zeroizing::new(bytes),
-                    Ok(_) | Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(keyring::Error::NoEntry) => return Ok(None),
+                    Ok(_) => {
+                        return Err(StorageError::keyring(
+                            "empty sync credential record".to_owned(),
+                        ));
+                    }
                     Err(err) => {
                         return Err(StorageError::keyring(format!(
                             "load sync credentials failed: {err}"
@@ -217,14 +227,19 @@ impl OsSecretStore {
                     return Ok(None);
                 };
                 let path = data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE);
-                if !path.is_file() {
-                    return Ok(None);
-                }
-                let sealed = fs::read(&path).map_err(|err| {
-                    StorageError::keyring(format!("read sealed sync credentials: {err}"))
-                })?;
+                let sealed = match fs::read(&path) {
+                    Ok(sealed) => sealed,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => {
+                        return Err(StorageError::keyring(format!(
+                            "read sealed sync credentials: {error}"
+                        )));
+                    }
+                };
                 if sealed.len() <= 24 {
-                    return Ok(None);
+                    return Err(StorageError::crypto(
+                        "truncated sync credential record".to_owned(),
+                    ));
                 }
                 let (nonce_slice, ct) = sealed.split_at(24);
                 let Ok(nonce_arr) = <[u8; 24]>::try_from(nonce_slice) else {
@@ -264,7 +279,25 @@ impl OsSecretStore {
     pub fn load_sync_credentials_with_cache(
         &self,
     ) -> Result<Option<StoredSyncCredentialsWithCache>, StorageError> {
-        let Some(mut parsed) = self.read_sync_credentials_record()? else {
+        self.decode_sync_credentials(self.read_sync_credentials_record()?)
+    }
+
+    /// Returns saved credentials only for their explicitly authorized remote identity.
+    pub fn load_sync_credentials_for_remote(
+        &self,
+        scope: &str,
+    ) -> Result<Option<StoredSyncCredentialsWithCache>, StorageError> {
+        let record = self.read_sync_credentials_record()?;
+        self.decode_sync_credentials(
+            record.filter(|entry| entry.remote_scope.as_deref() == Some(scope)),
+        )
+    }
+
+    fn decode_sync_credentials(
+        &self,
+        record: Option<StoredSyncCredentials>,
+    ) -> Result<Option<StoredSyncCredentialsWithCache>, StorageError> {
+        let Some(mut parsed) = record else {
             return Ok(None);
         };
         let e2ee_bytes = hex::decode(&parsed.e2ee_passphrase_hex)
@@ -1080,7 +1113,11 @@ mod tests {
         assert_eq!(*first, *second);
         assert!(store.load_vault_trusted_dek()?.is_none());
         assert!(store.load_sync_credentials()?.is_none());
-        store.save_sync_credentials("dav-secret-pw-99", b"e2ee-master-pass-2026")?;
+        store.save_sync_credentials(
+            "remote-fixture",
+            "dav-secret-pw-99",
+            b"e2ee-master-pass-2026",
+        )?;
         let raw_file = fs::read(dir.path().join(LOCAL_SYNC_CREDENTIALS_FILE))?;
         assert!(
             !raw_file
@@ -1096,6 +1133,38 @@ mod tests {
         assert!(store.load_sync_credentials()?.is_none());
         Ok(())
     }
+    #[test]
+    fn credential_binding_and_corrupt_record_fail_closed() -> TestResult {
+        let dir = TempDirGuard::new("credential-scope")?;
+        let secret_store = OsSecretStore::local_file_only(dir.path());
+        secret_store.save_sync_credentials("account-a", "fixture-a", b"fixture-a-encryption")?;
+        assert!(
+            secret_store
+                .load_sync_credentials_for_remote("account-a")?
+                .is_some()
+        );
+        assert!(
+            secret_store
+                .load_sync_credentials_for_remote("account-b")?
+                .is_none()
+        );
+
+        let path = dir.path().join(LOCAL_SYNC_CREDENTIALS_FILE);
+        fs::write(&path, b"truncated sealed fixture")?;
+        assert!(
+            secret_store
+                .load_sync_credentials_for_remote("account-a")
+                .is_err()
+        );
+        assert!(
+            secret_store
+                .save_sync_credentials("account-b", "fixture-b", b"fixture-b-encryption")
+                .is_err()
+        );
+        assert_eq!(fs::read(path)?, b"truncated sealed fixture");
+        Ok(())
+    }
+
     #[test]
     fn counterexample_concurrent_first_master_key_creation_keeps_first_writer() -> TestResult {
         let dir = TempDirGuard::new("master_key_race")?;

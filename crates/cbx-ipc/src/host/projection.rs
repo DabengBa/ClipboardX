@@ -340,6 +340,9 @@ impl SyncPort for HostProjection {
     fn notify_panel_summoned_for_sync(&self) {
         self.0.sync().notify_panel_summoned_for_sync();
     }
+    fn notify_sync_recovery(&self) {
+        self.0.sync().notify_sync_recovery();
+    }
 
     fn has_in_flight_sync(&self) -> bool {
         self.0.sync().has_in_flight_sync()

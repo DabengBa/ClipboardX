@@ -688,8 +688,7 @@ fn verify_e2ee_credentials_save_test_and_push(
         assert_eq!(loaded_e2ee_pw.as_slice(), e2ee_master_pw.as_bytes());
     }
 
-    // 3. Enter an unsaved password and click `[Test Connection]` -> success persists it so
-    //    background sync cannot keep using the previous blank password (issue #70).
+    // 3. Test a temporary password while preserving the saved background credentials.
     let webdav_test_pw = "WebDavAppSecret!Test84920";
     vcx_a.update(|window, cx| {
         settings_a.update(cx, |s, cx| {
@@ -719,13 +718,12 @@ fn verify_e2ee_credentials_save_test_and_push(
     assert!(
         loaded_after_test
             .as_ref()
-            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_test_pw
+            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_app_pw
                 && e2ee.as_slice() == e2ee_master_pw.as_bytes()),
-        "successful connection test must persist the edited password for background sync"
+        "successful connection test must leave the saved background password intact"
     );
 
-    // 4. Enter another unsaved password and click `[Sync Now]` on Device A -> encrypts and
-    //    pushes the event batch, then persists the credentials actually used for that sync.
+    // 4. Encrypt and push using another temporary password without saving that password.
     let webdav_sync_pw = "WebDavAppSecret!Sync84920";
     vcx_a.update(|window, cx| {
         settings_a.update(cx, |s, cx| {
@@ -755,9 +753,9 @@ fn verify_e2ee_credentials_save_test_and_push(
     assert!(
         loaded_after_sync
             .as_ref()
-            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_sync_pw
+            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_app_pw
                 && e2ee.as_slice() == e2ee_master_pw.as_bytes()),
-        "successful manual sync must persist the edited credentials for background sync"
+        "successful manual sync must leave the saved credentials intact"
     );
 
     let remote_files = dav.snapshot_files();
@@ -786,19 +784,19 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     let webdav_app_pw = credentials.webdav_app_pw;
     let e2ee_master_pw = credentials.e2ee_master_pw;
     let secret_clip_plain = credentials.secret_clip_plain;
-    // 5. Pre-save credentials on Device B, open Settings -> verify masked inputs prefill from secret store,
+    // 5. Pre-save credentials on Device B, open Settings -> verify the inputs remain blank,
     //    and run `[Sync Now]` to pull and decrypt Device A's history item.
-    assert!(
-        runtime_b
-            .save_sync_credentials(webdav_app_pw, e2ee_master_pw.as_bytes())
-            .is_ok()
-    );
     runtime_b.config().update_config(|c| {
         c.local.webdav_sync_enabled = true;
         c.local.webdav_endpoint_url = dav.endpoint_url.clone();
         c.local.webdav_username = "alice".to_owned();
         c.local.webdav_remote_dir = "ClipboardX-E2EE-Test".to_owned();
     });
+    assert!(
+        runtime_b
+            .save_sync_credentials(webdav_app_pw, e2ee_master_pw.as_bytes())
+            .is_ok()
+    );
 
     let ws_b_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
         Rc::new(RefCell::new(None));
@@ -827,8 +825,8 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     };
     let (prefilled_dav, prefilled_e2ee) =
         vcx_b.read(|cx| settings_b.read(cx).test_sync_prefilled_secrets(cx));
-    assert_eq!(prefilled_dav, webdav_app_pw);
-    assert_eq!(prefilled_e2ee, e2ee_master_pw);
+    assert!(prefilled_dav.is_empty());
+    assert!(prefilled_e2ee.is_empty());
 
     click_selector(&mut vcx_b, "sync-run-now-btn");
     redraw(&mut vcx_b);
@@ -1096,17 +1094,17 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
     redraw(&mut vcx);
 
     // 2. Enable and configure WebDAV -> dual-pane status_left renders minimal clickable sync pill.
-    assert!(
-        runtime
-            .save_sync_credentials("dav-app-pass-123", b"main-panel-sync-pass-2026")
-            .is_ok()
-    );
     runtime.config().update_config(|c| {
         c.local.webdav_sync_enabled = true;
         c.local.webdav_endpoint_url = dav.endpoint_url.clone();
         c.local.webdav_username = "alice".to_owned();
         c.local.webdav_remote_dir = "ClipboardX-MainUI-Test".to_owned();
     });
+    assert!(
+        runtime
+            .save_sync_credentials("dav-app-pass-123", b"main-panel-sync-pass-2026")
+            .is_ok()
+    );
     redraw(&mut vcx);
 
     assert!(

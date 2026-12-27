@@ -8,7 +8,7 @@
 use cbx_ipc::host::{SyncService, WebDavSyncRequest};
 use std::rc::Rc;
 
-use cbx_domain::{AppConfig, LayoutSpec, SettingsTab, StorageError, WebDavSyncCadence};
+use cbx_domain::{AppConfig, LayoutSpec, SettingsTab, WebDavSyncCadence};
 use cbx_ui_core::formatting::format_last_sync_summary;
 use cbx_ui_primitives::{
     ThemePalette, reset_blind_drag_click_guard, scaled_toggle_track, was_blind_drag_consumed,
@@ -90,8 +90,7 @@ pub(super) fn build_sync_input_entities(
     window: &mut Window,
     cx: &mut Context<'_, SettingsView>,
 ) -> SyncInputEntities {
-    // Keep secret password fields empty until the user actually visits Storage & Backup so
-    // opening Settings never decrypts WebDAV or E2EE passphrases into resident UI memory eagerly.
+    // Secret fields are write-only and never populated from saved credentials.
     SyncInputEntities {
         endpoint: new_prefilled_input(
             cbx_config::t!("sync.endpoint_placeholder").into_owned(),
@@ -136,20 +135,6 @@ fn is_valid_e2ee_passphrase(passphrase: &str) -> bool {
         && passphrase.chars().count() >= MIN_E2EE_PASSPHRASE_CHARS
 }
 
-fn sync_credentials_already_saved(
-    creds_store: &dyn SyncService,
-    webdav_password: &str,
-    e2ee_passphrase: &[u8],
-) -> bool {
-    creds_store
-        .load_credentials()
-        .ok()
-        .flatten()
-        .is_some_and(|(pw, e2ee)| {
-            pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase
-        })
-}
-
 fn matches_saved_legacy_e2ee_passphrase(creds_store: &dyn SyncService, passphrase: &str) -> bool {
     creds_store
         .load_credentials()
@@ -159,50 +144,6 @@ fn matches_saved_legacy_e2ee_passphrase(creds_store: &dyn SyncService, passphras
             saved.len() >= cbx_domain::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
                 && saved.as_slice() == passphrase.as_bytes()
         })
-}
-
-fn persist_sync_credentials_if_changed(
-    creds_store: &dyn SyncService,
-    webdav_password: &str,
-    e2ee_passphrase: &[u8],
-) -> Result<bool, StorageError> {
-    if sync_credentials_already_saved(creds_store, webdav_password, e2ee_passphrase) {
-        return Ok(false);
-    }
-    creds_store.save_credentials(webdav_password, e2ee_passphrase)?;
-    Ok(true)
-}
-
-fn persist_webdav_credentials_after_connection_test(
-    creds_store: &dyn SyncService,
-    webdav_password: &str,
-    form_e2ee_passphrase: &str,
-) -> Result<bool, StorageError> {
-    let e2ee_passphrase = if form_e2ee_passphrase.is_empty() {
-        match creds_store.load_credentials()? {
-            Some((_, existing)) if !existing.is_empty() => existing,
-            _ => return Ok(false),
-        }
-    } else if is_valid_e2ee_passphrase(form_e2ee_passphrase) {
-        Zeroizing::new(form_e2ee_passphrase.as_bytes().to_vec())
-    } else {
-        match creds_store.load_credentials()? {
-            Some((_, existing))
-                if existing.len() >= cbx_domain::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
-                    && existing.as_slice() == form_e2ee_passphrase.as_bytes() =>
-            {
-                existing
-            }
-            _ => return Ok(false),
-        }
-    };
-    if creds_store.load_credentials()?.is_some_and(|(pw, e2ee)| {
-        pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase.as_slice()
-    }) {
-        return Ok(false);
-    }
-    creds_store.save_credentials(webdav_password, &e2ee_passphrase)?;
-    Ok(true)
 }
 
 /// Optional busy banner and last-run summary rendered at the bottom of the sync card.
@@ -240,36 +181,6 @@ impl SettingsView {
             .any(|input| input.read(cx).is_composing())
     }
 
-    pub(super) fn load_sync_secret_inputs_if_needed(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.sync.credentials_loaded {
-            return;
-        }
-        let loaded = self.ports.sync().load_sync_credentials().ok().flatten();
-        if let Some((pw, e2ee_bytes)) = loaded {
-            let webdav_pw = Zeroizing::new(pw.as_str().to_owned());
-            let e2ee_pw = std::str::from_utf8(&e2ee_bytes)
-                .ok()
-                .map(|s| Zeroizing::new(s.to_owned()));
-            if !webdav_pw.is_empty() {
-                self.sync.webdav_pass_input.update(cx, |st, cx| {
-                    st.set_value(webdav_pw.as_str().to_owned(), window, cx)
-                });
-            }
-            if let Some(ref e2ee) = e2ee_pw
-                && !e2ee.is_empty()
-            {
-                self.sync.e2ee_pass_input.update(cx, |st, cx| {
-                    st.set_value(e2ee.as_str().to_owned(), window, cx)
-                });
-            }
-        }
-        self.sync.credentials_loaded = true;
-    }
-
     fn read_sync_form_values(&self, cx: &App) -> SyncFormValues {
         let endpoint_url = self.sync.endpoint_input.read(cx).value().trim().to_owned();
         let username = self.sync.username_input.read(cx).value().trim().to_owned();
@@ -299,18 +210,7 @@ impl SettingsView {
         }
     }
 
-    fn begin_sync_action(
-        &mut self,
-        action: SyncBusyAction,
-        vals: &SyncFormValues,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.ports.config().update_config(|cfg| {
-            cfg.local.webdav_endpoint_url = vals.endpoint_url.clone();
-            cfg.local.webdav_username = vals.username.clone();
-            cfg.local.webdav_remote_dir = vals.remote_dir.clone();
-        });
-        self.ports.sync().notify_sync_config_changed();
+    fn begin_sync_action(&mut self, action: SyncBusyAction, cx: &mut Context<'_, Self>) {
         self.sync.in_progress = true;
         self.sync.busy_action = Some(action);
         self.sync.activity_guard = Some(self.ports.sync().enter_sync_operation());
@@ -335,14 +235,17 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn save_sync_credentials_action(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn save_sync_credentials_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.sync.in_progress || self.has_sync_ime_composition(cx) {
             return;
         }
         let vals = self.read_sync_form_values(cx);
         let creds_store = self.ports.sync().sync_service();
-        if !vals.e2ee_passphrase.is_empty()
-            && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
+        if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
             && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
@@ -353,23 +256,32 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(SyncBusyAction::SavingCredentials, &vals, cx);
+        self.begin_sync_action(SyncBusyAction::SavingCredentials, cx);
+        let (endpoint_url, username, remote_dir) =
+            (vals.endpoint_url, vals.username, vals.remote_dir);
         let webdav_pw = vals.webdav_password;
         let e2ee_pw = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let request = WebDavSyncRequest {
+                endpoint_url: endpoint_url.clone(),
+                username: username.clone(),
+                password: webdav_pw,
+                remote_dir: remote_dir.clone(),
+                e2ee_passphrase: e2ee_pw,
+            };
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if webdav_pw.is_empty() && e2ee_pw.is_empty() {
-                        creds_store.clear_credentials()
-                    } else {
-                        creds_store.save_credentials(&webdav_pw, &e2ee_pw)
-                    }
-                })
+                .spawn(async move { creds_store.save_credentials(request) })
                 .await;
-            let _ = this.update(cx, |view, cx| match result {
+            let _ = this.update_in(cx, |view, window, cx| match result {
                 Ok(()) => {
+                    view.sync.clear_secrets(window, cx);
+                    view.ports.config().update_config(|cfg| {
+                        cfg.local.webdav_endpoint_url = endpoint_url;
+                        cfg.local.webdav_username = username;
+                        cfg.local.webdav_remote_dir = remote_dir;
+                    });
                     view.ports.sync().invalidate_webdav_sync_caches();
                     view.finish_sync_action(
                         cbx_config::t!("sync.creds_saved_ok").into_owned(),
@@ -379,6 +291,34 @@ impl SettingsView {
                     );
                 }
                 Err(err) => view.finish_sync_action(err.to_string(), true, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn clear_sync_credentials_action(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.sync.in_progress || self.has_sync_ime_composition(cx) {
+            return;
+        }
+        self.begin_sync_action(SyncBusyAction::SavingCredentials, cx);
+        let store = self.ports.sync().sync_service();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.clear_credentials() })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| match result {
+                Ok(()) => {
+                    view.sync.clear_secrets(window, cx);
+                    view.ports.sync().invalidate_webdav_sync_caches();
+                    view.finish_sync_action(
+                        cbx_config::t!("sync.creds_cleared_ok").into_owned(),
+                        false,
+                        true,
+                        cx,
+                    );
+                }
+                Err(error) => view.finish_sync_action(error.to_string(), true, true, cx),
             });
         })
         .detach();
@@ -398,56 +338,28 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(SyncBusyAction::TestingConnection, &vals, cx);
+        self.begin_sync_action(SyncBusyAction::TestingConnection, cx);
         let creds_store = self.ports.sync().sync_service();
-        let webdav_password_for_save = vals.webdav_password.clone();
-        let e2ee_passphrase_for_save = vals.e2ee_passphrase.clone();
         cx.spawn(async move |this, cx| {
-            let (result, save_result) = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = creds_store.test_webdav_connection(
+                    creds_store.test_webdav_connection(
                         vals.endpoint_url,
                         vals.username,
                         vals.webdav_password,
                         vals.remote_dir,
-                    );
-                    let save_result = if result.is_ok() {
-                        persist_webdav_credentials_after_connection_test(
-                            &*creds_store,
-                            &webdav_password_for_save,
-                            &e2ee_passphrase_for_save,
-                        )
-                    } else {
-                        Ok(false)
-                    };
-                    (result, save_result)
+                    )
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match (result, save_result) {
-                (Err(err), _) => view.finish_sync_action(err.to_string(), true, true, cx),
-                (Ok(()), Ok(true)) => {
-                    view.ports.sync().invalidate_webdav_sync_caches();
-                    view.finish_sync_action(
-                        cbx_config::t!("sync.test_ok_saved").into_owned(),
-                        false,
-                        true,
-                        cx,
-                    )
-                }
-                (Ok(()), Ok(false)) => view.finish_sync_action(
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(()) => view.finish_sync_action(
                     cbx_config::t!("sync.test_ok").into_owned(),
                     false,
                     true,
                     cx,
                 ),
-                (Ok(()), Err(err)) => view.finish_sync_action(
-                    cbx_config::t!("sync.test_ok_creds_save_failed", error = err.to_string())
-                        .into_owned(),
-                    true,
-                    true,
-                    cx,
-                ),
+                Err(error) => view.finish_sync_action(error.to_string(), true, true, cx),
             });
         })
         .detach();
@@ -467,7 +379,8 @@ impl SettingsView {
             return;
         }
         let creds_store = self.ports.sync().sync_service();
-        if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
+        if !vals.e2ee_passphrase.is_empty()
+            && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
             && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
@@ -478,31 +391,19 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(SyncBusyAction::SyncingBidirectional, &vals, cx);
+        self.begin_sync_action(SyncBusyAction::SyncingBidirectional, cx);
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
-        let save_password = vals.webdav_password.clone();
-        let save_e2ee = e2ee_bytes.clone();
         cx.spawn(async move |this, cx| {
-            let (result, save_result) = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = creds_store.run_manual_webdav_sync(WebDavSyncRequest {
+                    creds_store.run_manual_webdav_sync(WebDavSyncRequest {
                         endpoint_url: vals.endpoint_url,
                         username: vals.username,
                         password: vals.webdav_password,
                         remote_dir: vals.remote_dir,
                         e2ee_passphrase: e2ee_bytes,
-                    });
-                    let save_result = if res.is_ok() {
-                        persist_sync_credentials_if_changed(
-                            &*creds_store,
-                            &save_password,
-                            save_e2ee.as_slice(),
-                        )
-                    } else {
-                        Ok(false)
-                    };
-                    (res, save_result)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -511,65 +412,27 @@ impl SettingsView {
                     .sync()
                     .record_manual_webdav_sync_outcome(result.as_ref().copied());
                 view.sync.cached_last_status = Some(record);
-                match (result, save_result) {
-                    (Ok(report), save_result) => {
-                        let credentials_saved = matches!(save_result, Ok(true));
-                        if credentials_saved {
-                            view.ports.sync().notify_sync_config_changed();
-                        }
+                view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
+                match result {
+                    Ok(report) => {
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.ports.shell().notify_ui(UiEvent::HistoryUpdated);
-                        view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
-                        match save_result {
-                            Ok(_) => {
-                                let message = match (report.is_complete(), credentials_saved) {
-                                    (true, true) => cbx_config::t!(
-                                        "sync.sync_ok_saved",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events
-                                    ),
-                                    (true, false) => cbx_config::t!(
-                                        "sync.sync_ok",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events
-                                    ),
-                                    (false, true) => cbx_config::t!(
-                                        "sync.sync_partial_saved",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events
-                                    ),
-                                    (false, false) => cbx_config::t!(
-                                        "sync.sync_partial",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events
-                                    ),
-                                };
-                                view.finish_sync_action(message.into_owned(), false, false, cx);
-                            }
-                            Err(err) => {
-                                let message = if report.is_complete() {
-                                    cbx_config::t!(
-                                        "sync.sync_ok_creds_save_failed",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events,
-                                        error = err.to_string()
-                                    )
-                                } else {
-                                    cbx_config::t!(
-                                        "sync.sync_partial_creds_save_failed",
-                                        pushed = report.pushed_events,
-                                        pulled = report.pulled_events,
-                                        error = err.to_string()
-                                    )
-                                };
-                                view.finish_sync_action(message.into_owned(), true, true, cx);
-                            }
-                        }
+                        let message = if report.is_complete() {
+                            cbx_config::t!(
+                                "sync.sync_ok",
+                                pushed = report.pushed_events,
+                                pulled = report.pulled_events
+                            )
+                        } else {
+                            cbx_config::t!(
+                                "sync.sync_partial",
+                                pushed = report.pushed_events,
+                                pulled = report.pulled_events
+                            )
+                        };
+                        view.finish_sync_action(message.into_owned(), false, false, cx);
                     }
-                    (Err(err), _) => {
-                        view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
-                        view.finish_sync_action(err.to_string(), true, false, cx);
-                    }
+                    Err(error) => view.finish_sync_action(error.to_string(), true, false, cx),
                 }
             });
         })
@@ -863,7 +726,21 @@ impl SettingsView {
                 busy,
                 true,
                 s,
-                cx.listener(|this, _, _, cx| this.save_sync_credentials_action(cx)),
+                cx.listener(|this, _, window, cx| this.save_sync_credentials_action(window, cx)),
+            ))
+            .child(card_action_btn(
+                "sync-clear-creds-btn",
+                &cbx_config::t!("sync.clear_creds_btn"),
+                27.0,
+                10.0,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.bg_control_secondary,
+                palette.text_primary,
+                FontWeight::MEDIUM,
+                busy,
+                true,
+                s,
+                cx.listener(|this, _, window, cx| this.clear_sync_credentials_action(window, cx)),
             ))
             .child(card_action_btn(
                 "sync-test-conn-btn",

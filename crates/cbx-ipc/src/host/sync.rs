@@ -52,11 +52,7 @@ pub trait SyncService: Send + Sync {
     /// Saved credentials, if any.
     fn load_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError>;
     /// Saves credentials to the OS secret store.
-    fn save_credentials(
-        &self,
-        webdav_password: &str,
-        e2ee_passphrase: &[u8],
-    ) -> Result<(), StorageError>;
+    fn save_credentials(&self, request: WebDavSyncRequest) -> Result<(), StorageError>;
     /// Removes saved credentials.
     fn clear_credentials(&self) -> Result<(), StorageError>;
     /// Checks that the server accepts the credentials and the remote directory exists.
@@ -110,6 +106,8 @@ pub trait SyncPort {
     fn invalidate_webdav_sync_caches(&self);
     /// Lets the sync scheduler run its summon-time check.
     fn notify_panel_summoned_for_sync(&self);
+    /// Wakes configured periodic sync after a native recovery hint.
+    fn notify_sync_recovery(&self);
     /// Whether a sync run is in progress.
     fn has_in_flight_sync(&self) -> bool;
     /// Keeps the panel open while a settings sync action runs.

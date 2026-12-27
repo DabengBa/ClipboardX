@@ -31,10 +31,13 @@ use services::open_services;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const TEST_PASSPHRASE: &[u8] = b"replay-truncation-passphrase-2026";
-const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_group_clock_replay_pending";
-const GROUP_CLOCK_REPLAY_PEER_PREFIX: &str = "sync_group_clock_replay_seq:";
-const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_remote_seq:";
-const REPO_EPOCH_KEY: &str = "sync_repo_epoch:current";
+const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_v2:fixture:sync_group_clock_replay_pending";
+const GROUP_CLOCK_REPLAY_PEER_PREFIX: &str = "sync_v2:fixture:sync_group_clock_replay_seq:";
+const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_v2:fixture:sync_remote_seq:";
+
+fn scoped_watermark(scope: &str, key: &str) -> String {
+    format!("sync_v2:{scope}:{key}")
+}
 
 fn text_event(text: &str, ts_ms: i64) -> CapturedClipboardEvent {
     CapturedClipboardEvent {
@@ -171,15 +174,24 @@ fn seed_two_peer_group_history(
 
     let store_probe = open_history_store(dir_probe.path())?;
     E2eeSyncCoordinator::sync_once(&store_probe, transport, TEST_PASSPHRASE, 1_700_000_007_000)?;
+    let scope = transport.watermark_scope();
     let wm_a = store_probe
         .sync_oplog()
-        .get_sync_watermark(&format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_a_id}"))?;
+        .get_sync_watermark(&scoped_watermark(
+            scope,
+            &format!("sync_remote_seq:{peer_a_id}"),
+        ))?;
     let wm_b = store_probe
         .sync_oplog()
-        .get_sync_watermark(&format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_b_id}"))?;
+        .get_sync_watermark(&scoped_watermark(
+            scope,
+            &format!("sync_remote_seq:{peer_b_id}"),
+        ))?;
     let repo_epoch = store_probe
         .sync_oplog()
-        .get_sync_watermark(REPO_EPOCH_KEY)?;
+        .get_sync_watermark(&scoped_watermark(scope, "sync_repo_epoch:current"))?;
+
+    assert!(wm_a > 0 && wm_b > 0 && repo_epoch > 0);
 
     Ok(PeerHistory {
         peer_a_id,
@@ -192,24 +204,29 @@ fn seed_two_peer_group_history(
 
 fn stamp_legacy_pending_replay(
     store: &HistoryStore,
+    scope: &str,
     repo_epoch: i64,
     peer_a_id: &str,
     wm_a: i64,
     peer_b_id: &str,
     wm_b: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store
-        .sync_oplog()
-        .set_sync_watermark(REPO_EPOCH_KEY, repo_epoch)?;
-    store
-        .sync_oplog()
-        .set_sync_watermark(&format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_a_id}"), wm_a)?;
-    store
-        .sync_oplog()
-        .set_sync_watermark(&format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_b_id}"), wm_b)?;
-    store
-        .sync_oplog()
-        .set_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY, 1)?;
+    store.sync_oplog().set_sync_watermark(
+        &scoped_watermark(scope, "sync_repo_epoch:current"),
+        repo_epoch,
+    )?;
+    store.sync_oplog().set_sync_watermark(
+        &scoped_watermark(scope, &format!("sync_remote_seq:{peer_a_id}")),
+        wm_a,
+    )?;
+    store.sync_oplog().set_sync_watermark(
+        &scoped_watermark(scope, &format!("sync_remote_seq:{peer_b_id}")),
+        wm_b,
+    )?;
+    store.sync_oplog().set_sync_watermark(
+        &scoped_watermark(scope, "sync_group_clock_replay_pending"),
+        1,
+    )?;
     Ok(())
 }
 
@@ -235,8 +252,24 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
     seed_legacy_group_members(&dir_wide.path().join("history.db"))?;
     seed_legacy_group_members(&dir_tight.path().join("history.db"))?;
 
-    stamp_legacy_pending_replay(&store_wide, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
-    stamp_legacy_pending_replay(&store_tight, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
+    stamp_legacy_pending_replay(
+        &store_wide,
+        transport.watermark_scope(),
+        repo_epoch,
+        &peer_a_id,
+        wm_a,
+        &peer_b_id,
+        wm_b,
+    )?;
+    stamp_legacy_pending_replay(
+        &store_tight,
+        transport.watermark_scope(),
+        repo_epoch,
+        &peer_a_id,
+        wm_a,
+        &peer_b_id,
+        wm_b,
+    )?;
 
     let wide_report = E2eeSyncCoordinator::sync_once(
         &store_wide,
@@ -268,6 +301,7 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
         total_rounds = round;
         let snapshot = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
             &store_tight,
+            "fixture",
             None,
             false,
             SyncDirection::Bidirectional,
@@ -396,6 +430,10 @@ struct PeerFaultTransport {
 }
 
 impl SyncTransport for PeerFaultTransport {
+    fn watermark_scope(&self) -> &str {
+        self.inner.watermark_scope()
+    }
+
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
         self.inner.ensure_dir(rel_dir)
     }
@@ -456,12 +494,21 @@ fn truncated_replay_handles_peer_failure_watermark_failure_and_repo_epoch_reset_
 
     let dir_target = TempDirGuard::new("replay_faults_target")?;
     let store = open_history_store(dir_target.path())?;
-    stamp_legacy_pending_replay(&store, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
+    stamp_legacy_pending_replay(
+        &store,
+        fault_transport.watermark_scope(),
+        repo_epoch,
+        &peer_a_id,
+        wm_a,
+        &peer_b_id,
+        wm_b,
+    )?;
     let mut cache = SyncRuntimeCache::from_persisted(Default::default(), "fault-scope", None);
 
     // 1. Run one tight-budget pass (advances peer A replay cursor, leaves pending=1).
     let snap1 = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         None,
         false,
         SyncDirection::Bidirectional,
@@ -496,6 +543,7 @@ fn truncated_replay_handles_peer_failure_watermark_failure_and_repo_epoch_reset_
     }
     let snap2 = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         None,
         false,
         SyncDirection::Bidirectional,
@@ -533,6 +581,7 @@ fn truncated_replay_handles_peer_failure_watermark_failure_and_repo_epoch_reset_
     }
     let snap3 = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         None,
         false,
         SyncDirection::Bidirectional,
@@ -681,6 +730,7 @@ fn entry_point_semantics_cover_empty_replay_oversized_batch_and_partial_status_p
     let store_over = open_history_store(dir_over.path())?;
     let snap_over = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store_over,
+        "fixture",
         None,
         false,
         SyncDirection::Bidirectional,
@@ -1122,7 +1172,7 @@ mod crash_recovery {
                 password: Zeroizing::new("test".to_owned()),
                 remote_dir: REMOTE_DIR.to_owned(),
                 e2ee_passphrase: Zeroizing::new(TEST_PASSPHRASE.to_vec()),
-                direction: SyncDirection::Bidirectional,
+                direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::Bidirectional),
                 data_dir: Path::new(&dir_str),
                 seeded_derived_key: None,
             });
@@ -1146,10 +1196,19 @@ mod crash_recovery {
             repo_epoch,
         } = seed_two_peer_group_history(&dav_transport)?;
 
+        let scope = dav_transport.watermark_scope();
         let dir_ctrl = TempDirGuard::new("replay_crash_ctrl")?;
         let store_ctrl = open_history_store(dir_ctrl.path())?;
-        stamp_legacy_pending_replay(&store_ctrl, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
-        let _ = E2eeSyncCoordinator::sync_once(
+        stamp_legacy_pending_replay(
+            &store_ctrl,
+            scope,
+            repo_epoch,
+            &peer_a_id,
+            wm_a,
+            &peer_b_id,
+            wm_b,
+        )?;
+        let control = E2eeSyncCoordinator::sync_once(
             &store_ctrl,
             &dav_transport,
             TEST_PASSPHRASE,
@@ -1157,7 +1216,9 @@ mod crash_recovery {
         )?;
         dav.wait_for_idle(Duration::from_secs(5))?;
         ensure_no_unexpected_server_errors(&dav, "control synchronization")?;
+        assert!(control.is_complete());
         let expected_groups = sorted_group_names(&store_ctrl)?;
+        assert!(!expected_groups.is_empty());
         let expected_clocks = read_group_clocks(&dir_ctrl.path().join("history.db"))?;
 
         let boundaries = [
@@ -1173,7 +1234,7 @@ mod crash_recovery {
             {
                 let store_v = open_history_store(dir_victim.path())?;
                 stamp_legacy_pending_replay(
-                    &store_v, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b,
+                    &store_v, scope, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b,
                 )?;
             }
 
@@ -1221,10 +1282,28 @@ mod crash_recovery {
                 )
                 .into());
             }
+            let marker = std::fs::read_to_string(&marker_file)?;
             eprintln!(
                 "fault boundary={fault_name} exit={status} child_exit_at_ms={child_exit_at_ms} marker={}",
-                std::fs::read_to_string(&marker_file)?.trim()
+                marker.trim()
             );
+            if fault_name == "sync_commit_after_batch_apply_before_watermark" {
+                assert!(
+                    [(&peer_a_id, wm_a), (&peer_b_id, wm_b)]
+                        .iter()
+                        .any(|(peer, watermark)| {
+                            let prefix = format!("detail=peer={peer} seq=");
+                            marker
+                                .lines()
+                                .filter_map(|line| line.strip_prefix(&prefix))
+                                .any(|seq| {
+                                    seq.parse::<i64>()
+                                        .is_ok_and(|seq| (1..=*watermark).contains(&seq))
+                                })
+                        }),
+                    "{fault_name}: expected a batch at or below the preseeded ordinary cursor"
+                );
+            }
             assert!(
                 !status.success(),
                 "killed child at {fault_name} must exit abnormally"
@@ -1255,7 +1334,9 @@ mod crash_recovery {
                     password: Zeroizing::new("test".to_owned()),
                     remote_dir: REMOTE_DIR.to_owned(),
                     e2ee_passphrase: Zeroizing::new(TEST_PASSPHRASE.to_vec()),
-                    direction: SyncDirection::Bidirectional,
+                    direction: cbx_engine::WebDavSyncDirection::Explicit(
+                        SyncDirection::Bidirectional,
+                    ),
                     data_dir: dir_victim.path(),
                     seeded_derived_key: None,
                 })?;
@@ -1275,7 +1356,7 @@ mod crash_recovery {
                 password: Zeroizing::new("test".to_owned()),
                 remote_dir: REMOTE_DIR.to_owned(),
                 e2ee_passphrase: Zeroizing::new(TEST_PASSPHRASE.to_vec()),
-                direction: SyncDirection::Bidirectional,
+                direction: cbx_engine::WebDavSyncDirection::Explicit(SyncDirection::Bidirectional),
                 data_dir: dir_victim.path(),
                 seeded_derived_key: None,
             })?;
@@ -1293,10 +1374,35 @@ mod crash_recovery {
             assert_eq!(
                 verify_store
                     .sync_oplog()
-                    .get_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY)?,
+                    .get_sync_watermark(&scoped_watermark(
+                        scope,
+                        "sync_group_clock_replay_pending"
+                    ))?,
                 0,
                 "{fault_name}: pending must be cleared after recovery"
             );
+            assert!(
+                verify_store
+                    .sync_oplog()
+                    .list_sync_watermarks_with_prefix(&scoped_watermark(
+                        scope,
+                        "sync_group_clock_replay_seq:"
+                    ))?
+                    .is_empty(),
+                "{fault_name}: replay cursors must be cleared after recovery"
+            );
+            for (peer, expected) in [(&peer_a_id, wm_a), (&peer_b_id, wm_b)] {
+                assert_eq!(
+                    verify_store
+                        .sync_oplog()
+                        .get_sync_watermark(&scoped_watermark(
+                            scope,
+                            &format!("sync_remote_seq:{peer}"),
+                        ))?,
+                    expected,
+                    "{fault_name}: replay must preserve the ordinary cursor for {peer}"
+                );
+            }
             assert_eq!(
                 sorted_group_names(&verify_store)?,
                 expected_groups,

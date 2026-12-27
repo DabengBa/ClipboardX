@@ -133,7 +133,7 @@ pub use shortcuts::{
 pub use sync_primitives::{
     ClipLifecycleState, HlcClock, HlcTimestamp, SyncOpKind, UuidV7, local_hlc_node_id,
 };
-pub use sync_schedule::{AutoSyncDirectionToken, AutoSyncTriggerKind, AutoWebDavSyncScheduler};
+pub use sync_schedule::{AutoSyncTriggerKind, AutoWebDavSyncScheduler};
 pub use sync_status::{
     SyncCompletionStatus, SyncDirection, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger,
 };

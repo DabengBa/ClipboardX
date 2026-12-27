@@ -187,7 +187,7 @@ pub struct SyncRuntimeCache {
 }
 
 impl SyncRuntimeCache {
-    /// Initializes a runtime cache scoped to `(endpoint_url, remote_dir)`.
+    /// Initializes a runtime cache scoped to the endpoint, account and collection.
     pub fn for_scope(scope_hash: impl Into<String>) -> Self {
         Self {
             persisted: PersistedSyncCache::new_for_scope(scope_hash),
@@ -305,10 +305,12 @@ impl SyncRuntimeCache {
     }
 }
 
-/// Computes a deterministic SHA-256 scope hash binding cache entries to `(endpoint_url, remote_dir)`.
-pub fn compute_sync_scope_hash(endpoint_url: &str, remote_dir: &str) -> String {
+/// Computes a deterministic scope for the endpoint, account and collection.
+pub fn compute_sync_scope_hash(endpoint_url: &str, account: &str, remote_dir: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(endpoint_url.trim().trim_end_matches('/').as_bytes());
+    hasher.update([0u8]);
+    hasher.update(account.as_bytes());
     hasher.update([0u8]);
     hasher.update(remote_dir.trim().trim_matches('/').as_bytes());
     hex::encode(hasher.finalize())
@@ -464,8 +466,9 @@ mod tests {
             std::process::id(),
             rand::random::<u64>()
         ));
-        let scope_a = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
-        let scope_b = compute_sync_scope_hash("https://dav.example.com/dav", "Other-Dir");
+        let scope_a =
+            compute_sync_scope_hash("https://dav.example.com/dav", "alice", "ClipboardX-Sync");
+        let scope_b = compute_sync_scope_hash("https://dav.example.com/dav", "alice", "Other-Dir");
 
         let mut cache = PersistedSyncCache::new_for_scope(&scope_a);
         cache.dirs_ensured = true;

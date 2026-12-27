@@ -65,6 +65,9 @@ pub fn parse_retry_after_secs(raw: Option<&str>) -> u64 {
 
 /// Abstract remote byte-object transport supporting E2EE incremental synchronization.
 pub trait SyncTransport: Send + Sync {
+    /// Local watermark and cache identity for this remote repository.
+    fn watermark_scope(&self) -> &str;
+
     /// Ensures a relative collection directory exists on the remote endpoint.
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError>;
 
@@ -215,6 +218,7 @@ struct InMemoryRepo {
 /// Thread-safe in-memory [`SyncTransport`] for deterministic multi-device E2EE sync verification.
 #[derive(Clone)]
 pub struct InMemorySyncTransport {
+    scope: String,
     inner: Arc<Mutex<InMemoryRepo>>,
     mkcol_calls: Arc<AtomicUsize>,
     propfind_calls: Arc<AtomicUsize>,
@@ -231,7 +235,13 @@ impl Default for InMemorySyncTransport {
 
 impl InMemorySyncTransport {
     pub fn new() -> Self {
+        Self::for_scope("fixture")
+    }
+
+    /// Builds a separate repository with an explicit test identity.
+    pub fn for_scope(scope: &str) -> Self {
         Self {
+            scope: scope.to_owned(),
             inner: Arc::new(Mutex::new(InMemoryRepo {
                 emit_fingerprints: true,
                 ..InMemoryRepo::default()
@@ -337,6 +347,10 @@ impl InMemorySyncTransport {
 }
 
 impl SyncTransport for InMemorySyncTransport {
+    fn watermark_scope(&self) -> &str {
+        &self.scope
+    }
+
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
         self.mkcol_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_dir, true)?;
@@ -524,11 +538,26 @@ impl SyncTransport for InMemorySyncTransport {
 pub struct WebDavTransport {
     base_endpoint: String,
     remote_root: String,
+    watermark_scope: String,
     auth_header: Zeroizing<String>,
     agent: Agent,
 }
 
 impl WebDavTransport {
+    /// Derives the same credential and watermark identity used by the network transport.
+    pub fn identity_for(
+        endpoint: &str,
+        username: &str,
+        collection: &str,
+    ) -> Result<String, SyncError> {
+        let root = normalize_rel_path(collection, true)?;
+        Ok(crate::cache::compute_sync_scope_hash(
+            endpoint,
+            username.trim(),
+            &root,
+        ))
+    }
+
     /// Constructs a [`WebDavTransport`] authenticated with HTTP Basic Auth.
     pub fn new(
         endpoint_url: impl Into<String>,
@@ -551,7 +580,9 @@ impl WebDavTransport {
         }
 
         let remote_root = normalize_rel_path(&remote_dir.into(), true)?;
-        let user = username.into();
+        let user = username.into().trim().to_owned();
+        let watermark_scope =
+            crate::cache::compute_sync_scope_hash(trimmed_url, &user, &remote_root);
         let credentials = Zeroizing::new(format!("{user}:{}", password.as_str()));
         let encoded_creds =
             Zeroizing::new(cbx_domain::encode_base64_standard(credentials.as_bytes()));
@@ -567,6 +598,7 @@ impl WebDavTransport {
         Ok(Self {
             base_endpoint: trimmed_url.to_owned(),
             remote_root,
+            watermark_scope,
             auth_header,
             agent,
         })
@@ -662,6 +694,10 @@ impl WebDavTransport {
 }
 
 impl SyncTransport for WebDavTransport {
+    fn watermark_scope(&self) -> &str {
+        &self.watermark_scope
+    }
+
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
         let segments = self.combined_rel_segments(rel_dir)?;
         if segments.is_empty() {

@@ -25,6 +25,8 @@ mod engine_pull;
 use engine_pull::execute_pull_stage;
 #[path = "engine_repo.rs"]
 mod engine_repo;
+#[path = "watermark_v1.rs"]
+mod watermark_v1;
 pub use engine_commit::{PeerBatchCommitSummary, SyncPlanCommitOutcome};
 pub(crate) use engine_repo::bootstrap_or_verify_repository;
 use engine_repo::{
@@ -41,11 +43,15 @@ pub(super) const AAD_KEY_CHECK: &[u8] = b"meta:key_check";
 const AAD_ROOT_MANIFEST: &[u8] = b"meta:manifest";
 pub(super) const KEY_CHECK_MAGIC: &str = "clipboardx-e2ee-key-check-v1";
 
+pub(super) const LOCAL_MANIFEST_WATERMARK_KEY: &str = "sync_local_manifest_seq";
 const LOCAL_PUSHED_WATERMARK_KEY: &str = "sync_local_pushed_seq";
-const LOCAL_REPO_SALT_WATERMARK_PREFIX: &str = "sync_repo_epoch:";
 const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_remote_seq:";
 const GROUP_CLOCK_REPLAY_PEER_PREFIX: &str = "sync_group_clock_replay_seq:";
-const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_group_clock_replay_pending";
+pub(super) const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_group_clock_replay_pending";
+pub(super) fn watermark_key(scope: &str, key: &str) -> String {
+    format!("sync_v2:{scope}:{key}")
+}
+
 const EXPORT_BATCH_LIMIT: usize = 200;
 const MAX_SNAPSHOT_PUSH_BATCHES: usize = 512;
 pub(super) const MAX_UNCOMPACTED_NODE_BATCHES: usize = 32;
@@ -63,10 +69,13 @@ pub struct StagedPushBatch {
 /// Read-only local synchronization state captured in Stage 1 so Stage 2 can execute Argon2id
 /// key derivation and all WebDAV HTTP I/O completely off the single-writer engine thread.
 pub struct LocalSyncSnapshot {
+    pub watermark_scope: String,
+    pub frozen_push_seq: i64,
     pub local_node_id: String,
     pub device_name: Option<String>,
     pub stored_repo_epoch: i64,
     pub local_pushed_seq: i64,
+    pub local_manifest_seq: i64,
     pub peer_watermarks: BTreeMap<String, i64>,
     pub replay_peer_watermarks: BTreeMap<String, i64>,
     pub pending_batches: Vec<StagedPushBatch>,
@@ -88,10 +97,13 @@ pub struct PulledPeerBatch {
 /// Pure data commit plan produced by Stage 2 and applied atomically in Stage 3.
 #[derive(Debug, Clone)]
 pub struct SyncCommitPlan {
+    pub watermark_scope: String,
+    pub push_remaining: bool,
     pub repo_epoch: i64,
     pub repo_reset: bool,
     pub replayed_group_clocks: bool,
     pub pushed_watermark_seq: Option<i64>,
+    pub manifest_watermark_seq: Option<i64>,
     pub pulled_batches: Vec<PulledPeerBatch>,
     pub replay_skipped_peers: BTreeMap<String, i64>,
     pub candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
@@ -176,6 +188,14 @@ enum SyncStage {
 }
 
 impl E2eeSyncCoordinator {
+    /// Whether the local durable queue contains work beyond this remote's confirmation.
+    pub fn has_pending_upload(store: &HistoryStore, scope: &str) -> Result<bool, SyncError> {
+        let oplog = store.sync_oplog();
+        let confirmed =
+            oplog.get_sync_watermark(&watermark_key(scope, LOCAL_PUSHED_WATERMARK_KEY))?;
+        Ok(oplog.latest_sync_sequence()? > confirmed)
+    }
+
     /// Executes one atomic push-then-pull E2EE synchronization cycle:
     /// 1. Bootstraps or validates `repo_meta.json` and verifies passphrase consistency via `key_check.cxs`.
     /// 2. Pushes local incremental `sync_oplog` batches and referenced CAS blobs under path-bound AEAD.
@@ -234,6 +254,7 @@ impl E2eeSyncCoordinator {
         };
         let mut snapshot: Option<LocalSyncSnapshot> = None;
         let mut commit_plan: Option<SyncCommitPlan> = None;
+        let frozen_push_seq = store.sync_oplog().latest_sync_sequence()?;
         loop {
             stage = match stage {
                 SyncStage::Prepare {
@@ -241,11 +262,13 @@ impl E2eeSyncCoordinator {
                     reset_watermarks,
                     after_rescan,
                 } => {
-                    snapshot = Some(Self::prepare_local_snapshot_for_direction(
+                    snapshot = Some(Self::prepare_local_snapshot_through(
                         store,
+                        transport.watermark_scope(),
                         device_name,
                         reset_watermarks,
                         direction,
+                        frozen_push_seq,
                     )?);
                     SyncStage::Network {
                         direction,
@@ -274,7 +297,7 @@ impl E2eeSyncCoordinator {
                 SyncStage::Rescan => {
                     snapshot = None;
                     SyncStage::Prepare {
-                        direction: SyncDirection::Bidirectional,
+                        direction,
                         reset_watermarks: true,
                         after_rescan: true,
                     }
@@ -316,11 +339,13 @@ impl E2eeSyncCoordinator {
     /// off the single-writer engine thread.
     pub fn prepare_local_snapshot(
         store: &HistoryStore,
+        scope: &str,
         device_name: Option<&str>,
         reset_watermarks: bool,
     ) -> Result<LocalSyncSnapshot, SyncError> {
         Self::prepare_local_snapshot_for_direction(
             store,
+            scope,
             device_name,
             reset_watermarks,
             SyncDirection::Bidirectional,
@@ -331,61 +356,102 @@ impl E2eeSyncCoordinator {
     /// during steady-state `PullOnly` probes.
     pub fn prepare_local_snapshot_for_direction(
         store: &HistoryStore,
+        scope: &str,
         device_name: Option<&str>,
         reset_watermarks: bool,
         direction: SyncDirection,
     ) -> Result<LocalSyncSnapshot, SyncError> {
+        let frozen_push_seq = store.sync_oplog().latest_sync_sequence()?;
+        Self::prepare_local_snapshot_through(
+            store,
+            scope,
+            device_name,
+            reset_watermarks,
+            direction,
+            frozen_push_seq,
+        )
+    }
+
+    /// Replans a repository reset inside an already admitted local upload interval.
+    pub fn prepare_local_snapshot_through(
+        store: &HistoryStore,
+        scope: &str,
+        device_name: Option<&str>,
+        reset_watermarks: bool,
+        direction: SyncDirection,
+        frozen_push_seq: i64,
+    ) -> Result<LocalSyncSnapshot, SyncError> {
         let local_node_id = store.sync_oplog().local_sync_node_id()?;
-        let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
+        let repo_epoch_key = watermark_key(scope, "sync_repo_epoch:current");
         let stored_repo_epoch = store.sync_oplog().get_sync_watermark(&repo_epoch_key)?;
         let local_pushed_seq = if reset_watermarks {
             0
         } else {
             store
                 .sync_oplog()
-                .get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?
+                .get_sync_watermark(&watermark_key(scope, LOCAL_PUSHED_WATERMARK_KEY))?
+        };
+        let local_manifest_seq = if reset_watermarks {
+            0
+        } else {
+            store
+                .sync_oplog()
+                .get_sync_watermark(&watermark_key(scope, LOCAL_MANIFEST_WATERMARK_KEY))?
         };
         let peer_watermarks = if reset_watermarks || direction == SyncDirection::PushOnly {
             BTreeMap::new()
         } else {
             store
                 .sync_oplog()
-                .list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?
+                .list_sync_watermarks_with_prefix(&watermark_key(
+                    scope,
+                    REMOTE_PEER_WATERMARK_PREFIX,
+                ))?
         };
 
         let mut pending_batches = Vec::new();
         let mut trailing_empty_max_seq = None;
-        if direction != SyncDirection::PullOnly || reset_watermarks {
+        if direction != SyncDirection::PullOnly {
             let mut cursor = local_pushed_seq;
             for _ in 0..MAX_SNAPSHOT_PUSH_BATCHES {
-                let (events, batch_max_seq) = store
-                    .sync_oplog()
-                    .export_sync_events_since(cursor, EXPORT_BATCH_LIMIT)?;
-                if events.is_empty() {
-                    if batch_max_seq > cursor {
-                        trailing_empty_max_seq = Some(batch_max_seq);
-                    }
+                if cursor >= frozen_push_seq {
                     break;
                 }
-                pending_batches.push(StagedPushBatch {
-                    prev_seq: cursor,
-                    max_seq: batch_max_seq,
-                    events,
-                });
+                let (events, batch_max_seq) = store.sync_oplog().export_sync_events_since(
+                    cursor,
+                    frozen_push_seq,
+                    local_pushed_seq,
+                    EXPORT_BATCH_LIMIT,
+                )?;
+                if batch_max_seq == cursor {
+                    break;
+                }
+                if events.is_empty() {
+                    trailing_empty_max_seq = Some(batch_max_seq);
+                } else {
+                    pending_batches.push(StagedPushBatch {
+                        prev_seq: cursor,
+                        max_seq: batch_max_seq,
+                        events,
+                    });
+                    trailing_empty_max_seq = None;
+                }
                 cursor = batch_max_seq;
             }
         }
 
-        let replay_group_clocks = direction != SyncDirection::PushOnly
-            && !reset_watermarks
-            && store
-                .sync_oplog()
-                .get_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY)?
-                > 0;
+        let replay_group_clocks = if direction == SyncDirection::PushOnly || reset_watermarks {
+            false
+        } else {
+            watermark_v1::group_replay_pending(&store.sync_oplog(), scope)?
+        };
         let replay_peer_watermarks = if replay_group_clocks {
             store
                 .sync_oplog()
-                .list_sync_watermarks_with_prefix(GROUP_CLOCK_REPLAY_PEER_PREFIX)?
+                .list_sync_watermarks_with_prefix(&watermark_key(
+                    scope,
+                    GROUP_CLOCK_REPLAY_PEER_PREFIX,
+                ))?
         } else {
             BTreeMap::new()
         };
@@ -396,10 +462,13 @@ impl E2eeSyncCoordinator {
             .map(str::to_owned);
 
         Ok(LocalSyncSnapshot {
+            watermark_scope: scope.to_owned(),
+            frozen_push_seq,
             local_node_id,
             device_name: normalized_device_name,
             stored_repo_epoch,
             local_pushed_seq,
+            local_manifest_seq,
             peer_watermarks,
             replay_peer_watermarks,
             pending_batches,
@@ -480,6 +549,15 @@ impl E2eeSyncCoordinator {
         cache: &mut SyncRuntimeCache,
         max_stage_bytes: usize,
     ) -> Result<SyncNetworkPhaseResult, SyncError> {
+        if snapshot.watermark_scope != transport.watermark_scope() {
+            return Err(SyncError::InvalidConfig(
+                "sync snapshot does not match the remote identity".to_owned(),
+            ));
+        }
+        let cache_owner = format!("{}:{}", snapshot.local_node_id, snapshot.watermark_scope);
+        if cache.persisted.scope_hash != cache_owner {
+            *cache = SyncRuntimeCache::for_scope(cache_owner);
+        }
         let cache_epoch_mismatch = if snapshot.stored_repo_epoch != 0 {
             cache.persisted.repo_epoch != snapshot.stored_repo_epoch
         } else {
@@ -584,29 +662,6 @@ pub(super) fn put_with_dir_fallback(
     transport.put_bytes(rel_path, bytes)
 }
 
-fn cached_local_manifest(cache: &SyncRuntimeCache, local_node_id: &str) -> Option<NodeManifest> {
-    if !cache.persisted.local_manifest_loaded
-        || cache.persisted.local_node_id.as_deref() != Some(local_node_id)
-    {
-        return None;
-    }
-    Some(NodeManifest {
-        node_id: local_node_id.to_owned(),
-        device_name: cache.persisted.local_device_name.clone(),
-        latest_seq: cache.persisted.local_latest_seq,
-        batches: cache
-            .persisted
-            .local_batches
-            .iter()
-            .map(|b| NodeBatchDescriptor {
-                prev_seq: b.prev_seq,
-                max_seq: b.max_seq,
-                rel_path: b.rel_path.clone(),
-            })
-            .collect(),
-    })
-}
-
 fn store_local_manifest_in_cache(cache: &mut SyncRuntimeCache, manifest: &NodeManifest) {
     cache.persisted.local_node_id = Some(manifest.node_id.clone());
     cache.persisted.local_device_name = manifest.device_name.clone();
@@ -637,6 +692,7 @@ struct PushStageOutcome {
     pushed_events: usize,
     pushed_blobs: usize,
     pushed_watermark_seq: Option<i64>,
+    manifest_watermark_seq: Option<i64>,
     need_root_manifest_reconcile: bool,
     needs_full_rescan: bool,
 }
@@ -665,10 +721,13 @@ fn execute_network_stage_attempt(
     if is_fast_push_only_noop(ctx, cache) {
         return Ok(StageAttemptOutcome::Done(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+                watermark_scope: ctx.snapshot.watermark_scope.clone(),
+                push_remaining: false,
                 repo_epoch,
                 repo_reset: false,
                 replayed_group_clocks: false,
                 pushed_watermark_seq: None,
+                manifest_watermark_seq: None,
                 pulled_batches: Vec::new(),
                 replay_skipped_peers: BTreeMap::new(),
                 candidate_peer_fingerprints: BTreeMap::new(),
@@ -696,10 +755,13 @@ fn execute_network_stage_attempt(
         )?;
         return Ok(StageAttemptOutcome::Done(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+                watermark_scope: ctx.snapshot.watermark_scope.clone(),
+                push_remaining: push_remaining(ctx, &push_out),
                 repo_epoch,
                 repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
                 replayed_group_clocks: false,
                 pushed_watermark_seq: push_out.pushed_watermark_seq,
+                manifest_watermark_seq: push_out.manifest_watermark_seq,
                 pulled_batches: Vec::new(),
                 replay_skipped_peers: BTreeMap::new(),
                 candidate_peer_fingerprints: BTreeMap::new(),
@@ -731,10 +793,13 @@ fn execute_network_stage_attempt(
 
     Ok(StageAttemptOutcome::Done(
         SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+            watermark_scope: ctx.snapshot.watermark_scope.clone(),
+            push_remaining: push_remaining(ctx, &push_out),
             repo_epoch,
             repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
             replayed_group_clocks: ctx.snapshot.replay_group_clocks,
             pushed_watermark_seq: push_out.pushed_watermark_seq,
+            manifest_watermark_seq: push_out.manifest_watermark_seq,
             pulled_batches: pull_out.pulled_batches,
             replay_skipped_peers: pull_out.replay_skipped_peers,
             candidate_peer_fingerprints: pull_out.candidate_peer_fingerprints,
@@ -778,6 +843,14 @@ fn is_fast_push_only_noop(ctx: &NetworkAttemptCtx<'_>, cache: &SyncRuntimeCache)
 }
 
 /// Pushes staged local batches and deduplicated CAS blobs and updates the local node manifest.
+fn push_remaining(ctx: &NetworkAttemptCtx<'_>, outcome: &PushStageOutcome) -> bool {
+    ctx.direction != SyncDirection::PullOnly
+        && outcome
+            .pushed_watermark_seq
+            .unwrap_or(ctx.snapshot.local_pushed_seq)
+            < ctx.snapshot.frozen_push_seq
+}
+
 fn execute_push_stage(
     ctx: &NetworkAttemptCtx<'_>,
     master_key: &E2eeMasterKey,
@@ -790,47 +863,39 @@ fn execute_push_stage(
     let need_root_manifest_reconcile = !cache.persisted.root_manifest_synced
         || !cache.persisted.known_nodes.contains(local_node_id);
 
-    let run_push = ctx.direction != SyncDirection::PullOnly || !ctx.using_cached_session;
-    if !run_push {
+    if ctx.direction == SyncDirection::PullOnly {
         return Ok(PushStageOutcome {
             pushed_events,
             pushed_blobs,
             pushed_watermark_seq,
+            manifest_watermark_seq: None,
             need_root_manifest_reconcile,
             needs_full_rescan: false,
         });
     }
 
-    let (mut local_manifest, remote_local_existed) = if ctx.using_cached_session
-        && let Some(cached) = cached_local_manifest(cache, local_node_id)
-        && ctx
-            .transport
-            .exists(&format!("nodes/{local_node_id}.cxs"))?
+    // Every network push reconciles the authenticated manifest. An ambiguous PUT can leave
+    // behind a newer remote manifest even while a reusable transport session stays alive.
+    let loaded = load_node_manifest(ctx.transport, master_key, local_node_id)?;
+    let remote_local_existed = loaded.is_some();
+    let mut local_manifest = loaded.unwrap_or_else(|| NodeManifest {
+        node_id: local_node_id.clone(),
+        device_name: ctx.snapshot.device_name.clone(),
+        latest_seq: 0,
+        batches: Vec::new(),
+    });
+    if !ctx.snapshot.reset_watermarks && local_manifest.latest_seq < ctx.snapshot.local_manifest_seq
     {
-        (cached, true)
-    } else {
-        let loaded = load_node_manifest(ctx.transport, master_key, local_node_id)?;
-        let existed = loaded.is_some();
-        let manifest = loaded.unwrap_or_else(|| NodeManifest {
-            node_id: local_node_id.clone(),
-            device_name: ctx.snapshot.device_name.clone(),
-            latest_seq: 0,
-            batches: Vec::new(),
+        return Ok(PushStageOutcome {
+            pushed_events: 0,
+            pushed_blobs: 0,
+            pushed_watermark_seq: None,
+            manifest_watermark_seq: None,
+            need_root_manifest_reconcile,
+            needs_full_rescan: true,
         });
-        let remote_local_empty = manifest.batches.is_empty() && manifest.latest_seq == 0;
-        if !ctx.snapshot.reset_watermarks && remote_local_empty && ctx.snapshot.local_pushed_seq > 0
-        {
-            return Ok(PushStageOutcome {
-                pushed_events: 0,
-                pushed_blobs: 0,
-                pushed_watermark_seq: None,
-                need_root_manifest_reconcile,
-                needs_full_rescan: true,
-            });
-        }
-        store_local_manifest_in_cache(cache, &manifest);
-        (manifest, existed)
-    };
+    }
+    store_local_manifest_in_cache(cache, &local_manifest);
 
     let mut uploaded_blobs_this_run = BTreeSet::new();
     let mut wrote_local_node_manifest = false;
@@ -843,6 +908,38 @@ fn execute_push_stage(
         node_manifest_dirty = true;
     }
 
+    // A verified local manifest also acknowledges uploads when the process died before SQLite
+    // commit or this repository has no scoped watermark from an earlier client version.
+    let acknowledged_remote = local_manifest.latest_seq;
+    if local_manifest.node_id != *local_node_id
+        || acknowledged_remote > ctx.snapshot.frozen_push_seq
+        || acknowledged_remote < 0
+        || local_manifest
+            .batches
+            .last()
+            .map_or(0, |batch| batch.max_seq)
+            != acknowledged_remote
+        || local_manifest
+            .batches
+            .iter()
+            .any(|batch| batch.prev_seq < 0 || batch.prev_seq >= batch.max_seq)
+        || local_manifest
+            .batches
+            .windows(2)
+            .any(|pair| pair[0].max_seq > pair[1].prev_seq)
+    {
+        return Err(SyncError::ReconciliationRequired);
+    }
+    if acknowledged_remote > ctx.snapshot.local_pushed_seq {
+        return Ok(PushStageOutcome {
+            pushed_events,
+            pushed_blobs,
+            pushed_watermark_seq: Some(acknowledged_remote),
+            manifest_watermark_seq: Some(acknowledged_remote),
+            need_root_manifest_reconcile,
+            needs_full_rescan: false,
+        });
+    }
     for batch in &ctx.snapshot.pending_batches {
         pushed_blobs += upload_missing_batch_blobs(
             ctx,
@@ -927,6 +1024,8 @@ fn execute_push_stage(
         pushed_events,
         pushed_blobs,
         pushed_watermark_seq,
+        manifest_watermark_seq: (local_manifest.latest_seq != ctx.snapshot.local_manifest_seq)
+            .then_some(local_manifest.latest_seq),
         need_root_manifest_reconcile,
         needs_full_rescan: false,
     })

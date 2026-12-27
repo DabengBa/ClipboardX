@@ -8,6 +8,13 @@ use cbx_domain::{ClipboardXError, StorageError, SyncCompletionStatus};
 /// Error hierarchy produced by `cbx-sync` components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncError {
+    /// Another process owns the data set's synchronization lease.
+    Busy,
+    /// No credentials were configured for a requested saved-session synchronization.
+    CredentialsAbsent,
+    /// Saved credentials exist or could exist but cannot be read safely.
+    CredentialsUnreadable,
+
     /// Local SQLite history or CAS blob persistence failure.
     Storage(StorageError),
     /// Cryptographic KDF, AEAD sealing, or integrity check failure.
@@ -44,6 +51,7 @@ impl SyncError {
     pub const fn completion_status(&self) -> SyncCompletionStatus {
         match self {
             Self::ReconciliationRequired => SyncCompletionStatus::ReconciliationRequired,
+            Self::Busy => SyncCompletionStatus::Busy,
             _ => SyncCompletionStatus::Failed,
         }
     }
@@ -52,6 +60,13 @@ impl SyncError {
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Busy => write!(f, "another synchronization session owns the data set"),
+            Self::CredentialsAbsent => {
+                f.write_str(&cbx_config::t!("sync.credentials_save_for_remote"))
+            }
+            Self::CredentialsUnreadable => {
+                f.write_str(&cbx_config::t!("sync.credentials_unreadable"))
+            }
             Self::Storage(err) => write!(f, "sync storage error: {err}"),
             Self::Crypto(msg) => write!(f, "sync crypto error: {msg}"),
             Self::AuthenticationFailed(msg) => {
@@ -98,6 +113,9 @@ impl From<StorageError> for SyncError {
 impl From<SyncError> for ClipboardXError {
     fn from(err: SyncError) -> Self {
         match err {
+            SyncError::Busy | SyncError::CredentialsAbsent | SyncError::CredentialsUnreadable => {
+                Self::config(err.to_string())
+            }
             SyncError::Storage(s) => Self::Storage(s),
             SyncError::Crypto(msg) => Self::Storage(StorageError::crypto(msg)),
             SyncError::AuthenticationFailed(msg) => Self::Storage(StorageError::crypto(msg)),

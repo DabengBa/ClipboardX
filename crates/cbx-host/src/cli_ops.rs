@@ -93,6 +93,13 @@ pub fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
             );
             ExitCode::FAILURE
         }
+        Err(
+            err @ (cbx_sync::SyncError::CredentialsAbsent
+            | cbx_sync::SyncError::CredentialsUnreadable),
+        ) => {
+            let _ = writeln!(std::io::stderr(), "status=failed {err}");
+            ExitCode::FAILURE
+        }
         Err(cbx_sync::SyncError::PayloadBudgetExceeded {
             estimated_bytes,
             max_bytes,

@@ -344,7 +344,6 @@ impl SettingsView {
                 remote_dir_input: sync_inputs.remote_dir,
                 webdav_pass_input: sync_inputs.webdav_pass,
                 e2ee_pass_input: sync_inputs.e2ee_pass,
-                credentials_loaded: false,
                 in_progress: false,
                 busy_action: None,
                 activity_guard: None,
@@ -445,9 +444,7 @@ impl SettingsView {
             return;
         }
         self.pending_secret_sync = false;
-        if self.active_tab == SettingsTab::StorageBackup {
-            self.load_sync_secret_inputs_if_needed(window, cx);
-        } else {
+        if self.active_tab != SettingsTab::StorageBackup {
             self.sync.clear_secrets(window, cx);
             self.storage.clear_secrets(window, cx);
         }

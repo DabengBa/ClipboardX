@@ -161,8 +161,10 @@ fn cache_fixture_deserializes_backward_fields_and_merges_offline_key_session() -
         fixture_path("webdav_sync_cache.json"),
         dir.path().join("webdav_sync_cache.json"),
     )?;
-    let scope = compute_sync_scope_hash(ENDPOINT, REMOTE_DIR);
-    assert_eq!(scope, SCOPE_HASH);
+    let scope = SCOPE_HASH.to_owned();
+    let account_scope = compute_sync_scope_hash(ENDPOINT, "alice", REMOTE_DIR);
+    assert_ne!(account_scope, scope);
+    assert!(!load_persisted_sync_cache(dir.path(), &account_scope).key_check_verified);
 
     let cache = load_persisted_sync_cache(dir.path(), &scope);
     assert_eq!(cache.schema_version, 1);
@@ -242,7 +244,7 @@ fn cache_legacy_minimal_fixture_defaults_missing_fields_and_roundtrips_through_d
         fixture_path("webdav_sync_cache_legacy_minimal.json"),
         dir.path().join("webdav_sync_cache.json"),
     )?;
-    let scope = compute_sync_scope_hash(ENDPOINT, REMOTE_DIR);
+    let scope = SCOPE_HASH.to_owned();
     let cache = load_persisted_sync_cache(dir.path(), &scope);
     assert_eq!(cache.schema_version, 1);
     assert_eq!(cache.scope_hash, SCOPE_HASH);
@@ -262,7 +264,7 @@ fn cache_legacy_minimal_fixture_defaults_missing_fields_and_roundtrips_through_d
     assert_eq!(reloaded, cache);
 
     // Same fixture loaded under a different scope/endpoint resets cleanly.
-    let other_scope = compute_sync_scope_hash(ENDPOINT, "Other-Dir");
+    let other_scope = compute_sync_scope_hash(ENDPOINT, "alice", "Other-Dir");
     let other = load_persisted_sync_cache(dir.path(), &other_scope);
     assert_eq!(other.scope_hash, other_scope);
     assert_eq!(other, PersistedSyncCache::new_for_scope(&other_scope));
@@ -271,7 +273,7 @@ fn cache_legacy_minimal_fixture_defaults_missing_fields_and_roundtrips_through_d
 
 #[test]
 fn cache_counterexamples_reset_cleanly_to_fresh_scope_cache() -> TestResult {
-    let scope = compute_sync_scope_hash(ENDPOINT, REMOTE_DIR);
+    let scope = SCOPE_HASH.to_owned();
     for fixture in [
         "counterexamples/webdav_sync_cache_wrong_version.json",
         "counterexamples/webdav_sync_cache_missing_scope.json",

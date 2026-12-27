@@ -17,10 +17,10 @@ use cbx_sync::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const PASS: &[u8] = b"characterization-sync-passphrase";
-const PUSHED_WM: &str = "sync_local_pushed_seq";
-const PEER_WM_PREFIX: &str = "sync_remote_seq:";
-const GROUP_REPLAY_WM: &str = "sync_group_clock_replay_pending";
-const REPO_EPOCH_WM: &str = "sync_repo_epoch:current";
+const PUSHED_WM: &str = "sync_v2:fixture:sync_local_pushed_seq";
+const PEER_WM_PREFIX: &str = "sync_v2:fixture:sync_remote_seq:";
+const GROUP_REPLAY_WM: &str = "sync_v2:fixture:sync_group_clock_replay_pending";
+const REPO_EPOCH_WM: &str = "sync_v2:fixture:sync_repo_epoch:current";
 
 struct TempDirGuard {
     path: PathBuf,
@@ -78,6 +78,7 @@ fn text_record(text: &str, ts_ms: i64) -> NewClipRecord {
 fn cache() -> SyncRuntimeCache {
     SyncRuntimeCache::for_scope(compute_sync_scope_hash(
         "https://dav.example.com/dav",
+        "alice",
         "ClipboardX-Char",
     ))
 }
@@ -109,6 +110,7 @@ fn characterization_prepare_snapshot_respects_direction_and_reset_watermarks() -
     // Bidirectional: pending batches cover every local oplog event, peer watermarks are listed.
     let snap = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         Some("  Device-A  "),
         false,
         SyncDirection::Bidirectional,
@@ -135,12 +137,13 @@ fn characterization_prepare_snapshot_respects_direction_and_reset_watermarks() -
     }
 
     // Blank device names normalize to None.
-    let blank = E2eeSyncCoordinator::prepare_local_snapshot(&store, Some("   "), false)?;
+    let blank = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", Some("   "), false)?;
     assert_eq!(blank.device_name, None);
 
     // PullOnly: no local push batches are exported.
     let pull_only = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         None,
         false,
         SyncDirection::PullOnly,
@@ -155,6 +158,7 @@ fn characterization_prepare_snapshot_respects_direction_and_reset_watermarks() -
     store.sync_oplog().set_sync_watermark(GROUP_REPLAY_WM, 1)?;
     let push_only = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
         &store,
+        "fixture",
         None,
         false,
         SyncDirection::PushOnly,
@@ -167,13 +171,13 @@ fn characterization_prepare_snapshot_respects_direction_and_reset_watermarks() -
     );
 
     // Bidirectional observes both the peer watermark and the pending group-clock replay flag.
-    let bidir = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, false)?;
+    let bidir = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
     assert_eq!(bidir.peer_watermarks.get("peer-x"), Some(&7));
     assert!(bidir.replay_group_clocks);
 
     // reset_watermarks forces local_pushed_seq to zero and reloads every local event.
     store.sync_oplog().set_sync_watermark(PUSHED_WM, 99)?;
-    let reset = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, true)?;
+    let reset = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, true)?;
     assert!(reset.reset_watermarks);
     assert_eq!(reset.local_pushed_seq, 0);
     assert!(reset.peer_watermarks.is_empty());
@@ -195,21 +199,21 @@ fn characterization_prepare_snapshot_honors_local_pushed_watermark_cursor() -> T
     store
         .clips()
         .upsert_item(&text_record("cursor item one", 1_000))?;
-    let snap1 = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, false)?;
+    let snap1 = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
     let first_max = snap1.pending_batches.last().map(|b| b.max_seq).unwrap_or(0);
     assert!(first_max > 0);
     store
         .sync_oplog()
         .set_sync_watermark(PUSHED_WM, first_max)?;
     // Nothing new locally: no pending batches and no trailing empty batch.
-    let idle = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, false)?;
+    let idle = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
     assert!(idle.pending_batches.is_empty());
     assert_eq!(idle.local_pushed_seq, first_max);
     // A new local insert after the watermark produces exactly one new staged event.
     store
         .clips()
         .upsert_item(&text_record("cursor item two", 2_000))?;
-    let snap2 = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, false)?;
+    let snap2 = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
     assert_eq!(snap2.local_pushed_seq, first_max);
     assert_eq!(snap2.pending_batches.len(), 1);
     assert_eq!(snap2.pending_batches[0].prev_seq, first_max);
@@ -238,7 +242,8 @@ fn characterization_staged_bidirectional_sync_commits_watermarks_and_pulls_peer_
         .upsert_item(&text_record("from device b", 2_000))?;
 
     // Device A: Stage 1 -> Stage 2 -> Stage 3 explicitly.
-    let snap_a = E2eeSyncCoordinator::prepare_local_snapshot(&store_a, Some("Device-A"), false)?;
+    let snap_a =
+        E2eeSyncCoordinator::prepare_local_snapshot(&store_a, "fixture", Some("Device-A"), false)?;
     assert!(!snap_a.pending_batches.is_empty());
     let mut cache_a = cache();
     let plan_a = match E2eeSyncCoordinator::execute_network_stage_cached(
@@ -511,7 +516,7 @@ fn characterization_commit_never_regresses_watermarks_and_counts_only_applied_ev
     )?;
     // Pull A's events into a plan via B's stage 2, then commit the same plan twice.
     let mut cache_b = cache();
-    let snap_b = E2eeSyncCoordinator::prepare_local_snapshot(&store_b, None, false)?;
+    let snap_b = E2eeSyncCoordinator::prepare_local_snapshot(&store_b, "fixture", None, false)?;
     let plan = match E2eeSyncCoordinator::execute_network_stage_cached(
         &snap_b,
         &transport,
@@ -548,6 +553,9 @@ fn characterization_commit_never_regresses_watermarks_and_counts_only_applied_ev
         .set_sync_watermark(PUSHED_WM, current_pushed + 10)?;
     let newer = current_pushed + 10;
     let stale_plan = SyncCommitPlan {
+        watermark_scope: "fixture".to_owned(),
+        push_remaining: false,
+        manifest_watermark_seq: None,
         repo_epoch: store_b.sync_oplog().get_sync_watermark(REPO_EPOCH_WM)?,
         repo_reset: false,
         replayed_group_clocks: false,
@@ -580,6 +588,9 @@ fn characterization_commit_repo_reset_zeroes_peer_watermarks_and_group_replay_fl
     store.sync_oplog().set_sync_watermark(GROUP_REPLAY_WM, 1)?;
 
     let plan = SyncCommitPlan {
+        watermark_scope: "fixture".to_owned(),
+        push_remaining: false,
+        manifest_watermark_seq: None,
         repo_epoch: 123_456,
         repo_reset: true,
         replayed_group_clocks: true,
@@ -645,7 +656,7 @@ fn characterization_commit_applies_pulled_events_and_ignores_older_peer_batches(
         &mut cache_a,
     )?;
     // Build a snapshot for B and fetch the plan.
-    let snap = E2eeSyncCoordinator::prepare_local_snapshot(&store_b, None, false)?;
+    let snap = E2eeSyncCoordinator::prepare_local_snapshot(&store_b, "fixture", None, false)?;
     let mut cache_b = cache();
     let plan = match E2eeSyncCoordinator::execute_network_stage_cached(
         &snap,
@@ -688,7 +699,8 @@ fn characterization_execute_network_stage_is_pure_and_leaves_local_store_untouch
     store
         .clips()
         .upsert_item(&text_record("pure stage item", 1_000))?;
-    let snap: LocalSyncSnapshot = E2eeSyncCoordinator::prepare_local_snapshot(&store, None, false)?;
+    let snap: LocalSyncSnapshot =
+        E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
     let mut cache = SyncRuntimeCache::default();
     let result = E2eeSyncCoordinator::execute_network_stage_cached(
         &snap,
@@ -712,5 +724,268 @@ fn characterization_execute_network_stage_is_pure_and_leaves_local_store_untouch
     // Transport saw an upload but no PROPFIND in PushOnly mode.
     assert_eq!(transport.propfind_call_count(), 0);
     assert!(transport.put_call_count() > 0);
+    Ok(())
+}
+
+struct AppendDuringUpload<'a> {
+    transport: &'a InMemorySyncTransport,
+    store: &'a HistoryStore,
+    appended: std::sync::atomic::AtomicBool,
+}
+
+impl cbx_sync::SyncTransport for AppendDuringUpload<'_> {
+    fn watermark_scope(&self) -> &str {
+        self.transport.watermark_scope()
+    }
+
+    fn ensure_dir(&self, path: &str) -> Result<(), SyncError> {
+        self.transport.ensure_dir(path)
+    }
+
+    fn get_optional(&self, path: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        self.transport.get_optional(path)
+    }
+
+    fn put_bytes(&self, path: &str, bytes: &[u8]) -> Result<(), SyncError> {
+        if path.starts_with("batches/")
+            && !self
+                .appended
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.store
+                .clips()
+                .upsert_item(&text_record("Concurrent append", 21_000))?;
+        }
+        self.transport.put_bytes(path, bytes)
+    }
+
+    fn put_bytes_if_absent(&self, path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        self.transport.put_bytes_if_absent(path, bytes)
+    }
+}
+
+#[test]
+fn counterexample_frozen_twenty_scoped_switch_and_legacy_cursor() -> TestResult {
+    let dir = TempDirGuard::new("s01-frozen")?;
+    let store = open_device_store(&dir)?;
+    let remote_a = InMemorySyncTransport::for_scope("remote-a");
+    let remote_b = InMemorySyncTransport::for_scope("remote-b");
+    let oplog = store.sync_oplog();
+    for i in 1..=20 {
+        store
+            .clips()
+            .upsert_item(&text_record(&format!("Fixture record {i}"), i * 1000))?;
+    }
+    // An unscoped legacy cursor cannot be inherited by either remote.
+    oplog.set_sync_watermark("sync_local_pushed_seq", 99)?;
+    let snap = E2eeSyncCoordinator::prepare_local_snapshot(&store, "remote-a", None, false)?;
+    assert_eq!(snap.frozen_push_seq, 20);
+    assert_eq!(snap.local_pushed_seq, 0);
+    let upload = AppendDuringUpload {
+        transport: &remote_a,
+        store: &store,
+        appended: std::sync::atomic::AtomicBool::new(false),
+    };
+    let SyncNetworkPhaseResult::ReadyToCommit(plan) =
+        E2eeSyncCoordinator::execute_network_stage(&snap, &upload, PASS, 22_000)?
+    else {
+        return Err("first push requires no remote reconciliation".into());
+    };
+    assert!(upload.appended.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(plan.pushed_watermark_seq, Some(20));
+    E2eeSyncCoordinator::commit_remote_stage(&store, plan, 22_000)?;
+    assert!(E2eeSyncCoordinator::has_pending_upload(&store, "remote-a")?);
+    // Copy only bootstrap metadata so both remotes present the same epoch and key check.
+    // Their manifests remain independent, including when the same runtime cache is reused.
+    use cbx_sync::SyncTransport as _;
+    for file in ["repo_meta.json", "key_check.cxs"] {
+        let contents = remote_a.raw_file(file)?.ok_or("bootstrap object missing")?;
+        remote_b.put_bytes(file, &contents)?;
+    }
+    let mut cache = SyncRuntimeCache::default();
+    let pull = E2eeSyncCoordinator::sync_once_cached(
+        &store,
+        &remote_a,
+        PASS,
+        23_000,
+        None,
+        SyncDirection::PullOnly,
+        &mut cache,
+    )?;
+    assert_eq!(pull.pushed_events, 0);
+    assert!(E2eeSyncCoordinator::has_pending_upload(&store, "remote-a")?);
+    assert!(E2eeSyncCoordinator::has_pending_upload(&store, "remote-b")?);
+    assert_eq!(
+        E2eeSyncCoordinator::sync_once_cached(
+            &store,
+            &remote_b,
+            PASS,
+            24_000,
+            None,
+            SyncDirection::Bidirectional,
+            &mut cache,
+        )?
+        .pushed_events,
+        21
+    );
+    assert!(!E2eeSyncCoordinator::has_pending_upload(
+        &store, "remote-b"
+    )?);
+    assert_eq!(
+        E2eeSyncCoordinator::sync_once_cached(
+            &store,
+            &remote_a,
+            PASS,
+            25_000,
+            None,
+            SyncDirection::Bidirectional,
+            &mut cache,
+        )?
+        .pushed_events,
+        1
+    );
+    assert!(!E2eeSyncCoordinator::has_pending_upload(
+        &store, "remote-a"
+    )?);
+    Ok(())
+}
+
+#[test]
+fn counterexample_partial_same_epoch_restore_and_confirmation_loss() -> TestResult {
+    use cbx_sync::SyncTransport;
+
+    let dir = TempDirGuard::new("s01-restore")?;
+    let store = open_device_store(&dir)?;
+    let remote = InMemorySyncTransport::new();
+    let node = store.sync_oplog().local_sync_node_id()?;
+    let path = format!("nodes/{node}.cxs");
+    store
+        .clips()
+        .upsert_item(&text_record("Fixture after first commit", 1_000))?;
+    E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 2_000)?;
+    let remote_first = remote.raw_file(&path)?.ok_or("first manifest missing")?;
+    store
+        .clips()
+        .upsert_item(&text_record("Fixture after second commit", 3_000))?;
+    E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 4_000)?;
+    assert_eq!(store.sync_oplog().get_sync_watermark(PUSHED_WM)?, 2);
+    remote.put_bytes(&path, &remote_first)?;
+    store.clips().upsert_item(&text_record(
+        "Fixture after remote restores older manifest",
+        5_000,
+    ))?;
+    let result = E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 6_000)?;
+    assert_eq!(result.pushed_events, 0);
+    assert!(result.has_more_pending);
+    assert_eq!(store.sync_oplog().get_sync_watermark(PUSHED_WM)?, 1);
+    assert_eq!(
+        E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 7_000)?.pushed_events,
+        2
+    );
+
+    // Recreate a lost local receipt without modifying the authenticated server manifest.
+    store.sync_oplog().set_sync_watermark(PUSHED_WM, 2)?;
+    store
+        .clips()
+        .upsert_item(&text_record("Fixture after lost commit receipt", 8_000))?;
+    let writes_before = remote.put_call_count();
+    let recovered = E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 9_000)?;
+    assert_eq!(recovered.pushed_events, 0);
+    assert_eq!(remote.put_call_count(), writes_before);
+    assert_eq!(store.sync_oplog().get_sync_watermark(PUSHED_WM)?, 3);
+    assert_eq!(
+        E2eeSyncCoordinator::sync_once(&store, &remote, PASS, 10_000)?.pushed_events,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn counterexample_reset_pull_only_never_uploads_local_events() -> TestResult {
+    let dir = TempDirGuard::new("s01-pull-only")?;
+    let store = open_device_store(&dir)?;
+    let remote = InMemorySyncTransport::new();
+    let mut cache = SyncRuntimeCache::default();
+    store
+        .clips()
+        .upsert_item(&text_record("Fixture never upload on pull", 1_000))?;
+    store.sync_oplog().set_sync_watermark(REPO_EPOCH_WM, 17)?;
+    let report = E2eeSyncCoordinator::sync_once_cached(
+        &store,
+        &remote,
+        PASS,
+        2_000,
+        None,
+        SyncDirection::PullOnly,
+        &mut cache,
+    )?;
+    assert_eq!(report.pushed_events, 0);
+    let node = store.sync_oplog().local_sync_node_id()?;
+    assert!(remote.raw_file(&format!("batches/{node}-1.cxs"))?.is_none());
+    assert!(E2eeSyncCoordinator::has_pending_upload(&store, "fixture")?);
+    Ok(())
+}
+
+#[test]
+fn counterexample_acknowledgement_requires_resnapshot_before_otp_retraction() -> TestResult {
+    let source_dir = TempDirGuard::new("ack-then-otp-source")?;
+    let peer_dir = TempDirGuard::new("ack-then-otp-peer")?;
+    let source = open_device_store(&source_dir)?;
+    let peer = open_device_store(&peer_dir)?;
+    let remote = InMemorySyncTransport::new();
+    let item = source
+        .clips()
+        .upsert_item(&text_record("verified original public clip", 1_000))?;
+    E2eeSyncCoordinator::sync_once(&source, &remote, PASS, 2_000)?;
+    E2eeSyncCoordinator::sync_once(&peer, &remote, PASS, 2_100)?;
+    assert_eq!(summaries(&peer)?, ["verified original public clip"]);
+
+    let mut otp = text_record("synthetic private one-time code", 3_000);
+    otp.meta_json = serde_json::json!({ "is_otp": true, "otp_code": "011919" }).to_string();
+    source.clips().update_text_record(item, &otp)?;
+
+    // Simulate opening an old database where only the unscoped cursor exists.
+    source
+        .sync_oplog()
+        .set_sync_watermark("sync_local_pushed_seq", 1)?;
+    source.sync_oplog().set_sync_watermark(PUSHED_WM, 0)?;
+    let report = E2eeSyncCoordinator::sync_once(&source, &remote, PASS, 4_000)?;
+    assert_eq!(report.pushed_events, 0);
+    assert!(report.has_more_pending);
+    assert_eq!(source.sync_oplog().get_sync_watermark(PUSHED_WM)?, 1);
+
+    let report = E2eeSyncCoordinator::sync_once(&source, &remote, PASS, 5_000)?;
+    assert_eq!(
+        report.pushed_events, 1,
+        "publish the prior-public clip's retraction"
+    );
+    E2eeSyncCoordinator::sync_once(&peer, &remote, PASS, 6_000)?;
+    assert!(summaries(&peer)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn counterexample_filtered_first_window_does_not_hide_following_uploadable_rows() -> TestResult {
+    let dir = TempDirGuard::new("filtered-first-window")?;
+    let store = open_device_store(&dir)?;
+    for seq in 1..=200 {
+        let path = format!("file:///synthetic/local-{seq}.txt");
+        let mut local = text_record(&path, seq * 100);
+        local.kind = ClipKind::Files;
+        local.formats = vec![NewFormatRecord::canonical_inline(
+            cbx_domain::CANONICAL_MIME_URI_LIST,
+            path.into_bytes(),
+        )];
+        store.clips().upsert_item(&local)?;
+    }
+    store
+        .clips()
+        .upsert_item(&text_record("eligible after a filtered page", 21_000))?;
+    let snapshot = E2eeSyncCoordinator::prepare_local_snapshot(&store, "fixture", None, false)?;
+    assert_eq!(snapshot.frozen_push_seq, 201);
+    assert_eq!(snapshot.pending_batches.len(), 1);
+    assert_eq!(snapshot.pending_batches[0].max_seq, 201);
+    assert_eq!(snapshot.pending_batches[0].events.len(), 1);
+    assert!(snapshot.trailing_empty_max_seq.is_none());
     Ok(())
 }

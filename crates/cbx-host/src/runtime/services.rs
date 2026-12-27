@@ -55,9 +55,14 @@ pub fn execute_vault_passphrase_change(
 
 impl SyncCredentialsStore {
     /// Persists the WebDAV application password and E2EE master passphrase into the active secret store.
-    pub fn save(&self, webdav_password: &str, e2ee_passphrase: &[u8]) -> Result<(), StorageError> {
+    pub fn save(
+        &self,
+        scope: &str,
+        webdav_password: &str,
+        e2ee_passphrase: &[u8],
+    ) -> Result<(), StorageError> {
         self.0
-            .save_sync_credentials(webdav_password, e2ee_passphrase)
+            .save_sync_credentials(scope, webdav_password, e2ee_passphrase)
     }
 
     /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
@@ -68,8 +73,9 @@ impl SyncCredentialsStore {
     /// Loads previously saved credentials together with any cached Argon2id-derived AEAD key.
     pub fn load_with_cache(
         &self,
+        scope: &str,
     ) -> Result<Option<cbx_storage::StoredSyncCredentialsWithCache>, StorageError> {
-        self.0.load_sync_credentials_with_cache()
+        self.0.load_sync_credentials_for_remote(scope)
     }
 
     /// Persists or clears the cached Argon2id-derived AEAD key inside the sealed credentials entry.
@@ -385,7 +391,11 @@ impl AppRuntime {
         webdav_password: &str,
         e2ee_passphrase: &[u8],
     ) -> Result<(), StorageError> {
-        self.sync_credentials.save(webdav_password, e2ee_passphrase)
+        let cfg = self.config.load();
+        let scope = super::sync_worker::configured_remote_scope(&cfg)
+            .map_err(|error| StorageError::keyring(error.to_string()))?;
+        self.sync_credentials
+            .save(&scope, webdav_password, e2ee_passphrase)
     }
 
     /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
@@ -456,6 +466,11 @@ impl AppRuntime {
             let _ = worker.send(super::sync_worker::AutoSyncSignal::SummonPull);
         }
     }
+    pub fn notify_sync_recovery(&self) {
+        if let Some(worker) = &self.auto_sync_worker {
+            let _ = worker.send(super::sync_worker::AutoSyncSignal::Recovery);
+        }
+    }
 
     /// Silently persists the user's preferred slim-mode hover preview zoom steps independently
     /// for image cards (`is_image == true`) and non-image cards (`is_image == false`) without
@@ -507,7 +522,6 @@ impl AppRuntime {
     pub fn invalidate_webdav_sync_caches(&self) {
         self.engine.invalidate_sync_session_cache();
         cbx_sync::clear_persisted_sync_cache(&self.paths.data_dir);
-        let _ = self.sync_credentials.update_cached_derived_key(None);
         self.notify_sync_config_changed();
     }
 
@@ -548,7 +562,6 @@ impl AppRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let succeeded = result.is_ok();
         let prev = self
             .last_webdav_sync_status
             .lock()
@@ -572,15 +585,8 @@ impl AppRuntime {
             tracing::warn!(error = %persist_err, "failed to persist manual WebDAV sync status");
         }
         let record = outcome.record;
-        let rate_limit_secs = outcome.rate_limit_secs;
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = Some(record.clone());
-        }
-        if let Some(ref worker) = self.auto_sync_worker {
-            let _ = worker.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
-                succeeded,
-                rate_limit_secs,
-            });
         }
         record
     }
@@ -605,6 +611,9 @@ impl AppRuntime {
             cfg.local.webdav_remote_dir.trim().to_owned()
         };
         let username = cfg.local.webdav_username.trim().to_owned();
+        let Ok(scope) = super::sync_worker::configured_remote_scope(&cfg) else {
+            return false;
+        };
 
         let busy_guard = self.enter_sync_operation();
         self.notify_ui(UiEvent::UpdateStateChanged);
@@ -613,7 +622,6 @@ impl AppRuntime {
         let data_dir = self.paths.data_dir.clone();
         let creds_store = self.sync_credentials.clone();
         let last_status_slot = Arc::clone(&self.last_webdav_sync_status);
-        let auto_sync_worker = self.auto_sync_worker.clone();
         let sink = self.event_sink();
 
         let last_status_on_err = Arc::clone(&self.last_webdav_sync_status);
@@ -629,11 +637,15 @@ impl AppRuntime {
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
 
-                let (password, e2ee_passphrase, seeded_key) = match creds_store.load_with_cache() {
+                let (password, e2ee_passphrase, seeded_key) = match creds_store.load_with_cache(&scope) {
                     Ok(Some((pw, pass, cached))) if !pass.is_empty() => (pw, pass, cached),
-                    _ => {
-                        let msg = cbx_config::t!("sync.missing_e2ee_pass_err").into_owned();
-                        let err = cbx_sync::SyncError::InvalidConfig(msg.clone());
+                    missing => {
+                        let err = if missing.is_err() {
+                            cbx_sync::SyncError::CredentialsUnreadable
+                        } else {
+                            cbx_sync::SyncError::CredentialsAbsent
+                        };
+                        let msg = err.to_string();
                         let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
                         let outcome = cbx_sync::persist_webdav_sync_outcome(
                             &data_dir,
@@ -663,17 +675,13 @@ impl AppRuntime {
                     password,
                     remote_dir,
                     e2ee_passphrase,
-                    direction: cbx_domain::SyncDirection::Bidirectional,
+                    direction: cbx_engine::WebDavSyncDirection::Explicit(cbx_domain::SyncDirection::Bidirectional),
                     data_dir: &data_dir,
                     seeded_derived_key: seeded_key,
                 });
 
                 match exec_res {
                     Ok(exec) => {
-                        if let Some(new_key) = exec.updated_derived_key {
-                            let _ = creds_store.update_cached_derived_key(Some(&new_key));
-                        }
-                        if !exec.skipped_busy {
                             let report = exec.report;
                             let outcome = cbx_sync::persist_webdav_sync_outcome(
                                 &data_dir,
@@ -689,14 +697,6 @@ impl AppRuntime {
                             if let Ok(mut slot) = last_status_slot.lock() {
                                 *slot = Some(rec);
                             }
-                            if let Some(ref worker) = auto_sync_worker {
-                                let _ = worker.send(
-                                    super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
-                                        succeeded: true,
-                                        rate_limit_secs: None,
-                                    },
-                                );
-                            }
                             if report.pulled_events > 0 {
                                 sink.notify_ui(UiEvent::HistoryUpdated);
                             }
@@ -710,7 +710,6 @@ impl AppRuntime {
                                     .into_owned(),
                                 );
                             }
-                        }
                         sink.notify_ui(UiEvent::UpdateStateChanged);
                     }
                     Err(err) => {
@@ -726,17 +725,8 @@ impl AppRuntime {
                             tracing::warn!(error = %persist_err, "failed to persist WebDAV sync status");
                         }
                         let rec = outcome.record;
-                        let rl_secs = outcome.rate_limit_secs;
                         if let Ok(mut slot) = last_status_slot.lock() {
                             *slot = Some(rec);
-                        }
-                        if let Some(ref worker) = auto_sync_worker {
-                            let _ = worker.send(
-                                super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
-                                    succeeded: false,
-                                    rate_limit_secs: rl_secs,
-                                },
-                            );
                         }
                         if emit_toast {
                             sink.push_toast(cbx_sync::sanitize_sync_error_summary(

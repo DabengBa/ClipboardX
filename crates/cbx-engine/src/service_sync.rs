@@ -13,9 +13,8 @@ use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
     E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncCommitPlan, SyncError,
     SyncNetworkPhaseResult, SyncPlanCommitOutcome, SyncRuntimeCache, SyncTransport,
-    WebDavSyncProcessLock, WebDavTransport, compute_sync_scope_hash,
-    estimate_sync_commit_plan_bytes_or_overflow, load_persisted_sync_cache,
-    save_persisted_sync_cache,
+    WebDavSyncProcessLock, WebDavTransport, estimate_sync_commit_plan_bytes_or_overflow,
+    load_persisted_sync_cache, save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
 
@@ -80,17 +79,23 @@ pub struct WebDavSyncOptions<'a> {
     pub password: Zeroizing<String>,
     pub remote_dir: String,
     pub e2ee_passphrase: Zeroizing<Vec<u8>>,
-    pub direction: SyncDirection,
+    pub direction: WebDavSyncDirection,
     pub data_dir: &'a Path,
     pub seeded_derived_key: Option<CachedDerivedSyncKey>,
+}
+
+/// Direction chosen by the caller or inferred from durable upload progress.
+#[derive(Clone, Copy)]
+pub enum WebDavSyncDirection {
+    Explicit(SyncDirection),
+    Scheduled { mutation: bool },
 }
 
 /// Outcome returned by [`CoreEngineActor::sync_webdav_with_options`].
 #[derive(Clone)]
 pub struct WebDavSyncExecutionResult {
     pub report: SyncRunReport,
-    pub updated_derived_key: Option<CachedDerivedSyncKey>,
-    pub skipped_busy: bool,
+    pub pending_upload: bool,
 }
 
 fn now_unix_ms() -> i64 {
@@ -152,8 +157,12 @@ impl CoreEngine {
         let now_ms = now_unix_ms();
         let device_name = self.config().local.sync_device_name.trim().to_owned();
         let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
-        let snapshot =
-            E2eeSyncCoordinator::prepare_local_snapshot(self.store(), device_opt, false)?;
+        let snapshot = E2eeSyncCoordinator::prepare_local_snapshot(
+            self.store(),
+            transport.watermark_scope(),
+            device_opt,
+            false,
+        )?;
         let plan = match E2eeSyncCoordinator::execute_network_stage(
             &snapshot,
             transport,
@@ -162,8 +171,14 @@ impl CoreEngine {
         )? {
             SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
             SyncNetworkPhaseResult::NeedsFullRescan => {
-                let reset_snapshot =
-                    E2eeSyncCoordinator::prepare_local_snapshot(self.store(), device_opt, true)?;
+                let reset_snapshot = E2eeSyncCoordinator::prepare_local_snapshot_through(
+                    self.store(),
+                    transport.watermark_scope(),
+                    device_opt,
+                    true,
+                    SyncDirection::Bidirectional,
+                    snapshot.frozen_push_seq,
+                )?;
                 match E2eeSyncCoordinator::execute_network_stage(
                     &reset_snapshot,
                     transport,
@@ -182,20 +197,6 @@ impl CoreEngine {
             return Err(SyncError::Storage(StorageError::database(err)).into());
         }
         Ok(outcome.report)
-    }
-
-    /// Executes one bidirectional E2EE synchronization cycle over WebDAV, automatically
-    /// rehydrating [`crate::HotIndex`] and waking UI subscribers when new remote events arrive.
-    pub fn sync_webdav_now(
-        &mut self,
-        endpoint_url: &str,
-        username: &str,
-        password: Zeroizing<String>,
-        remote_dir: &str,
-        e2ee_passphrase: &[u8],
-    ) -> Result<SyncRunReport, ClipboardXError> {
-        let transport = WebDavTransport::new(endpoint_url, username, password, remote_dir)?;
-        self.sync_with_transport(&transport, e2ee_passphrase)
     }
 
     /// Ingests a mobile text or PNG image delivered by [`cbx_sync::LanDropServer`] under
@@ -322,12 +323,15 @@ impl CoreEngineActor {
         let _sync_guard = self.lock_sync_pipeline();
         let now_ms = now_unix_ms();
         let max_stage_bytes = self.queue_limits().work_max_bytes;
+        let scope = transport.watermark_scope().to_owned();
 
-        let snapshot = self.exec(|e| {
+        let snapshot_scope = scope.clone();
+        let snapshot = self.exec(move |e| {
             let device_name = e.config().local.sync_device_name.trim().to_owned();
             let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
             Ok(E2eeSyncCoordinator::prepare_local_snapshot(
                 e.store(),
+                &snapshot_scope,
                 device_opt,
                 false,
             )?)
@@ -342,13 +346,17 @@ impl CoreEngineActor {
         )? {
             SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
             SyncNetworkPhaseResult::NeedsFullRescan => {
-                let reset_snapshot = self.exec(|e| {
+                let frozen_push_seq = snapshot.frozen_push_seq;
+                let reset_snapshot = self.exec(move |e| {
                     let device_name = e.config().local.sync_device_name.trim().to_owned();
                     let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
-                    Ok(E2eeSyncCoordinator::prepare_local_snapshot(
+                    Ok(E2eeSyncCoordinator::prepare_local_snapshot_through(
                         e.store(),
+                        &scope,
                         device_opt,
                         true,
+                        SyncDirection::Bidirectional,
+                        frozen_push_seq,
                     )?)
                 })?;
                 match E2eeSyncCoordinator::execute_network_stage_with_budget(
@@ -376,7 +384,8 @@ impl CoreEngineActor {
     /// Runs bidirectional E2EE WebDAV synchronization using the non-blocking three-stage pipeline
     /// so UI engine requests (config updates, window hide/show, clipboard ingestion) never stall
     /// while network I/O or Argon2id derivation is in flight.
-    pub fn sync_webdav_now(
+    #[cfg(test)]
+    fn sync_webdav_now(
         &self,
         endpoint_url: String,
         username: String,
@@ -398,14 +407,12 @@ impl CoreEngineActor {
         let Some(_process_lock) =
             WebDavSyncProcessLock::acquire_with_timeout(opts.data_dir, SYNC_LOCK_ACQUIRE_TIMEOUT)?
         else {
-            return Ok(WebDavSyncExecutionResult {
-                report: SyncRunReport::default(),
-                updated_derived_key: None,
-                skipped_busy: true,
-            });
+            return Err(SyncError::Busy);
         };
 
-        let scope_hash = compute_sync_scope_hash(&opts.endpoint_url, &opts.remote_dir);
+        let dataset = self
+            .exec(|engine| Ok(engine.store().sync_oplog().local_sync_node_id()?))
+            .map_err(|error| SyncError::Transport(error.to_string()))?;
         let (transport, mut runtime_cache) = {
             let mut session = self.lock_sync_session();
             let transport = session.get_or_build_transport(
@@ -414,6 +421,7 @@ impl CoreEngineActor {
                 opts.password,
                 &opts.remote_dir,
             )?;
+            let scope_hash = format!("{dataset}:{}", transport.watermark_scope());
             let cache = match session.cache.take() {
                 Some(mut existing) if existing.persisted.scope_hash == scope_hash => {
                     if existing.key_session.is_none()
@@ -437,21 +445,47 @@ impl CoreEngineActor {
         };
 
         let now_ms = now_unix_ms();
-        let direction = opts.direction;
+        let request = opts.direction;
+        let scope = transport.watermark_scope().to_owned();
+        let snapshot_scope = scope.clone();
+        let completed_scope = scope.clone();
         let max_stage_bytes = self.queue_limits().work_max_bytes;
-        let snapshot = self
+        let (snapshot, direction) = self
             .exec(move |e| {
                 let device_name = e.config().local.sync_device_name.trim().to_owned();
                 let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
-                Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
+                let pending = E2eeSyncCoordinator::has_pending_upload(e.store(), &snapshot_scope)?;
+                let direction = match request {
+                    WebDavSyncDirection::Explicit(direction) => direction,
+                    WebDavSyncDirection::Scheduled { mutation: true } => SyncDirection::PushOnly,
+                    WebDavSyncDirection::Scheduled { mutation: false } if pending => {
+                        SyncDirection::Bidirectional
+                    }
+                    WebDavSyncDirection::Scheduled { mutation: false } => SyncDirection::PullOnly,
+                };
+                if matches!(request, WebDavSyncDirection::Scheduled { mutation: true }) && !pending
+                {
+                    return Ok((None, direction));
+                }
+                let snapshot = E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
                     e.store(),
+                    &snapshot_scope,
                     device_opt,
                     false,
                     direction,
-                )?)
+                )?;
+                Ok((Some(snapshot), direction))
             })
             .map_err(|err| SyncError::Transport(err.to_string()))?;
 
+        let Some(snapshot) = snapshot else {
+            // Non-oplog UI refreshes can wake the worker; they never cause network traffic.
+            self.lock_sync_session().cache = Some(runtime_cache);
+            return Ok(WebDavSyncExecutionResult {
+                report: SyncRunReport::default(),
+                pending_upload: false,
+            });
+        };
         let stage_res = E2eeSyncCoordinator::execute_network_stage_cached_with_budget(
             &snapshot,
             transport.as_ref(),
@@ -465,15 +499,18 @@ impl CoreEngineActor {
         let plan = match stage_res {
             Ok(SyncNetworkPhaseResult::ReadyToCommit(plan)) => plan,
             Ok(SyncNetworkPhaseResult::NeedsFullRescan) => {
+                let frozen_push_seq = snapshot.frozen_push_seq;
                 let reset_snapshot = self
-                    .exec(|e| {
+                    .exec(move |e| {
                         let device_name = e.config().local.sync_device_name.trim().to_owned();
                         let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
-                        Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
+                        Ok(E2eeSyncCoordinator::prepare_local_snapshot_through(
                             e.store(),
+                            &scope,
                             device_opt,
                             true,
-                            SyncDirection::Bidirectional,
+                            direction,
+                            frozen_push_seq,
                         )?)
                     })
                     .map_err(|err| SyncError::Transport(err.to_string()))?;
@@ -482,7 +519,7 @@ impl CoreEngineActor {
                     transport.as_ref(),
                     &opts.e2ee_passphrase,
                     now_ms,
-                    SyncDirection::Bidirectional,
+                    direction,
                     &mut runtime_cache,
                     max_stage_bytes,
                 )? {
@@ -500,19 +537,15 @@ impl CoreEngineActor {
             }
         };
 
-        let updated_derived_key = if runtime_cache.derived_key_updated {
-            runtime_cache.export_derived_key()
-        } else {
-            None
-        };
-
         let committed_repo_epoch = plan.repo_epoch;
         let was_repo_reset = plan.repo_reset;
         let needs_sqlite_commit = plan.repo_reset
             || plan.pushed_watermark_seq.is_some()
+            || plan.manifest_watermark_seq.is_some()
             || !plan.pulled_batches.is_empty()
             || !plan.replay_skipped_peers.is_empty()
             || plan.replayed_group_clocks
+            || plan.push_remaining
             || snapshot.stored_repo_epoch != plan.repo_epoch;
 
         let commit_outcome = if needs_sqlite_commit {
@@ -586,10 +619,22 @@ impl CoreEngineActor {
             return Err(SyncError::Storage(StorageError::database(err)));
         }
 
+        let pending_upload = self
+            .exec(move |engine| {
+                Ok(E2eeSyncCoordinator::has_pending_upload(
+                    engine.store(),
+                    &completed_scope,
+                )?)
+            })
+            .map_err(|error| SyncError::Transport(error.to_string()))?;
+        let mut report = commit_outcome.report;
+        if pending_upload && direction != SyncDirection::PullOnly && report.is_complete() {
+            report.status = cbx_domain::SyncCompletionStatus::PartialProgress;
+            report.has_more_pending = true;
+        }
         Ok(WebDavSyncExecutionResult {
-            report: commit_outcome.report,
-            updated_derived_key,
-            skipped_busy: false,
+            report,
+            pending_upload,
         })
     }
 
