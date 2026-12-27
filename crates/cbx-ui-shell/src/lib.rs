@@ -51,6 +51,9 @@ pub mod hover_preview;
 mod input_executor;
 mod layout_transition;
 mod panel_open;
+#[cfg(feature = "perf-probe")]
+mod perf_probe;
+mod perf_probe_args;
 pub mod pin_sticker;
 mod popup_coordinator;
 mod popup_hover_open;

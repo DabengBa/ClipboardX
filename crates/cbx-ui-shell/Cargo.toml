@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
+perf-probe = ["cbx-host/perf-probe", "cbx-ui-history/perf-probe"]
 test-support = [
     "cbx-host/test-support",
     "cbx-ui-core/test-support",

@@ -1,0 +1,383 @@
+//! Native window and history operations exercised by the performance probe.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cbx_domain::{ClipKind, WindowBlurBehavior, WindowRole};
+use cbx_platform_shared::NativeWindowHandle;
+use cbx_ui_core::image_registry::{CachedGpuImage, ImageRegistry, release_gpu_image};
+use cbx_ui_core::platform_bridge::{bind_gpui_frame_window_role, effective_blur_behavior};
+use gpui_kit::prelude::*;
+use gpui_kit::{AsyncApp, Context, Entity, Window, WindowHandle, div, img, px, rgb};
+
+use super::{Events, ProbeHost, ProbeResult};
+use crate::perf_probe_args::options::{Options, Stage};
+use crate::{AppWorkspaceView, ShellController, smoke::smoke_window_options};
+
+const SEARCH_TOKEN: &str = "CBX-PERF-ANCHOR";
+const FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+struct ProbeView {
+    workspace: Option<Entity<AppWorkspaceView>>,
+    image: Option<CachedGpuImage>,
+    glyph_sample: bool,
+}
+
+impl Render for ProbeView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(0x162536))
+            .children(self.workspace.clone())
+            .when(self.glyph_sample, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .right(px(16.))
+                        .bottom(px(16.))
+                        .bg(rgb(0x162536))
+                        .text_color(rgb(0xffffff))
+                        .child("ClipboardX · 字形 · العربية · Ελληνικά · Кириллица"),
+                )
+            })
+            .children(self.image.clone().map(|image| {
+                div()
+                    .absolute()
+                    .right(px(16.))
+                    .bottom(px(16.))
+                    .child(img(image.into_image_source()).w(px(128.)).h(px(96.)))
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(px(24.))
+                    .h(px(24.))
+                    .bg(rgb(0xff00aa)),
+            )
+    }
+}
+
+struct ProbeWindow {
+    handle: WindowHandle<ProbeView>,
+    native: Option<NativeWindowHandle>,
+    images: Option<Rc<ImageRegistry>>,
+    generation: u8,
+}
+
+async fn create(
+    stage: Stage,
+    generation: u8,
+    runtime: &ProbeHost,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<ProbeWindow> {
+    let ports = runtime
+        .workspace
+        .clone()
+        .ok_or("workspace ports unavailable")?;
+    let images =
+        (stage != Stage::E).then(|| Rc::new(ImageRegistry::new(ports.query(), ports.desktop())));
+    let image = if matches!(
+        stage,
+        Stage::GImage | Stage::GPreview | Stage::HRetain | Stage::HDestroy | Stage::HRebuild
+    ) {
+        let projection = ports.query().render_snapshot();
+        let id = projection
+            .clips
+            .iter()
+            .find(|item| item.kind == ClipKind::Image)
+            .map(|item| item.id)
+            .ok_or("fixture image not present in the history projection")?;
+        let registry = images.as_ref().ok_or("image registry unavailable")?;
+        let entry = if stage == Stage::GPreview {
+            registry
+                .get_or_load_image_full(id)
+                .filter(|entry| entry.is_full_res)
+        } else {
+            registry.get_or_load_image_thumb(id)
+        }
+        .ok_or("fixture image could not be loaded in the requested cache tier")?;
+        events.write(
+            "image_cache_loaded",
+            &format!(
+                "generation={generation};full_resolution={};estimated_bytes={}",
+                entry.is_full_res, entry.estimated_bytes
+            ),
+        )?;
+        Some(entry.image)
+    } else {
+        None
+    };
+    let frame_seen = Rc::new(Cell::new(false));
+    let native = Rc::new(Cell::new(None));
+    let frame_for_window = Rc::clone(&frame_seen);
+    let native_for_window = Rc::clone(&native);
+    let images_for_window = images.clone();
+    let platform = Arc::clone(&runtime.platform);
+    let task = cx.update(move |cx| {
+        let compositor = cx.compositor_name().to_owned();
+        let mut options = smoke_window_options(&compositor);
+        options.titlebar = Some(gpui_kit::TitlebarOptions {
+            title: Some(format!("ClipboardX perf generation {generation}").into()),
+            appears_transparent: true,
+            ..Default::default()
+        });
+        cx.open_window(options, move |window, cx| {
+            native_for_window.set(bind_gpui_frame_window_role(
+                &platform,
+                WindowRole::Main,
+                window,
+            ));
+            window.on_next_frame(move |_, _| frame_for_window.set(true));
+            cx.new(|cx| ProbeView {
+                workspace: images_for_window.map(|images| {
+                    cx.new(|cx| {
+                        AppWorkspaceView::new(ports, platform, images, Rc::new(|_| {}), window, cx)
+                    })
+                }),
+                image,
+                glyph_sample: stage == Stage::GGlyph,
+            })
+        })
+    });
+    let handle = task.await?;
+    events.write(
+        "window_created",
+        &format!(
+            "generation={generation};native_bound={}",
+            native.get().is_some()
+        ),
+    )?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while !frame_seen.get() {
+        if Instant::now() >= deadline {
+            return Err("window frame callback timed out".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+    events.write("frame_callback", &format!("generation={generation}"))?;
+    Ok(ProbeWindow {
+        handle,
+        native: native.get(),
+        images,
+        generation,
+    })
+}
+
+async fn search(window: &ProbeWindow, events: &Events, cx: &mut AsyncApp) -> ProbeResult<()> {
+    events.write("search_requested", "source=fixture")?;
+    cx.update(|cx| {
+        window.handle.update(cx, |root, window, cx| {
+            if let Some(workspace) = &root.workspace {
+                let history = workspace.read(cx).history.clone();
+                history.update(cx, |panel, cx| {
+                    panel.perf_probe_search(SEARCH_TOKEN, window, cx);
+                });
+            }
+        })
+    })?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let rows = cx.update(|cx| {
+            window.handle.update(cx, |root, _, cx| {
+                root.workspace.as_ref().and_then(|workspace| {
+                    workspace
+                        .read(cx)
+                        .history
+                        .read(cx)
+                        .perf_probe_search_result(SEARCH_TOKEN)
+                })
+            })
+        })?;
+        if let Some(count) = rows {
+            if count != 1 {
+                return Err(format!("expected one fixture result, observed {count}").into());
+            }
+            events.write("search_applied", "matching_rows=1")?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("fixture search did not settle".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+}
+
+fn drain_window_images(
+    window: &ProbeWindow,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let Some(images) = &window.images else {
+        return Ok(());
+    };
+    events.write(
+        "resource_release_requested",
+        &format!("generation={};owner=image_registry", window.generation),
+    )?;
+    let drained = cx.update(|cx| {
+        window.handle.update(cx, |root, window, cx| {
+            root.image = None;
+            let mut entries = images.drain_image_cache();
+            entries.extend(images.take_evicted_gpu_images());
+            let count = entries.len();
+            for entry in entries {
+                release_gpu_image(entry, Some(window), cx);
+            }
+            count
+        })
+    })?;
+    events.write(
+        "cache_entries_drained",
+        &format!("generation={};count={drained}", window.generation),
+    )?;
+    Ok(())
+}
+
+async fn remove(
+    probe: ProbeWindow,
+    runtime: &ProbeHost,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let detail = format!("generation={}", probe.generation);
+    events.write("window_remove_requested", &detail)?;
+    cx.update(|cx| {
+        probe.handle.update(cx, |_, window, _| {
+            window.remove_window();
+        })
+    })?;
+    if let Some(native) = probe.native {
+        runtime
+            .platform
+            .window_frame
+            .unbind_window_role(WindowRole::Main, Some(native));
+    }
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        if cx
+            .update(|cx| probe.handle.update(cx, |_, _, _| ()))
+            .is_err()
+        {
+            events.write("window_entity_removed", &detail)?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("GPUI window entity was not removed before deadline".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+}
+
+pub(super) async fn run(
+    options: &Options,
+    runtime: &ProbeHost,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let stage = options.stage;
+    let first = create(stage, 1, runtime, events, cx).await?;
+    if stage == Stage::FSearch {
+        search(&first, events, cx).await?;
+    }
+    events.write("ready", "generation=1")?;
+    match stage {
+        Stage::HRetain | Stage::HDestroy | Stage::HRebuild => {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            events.write("hide_requested", "generation=1")?;
+            drain_window_images(&first, events, cx)?;
+            if stage == Stage::HRetain {
+                if !runtime.platform.window_frame.set_main_window_visible(false) {
+                    return Err("native hide with retained window is unavailable".into());
+                }
+                events.write("visibility_call_accepted", "generation=1;visible=false")?;
+                cx.background_executor().timer(options.hold).await;
+                cx.update(|cx| first.handle.update(cx, |_, _, _| ()))?;
+                events.write("window_entity_retained", "generation=1")?;
+                remove(first, runtime, events, cx).await?;
+            } else {
+                remove(first, runtime, events, cx).await?;
+                cx.background_executor().timer(options.hold).await;
+                if stage == Stage::HRebuild {
+                    events.write("rebuild_requested", "generation=2")?;
+                    let rebuilt = create(stage, 2, runtime, events, cx).await?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    remove(rebuilt, runtime, events, cx).await?;
+                }
+            }
+        }
+        _ => {
+            cx.background_executor().timer(options.hold).await;
+            remove(first, runtime, events, cx).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn run_capsule(
+    options: &Options,
+    runtime: &mut ProbeHost,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let enabled = options.stage == Stage::HCapsuleOn;
+    let requested = if enabled {
+        WindowBlurBehavior::DockRightCapsule
+    } else {
+        WindowBlurBehavior::AutoHide
+    };
+    let ports = runtime.shell.take().ok_or("capsule ports unavailable")?;
+    let config = ports
+        .config()
+        .update_config_with(&mut |cfg| cfg.portable.blur_behavior = requested);
+    if effective_blur_behavior(&config) != requested {
+        return Err("requested capsule behavior is unavailable in this session".into());
+    }
+    let controller = cx.update(|cx| {
+        let controller = ShellController::build_with_ports(ports, cx);
+        ShellController::open_initial_surface(&controller, true, None, cx);
+        controller
+    });
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let observed = cx.update(|cx| {
+            let controller = controller.borrow();
+            if enabled {
+                controller
+                    .active_window
+                    .as_ref()
+                    .is_some_and(|(_, window)| window.read(cx).is_quiet_capsule_idle())
+            } else {
+                controller.active_window.is_none() && !controller.main_window_opening
+            }
+        });
+        if observed {
+            events.write(
+                "capsule_observed",
+                if enabled {
+                    "enabled=true"
+                } else {
+                    "enabled=false"
+                },
+            )?;
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("requested capsule state was not reached".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+    events.write("ready", "")?;
+    cx.background_executor().timer(options.hold).await;
+    Ok(())
+}

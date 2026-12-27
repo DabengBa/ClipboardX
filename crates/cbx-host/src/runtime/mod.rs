@@ -14,6 +14,8 @@ mod ocr_download_worker;
 mod ocr_methods;
 pub mod paste_executor;
 mod paste_queue_runtime;
+#[cfg(feature = "perf-probe")]
+mod perf_probe;
 pub mod services;
 mod sync_worker;
 mod tray_hotkeys;
@@ -198,6 +200,7 @@ struct RuntimeBootstrapOptions {
     isolated_local_secret: bool,
     start_background_workers: bool,
     sync_os_autostart: bool,
+    register_shutdown_hook: bool,
     queue_limits: cbx_engine::EngineQueueLimits,
     #[cfg(any(test, feature = "test-support"))]
     vault_secret_store_override: Option<Arc<dyn cbx_domain::SecretStore>>,
@@ -226,6 +229,7 @@ impl AppRuntime {
                 isolated_local_secret: false,
                 start_background_workers: true,
                 sync_os_autostart: true,
+                register_shutdown_hook: true,
                 queue_limits: cbx_engine::EngineQueueLimits::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 vault_secret_store_override: None,
@@ -246,6 +250,7 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
+                register_shutdown_hook: true,
                 queue_limits: cbx_engine::EngineQueueLimits::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 vault_secret_store_override: None,
@@ -277,6 +282,7 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
+                register_shutdown_hook: true,
                 queue_limits: defaults,
                 vault_secret_store_override: Some(secret_store),
             },
@@ -327,6 +333,7 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
+                register_shutdown_hook: true,
                 queue_limits: cbx_engine::EngineQueueLimits {
                     control_capacity,
                     work_capacity,
@@ -348,6 +355,7 @@ impl AppRuntime {
             isolated_local_secret,
             start_background_workers,
             sync_os_autostart,
+            register_shutdown_hook,
             queue_limits,
             #[cfg(any(test, feature = "test-support"))]
             vault_secret_store_override,
@@ -418,6 +426,7 @@ impl AppRuntime {
                 config_store,
                 config,
                 sync_os_autostart,
+                register_shutdown_hook,
                 &engine,
             );
 
@@ -955,6 +964,7 @@ fn spawn_config_persister_with_shutdown(
     config_store: ConfigStore,
     config: AppConfig,
     sync_os_autostart: bool,
+    register_shutdown_hook: bool,
     engine: &CoreEngineActor,
 ) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister, ShutdownHookGuard) {
     let shared_config = Arc::new(ArcSwap::from_pointee(config));
@@ -971,6 +981,9 @@ fn spawn_config_persister_with_shutdown(
                 .map_err(|err| err.to_string())
         }),
     );
+    if !register_shutdown_hook {
+        return (shared_config, config_persister, ShutdownHookGuard::noop());
+    }
 
     let shutdown_persister = config_persister.clone();
     let shutdown_engine = engine.clone();

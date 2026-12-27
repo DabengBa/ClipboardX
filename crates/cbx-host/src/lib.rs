@@ -8,6 +8,8 @@ pub mod diagnose;
 pub mod host;
 pub mod launch;
 pub mod logging;
+#[cfg(feature = "perf-probe")]
+pub mod perf_probe;
 pub mod perf_trace;
 pub mod platform_bundle;
 pub mod runtime;

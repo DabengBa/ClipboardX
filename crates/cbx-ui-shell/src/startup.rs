@@ -117,6 +117,44 @@ pub(crate) fn project_runtime_to_shell_ports(runtime: Rc<AppRuntime>) -> ShellCo
     }
 }
 
+#[cfg(feature = "perf-probe")]
+pub(crate) fn bootstrap_probe_host(
+    directory: &cbx_host::perf_probe::PerfProbeDirectory,
+    options: cbx_host::perf_probe::PerfProbeHostOptions,
+    stage: crate::perf_probe_args::options::Stage,
+) -> Result<crate::perf_probe::ProbeHost, cbx_domain::ClipboardXError> {
+    use crate::perf_probe_args::options::Stage;
+
+    let runtime = AppRuntime::bootstrap_perf_probe(directory, options)?;
+    let (workspace, shell) = match stage {
+        Stage::HCapsuleOff | Stage::HCapsuleOn => (
+            None,
+            Some(project_runtime_to_shell_ports(Rc::clone(&runtime))),
+        ),
+        Stage::E
+        | Stage::F
+        | Stage::FSearch
+        | Stage::GGlyph
+        | Stage::GImageBaseline
+        | Stage::GImage
+        | Stage::GPreview
+        | Stage::HRetain
+        | Stage::HDestroy
+        | Stage::HRebuild => (Some(project_runtime_to_workspace_ports(&runtime)), None),
+        _ => (None, None),
+    };
+    Ok(crate::perf_probe::ProbeHost {
+        platform: Arc::clone(&runtime.platform),
+        workspace,
+        shell,
+        create_tray: Box::new({
+            let runtime = Rc::clone(&runtime);
+            move || runtime.ensure_tray_created() && runtime.has_tray()
+        }),
+        shutdown: Box::new(move || runtime.shutdown_gracefully()),
+    })
+}
+
 /// Focus loss right after launch is the launcher handing over the foreground, not the user.
 const STARTUP_BLUR_SUPPRESS_MS: u64 = 400;
 use crate::smoke::{parse_smoke_launch_config, run_smoke_test};
@@ -392,6 +430,18 @@ pub(crate) fn build_gpui_application() -> gpui_kit::Application {
 /// Composition-root entry for the desktop binary: dispatches early CLI modes, enforces the
 /// single-instance lock, and boots the GPUI event loop with the resolved runtime.
 pub fn run_ui_binary(bin_name: &str) -> ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| crate::perf_probe_args::is_probe_option(&arg))
+    {
+        #[cfg(feature = "perf-probe")]
+        return crate::perf_probe::run(&std::env::args_os().skip(1).collect::<Vec<_>>());
+        #[cfg(not(feature = "perf-probe"))]
+        {
+            eprintln!("ClipboardX performance probes are disabled in this build.");
+            return ExitCode::FAILURE;
+        }
+    }
     let Some(cli_args) = launch::startup_args(bin_name) else {
         return ExitCode::SUCCESS;
     };

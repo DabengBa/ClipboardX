@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 test-support = []
+perf-probe = []
 fault-injection = ["cbx-config/fault-injection", "cbx-storage/fault-injection", "cbx-engine/fault-injection"]
 
 [lints]

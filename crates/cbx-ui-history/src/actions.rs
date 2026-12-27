@@ -106,6 +106,33 @@ pub(crate) fn extract_type_to_search_char(
 }
 
 impl HistoryPanel {
+    /// Drives the existing search editor and its real query scheduler with fixture input.
+    #[cfg(feature = "perf-probe")]
+    pub fn perf_probe_search(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        self.flush_pending_search(cx);
+    }
+
+    /// Returns a count only after the given query settled on the live view and matched its rows.
+    #[cfg(feature = "perf-probe")]
+    pub fn perf_probe_search_result(&self, text: &str) -> Option<usize> {
+        if self.search_query != text || !self.is_query_settled_for_activation() {
+            return None;
+        }
+        Some(
+            self.rows
+                .iter()
+                .filter(|row| matches!(row, RowEntry::Clip(row) if row.preview_text.contains(text)))
+                .count(),
+        )
+    }
+
     /// Schedules search refresh: `0ms` immediate reset when clearing input, `60ms` debounce for typing.
     pub(super) fn schedule_search_query(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let delay_ms = search_debounce_delay_ms(&text);
