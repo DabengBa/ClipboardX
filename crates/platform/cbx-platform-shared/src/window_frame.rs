@@ -40,6 +40,12 @@ pub trait WindowFrameBackend: Send + Sync {
     /// superseded window never clears a newer handle).
     fn unbind_window_role(&self, _role: WindowRole, _expected: Option<NativeWindowHandle>) {}
 
+    /// Checks whether a previously recorded native window handle still names a window.
+    /// Unknown liveness or a reused live handle must keep the graphics session alive.
+    fn is_native_window_alive(&self, _handle: NativeWindowHandle) -> Option<bool> {
+        None
+    }
+
     /// Updates the always-on-top z-order of the main floating window without stealing focus.
     fn set_main_window_topmost(&self, _topmost: bool) {}
 

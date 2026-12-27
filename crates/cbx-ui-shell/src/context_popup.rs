@@ -1082,7 +1082,7 @@ impl ShellController {
         };
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
+        let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             opened_native_writer.set(bind_gpui_popup_window_role(
                 &plat_register,
                 WindowRole::ContextPopup,

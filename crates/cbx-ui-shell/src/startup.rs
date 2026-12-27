@@ -553,7 +553,21 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         "ClipboardX runtime initialized; starting GPUI event loop"
     );
 
-    build_gpui_application().run(move |cx| {
+    let manages_graphics =
+        cbx_ui_core::platform_bridge::static_capabilities().supports_windowless_graphics_session();
+    let application = build_gpui_application();
+    let application = if manages_graphics && start_minimized && initial_settings_tab.is_none() {
+        application.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        application
+    };
+    application.run(move |cx| {
+        if manages_graphics {
+            crate::window_session::manage_windowless_session(
+                cx,
+                Arc::clone(&runtime.platform.window_frame),
+            );
+        }
         init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         runtime.emit_startup_migration_toast_if_any();

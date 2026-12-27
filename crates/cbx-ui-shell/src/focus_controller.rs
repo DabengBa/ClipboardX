@@ -8,10 +8,10 @@ use cbx_shell_fsm::InputEvent;
 use cbx_domain::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
-    DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput, FocusInput,
-    IdleReclaimTier, MouseHoldOutcome, next_idle_reclaim_tier,
+    DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, FocusInput, IdleReclaimTier, MouseHoldOutcome,
+    StandbyPanel, StandbyReclaim, next_idle_reclaim_tier,
     should_reset_idle_reclaim_on_history_change, should_run_standby_background_trim,
-    should_teardown_hidden_main_window_on_deep_idle,
+    standby_reclaim,
 };
 use cbx_ui_primitives::{is_blind_dragging, is_hotkey_held, reset_window_input_arbiter};
 use gpui_kit::App;
@@ -19,7 +19,7 @@ use gpui_kit::App;
 use crate::ShellController;
 use crate::effect_executor::bump_effect_gen;
 use cbx_ui_core::image_registry::release_gpu_image;
-use cbx_ui_core::platform_bridge::{effective_blur_behavior, static_capabilities};
+use cbx_ui_core::platform_bridge::effective_blur_behavior;
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
 /// popup positioning is configured.
@@ -53,16 +53,35 @@ impl ShellController {
         {
             return false;
         }
-        if self.main_window_hidden {
-            return true;
-        }
         if self.main_window_opening {
             return false;
+        }
+        if self.main_window_hidden {
+            return true;
         }
         match &self.active_window {
             None => true,
             Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
         }
+    }
+
+    pub(super) fn standby_reclaim_plan(&self, cx: &App) -> StandbyReclaim {
+        if !self.is_quiet_standby_for_reclaim(cx) || self.ports.shell().has_active_modal_dialog() {
+            return StandbyReclaim::Defer;
+        }
+        let Some((_, view)) = &self.active_window else {
+            return standby_reclaim(StandbyPanel::Absent, false);
+        };
+        let view = view.read(cx);
+        let panel = if self.main_window_hidden
+            && effective_blur_behavior(&self.ports.config().snapshot_config())
+                == WindowBlurBehavior::AutoHide
+        {
+            StandbyPanel::HiddenAutoHide
+        } else {
+            StandbyPanel::RetainedCapsule
+        };
+        standby_reclaim(panel, view.is_blur_exempt(cx))
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
@@ -151,15 +170,10 @@ impl ShellController {
     /// parsed `HistoryPanel` preview cache, full-resolution preview images, and editor buffers
     /// while retaining warm thumbnails and the pooled hover popup window for instant re-open.
     pub(super) fn perform_light_idle_reclaim(&mut self, cx: &mut App) {
-        cbx_host::perf_trace::mark("idle_reclaim_light");
-        let can_reclaim = self.main_window_hidden
-            || match &self.active_window {
-                None => true,
-                Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
-            };
-        if !can_reclaim {
+        if self.standby_reclaim_plan(cx) == StandbyReclaim::Defer {
             return;
         }
+        cbx_host::perf_trace::mark("idle_reclaim_light");
         if !self.hover_preview_visible {
             self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         }
@@ -191,83 +205,63 @@ impl ShellController {
         self.ports.platform.system.trim_allocator_caches();
     }
 
-    /// Deep standby reclamation (`60s` quiet capsule/tray): destroys the hidden hover preview
-    /// OS window, drops all cached GPU thumbnail textures, tears down an already-hidden `AutoHide`
-    /// main window on platforms preferring unified-memory GPU release, shrinks engine caches,
-    /// cleans stale drag temp files, and returns freed allocator pages to the OS.
-    pub(super) fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
-        cbx_host::perf_trace::mark("idle_reclaim_deep");
-        let can_reclaim = self.main_window_hidden
-            || match &self.active_window {
-                None => true,
-                Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
-            };
-        if !can_reclaim {
-            return;
+    /// Releases standby caches and submits eligible hidden-window teardown to GPUI.
+    fn perform_deep_idle_reclaim(&mut self, plan: StandbyReclaim, cx: &mut App) -> bool {
+        let close_panel = plan == StandbyReclaim::CloseHiddenPanel;
+        let mut reclaimed_in_window = false;
+        if let Some((handle, view)) = self.active_window.clone() {
+            if handle
+                .update(cx, |_, window, cx| {
+                    let mut images = self.images.drain_image_cache();
+                    if let Some(extra) =
+                        view.update(cx, |ws, cx| ws.reclaim_deep_idle_caches(window, cx))
+                    {
+                        images.push(extra);
+                    }
+                    for image in images {
+                        release_gpu_image(image, Some(window), cx);
+                    }
+                    if close_panel {
+                        window.remove_window();
+                    }
+                })
+                .is_ok()
+            {
+                reclaimed_in_window = true;
+            } else if cx.windows().contains(&handle) {
+                // The window is temporarily borrowed by another update. Retry after that
+                // outer update releases it, without arming an overdue timer.
+                let wake = self.wake_drain.clone();
+                cx.defer(move |_| wake());
+                return false;
+            } else {
+                self.forget_reclaimed_main_window(cx);
+            }
+        }
+        if !reclaimed_in_window {
+            for image in self.images.drain_image_cache() {
+                release_gpu_image(image, None, cx);
+            }
+        }
+        if close_panel && reclaimed_in_window {
+            self.forget_reclaimed_main_window(cx);
         }
         self.destroy_hover_preview(cx);
-
-        let mut images = self.images.drain_image_cache();
-        if let Some((handle, view)) = &self.active_window {
-            let view = view.clone();
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(extra) =
-                    view.update(cx, |ws, cx| ws.reclaim_deep_idle_caches(window, cx))
-                {
-                    images.push(extra);
-                }
-                for image in images.drain(..) {
-                    release_gpu_image(image, Some(window), cx);
-                }
-            });
-        }
-        for image in images {
-            release_gpu_image(image, None, cx);
-        }
-
-        let blur_behavior = effective_blur_behavior(&self.ports.config().snapshot_config());
-        let (on_settings, blur_exempt) = self
-            .active_window
-            .as_ref()
-            .map(|(_, view)| {
-                let ws = view.read(cx);
-                (ws.is_on_settings(), ws.is_blur_exempt(cx))
-            })
-            .unwrap_or((false, false));
-        let teardown_hidden_window =
-            should_teardown_hidden_main_window_on_deep_idle(DeepIdleWindowTeardownInput {
-                prefers_deep_idle_hidden_window_teardown: static_capabilities()
-                    .prefers_deep_idle_hidden_window_teardown(),
-                blur_behavior,
-                main_window_exists: self.active_window.is_some(),
-                main_window_hidden: self.main_window_hidden,
-                main_window_opening: self.main_window_opening,
-                on_settings,
-                blur_exempt,
-                has_active_modal_dialog: self.ports.shell().has_active_modal_dialog(),
-            });
-        if teardown_hidden_window {
-            self.teardown_hidden_main_window_for_deep_idle(cx);
-        }
-
         self.standby_background_dirty_since = None;
         self.ports.data().reclaim_storage_memory();
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
+        cbx_host::perf_trace::mark("idle_reclaim_deep");
+        true
     }
 
-    /// Tears down an already-hidden `AutoHide` main window so the OS reclaims its `CAMetalLayer`
-    /// drawables, `MetalAtlas`, and view hierarchy, then schedules a post-deallocation allocator
-    /// trim once asynchronous native `close` / `autorelease` cleanup finishes.
-    fn teardown_hidden_main_window_for_deep_idle(&mut self, cx: &mut App) {
+    /// Invalidates callbacks for the removed logical window. Native renderer shutdown
+    /// is acknowledged independently by the windowing session owner.
+    fn forget_reclaimed_main_window(&mut self, cx: &mut App) {
         let (guard_cell, token) = bump_effect_gen(&self.window_bounds_gen);
         let _ = bump_effect_gen(&self.window_focus_gen);
+        self.active_window = None;
         self.main_window_hidden = false;
         self.last_applied_topmost = None;
-        if let Some((handle, _)) = self.active_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
         self.unbind_main_window_handle();
 
         let weak_ctrl = self.weak_self.clone();
@@ -309,22 +303,28 @@ impl ShellController {
         if self.is_quiet_standby_for_reclaim(cx) {
             let since = *self.quiet_idle_since.get_or_insert(now);
             let elapsed = now.duration_since(since);
-            if let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {
-                self.idle_reclaim_tier = next_tier;
+            while let Some(next_tier) = next_idle_reclaim_tier(self.idle_reclaim_tier, elapsed) {
+                let plan = self.standby_reclaim_plan(cx);
+                if plan == StandbyReclaim::Defer {
+                    return;
+                }
                 match next_tier {
                     IdleReclaimTier::LightReclaimed => self.perform_light_idle_reclaim(cx),
-                    IdleReclaimTier::DeepReclaimed => self.perform_deep_idle_reclaim(cx),
-                    IdleReclaimTier::Active => {}
+                    IdleReclaimTier::DeepReclaimed => {
+                        if !self.perform_deep_idle_reclaim(plan, cx) {
+                            return;
+                        }
+                    }
+                    IdleReclaimTier::Active => return,
                 }
-            } else {
-                let dirty_elapsed = self
-                    .standby_background_dirty_since
-                    .map(|dirty_since| now.duration_since(dirty_since));
-                if should_run_standby_background_trim(self.idle_reclaim_tier, dirty_elapsed) {
-                    self.standby_background_dirty_since = None;
-                    self.ports.data().reclaim_storage_memory();
-                    self.ports.platform.system.trim_allocator_caches();
-                }
+                self.idle_reclaim_tier = next_tier;
+            }
+            let dirty_elapsed = self
+                .standby_background_dirty_since
+                .map(|dirty_since| now.saturating_duration_since(dirty_since));
+            if should_run_standby_background_trim(self.idle_reclaim_tier, dirty_elapsed) {
+                self.standby_background_dirty_since = None;
+                self.ports.data().reclaim_storage_memory();
             }
         } else {
             self.quiet_idle_since = None;

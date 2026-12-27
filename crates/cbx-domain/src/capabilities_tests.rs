@@ -345,15 +345,17 @@ fn property_wayland_capabilities_never_claim_native_drag_out_without_wayland_dra
 }
 
 #[test]
-fn counterexample_deep_idle_hidden_window_teardown_enabled_on_macos_and_linux_only() {
-    assert!(!PlatformCapabilities::windows_desktop().prefers_deep_idle_hidden_window_teardown());
-    assert!(PlatformCapabilities::macos_cocoa(false).prefers_deep_idle_hidden_window_teardown());
-    assert!(PlatformCapabilities::macos_cocoa(true).prefers_deep_idle_hidden_window_teardown());
-    assert!(PlatformCapabilities::linux_x11().prefers_deep_idle_hidden_window_teardown());
-    assert!(
-        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
-            .prefers_deep_idle_hidden_window_teardown()
-    );
+fn counterexample_windowless_graphics_session_is_only_supported_on_win32() {
+    assert!(PlatformCapabilities::windows_desktop().supports_windowless_graphics_session());
+    for unsupported in [
+        PlatformCapabilities::macos_cocoa(false),
+        PlatformCapabilities::macos_cocoa(true),
+        PlatformCapabilities::linux_x11(),
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable),
+        PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::Unavailable),
+    ] {
+        assert!(!unsupported.supports_windowless_graphics_session());
+    }
 }
 
 #[test]

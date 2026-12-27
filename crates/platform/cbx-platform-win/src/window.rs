@@ -987,6 +987,15 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         frame::unbind_window_role(role, expected);
     }
 
+    fn is_native_window_alive(&self, handle: NativeWindowHandle) -> Option<bool> {
+        match handle {
+            NativeWindowHandle::Win32Hwnd(_) => {
+                Some(crate::ffi::win32_hwnd::is_hwnd_live(handle.raw_token()))
+            }
+            _ => None,
+        }
+    }
+
     fn set_main_window_topmost(&self, topmost: bool) {
         frame::set_main_window_topmost(topmost);
     }

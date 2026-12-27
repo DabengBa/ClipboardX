@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use cbx_domain::{SettingsTab, WindowRole};
-use cbx_shell_fsm::{ShellEffect, ShellInput, ShellLifecycle, TransientPopupSlotKind};
+use cbx_shell_fsm::{IdleReclaimTier, ShellInput, ShellLifecycle, TransientPopupSlotKind};
 use cbx_ui_primitives::reset_window_input_arbiter;
 use gpui_kit::App;
 
@@ -65,19 +65,17 @@ impl ShellController {
     /// Advances the authoritative [`cbx_shell_fsm::ShellMachine`] and mirrors its derived lifecycle
     /// flags back onto `ShellController`.
     pub(super) fn transition_machine(&mut self, input: ShellInput) {
-        let effects = self.machine.step(input);
+        self.machine.step(input);
         self.capsule_hidden_for_fullscreen = matches!(
             self.machine.lifecycle(),
             ShellLifecycle::DockedCapsuleIdle {
                 hidden_for_fullscreen: true
             }
         );
-        for effect in effects {
-            match effect {
-                ShellEffect::ReclaimTierChanged(tier) => {
-                    self.idle_reclaim_tier = tier;
-                }
-            }
+        if input == ShellInput::PanelShown {
+            self.quiet_idle_since = None;
+            self.standby_background_dirty_since = None;
+            self.idle_reclaim_tier = IdleReclaimTier::Active;
         }
     }
 

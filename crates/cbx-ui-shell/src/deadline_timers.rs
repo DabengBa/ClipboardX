@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cbx_domain::CapsuleExpandTrigger;
 use cbx_shell_fsm::{
     IDLE_DEEP_RECLAIM_SECS, IDLE_LIGHT_RECLAIM_SECS, IdleReclaimTier,
-    STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS,
+    STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS, StandbyReclaim,
 };
 use cbx_ui_primitives::MotionSpec;
 use gpui_kit::{App, Task};
@@ -83,16 +83,22 @@ pub(crate) fn idle_reclaim_due(
     quiet_since: Option<Instant>,
     tier: IdleReclaimTier,
     background_dirty_since: Option<Instant>,
+    reclaim_allowed: bool,
+    now: Instant,
 ) -> Option<Instant> {
     let since = quiet_since?;
-    match tier {
-        IdleReclaimTier::Active => Some(since + Duration::from_secs(IDLE_LIGHT_RECLAIM_SECS)),
-        IdleReclaimTier::LightReclaimed => {
-            Some(since + Duration::from_secs(IDLE_DEEP_RECLAIM_SECS))
+    let delay = match tier {
+        IdleReclaimTier::Active => IDLE_LIGHT_RECLAIM_SECS,
+        IdleReclaimTier::LightReclaimed => IDLE_DEEP_RECLAIM_SECS,
+        IdleReclaimTier::DeepReclaimed => {
+            return background_dirty_since
+                .map(|dirty| dirty + Duration::from_secs(STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS));
         }
-        IdleReclaimTier::DeepReclaimed => background_dirty_since
-            .map(|dirty| dirty + Duration::from_secs(STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS)),
-    }
+    };
+    let at = since + Duration::from_secs(delay);
+    // Reconciliation already checks due work. A blocker or transient window
+    // borrow must not keep scheduling an immediate timer.
+    (reclaim_allowed && at > now).then_some(at)
 }
 
 impl ShellController {
@@ -125,6 +131,8 @@ impl ShellController {
                 self.quiet_idle_since,
                 self.idle_reclaim_tier,
                 self.standby_background_dirty_since,
+                self.standby_reclaim_plan(cx) != StandbyReclaim::Defer,
+                now,
             ),
             ShellDeadline::TrayRetry => self.tray_retry.next_attempt_at(),
             ShellDeadline::StartupTrim => self.startup_trim_at,
@@ -227,25 +235,180 @@ mod tests {
     #[test]
     fn idle_reclaim_steps_follow_the_tier() {
         let since = Instant::now();
-        assert_eq!(idle_reclaim_due(None, IdleReclaimTier::Active, None), None);
         assert_eq!(
-            idle_reclaim_due(Some(since), IdleReclaimTier::Active, None),
+            idle_reclaim_due(None, IdleReclaimTier::Active, None, true, since),
+            None
+        );
+        assert_eq!(
+            idle_reclaim_due(Some(since), IdleReclaimTier::Active, None, true, since),
             Some(since + Duration::from_secs(IDLE_LIGHT_RECLAIM_SECS))
         );
         assert_eq!(
-            idle_reclaim_due(Some(since), IdleReclaimTier::LightReclaimed, None),
+            idle_reclaim_due(
+                Some(since),
+                IdleReclaimTier::LightReclaimed,
+                None,
+                true,
+                since
+            ),
             Some(since + Duration::from_secs(IDLE_DEEP_RECLAIM_SECS))
         );
         assert_eq!(
-            idle_reclaim_due(Some(since), IdleReclaimTier::DeepReclaimed, None),
+            idle_reclaim_due(
+                Some(since),
+                IdleReclaimTier::DeepReclaimed,
+                None,
+                true,
+                since
+            ),
             None,
             "deep standby only wakes again for background captures"
         );
         let dirty = since + Duration::from_secs(70);
         assert_eq!(
-            idle_reclaim_due(Some(since), IdleReclaimTier::DeepReclaimed, Some(dirty)),
+            idle_reclaim_due(
+                Some(since),
+                IdleReclaimTier::DeepReclaimed,
+                Some(dirty),
+                true,
+                since
+            ),
             Some(dirty + Duration::from_secs(STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS))
         );
+    }
+
+    #[test]
+    fn counterexample_blocked_or_already_due_reclaim_does_not_rearm_a_timer() {
+        let since = Instant::now();
+        let due = since + Duration::from_secs(IDLE_DEEP_RECLAIM_SECS);
+        assert_eq!(
+            idle_reclaim_due(
+                Some(since),
+                IdleReclaimTier::LightReclaimed,
+                None,
+                false,
+                since
+            ),
+            None,
+        );
+        assert_eq!(
+            idle_reclaim_due(
+                Some(since),
+                IdleReclaimTier::LightReclaimed,
+                None,
+                true,
+                due
+            ),
+            None,
+            "reconciliation handles an eligible due step without starting a zero-delay loop",
+        );
+    }
+
+    #[gpui_kit::test]
+    fn counterexample_modal_defers_deep_reclaim_and_close_resumes_without_polling(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, WindowBlurBehavior};
+        use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
+        use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+
+        let _serial = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("deep_idle_modal_resume");
+        let Some(runtime) = build_test_runtime(&dir) else {
+            return;
+        };
+        runtime.config().update_config(|config| {
+            config.portable.blur_behavior = WindowBlurBehavior::AutoHide;
+            config.portable.show_tray_icon = false;
+            config.portable.pin_hide_panel_after_pin = false;
+        });
+        let pinned_item = runtime
+            .history()
+            .ingest_event(CapturedClipboardEvent {
+                payload: ClipboardPayload::Image {
+                    png_bytes: include_bytes!("../../../assets/brand/tray_icon_64.png").to_vec(),
+                    width: 64,
+                    height: 64,
+                },
+                native_formats: Vec::new(),
+                source_app_name: None,
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 1_700_000_500_000,
+            })
+            .expect("ingest image fixture")
+            .expect("image is eligible for a sticker");
+        cx.update(gpui_kit::init);
+        let controller = cx.update(|cx| ShellController::build(Rc::clone(&runtime), cx));
+        cx.update(|cx| controller.borrow_mut().show_panel(cx));
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|cx| controller.borrow_mut().open_pin_sticker(pinned_item, cx));
+            cx.run_until_parked();
+        }
+        let old = cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            assert_eq!(shell.pin_stickers.len(), 2);
+            let first = shell.pin_stickers[0]
+                .3
+                .read(cx)
+                .payload
+                .image
+                .as_ref()
+                .expect("first sticker image");
+            let second = shell.pin_stickers[1]
+                .3
+                .read(cx)
+                .payload
+                .image
+                .as_ref()
+                .expect("second sticker image");
+            assert!(first.ptr_eq(second));
+            let (old, _) = shell.active_window.as_ref().expect("history window");
+            let old = *old;
+            shell.main_window_hidden = true;
+            shell.idle_reclaim_tier = IdleReclaimTier::Active;
+            shell.quiet_idle_since = Some(Instant::now() - Duration::from_secs(120));
+            assert!(cx.windows().contains(&old));
+            old
+        });
+
+        let dialog = runtime.enter_modal_dialog();
+        cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.sync_deadlines(cx);
+            assert_eq!(shell.idle_reclaim_tier, IdleReclaimTier::Active);
+            assert_eq!(shell.deadlines.armed_for(ShellDeadline::IdleReclaim), None);
+            assert!(cx.windows().contains(&old));
+        });
+
+        drop(dialog);
+        cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.sync_deadlines(cx);
+            assert_eq!(shell.idle_reclaim_tier, IdleReclaimTier::DeepReclaimed);
+            assert!(shell.active_window.is_none());
+            assert!(!cx.windows().contains(&old));
+            for (_, handle, _, view) in &shell.pin_stickers {
+                assert!(cx.windows().contains(handle));
+                assert!(view.read(cx).payload.image.is_some());
+            }
+        });
+
+        cx.update(|cx| controller.borrow_mut().show_panel(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let shell = controller.borrow();
+            let (new, _) = shell
+                .active_window
+                .as_ref()
+                .expect("reopened history window");
+            assert_ne!(*new, old);
+            assert_eq!(shell.idle_reclaim_tier, IdleReclaimTier::Active);
+            assert!(cx.windows().contains(new));
+        });
+        runtime.shell().shutdown_gracefully();
+        runtime.history().shutdown();
     }
 
     #[gpui_kit::test]

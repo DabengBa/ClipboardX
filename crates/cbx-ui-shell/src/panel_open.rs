@@ -413,7 +413,7 @@ impl ShellController {
         let opened_native_writer = Rc::clone(&opened_native_slot);
         ensure_embedded_fonts_registered(cx);
         let settings_target = req.settings_target;
-        let open_task = cx.open_window(options, move |window, cx| {
+        let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             opened_native_writer.set(bind_gpui_frame_window_role(
                 &plat_open,
                 WindowRole::Main,

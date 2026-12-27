@@ -519,7 +519,6 @@ pub struct PlatformCapabilities {
     pub remember_window_on_launch: bool,
     pub primary_modifier_is_command: bool,
     pub uses_native_tray_menu: bool,
-    pub deep_idle_hidden_window_teardown: bool,
     pub secret_store_policy: SecretStorePolicy,
 }
 
@@ -556,7 +555,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: false,
-            deep_idle_hidden_window_teardown: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -593,7 +591,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: true,
             primary_modifier_is_command: true,
             uses_native_tray_menu: true,
-            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
@@ -630,7 +627,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
-            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -681,7 +677,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
-            deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -790,10 +785,9 @@ impl PlatformCapabilities {
         self.passive_overlay_key_hook
     }
 
-    /// Returns whether 60s deep standby should tear down an already-hidden resident main window
-    /// to reclaim unified GPU swapchain and sprite-atlas memory until the next summon.
-    pub const fn prefers_deep_idle_hidden_window_teardown(&self) -> bool {
-        self.deep_idle_hidden_window_teardown
+    /// Whether the desktop can keep running after releasing its windowing graphics session.
+    pub const fn supports_windowless_graphics_session(&self) -> bool {
+        matches!(self.session, DisplaySession::WindowsWin32)
     }
 
     /// Returns whether the history panel can be opened and summoned without claiming OS foreground

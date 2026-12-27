@@ -64,6 +64,7 @@ mod sticker_view;
 mod transient_slot;
 pub mod tray_menu;
 mod ui_event_dispatch;
+mod window_session;
 pub mod workspace_view;
 
 pub use cbx_ui_core::platform_bridge::window_shadow_margin;

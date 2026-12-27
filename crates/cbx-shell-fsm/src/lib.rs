@@ -40,7 +40,7 @@ pub use focus_policy::{
 pub use focus_stack::{EscResolution, FocusStack, FocusTarget};
 pub use fsm::{
     BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, FULLSCREEN_RESTORE_SUPPRESS_FOCUS_EXPAND_MS,
-    OPEN_BLUR_SUPPRESS_MS, PASTE_SUPPRESS_FOCUS_EXPAND_MS, ShellEffect, ShellInput, ShellLifecycle,
+    OPEN_BLUR_SUPPRESS_MS, PASTE_SUPPRESS_FOCUS_EXPAND_MS, ShellInput, ShellLifecycle,
     ShellMachine, TOGGLE_HIDE_SUPPRESS_FOCUS_EXPAND_MS, TransientPopupSlotKind,
 };
 pub use hover_corridor::{
@@ -71,8 +71,7 @@ pub use policy::{
     uses_wayland_client_decorations,
 };
 pub use reclaim::{
-    DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput,
-    STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS, should_reset_idle_reclaim_on_history_change,
-    should_reset_idle_reclaim_on_wakeup, should_run_standby_background_trim,
-    should_teardown_hidden_main_window_on_deep_idle,
+    DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS, StandbyPanel,
+    StandbyReclaim, should_reset_idle_reclaim_on_history_change,
+    should_reset_idle_reclaim_on_wakeup, should_run_standby_background_trim, standby_reclaim,
 };

@@ -796,7 +796,7 @@ impl ShellController {
         let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
+        let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             opened_native_writer.set(bind_gpui_popup_window_role(
                 &plat_register,
                 WindowRole::TrayMenu,
@@ -974,7 +974,7 @@ impl ShellController {
         let opened_native_writer = Rc::clone(&opened_native_slot);
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
+        let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);
             schedule_pin_sticker_window_bind(native, cx);

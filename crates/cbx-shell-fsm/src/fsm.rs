@@ -1,8 +1,6 @@
 //! Lean, pure-functional shell lifecycle state machine and transient popup slot coordination
 //! driven directly by the production `ShellController`.
 
-use crate::policy::{IdleReclaimTier, next_idle_reclaim_tier};
-
 /// Initial post-open guard window (milliseconds) suppressing transient OS activation jitter.
 pub const OPEN_BLUR_SUPPRESS_MS: u64 = 380;
 
@@ -35,11 +33,6 @@ pub enum ShellLifecycle {
 }
 
 impl ShellLifecycle {
-    /// Returns `true` when the shell is resting in quiet standby (`Hidden` or `DockedCapsuleIdle`).
-    pub const fn is_quiet_standby(self) -> bool {
-        !matches!(self, Self::Visible)
-    }
-
     /// Returns `true` when the capsule was suppressed specifically due to an active fullscreen app.
     pub const fn is_hidden_for_fullscreen(self) -> bool {
         matches!(
@@ -67,29 +60,20 @@ pub enum ShellInput {
     CapsuleParked,
     FullscreenHidden,
     FullscreenRestored,
-    StandbyIdleElapsed { idle_ms: u64 },
 }
 
-/// Explicit side-effect intents emitted by [`ShellMachine::step`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellEffect {
-    ReclaimTierChanged(IdleReclaimTier),
-}
-
-/// Single authoritative pure state machine tracking shell lifecycle and idle reclamation tier.
+/// Single authoritative pure state machine tracking the shell lifecycle and transient popup ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ShellMachine {
     lifecycle: ShellLifecycle,
-    reclaim_tier: IdleReclaimTier,
     active_transient_popup: Option<TransientPopupSlotKind>,
 }
 
 impl ShellMachine {
-    /// Creates a new machine anchored in the hidden, active-tier state.
+    /// Creates a new machine anchored in the hidden state.
     pub const fn new() -> Self {
         Self {
             lifecycle: ShellLifecycle::Hidden,
-            reclaim_tier: IdleReclaimTier::Active,
             active_transient_popup: None,
         }
     }
@@ -97,11 +81,6 @@ impl ShellMachine {
     /// Returns the current lifecycle stage.
     pub const fn lifecycle(&self) -> ShellLifecycle {
         self.lifecycle
-    }
-
-    /// Returns the current progressive idle reclamation tier.
-    pub const fn reclaim_tier(&self) -> IdleReclaimTier {
-        self.reclaim_tier
     }
 
     /// Returns the currently occupying transient popup slot, if any.
@@ -125,13 +104,11 @@ impl ShellMachine {
         }
     }
 
-    /// Advances the state machine on `input` and returns any resulting side-effect intents.
-    pub fn step(&mut self, input: ShellInput) -> Vec<ShellEffect> {
-        let mut effects = Vec::new();
+    /// Advances the shell lifecycle on a window event.
+    pub fn step(&mut self, input: ShellInput) {
         match input {
             ShellInput::PanelShown => {
                 self.lifecycle = ShellLifecycle::Visible;
-                self.set_reclaim_tier(IdleReclaimTier::Active, &mut effects);
             }
             ShellInput::PanelHidden => {
                 if !self.lifecycle.is_hidden_for_fullscreen() {
@@ -153,26 +130,6 @@ impl ShellMachine {
                     hidden_for_fullscreen: false,
                 };
             }
-            ShellInput::StandbyIdleElapsed { idle_ms } => {
-                if self.lifecycle.is_quiet_standby() {
-                    if let Some(next) = next_idle_reclaim_tier(
-                        self.reclaim_tier,
-                        std::time::Duration::from_millis(idle_ms),
-                    ) {
-                        self.set_reclaim_tier(next, &mut effects);
-                    }
-                } else {
-                    self.set_reclaim_tier(IdleReclaimTier::Active, &mut effects);
-                }
-            }
-        }
-        effects
-    }
-
-    fn set_reclaim_tier(&mut self, next: IdleReclaimTier, effects: &mut Vec<ShellEffect>) {
-        if self.reclaim_tier != next {
-            self.reclaim_tier = next;
-            effects.push(ShellEffect::ReclaimTierChanged(next));
         }
     }
 }
@@ -185,7 +142,6 @@ mod tests {
     fn shell_machine_enforces_standby_fullscreen_and_popup_exclusion() {
         let mut m = ShellMachine::new();
         assert_eq!(m.lifecycle(), ShellLifecycle::Hidden);
-        assert_eq!(m.reclaim_tier(), IdleReclaimTier::Active);
 
         m.step(ShellInput::CapsuleParked);
         assert_eq!(
@@ -204,16 +160,8 @@ mod tests {
         m.step(ShellInput::FullscreenRestored);
         assert!(!m.lifecycle().is_hidden_for_fullscreen());
 
-        let effects = m.step(ShellInput::StandbyIdleElapsed { idle_ms: 120_000 });
-        assert!(!effects.is_empty());
-
-        let wake = m.step(ShellInput::PanelShown);
+        m.step(ShellInput::PanelShown);
         assert_eq!(m.lifecycle(), ShellLifecycle::Visible);
-        assert_eq!(m.reclaim_tier(), IdleReclaimTier::Active);
-        assert_eq!(
-            wake,
-            vec![ShellEffect::ReclaimTierChanged(IdleReclaimTier::Active)]
-        );
 
         assert_eq!(
             m.claim_transient_popup(TransientPopupSlotKind::TrayMenu),

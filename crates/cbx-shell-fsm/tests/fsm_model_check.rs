@@ -2,9 +2,9 @@
 //! capsule/panel containment geometry.
 
 use cbx_shell_fsm::{
-    CapsulePlacement, DockEdge, IdleReclaimTier, ScreenRect, ShellInput, ShellLifecycle,
-    ShellMachine, TransientPopupSlotKind, compute_capsule_collapse_plan,
-    compute_panel_bounds_from_capsule, compute_resting_capsule_bounds,
+    CapsulePlacement, DockEdge, ScreenRect, ShellInput, ShellLifecycle, ShellMachine,
+    TransientPopupSlotKind, compute_capsule_collapse_plan, compute_panel_bounds_from_capsule,
+    compute_resting_capsule_bounds,
 };
 use proptest::prelude::*;
 
@@ -15,7 +15,6 @@ fn arb_shell_input() -> impl Strategy<Value = ShellInput> {
         Just(ShellInput::CapsuleParked),
         Just(ShellInput::FullscreenHidden),
         Just(ShellInput::FullscreenRestored),
-        (0u64..=300_000).prop_map(|idle_ms| ShellInput::StandbyIdleElapsed { idle_ms }),
     ]
 }
 
@@ -30,18 +29,17 @@ fn arb_popup_kind() -> impl Strategy<Value = TransientPopupSlotKind> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    /// Proves that visible panels always remain in `IdleReclaimTier::Active` and shared transient
-    /// popup slot claims never leave a stale owner behind.
+    /// Proves panels show on request and transient popup slots never leave a stale owner.
     #[test]
-    fn property_shell_machine_visible_stays_active_and_popup_slot_is_exclusive(
+    fn property_shell_machine_shows_panels_and_popup_slot_is_exclusive(
         inputs in proptest::collection::vec(arb_shell_input(), 1..=64),
         popups in proptest::collection::vec((any::<bool>(), arb_popup_kind()), 1..=64),
     ) {
         let mut machine = ShellMachine::new();
         for input in inputs {
-            let _ = machine.step(input);
-            if machine.lifecycle() == ShellLifecycle::Visible {
-                prop_assert_eq!(machine.reclaim_tier(), IdleReclaimTier::Active);
+            machine.step(input);
+            if input == ShellInput::PanelShown {
+                prop_assert_eq!(machine.lifecycle(), ShellLifecycle::Visible);
             }
         }
         let mut expected_owner = None;

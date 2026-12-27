@@ -3,8 +3,6 @@
 
 use std::time::Duration;
 
-use cbx_domain::WindowBlurBehavior;
-
 use crate::policy::IdleReclaimTier;
 
 /// Delay (milliseconds) after calling `window.remove_window()` during deep idle teardown before
@@ -51,34 +49,35 @@ pub fn should_run_standby_background_trim(
         })
 }
 
-/// Inputs deciding whether 60s deep standby should tear down an already-hidden resident main
-/// window to reclaim GPU surfaces (`CAMetalLayer` drawables, `MetalAtlas`, renderer buffers)
-/// while keeping `< 60s` re-opens instantaneous and preserving docked capsules and active edits.
+/// What the current standby operation can safely do with rendered resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeepIdleWindowTeardownInput {
-    pub prefers_deep_idle_hidden_window_teardown: bool,
-    pub blur_behavior: WindowBlurBehavior,
-    pub main_window_exists: bool,
-    pub main_window_hidden: bool,
-    pub main_window_opening: bool,
-    pub on_settings: bool,
-    pub blur_exempt: bool,
-    pub has_active_modal_dialog: bool,
+pub enum StandbyReclaim {
+    /// An active interaction or surface owns resources that the shell shares.
+    Defer,
+    /// Release shared caches without closing a window the user still expects.
+    CachesOnly,
+    /// Release shared caches and close a hidden, disposable history window.
+    CloseHiddenPanel,
 }
 
-/// Evaluates whether 60s deep standby may safely close the hidden main window so the OS reclaims
-/// resident GPU swapchains and sprite atlases until the next explicit summon.
-pub const fn should_teardown_hidden_main_window_on_deep_idle(
-    input: DeepIdleWindowTeardownInput,
-) -> bool {
-    input.prefers_deep_idle_hidden_window_teardown
-        && matches!(input.blur_behavior, WindowBlurBehavior::AutoHide)
-        && input.main_window_exists
-        && input.main_window_hidden
-        && !input.main_window_opening
-        && !input.on_settings
-        && !input.blur_exempt
-        && !input.has_active_modal_dialog
+/// The role of the main window during quiet standby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyPanel {
+    Absent,
+    HiddenAutoHide,
+    RetainedCapsule,
+}
+
+/// Chooses which resources to release without using an OS or renderer distinction.
+pub const fn standby_reclaim(panel: StandbyPanel, has_protected_resources: bool) -> StandbyReclaim {
+    if has_protected_resources {
+        StandbyReclaim::Defer
+    } else {
+        match panel {
+            StandbyPanel::HiddenAutoHide => StandbyReclaim::CloseHiddenPanel,
+            StandbyPanel::Absent | StandbyPanel::RetainedCapsule => StandbyReclaim::CachesOnly,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -94,107 +93,20 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_macos_autohide_deep_idle_tears_down_hidden_window_but_preserves_capsule_and_edits()
-     {
-        let mac_hidden_autohide = DeepIdleWindowTeardownInput {
-            prefers_deep_idle_hidden_window_teardown: true,
-            blur_behavior: WindowBlurBehavior::AutoHide,
-            main_window_exists: true,
-            main_window_hidden: true,
-            main_window_opening: false,
-            on_settings: false,
-            blur_exempt: false,
-            has_active_modal_dialog: false,
-        };
-        assert!(should_teardown_hidden_main_window_on_deep_idle(
-            mac_hidden_autohide
-        ));
-
-        // Docked capsule mode keeps the mini-capsule window alive even when temporarily hidden
-        // for a fullscreen app so exiting fullscreen never flickers.
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                blur_behavior: WindowBlurBehavior::DockRightCapsule,
-                ..mac_hidden_autohide
-            }
-        ));
-
-        // Active Settings, blur-exempt inline editing, modal dialogs, or opening windows must
-        // never be torn down.
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                on_settings: true,
-                ..mac_hidden_autohide
-            }
-        ));
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                blur_exempt: true,
-                ..mac_hidden_autohide
-            }
-        ));
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                has_active_modal_dialog: true,
-                ..mac_hidden_autohide
-            }
-        ));
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                main_window_opening: true,
-                ..mac_hidden_autohide
-            }
-        ));
-        assert!(!should_teardown_hidden_main_window_on_deep_idle(
-            DeepIdleWindowTeardownInput {
-                prefers_deep_idle_hidden_window_teardown: false,
-                ..mac_hidden_autohide
-            }
-        ));
-    }
-
-    #[test]
-    fn property_deep_idle_window_teardown_holds_if_and_only_if_all_safety_guards_pass() {
-        for prefers in [false, true] {
-            for blur_behavior in [
-                WindowBlurBehavior::AutoHide,
-                WindowBlurBehavior::DockRightCapsule,
-            ] {
-                for exists in [false, true] {
-                    for hidden in [false, true] {
-                        for opening in [false, true] {
-                            for on_settings in [false, true] {
-                                for blur_exempt in [false, true] {
-                                    for modal in [false, true] {
-                                        let input = DeepIdleWindowTeardownInput {
-                                            prefers_deep_idle_hidden_window_teardown: prefers,
-                                            blur_behavior,
-                                            main_window_exists: exists,
-                                            main_window_hidden: hidden,
-                                            main_window_opening: opening,
-                                            on_settings,
-                                            blur_exempt,
-                                            has_active_modal_dialog: modal,
-                                        };
-                                        let expected = prefers
-                                            && blur_behavior == WindowBlurBehavior::AutoHide
-                                            && exists
-                                            && hidden
-                                            && !opening
-                                            && !on_settings
-                                            && !blur_exempt
-                                            && !modal;
-                                        assert_eq!(
-                                            should_teardown_hidden_main_window_on_deep_idle(input),
-                                            expected
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    fn counterexample_standby_closes_only_the_disposable_hidden_main_window() {
+        assert_eq!(
+            standby_reclaim(StandbyPanel::HiddenAutoHide, false),
+            StandbyReclaim::CloseHiddenPanel
+        );
+        for panel in [StandbyPanel::Absent, StandbyPanel::RetainedCapsule] {
+            assert_eq!(standby_reclaim(panel, false), StandbyReclaim::CachesOnly);
+        }
+        for panel in [
+            StandbyPanel::Absent,
+            StandbyPanel::HiddenAutoHide,
+            StandbyPanel::RetainedCapsule,
+        ] {
+            assert_eq!(standby_reclaim(panel, true), StandbyReclaim::Defer);
         }
     }
 
