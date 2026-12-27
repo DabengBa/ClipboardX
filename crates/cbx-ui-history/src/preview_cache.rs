@@ -2,7 +2,6 @@
 //! inline `data:image/*` decoding, and localized search placeholder lookup for `HistoryPanel`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 use cbx_content::parse_data_image_uri;
 use cbx_content::parse_query;
@@ -11,7 +10,7 @@ use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
-use gpui_kit::{Image, ImageFormat, Pixels, Point};
+use gpui_kit::{ImageFormat, Pixels, Point};
 
 use crate::preview::{
     PreparedPreview, decode_base64_bytes, format_bytes, slice_utf8_preview_window,
@@ -604,10 +603,7 @@ pub fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuImage> {
     if fmt == ImageFormat::Gif {
         let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
         if !bounded.was_resized {
-            return Some(CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                ImageFormat::Gif,
-                bytes,
-            ))));
+            return Some(CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes));
         }
     }
     let bounded = decode_image_to_bgra_for_gpu(&bytes, max_edge)?;

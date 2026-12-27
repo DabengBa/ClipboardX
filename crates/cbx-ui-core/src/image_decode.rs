@@ -1,13 +1,11 @@
 //! Off-thread image byte loading and CPU decoding helpers separating storage/file I/O and
 //! pixel decoding from UI-thread GPUI cache binding inside [`crate::image_registry::ImageRegistry`].
 
-use std::sync::Arc;
-
 use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{ClipItem, ClipKind, ClipSummary};
 use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 use cbx_platform_shared::{PreviewableImageFile, read_bounded_image_file_bytes};
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::ImageFormat;
 
 use crate::image_registry::{
     CachedGpuImage, CachedImageThumb, DEFERRED_RENDER_TRIM_THRESHOLD_BYTES, FULL_GPU_MAX_EDGE,
@@ -65,10 +63,7 @@ pub fn decode_gpu_bounded_png_off_thread(
         }
         return DecodedImageReady {
             entry: CachedImageThumb {
-                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    Vec::new(),
-                ))),
+                image: CachedGpuImage::from_encoded_bytes(ImageFormat::Png, Vec::new()),
                 orig_w,
                 orig_h,
                 estimated_bytes: 0,
@@ -110,10 +105,7 @@ pub fn decode_gpu_bounded_png_off_thread(
     let estimated_bytes = estimate_image_memory_bytes(&final_bytes, out_w, out_h);
     DecodedImageReady {
         entry: CachedImageThumb {
-            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                final_bytes,
-            ))),
+            image: CachedGpuImage::from_encoded_bytes(ImageFormat::Png, final_bytes),
             orig_w,
             orig_h,
             estimated_bytes,
@@ -231,10 +223,7 @@ pub fn load_file_image_for_tier_off_thread(
         let estimated_bytes = estimate_image_memory_bytes(&bytes, actual_w, actual_h);
         return Some(DecodedImageReady {
             entry: CachedImageThumb {
-                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    gpui_image_format(actual_format),
-                    bytes,
-                ))),
+                image: CachedGpuImage::from_encoded_bytes(gpui_image_format(actual_format), bytes),
                 orig_w: actual_w,
                 orig_h: actual_h,
                 estimated_bytes,
@@ -283,10 +272,7 @@ pub fn load_file_image_for_tier_off_thread(
     let estimated_bytes = estimate_image_memory_bytes(&bounded.bytes, bounded.out_w, bounded.out_h);
     Some(DecodedImageReady {
         entry: CachedImageThumb {
-            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                bounded.bytes,
-            ))),
+            image: CachedGpuImage::from_encoded_bytes(ImageFormat::Png, bounded.bytes),
             orig_w: bounded.orig_w,
             orig_h: bounded.orig_h,
             estimated_bytes,

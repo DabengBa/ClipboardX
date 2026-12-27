@@ -5,8 +5,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
@@ -108,14 +108,27 @@ pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u3
 ///
 /// Static images use [`Self::Render`] (`Arc<RenderImage>` built directly from BGRA8888 pixels) to
 /// avoid intermediate fast-PNG re-encoding, duplicate encoded buffers, and background GPUI PNG
-/// re-decoding; animated GIFs fall back to [`Self::Encoded`] (`Arc<Image>`) to preserve frames.
+/// re-decoding; animated GIFs fall back to [`Self::Encoded`] to preserve frames.
 #[derive(Clone)]
 pub enum CachedGpuImage {
     Render(Arc<RenderImage>),
-    Encoded(Arc<Image>),
+    Encoded(Arc<EncodedGpuImage>),
+}
+
+pub struct EncodedGpuImage {
+    image: Arc<Image>,
+    // Keep the same pixels available to active consumers after GPUI's asset is evicted.
+    rendered: OnceLock<Arc<RenderImage>>,
 }
 
 impl CachedGpuImage {
+    pub fn from_encoded_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
+        Self::Encoded(Arc::new(EncodedGpuImage {
+            image: Arc::new(Image::from_bytes(format, bytes)),
+            rendered: OnceLock::new(),
+        }))
+    }
+
     /// Builds a direct [`Self::Render`] handle from tightly-sized BGRA8888 pixel bytes.
     pub fn from_bgra_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
         let rgba = RgbaImage::from_raw(width, height, bgra)?;
@@ -135,8 +148,24 @@ impl CachedGpuImage {
     pub fn into_image_source(self) -> ImageSource {
         match self {
             Self::Render(render_img) => ImageSource::Render(render_img),
-            Self::Encoded(encoded_img) => ImageSource::Image(encoded_img),
+            Self::Encoded(encoded_img) => ImageSource::Custom(Arc::new(move |window, cx| {
+                let rendered = match encoded_img.rendered.get() {
+                    Some(rendered) => rendered,
+                    None => {
+                        let decoded =
+                            Arc::clone(&encoded_img.image).use_render_image(window, cx)?;
+                        encoded_img.rendered.get_or_init(|| decoded)
+                    }
+                };
+                Some(Ok(Arc::clone(rendered)))
+            })),
         }
+    }
+}
+
+impl EncodedGpuImage {
+    fn rendered(&self) -> Option<Arc<RenderImage>> {
+        self.rendered.get().cloned()
     }
 }
 
@@ -154,22 +183,10 @@ pub fn release_gpu_image(
             cx.drop_image(render_img, window);
         }
         CachedGpuImage::Encoded(encoded_img) => {
-            if let Some(win) = window {
-                if let Some(render_img) = Arc::clone(&encoded_img).get_render_image(win, cx) {
-                    cx.drop_image(render_img, Some(win));
-                }
-            } else {
-                let open_windows = cx.windows();
-                for handle in open_windows {
-                    let encoded_ref = Arc::clone(&encoded_img);
-                    let _ = handle.update(cx, |_, win, cx| {
-                        if let Some(render_img) = encoded_ref.get_render_image(win, cx) {
-                            cx.drop_image(render_img, Some(win));
-                        }
-                    });
-                }
+            if let Some(rendered) = encoded_img.rendered() {
+                cx.drop_image(rendered, window);
             }
-            encoded_img.remove_asset(cx);
+            Arc::clone(&encoded_img.image).remove_asset(cx);
         }
     }
 }
@@ -215,9 +232,8 @@ impl BoundedImageLruCache {
         Some(hit)
     }
 
-    /// Inserts `entry` and evicts least-recently-used entries until both count and byte budget
-    /// constraints are satisfied (always retaining the newly inserted entry), returning every
-    /// evicted [`CachedGpuImage`] for explicit GPU atlas release.
+    /// Admits entries that fit the cache, returning displaced handles for atlas release.
+    /// Oversized entries remain owned by the requesting view.
     pub fn insert(&mut self, id: ClipItemId, entry: CachedImageThumb) -> Vec<CachedGpuImage> {
         let mut evicted = Vec::new();
         if let Some(prev) = self.entries.remove(&id) {
@@ -229,9 +245,12 @@ impl BoundedImageLruCache {
         }
 
         let incoming_bytes = entry.estimated_bytes;
+        if incoming_bytes > self.max_bytes {
+            return evicted;
+        }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
-                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+                || self.total_bytes > self.max_bytes - incoming_bytes)
         {
             if let Some(old_id) = self.order.pop_front() {
                 if let Some(old_entry) = self.entries.remove(&old_id) {
@@ -709,15 +728,124 @@ mod tests {
 
     fn dummy_thumb(estimated_bytes: usize) -> CachedImageThumb {
         CachedImageThumb {
-            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                vec![0_u8; 8],
-            ))),
+            image: CachedGpuImage::from_encoded_bytes(ImageFormat::Png, vec![0_u8; 8]),
             orig_w: 100,
             orig_h: 100,
             estimated_bytes,
             is_full_res: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn encoded_release_cancels_pending_decode_and_preserves_gif_frames(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::prelude::*;
+        use gpui_kit::{Render, VisualTestContext, div, img, px, size};
+        use image::codecs::gif::GifEncoder;
+
+        struct Surface(Option<CachedGpuImage>);
+        impl Render for Surface {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                _: &mut gpui_kit::Context<'_, Self>,
+            ) -> impl gpui_kit::IntoElement {
+                div().children(self.0.clone().map(|image| img(image.into_image_source())))
+            }
+        }
+
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes)
+            .encode_frames(
+                [0, 255].map(|red| {
+                    Frame::new(RgbaImage::from_pixel(1, 1, image::Rgba([red, 0, 0, 255])))
+                }),
+            )
+            .expect("encode GIF fixture");
+        let image = CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes);
+        let CachedGpuImage::Encoded(encoded) = &image else {
+            panic!("expected encoded fixture");
+        };
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| Surface(None));
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| {
+            release_gpu_image(image.clone(), Some(window), cx);
+            assert!(!encoded.image.is_asset_cached(cx));
+        });
+        window
+            .update(cx, |surface, _, cx| {
+                surface.0 = Some(image.clone());
+                cx.notify();
+            })
+            .expect("window remains open");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(encoded.image.is_asset_cached(cx));
+        });
+        window
+            .update(cx, |surface, window, cx| {
+                surface.0 = None;
+                cx.notify();
+                release_gpu_image(image.clone(), Some(window), cx);
+                assert!(!encoded.image.is_asset_cached(cx));
+            })
+            .expect("window remains open");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!encoded.image.is_asset_cached(cx));
+            assert!(encoded.rendered().is_none());
+        });
+        let second = cx.open_window(size(px(100.), px(100.)), |_, _| {
+            Surface(Some(image.clone()))
+        });
+        let mut second_vcx = VisualTestContext::from_window(second.into(), cx);
+        second_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(encoded.image.is_asset_cached(cx));
+            assert!(encoded.rendered().is_none());
+            release_gpu_image(image.clone(), Some(window), cx);
+            assert!(!encoded.image.is_asset_cached(cx));
+        });
+        second_vcx.run_until_parked();
+        assert!(
+            encoded.rendered().is_some(),
+            "a visible peer redraws after cancellation"
+        );
+        window
+            .update(cx, |surface, _, cx| {
+                surface.0 = Some(image.clone());
+                cx.notify();
+            })
+            .expect("window remains open");
+        vcx.run_until_parked();
+        let rendered = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let gif = encoded.rendered().expect("decoded GIF");
+            assert_eq!(gif.frame_count(), 2);
+            release_gpu_image(image.clone(), Some(window), cx);
+            assert!(!encoded.image.is_asset_cached(cx));
+            Arc::downgrade(&gif)
+        });
+        second_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(!encoded.image.is_asset_cached(cx));
+            assert!(std::sync::Weak::ptr_eq(
+                &rendered,
+                &Arc::downgrade(&encoded.rendered().expect("second window shares GIF"),)
+            ));
+        });
+        for handle in [window, second] {
+            handle
+                .update(cx, |surface, _, cx| {
+                    surface.0 = None;
+                    cx.notify();
+                })
+                .expect("window remains open");
+        }
+        drop(image);
+        vcx.run_until_parked();
+        assert!(rendered.upgrade().is_none());
     }
 
     #[test]
@@ -761,7 +889,6 @@ mod tests {
         let t2 = dummy_thumb(6 * 1024 * 1024);
         let t3 = dummy_thumb(6 * 1024 * 1024);
 
-        let img1 = t1.image.clone();
         let img2 = t2.image.clone();
 
         assert!(cache.insert(ClipItemId(1), t1).is_empty());
@@ -778,14 +905,13 @@ mod tests {
         assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
 
         let huge = dummy_thumb(20 * 1024 * 1024);
-        let evicted_all = cache.insert(ClipItemId(4), huge);
-        assert_eq!(evicted_all.len(), 2);
-        assert!(evicted_all.iter().any(|img| img.ptr_eq(&img1)));
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.total_bytes(), 20 * 1024 * 1024);
+        assert!(cache.insert(ClipItemId(4), huge).is_empty());
+        assert!(cache.get(ClipItemId(4)).is_none());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
 
         let drained = cache.drain();
-        assert_eq!(drained.len(), 1);
+        assert_eq!(drained.len(), 2);
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
     }
@@ -882,7 +1008,8 @@ mod tests {
         assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
 
         let evicted_for_4k = cache.insert(ClipItemId(3), dummy_thumb(16 * 1024 * 1024));
-        assert_eq!(evicted_for_4k.len(), 1);
+        assert!(evicted_for_4k.is_empty());
+        assert!(cache.get(ClipItemId(3)).is_none());
         assert_eq!(cache.len(), 1);
 
         assert_eq!(cache.drain().len(), 1);
@@ -1017,8 +1144,7 @@ mod tests {
         };
         assert!(thumb_hit.image.ptr_eq(&thumb_tier.image));
 
-        // Promoting to `FullResolutionOnDemand` populates the shared single-slot full cache
-        // bounded by `FULL_GPU_MAX_EDGE` (2048x1024 BGRA = 8 MiB max, vs 2400x1200).
+        // An oversized inspection retains its pixels through the caller, outside the reusable LRU.
         let Some(full_res) = images.get_or_load_file_image_for_tier(
             file_clip_id,
             &probed,
@@ -1031,10 +1157,10 @@ mod tests {
             full_res.estimated_bytes
                 <= (FULL_GPU_MAX_EDGE as usize) * (FULL_GPU_MAX_EDGE as usize) * 4
         );
-        assert!(images.cached_image_full(file_clip_id).is_some());
+        assert!(full_res.estimated_bytes > MAX_FULL_IMAGE_BYTES);
+        assert!(images.cached_image_full(file_clip_id).is_none());
 
-        // Loading a normal `ClipKind::Image` at full resolution shares `full_image_cache` (cap = 1)
-        // and evicts the file-image handle through the exact same eviction queue.
+        // A later small inspection can populate the shared full cache.
         let event = cbx_domain::CapturedClipboardEvent {
             payload: cbx_domain::ClipboardPayload::Image {
                 png_bytes: include_bytes!("../../../assets/brand/tray_icon_64.png").to_vec(),
@@ -1053,9 +1179,7 @@ mod tests {
         let Some(normal_img) = images.get_or_load_image_full(img_id) else {
             panic!("expected normal image full load to succeed");
         };
-        let evicted_file = images.take_evicted_gpu_images();
-        assert_eq!(evicted_file.len(), 1);
-        assert!(evicted_file[0].ptr_eq(&full_res.image));
+        assert!(images.take_evicted_gpu_images().is_empty());
         assert!(images.cached_image_full(file_clip_id).is_none());
         let drained = images.drain_full_image_cache();
         assert_eq!(drained.len(), 1);
@@ -1139,7 +1263,7 @@ mod tests {
         };
         assert_eq!((retagged.orig_w, retagged.orig_h), (96, 96));
         match &retagged.image {
-            CachedGpuImage::Encoded(img) => assert_eq!(img.format(), ImageFormat::Jpeg),
+            CachedGpuImage::Encoded(img) => assert_eq!(img.image.format(), ImageFormat::Jpeg),
             CachedGpuImage::Render(_) => {
                 panic!("small replacement JPEG within max_edge should keep encoded passthrough")
             }

@@ -2,7 +2,6 @@
 //! zoom/opacity stepping, derived soft-tint hex calculation, and GPU texture lifecycle cleanup.
 
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_content::{decode_base64_bytes, parse_data_image_uri};
@@ -17,7 +16,7 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
+    Hsla, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
     ScrollEvent, SharedString, Window, div, point, px, size,
 };
 
@@ -406,11 +405,7 @@ pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(CachedGp
         return Some((img, bounded.orig_w, bounded.orig_h));
     }
     let (w, h) = png_dimensions(&bytes).unwrap_or((360, 240));
-    Some((
-        CachedGpuImage::Encoded(Arc::new(Image::from_bytes(format, bytes))),
-        w,
-        h,
-    ))
+    Some((CachedGpuImage::from_encoded_bytes(format, bytes), w, h))
 }
 
 /// Payload snapshot pinned onto the desktop in an independent always-on-top borderless window.
