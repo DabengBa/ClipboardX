@@ -1,13 +1,23 @@
-//! Regression coverage for `IDataObject::SetData` honoring `fRelease` ownership transfer on
-//! every exit path via deterministic COM `IUnknown` (`punkForRelease`) release counting,
-//! avoiding use-after-free `GlobalSize` probes on freed `HGLOBAL` handles.
+//! Checks `IDataObject::SetData` ownership using COM `punkForRelease` release counts.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cbx_platform_shared::encode_unicode_text;
+use windows::core::{IUnknown, Interface};
 
 use super::*;
+
+const TYMED_ISTREAM: u32 = 4;
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CreateStreamOnHGlobal(
+        hglobal: HGLOBAL,
+        delete_on_release: i32,
+        stream: *mut *mut c_void,
+    ) -> Hresult;
+}
 
 #[repr(C)]
 struct CountingUnknownVTable {
@@ -149,6 +159,13 @@ impl TrackedMediumFixture {
             ReleaseStgMedium(&mut copy);
         }
     }
+
+    fn assert_caller_retained_then_release(&mut self) {
+        assert_eq!(self.release_calls(), 0);
+        assert_eq!(self.hglobal_freed_count(), 0);
+        self.release_by_caller();
+        assert_eq!(self.assert_released_exactly_once(), Ok(()));
+    }
 }
 
 impl Drop for TrackedMediumFixture {
@@ -190,7 +207,7 @@ fn ownership_fixture_detects_simulated_leak_and_double_release_without_double_fr
 }
 
 #[test]
-fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() {
+fn counterexample_set_data_transfers_medium_only_on_success_with_release_flag() {
     let payload = encode_unicode_text("set-data-payload");
     let fmt = FormatEtc {
         cf_format: CF_UNICODETEXT,
@@ -202,8 +219,7 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
 
     // SAFETY: Exercises ClipboardX's own `IDataObject` vtable; every object is released below.
     unsafe {
-        // 1. Failed SetData (poisoned payload store -> E_OUTOFMEMORY) with fRelease = 1 must
-        //    still release the caller's medium exactly once instead of leaking it.
+        // Insertion failure leaves the medium with the caller even when fRelease is true.
         let poisoned_ptr = DragDataObject::new_raw(Vec::new());
         let poisoned = &*poisoned_ptr;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -214,13 +230,13 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
             poisoned.entries.lock().is_err(),
             "payload store must be poisoned"
         );
-        let fail_fixture = TrackedMediumFixture::new(&payload);
+        let mut fail_fixture = TrackedMediumFixture::new(&payload);
         let vtbl = &*(*(poisoned_ptr as *const *const DataObjectVTable));
         assert_eq!(
             (vtbl.set_data)(poisoned_ptr.cast(), &fmt, &fail_fixture.medium, 1),
             E_OUTOFMEMORY
         );
-        assert_eq!(fail_fixture.assert_released_exactly_once(), Ok(()));
+        fail_fixture.assert_caller_retained_then_release();
         let _ = (vtbl.release)(poisoned_ptr.cast());
 
         // 2. Successful SetData with fRelease = 1 stores the bytes and releases the medium once.
@@ -249,16 +265,12 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
             (vtbl.set_data)(keep_ptr.cast(), &fmt, &keep_fixture.medium, 0),
             S_OK
         );
-        assert_eq!(keep_fixture.release_calls(), 0);
-        assert_eq!(keep_fixture.hglobal_freed_count(), 0);
-        keep_fixture.release_by_caller();
-        assert_eq!(keep_fixture.assert_released_exactly_once(), Ok(()));
+        keep_fixture.assert_caller_retained_then_release();
         let _ = (vtbl.release)(keep_ptr.cast());
 
-        // 4. Rejected calls (null format pointer -> E_INVALIDARG, unsupported tymed -> DV_E_TYMED)
-        //    with fRelease = 1 still release the transferred medium exactly once.
+        // Rejected arguments leave caller ownership intact.
         let null_fmt_ptr = DragDataObject::new_raw(Vec::new());
-        let arg_fixture = TrackedMediumFixture::new(&payload);
+        let mut arg_fixture = TrackedMediumFixture::new(&payload);
         let vtbl = &*(*(null_fmt_ptr as *const *const DataObjectVTable));
         assert_eq!(
             (vtbl.set_data)(
@@ -269,7 +281,7 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
             ),
             E_INVALIDARG
         );
-        assert_eq!(arg_fixture.assert_released_exactly_once(), Ok(()));
+        arg_fixture.assert_caller_retained_then_release();
         let _ = (vtbl.release)(null_fmt_ptr.cast());
 
         let bad_tymed_ptr = DragDataObject::new_raw(Vec::new());
@@ -280,7 +292,7 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
             (vtbl.set_data)(bad_tymed_ptr.cast(), &fmt, &tymed_fixture.medium, 1),
             DV_E_TYMED
         );
-        assert_eq!(tymed_fixture.assert_released_exactly_once(), Ok(()));
+        tymed_fixture.assert_caller_retained_then_release();
         let _ = (vtbl.release)(bad_tymed_ptr.cast());
 
         // 5. Direct `punk_for_release == NULL` path with fRelease = 1 stores payload cleanly
@@ -305,4 +317,41 @@ fn counterexample_set_data_releases_transferred_medium_on_failure_and_success() 
         assert_eq!((*null_unk_ptr).list_formats(), vec![CF_UNICODETEXT]);
         let _ = (vtbl.release)(null_unk_ptr.cast());
     }
+}
+
+#[test]
+fn counterexample_rejected_shell_stream_stays_owned_by_caller() {
+    let _ole = OleInitGuard::enter().expect("OLE STA initialization");
+    let mut stream_ptr = null_mut();
+    // SAFETY: The null HGLOBAL requests a new in-memory stream. The out pointer is writable,
+    // and the stream frees its backing allocation when the last reference is released.
+    assert_eq!(
+        unsafe { CreateStreamOnHGlobal(HGLOBAL(null_mut()), 1, &mut stream_ptr) },
+        S_OK
+    );
+    assert!(!stream_ptr.is_null());
+    // SAFETY: The returned IStream reference has an IUnknown prefix and is owned by this test.
+    let stream = unsafe { IUnknown::from_raw(stream_ptr) };
+
+    let data_obj = ComHandle {
+        ptr: DragDataObject::new_raw(Vec::new()).cast(),
+        release_fn: data_obj_release,
+    };
+    let mut fixture = TrackedMediumFixture::new(b"stream release observer");
+    fixture.medium.tymed = TYMED_ISTREAM;
+    fixture.medium.hglobal = stream.into_raw();
+    let fmt = FormatEtc {
+        cf_format: CF_UNICODETEXT,
+        ptd: null_mut(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_ISTREAM,
+    };
+    // SAFETY: The data object, stream, release observer and descriptors remain live.
+    let status = unsafe {
+        let vtbl = &*(*(data_obj.ptr as *const *const DataObjectVTable));
+        (vtbl.set_data)(data_obj.ptr, &fmt, &fixture.medium, 1)
+    };
+    assert_eq!(status, DV_E_TYMED);
+    fixture.assert_caller_retained_then_release();
 }

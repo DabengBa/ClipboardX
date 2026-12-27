@@ -321,41 +321,13 @@ unsafe extern "system" fn data_obj_get_canonical_format_etc(
     DATA_S_SAMEFORMATETC
 }
 
-/// Owns an `STGMEDIUM` whose ownership an `IDataObject::SetData` caller transferred through
-/// `fRelease != 0`, and releases it on drop so every exit path (rejected medium, allocation
-/// failure, or success) honors the transfer exactly once instead of leaking the storage.
-struct TransferredStgMedium(Option<StgMedium>);
-
-impl Drop for TransferredStgMedium {
-    fn drop(&mut self) {
-        if let Some(mut medium) = self.0.take() {
-            // SAFETY: ownership of `medium` was transferred to this call by the caller.
-            unsafe {
-                ReleaseStgMedium(&mut medium);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn data_obj_set_data(
     this: *mut c_void,
     pformatetc: *const FormatEtc,
     pmedium: *const StgMedium,
     frelease: i32,
 ) -> Hresult {
-    if pmedium.is_null() {
-        return E_INVALIDARG;
-    }
-    // With `fRelease != 0` the caller hands ownership of `medium` to this call whatever its
-    // outcome. Take that ownership up front so a rejected or failed `SetData` still releases
-    // the storage medium instead of leaking its `HGLOBAL`.
-    // SAFETY: `pmedium` was checked non-null; this copies the descriptor only.
-    let _transferred = TransferredStgMedium(if frelease != 0 {
-        Some(unsafe { *pmedium })
-    } else {
-        None
-    });
-    if this.is_null() || pformatetc.is_null() {
+    if this.is_null() || pformatetc.is_null() || pmedium.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: All pointers were checked non-null.
@@ -384,6 +356,12 @@ unsafe extern "system" fn data_obj_set_data(
     }
     if let Err(hr) = obj.upsert_payload(fmt.cf_format, copied) {
         return hr;
+    }
+    if frelease != 0 {
+        let mut transferred = *medium;
+        // SAFETY: Successful SetData with fRelease takes ownership of the medium. The payload
+        // store holds a byte copy, so ReleaseStgMedium can reclaim the transferred storage now.
+        unsafe { ReleaseStgMedium(&mut transferred) };
     }
     S_OK
 }

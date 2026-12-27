@@ -279,12 +279,11 @@ fn owned_gdi_bitmap_validates_dimensions_and_reclaims_or_attaches_cleanly() {
         &bgra
     ));
 
-    if let Some(_ole) = OleInitGuard::enter() {
-        let data_obj = ComHandle {
-            ptr: DragDataObject::new_raw(vec![(CF_UNICODETEXT, encode_unicode_text("badge"))])
-                .cast(),
-            release_fn: data_obj_release,
-        };
-        let _ = attach_drag_badge_to_data_object(data_obj.ptr, dim, dim, &bgra);
-    }
+    let _ole = OleInitGuard::enter().expect("OLE STA initialization");
+    let data_obj = ComHandle {
+        ptr: DragDataObject::new_raw(vec![(CF_UNICODETEXT, encode_unicode_text("badge"))]).cast(),
+        release_fn: data_obj_release,
+    };
+    // The Shell may request a medium this data object cannot store; either result must return.
+    let _ = attach_drag_badge_to_data_object(data_obj.ptr, dim, dim, &bgra);
 }
