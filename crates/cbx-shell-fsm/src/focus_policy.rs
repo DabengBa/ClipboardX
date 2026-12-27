@@ -227,6 +227,8 @@ pub struct ShellFocusPolicy {
     /// Pointer coverage as last observed by the hover tracker.
     hover_over: bool,
     hover_left_at: Option<Instant>,
+    /// A collapse was requested; the shell has not yet reported the hover stage transition.
+    hover_collapse_pending: bool,
     /// The level-triggered popover rule held at the previous evaluation.
     popover_latch: bool,
     tray: Option<Menu>,
@@ -275,6 +277,7 @@ impl ShellFocusPolicy {
             suppress_blur_until: None,
             hover_over: false,
             hover_left_at: None,
+            hover_collapse_pending: false,
             popover_latch: false,
             tray: None,
             context: None,
@@ -339,6 +342,7 @@ impl ShellFocusPolicy {
                 self.has_anchor = has_anchor;
                 self.last_window_focused = focused;
                 self.opened_at = Some(eval_at);
+                self.hover_collapse_pending = false;
                 self.present(Some(Visible {
                     epoch: eval_at,
                     dismissed: false,
@@ -355,6 +359,7 @@ impl ShellFocusPolicy {
             }
             FocusInput::PanelExpanded => {
                 if self.visible.is_some() {
+                    self.hover_collapse_pending = false;
                     self.present(Some(Visible {
                         epoch: eval_at,
                         dismissed: false,
@@ -364,6 +369,7 @@ impl ShellFocusPolicy {
             }
             FocusInput::PanelHidden => {
                 self.clear_focus_bookkeeping();
+                self.hover_collapse_pending = false;
                 self.present(None);
             }
             FocusInput::Stage(stage) => {
@@ -371,6 +377,13 @@ impl ShellFocusPolicy {
                 let parked = stage.in_capsule && !self.stage.in_capsule;
                 if expanded_by_hover || parked {
                     self.hover_left_at = None;
+                }
+                if expanded_by_hover
+                    || stage.in_capsule
+                    || stage.closing_to_idle
+                    || !stage.hover_expanded
+                {
+                    self.hover_collapse_pending = false;
                 }
                 self.stage = stage;
             }
@@ -544,15 +557,15 @@ impl ShellFocusPolicy {
         }
     }
 
-    /// Follows pointer coverage like the workspace hover tick and reports whether a
-    /// hover-expanded panel is due to collapse.
-    fn track_hover(&mut self, at: Instant, over: bool) -> bool {
+    /// Tracks pointer coverage and requests a collapse once until the shell acknowledges it.
+    fn request_hover_collapse(&mut self, at: Instant, over: bool) -> bool {
         let ex = self.exemptions;
         if ex.blind_dragging || ex.resizing {
             return false;
         }
         if over != self.hover_over {
             self.hover_over = over;
+            self.hover_collapse_pending = false;
             self.hover_left_at = if over { None } else { Some(at) };
         }
         let stage = self.stage;
@@ -560,12 +573,17 @@ impl ShellFocusPolicy {
             return false;
         }
         let locked = ex.hover_locked || ex.on_settings || ex.window_pinned;
-        !locked
+        let due = !locked
+            && !self.hover_collapse_pending
             && !stage.closing_to_idle
             && !over
             && self.hover_left_at.is_some_and(|left| {
                 at.saturating_duration_since(left) >= stage.hover_collapse_delay
-            })
+            });
+        if due {
+            self.hover_collapse_pending = true;
+        }
+        due
     }
 
     fn evaluate_panel(
@@ -584,7 +602,7 @@ impl ShellFocusPolicy {
         if let Some(menu) = self.context {
             if self.stage.hover_expanded {
                 let just_opened = at < menu.opened_at + millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS);
-                if self.track_hover(at, self.pointer_over || just_opened) {
+                if self.request_hover_collapse(at, self.pointer_over || just_opened) {
                     out.push(FocusEffect::CollapseHoverExpanded);
                     self.close_context_menu(out);
                 }
@@ -599,7 +617,7 @@ impl ShellFocusPolicy {
         if visible.parked && self.stage.transition_pending && !self.stage.in_capsule {
             return;
         }
-        if self.track_hover(at, self.pointer_over) {
+        if self.request_hover_collapse(at, self.pointer_over) {
             out.push(FocusEffect::CollapseHoverExpanded);
             return;
         }
@@ -788,7 +806,7 @@ impl ShellFocusPolicy {
             candidates[2] = self
                 .blur_started_at
                 .map(|since| since + millis(BLUR_DEBOUNCE_MS));
-            if !self.hover_over {
+            if !self.hover_over && !self.hover_collapse_pending {
                 candidates[3] = self
                     .hover_left_at
                     .map(|left| left + self.stage.hover_collapse_delay);

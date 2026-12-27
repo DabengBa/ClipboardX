@@ -1076,3 +1076,48 @@ fn policy_matches_the_polling_reference_and_keeps_its_invariants() {
     }
     check_cases(&mut TestRunner::new(config));
 }
+
+#[test]
+fn stale_press_at_hover_deadline_replays_the_minimized_script() {
+    let script = Script {
+        caps: FocusPolicyCaps {
+            strict_os_foreground_focus: false,
+            passive_key_hook: false,
+        },
+        dock_on_dismiss: false,
+        ops: vec![
+            (1, Op::Stage(false, false, false, true, 1)),
+            (2, Op::Over(true)),
+            (3, Op::Open(0, false, false)),
+            (4, Op::Over(false)),
+            (154, Op::StalePress),
+        ],
+    };
+    let policy = run_policy(&script);
+    let reference = run_reference(&script);
+    assert_eq!(policy, reference, "{script:?}");
+}
+
+#[test]
+fn a_reopened_hover_stage_can_collapse_on_the_existing_departure() {
+    let script = Script {
+        caps: FocusPolicyCaps {
+            strict_os_foreground_focus: false,
+            passive_key_hook: false,
+        },
+        dock_on_dismiss: false,
+        ops: vec![
+            (1, Op::Stage(false, false, false, true, 0)),
+            (2, Op::CtxOpen(false)),
+            (3, Op::Open(0, false, false)),
+            (4, Op::Open(0, false, false)),
+            (5, Op::Mode(0, false)),
+            (82, Op::Press(0, 0, 2)),
+            (83, Op::Open(0, false, false)),
+            (84, Op::Stage(false, false, false, true, 0)),
+        ],
+    };
+    let policy = run_policy(&script);
+    let reference = run_reference(&script);
+    assert_eq!(policy, reference, "{script:?}");
+}

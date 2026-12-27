@@ -330,6 +330,123 @@ fn re_entering_the_panel_cancels_the_hover_collapse() {
 }
 
 #[test]
+fn a_due_hover_departure_fires_once_before_shell_feedback_and_rearms_after_reentry() {
+    for tick_at in [400, 401] {
+        let clock = Clock::new();
+        let mut p = policy(STRICT_HOOKED, &clock);
+        open_passive(&mut p, &clock, 10);
+        p.step(
+            clock.at(10),
+            FocusInput::Stage(PanelStage {
+                hover_expanded: true,
+                hover_collapse_delay: millis(300),
+                ..PanelStage::default()
+            }),
+        );
+        p.step(clock.at(11), FocusInput::PointerOverSurfaces(true));
+        let left = p.step(clock.at(100), FocusInput::PointerOverSurfaces(false));
+        assert_eq!(left, vec![FocusEffect::WakeAt(clock.at(400))]);
+        assert!(without_wake(&p.step(clock.at(399), FocusInput::Tick)).is_empty());
+
+        let collapse = p.step(clock.at(tick_at), FocusInput::Tick);
+        assert_eq!(
+            without_wake(&collapse),
+            vec![FocusEffect::CollapseHoverExpanded]
+        );
+        // Match the shell pump: dispatch the queued press before receiving stage or park feedback.
+        assert!(without_wake(&p.step(clock.at(9), outside_press())).is_empty());
+        assert!(without_wake(&p.step(clock.at(tick_at), FocusInput::Tick)).is_empty());
+        assert_eq!(p.pending_wake(), None);
+
+        p.step(clock.at(410), FocusInput::PointerOverSurfaces(true));
+        let left_again = p.step(clock.at(420), FocusInput::PointerOverSurfaces(false));
+        assert_eq!(left_again, vec![FocusEffect::WakeAt(clock.at(720))]);
+        let collapse_again = p.step(clock.at(720), FocusInput::Tick);
+        assert_eq!(
+            without_wake(&collapse_again),
+            vec![FocusEffect::CollapseHoverExpanded]
+        );
+        // Parking can be dequeued before fresh stage facts are sampled.
+        assert!(without_wake(&p.step(clock.at(721), FocusInput::PanelParked)).is_empty());
+        assert!(without_wake(&p.step(clock.at(9), outside_press())).is_empty());
+    }
+}
+
+#[test]
+fn a_reopened_hover_stage_can_collapse_after_feedback_without_pointer_movement() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 10);
+    let hover = PanelStage {
+        hover_expanded: true,
+        hover_collapse_delay: millis(150),
+        ..PanelStage::default()
+    };
+    p.step(clock.at(10), FocusInput::Stage(hover));
+    p.step(clock.at(11), FocusInput::PointerOverSurfaces(true));
+    p.step(clock.at(20), FocusInput::PointerOverSurfaces(false));
+    assert_eq!(
+        without_wake(&p.step(clock.at(170), FocusInput::Tick)),
+        vec![FocusEffect::CollapseHoverExpanded],
+    );
+
+    let closing = FocusInput::Stage(PanelStage {
+        closing_to_idle: true,
+        ..hover
+    });
+    assert!(without_wake(&p.step(clock.at(171), closing)).is_empty());
+    let reopened = p.step(clock.at(172), FocusInput::Stage(hover));
+    assert_eq!(
+        without_wake(&reopened),
+        vec![FocusEffect::CollapseHoverExpanded]
+    );
+}
+
+#[test]
+fn an_open_context_menu_consumes_the_same_hover_deadline() {
+    let clock = Clock::new();
+    let mut p = policy(TOOLKIT_UNHOOKED, &clock);
+    open_passive(&mut p, &clock, 10);
+    p.step(
+        clock.at(10),
+        FocusInput::Stage(PanelStage {
+            hover_expanded: true,
+            hover_collapse_delay: millis(150),
+            ..PanelStage::default()
+        }),
+    );
+    p.step(clock.at(11), FocusInput::PointerOverSurfaces(true));
+    p.step(
+        clock.at(20),
+        FocusInput::ContextMenuOpened {
+            non_activating: true,
+        },
+    );
+    p.step(clock.at(300), FocusInput::PointerOverSurfaces(false));
+    let collapse = p.step(clock.at(450), FocusInput::Tick);
+    assert_eq!(
+        without_wake(&collapse),
+        vec![
+            FocusEffect::CollapseHoverExpanded,
+            FocusEffect::CloseContextMenu
+        ],
+    );
+    assert!(without_wake(&p.step(clock.at(9), outside_press())).is_empty());
+    assert!(without_wake(&p.step(clock.at(451), FocusInput::Tick)).is_empty());
+}
+
+#[test]
+fn a_delayed_press_from_the_current_presentation_is_still_delivered() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 10);
+    let press_at = 10 + PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS;
+    assert!(without_wake(&p.step(clock.at(press_at + 1), FocusInput::Tick)).is_empty());
+    let effects = p.step(clock.at(press_at), outside_press());
+    assert!(effects.contains(&FocusEffect::DismissPanel));
+}
+
+#[test]
 fn tray_menu_ignores_the_opening_click_and_closes_on_a_later_outside_press() {
     let clock = Clock::new();
     let mut p = policy(STRICT_HOOKED, &clock);
