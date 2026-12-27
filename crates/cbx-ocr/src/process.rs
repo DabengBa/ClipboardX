@@ -1,33 +1,114 @@
 //! Bounded subprocess teardown for owned archive and OCR children.
 
-use std::process::{Child, Command, Stdio};
+use std::io;
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Caller retains the child handle and has not reaped the process.
-pub(crate) fn terminate_owned_child(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        // The unreaped child reserves its pid, which is also the process-group id.
-        let mut signal = Command::new("kill");
-        signal.args(["-s", "KILL", "--", &format!("-{}", child.id())]);
-        run_termination_helper(signal, Duration::from_millis(250));
-    }
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+#[cfg(not(windows))]
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Stdio;
+
+pub(crate) struct OwnedChild {
     #[cfg(windows)]
-    if child.try_wait().is_ok_and(|status| status.is_none()) {
-        let mut tree = Command::new("taskkill");
-        tree.args(["/PID", &child.id().to_string(), "/T", "/F"]);
-        crate::plugin::apply_default_background_flags(&mut tree, None);
-        run_termination_helper(tree, Duration::from_secs(1));
-    }
-    if let Err(err) = child.kill() {
-        tracing::debug!(error = %err, "OCR child termination call did not succeed");
-    }
-    if let Err(err) = child.wait() {
-        tracing::warn!(error = %err, "failed to reap owned OCR subprocess");
+    child: Box<dyn ChildWrapper>,
+    #[cfg(not(windows))]
+    child: Child,
+}
+
+#[cfg(not(windows))]
+impl From<Child> for OwnedChild {
+    fn from(child: Child) -> Self {
+        Self { child }
     }
 }
 
+impl OwnedChild {
+    pub(crate) fn spawn(command: Command) -> io::Result<Self> {
+        #[cfg(windows)]
+        let child = {
+            // The job wrapper suspends the process until assignment succeeds.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let wrapped = CommandWrap::from(command)
+                .wrap(CreationFlags(CREATE_NO_WINDOW))
+                .wrap(JobObject)
+                .wrap(KillOnDrop)
+                .spawn()?;
+            // Remove the outer blocking drop wrapper, retaining the job and its
+            // kernel kill-on-close policy. Reaping below has an explicit deadline.
+            wrapped.into_inner()
+        };
+        #[cfg(not(windows))]
+        let child = {
+            let mut command = command;
+            command.spawn()?
+        };
+        Ok(Self { child })
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        #[cfg(windows)]
+        return self.child.stdin().take();
+        #[cfg(not(windows))]
+        return self.child.stdin.take();
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        #[cfg(windows)]
+        return self.child.stdout().take();
+        #[cfg(not(windows))]
+        return self.child.stdout.take();
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stop(&mut self) {
+        if let Err(error) = self.child.start_kill() {
+            tracing::warn!(%error, "OCR job termination failed; relying on job close");
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    tracing::warn!("OCR process tree did not exit before the termination deadline");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "failed to observe owned OCR process tree exit");
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn stop(&mut self) {
+        #[cfg(unix)]
+        {
+            // The unreaped child reserves its pid, which is also the process-group id.
+            let mut signal = Command::new("kill");
+            signal.args(["-s", "KILL", "--", &format!("-{}", self.child.id())]);
+            run_termination_helper(signal, Duration::from_millis(250));
+        }
+        if let Err(err) = self.child.kill() {
+            tracing::debug!(error = %err, "OCR child termination call did not succeed");
+        }
+        if let Err(err) = self.child.wait() {
+            tracing::warn!(error = %err, "failed to reap owned OCR subprocess");
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_termination_helper(mut command: Command, timeout: Duration) {
     command
         .stdin(Stdio::null())

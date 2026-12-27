@@ -61,4 +61,4 @@
   - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-host/src/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
 - **OCR 插件与归档闸门**：
   - [validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 仅允许单个 `Component::Normal` 且不含路径分隔符或保留设备名；
-  - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP/7z/tar 唯一路径入口，拒绝绝对路径、`..`、控制字符、保留名及大小写归一化重复条目；7z/tar 解压走有界超时与 stdout 上限；OCR 外部进程和提取工具使用受管运行器，取消或超时回收自己启动的进程。Unix 使用独立进程组，Windows 限时尝试终止受管进程树并回收直接子进程。自动识别在接收和执行时检查配置，退出时关闭队列、取消外部请求并忽略迟到结果。
+  - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP/7z/tar 唯一路径入口，拒绝绝对路径、`..`、控制字符、保留名及大小写归一化重复条目。7z/tar 解压有超时和 stdout 上限。OCR 外部进程和提取工具使用[受管运行器](../../crates/cbx-ocr/src/process.rs)。Unix 使用独立进程组。Windows 子进程在恢复运行前须加入独立 Job Object，纳管失败时放弃启动。取消或超时终止该 Job，有限等待其中所有进程退出。若终止或等待失败，关闭 Job 时由系统继续清理。自动识别在接收和执行时检查配置，退出时关闭队列、取消外部请求并忽略迟到结果。

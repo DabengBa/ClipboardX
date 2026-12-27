@@ -393,14 +393,20 @@ fn managed_fixture() -> io::Result<()> {
     let Ok(mode) = std::env::var(PROCESS_FIXTURE_MODE) else {
         return Ok(());
     };
-    if mode == "worker" {
+    if mode == "worker" || mode == "starting" {
         let mut child = Command::new(std::env::current_exe()?);
         child
             .args(["--exact", "plugin::tests::managed_fixture", "--nocapture"])
             .env(PROCESS_FIXTURE_MODE, "descendant");
         let mut fixture_child = child.spawn()?;
         fs::write("worker.pid", std::process::id().to_string())?;
-        println!("OCR init completed");
+        if mode == "worker" {
+            println!("OCR init completed");
+            let mut request = String::new();
+            if io::stdin().read_line(&mut request)? > 0 {
+                fs::write("request.received", "")?;
+            }
+        }
         // Exit independently if the harness fails before starting cancellation.
         thread::sleep(Duration::from_secs(15));
         fixture_child.wait()?;
@@ -412,34 +418,53 @@ fn managed_fixture() -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn fixture_pids_alive(pids: &[u32]) -> bool {
-    pids.iter().any(|pid| {
-        let status = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output();
-        status.is_ok_and(|output| {
-            String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid}\","))
-        })
-    })
+fn fixture_running_pids(pids: &[u32]) -> Vec<u32> {
+    let output = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+        .expect("fixture process observer must launch");
+    assert!(output.status.success(), "fixture process observer failed");
+    let processes = String::from_utf8_lossy(&output.stdout);
+    pids.iter()
+        .copied()
+        .filter(|pid| processes.contains(&format!(",\"{pid}\",")))
+        .collect()
 }
 
 #[cfg(unix)]
-fn fixture_pids_alive(pids: &[u32]) -> bool {
-    pids.iter().any(|pid| {
-        Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "stat="])
-            .output()
-            .is_ok_and(|output| {
-                let state = String::from_utf8_lossy(&output.stdout);
-                !state.trim().is_empty() && !state.trim().starts_with('Z')
-            })
-    })
+fn fixture_running_pids(pids: &[u32]) -> Vec<u32> {
+    pids.iter()
+        .copied()
+        .filter(|pid| {
+            Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .output()
+                .is_ok_and(|output| {
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    !state.trim().is_empty() && !state.trim().starts_with('Z')
+                })
+        })
+        .collect()
 }
 
 #[cfg(any(unix, windows))]
 #[test]
 fn cancelled_plugin_reaps_owned_process_tree_without_scratch_files()
 -> Result<(), Box<dyn std::error::Error>> {
+    assert_cancelled_plugin_reaps_owned_process_tree("worker")
+}
+
+#[cfg(windows)]
+#[test]
+fn cancelled_plugin_during_startup_reaps_owned_process_tree()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_cancelled_plugin_reaps_owned_process_tree("starting")
+}
+
+#[cfg(any(unix, windows))]
+fn assert_cancelled_plugin_reaps_owned_process_tree(
+    mode: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
     struct FixtureDir(PathBuf);
     impl Drop for FixtureDir {
         fn drop(&mut self) {
@@ -471,18 +496,21 @@ fn cancelled_plugin_reaps_owned_process_tree_without_scratch_files()
     let cancellation = OcrCancellation::default();
     let provider = JsonRpcOcrProvider::new(manifest, dir.clone())
         .with_cancellation(cancellation.clone())
-        .with_command_configurator(Arc::new(|cmd| {
-            cmd.env(PROCESS_FIXTURE_MODE, "worker");
+        .with_command_configurator(Arc::new(move |cmd| {
+            cmd.env(PROCESS_FIXTURE_MODE, mode);
         }));
     let request = thread::spawn(move || provider.recognize_png(b"synthetic-png", None));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !["worker.pid", "descendant.pid"]
-        .iter()
-        .all(|name| dir.join(name).is_file())
-        && Instant::now() < deadline
-    {
+    let fixture_is_ready = || {
+        ["worker.pid", "descendant.pid"]
+            .iter()
+            .all(|name| dir.join(name).is_file())
+            && (mode == "starting" || dir.join("request.received").is_file())
+    };
+    while !fixture_is_ready() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
+    let reached_phase = fixture_is_ready();
     let pids = ["worker.pid", "descendant.pid"]
         .iter()
         .map(|name| {
@@ -491,23 +519,30 @@ fn cancelled_plugin_reaps_owned_process_tree_without_scratch_files()
                 .map_err(io::Error::other)
         })
         .collect::<Result<Vec<_>, _>>();
+    let observe_start = Instant::now();
     let initially_alive = pids
         .as_ref()
-        .is_ok_and(|pids| pids.iter().all(|pid| fixture_pids_alive(&[*pid])));
+        .is_ok_and(|pids| fixture_running_pids(pids) == *pids);
+    let observation_time = observe_start.elapsed();
     let started = Instant::now();
     cancellation.cancel();
     let result = request
         .join()
         .map_err(|_| io::Error::other("OCR fixture request panicked"))?;
     let pids = pids?;
+    assert!(reached_phase, "OCR fixture did not reach {mode} phase");
     assert!(initially_alive);
     assert!(result.is_err());
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let cancellation_time = started.elapsed();
+    assert!(cancellation_time < Duration::from_secs(3));
+    let survivors = fixture_running_pids(&pids);
     assert!(
-        !fixture_pids_alive(&pids),
-        "fixture processes {pids:?} survived OCR cancellation"
+        survivors.is_empty(),
+        "OCR {mode}: processes {survivors:?} from worker/descendant {pids:?} survived cancellation"
     );
-    println!("fixture processes {pids:?}: running before cancellation, absent after cancellation");
+    println!(
+        "OCR {mode}: processes {pids:?} absent after cancellation; preflight observation {observation_time:?}, cancellation {cancellation_time:?}"
+    );
     let scratch = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     assert!(
         scratch

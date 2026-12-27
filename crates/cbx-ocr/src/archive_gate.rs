@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use cbx_domain::OcrError;
 
-use crate::plugin::{ChildCommandConfigurator, apply_default_background_flags};
+use crate::plugin::{ChildCommandConfigurator, configure_child_command};
+use crate::process::OwnedChild;
 
 const SEVEN_ZIP_CANDIDATES: &[&str] = &[
     "7z",
@@ -443,18 +444,20 @@ impl From<ArchiveToolError> for OcrError {
 }
 
 fn run_archive_tool_with_timeout(
-    cmd: &mut Command,
+    cmd: Command,
     timeout: Duration,
     max_stdout: usize,
     cancellation: &crate::OcrCancellation,
 ) -> Result<(ExitStatus, Vec<u8>), ArchiveToolError> {
     cancellation.check().map_err(ArchiveToolError::Failed)?;
     #[cfg(unix)]
-    {
+    let cmd = {
         use std::os::unix::process::CommandExt as _;
+        let mut cmd = cmd;
         cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().map_err(|err| {
+        cmd
+    };
+    let mut child = OwnedChild::spawn(cmd).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             ArchiveToolError::Missing
         } else {
@@ -463,7 +466,7 @@ fn run_archive_tool_with_timeout(
             )))
         }
     })?;
-    let stdout = child.stdout.take();
+    let stdout = child.take_stdout();
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
     let reader = thread::Builder::new()
         .name("cbx-ocr-archive-stdout".to_owned())
@@ -490,7 +493,7 @@ fn run_archive_tool_with_timeout(
     let reader = match reader {
         Ok(reader) => reader,
         Err(err) => {
-            crate::process::terminate_owned_child(&mut child);
+            child.stop();
             return Err(ArchiveToolError::Failed(OcrError::plugin_invalid(format!(
                 "start archive collector failed: {err}"
             ))));
@@ -541,7 +544,7 @@ fn run_archive_tool_with_timeout(
         }
     };
     if result.is_err() {
-        crate::process::terminate_owned_child(&mut child);
+        child.stop();
     }
     // Trusted tools should release the pipe after termination. Observe completion without
     // waiting indefinitely on a descriptor inherited by an unrelated process.
@@ -577,10 +580,10 @@ pub(crate) fn verify_and_extract_7z_archive(
         list.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        apply_default_background_flags(&mut list, configurator);
+        configure_child_command(&mut list, configurator);
 
         let (status, stdout) = match run_archive_tool_with_timeout(
-            &mut list,
+            list,
             ARCHIVE_TOOL_TIMEOUT,
             MAX_ARCHIVE_LIST_STDOUT_BYTES,
             cancellation,
@@ -617,9 +620,9 @@ pub(crate) fn verify_and_extract_7z_archive(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        apply_default_background_flags(&mut extract, configurator);
+        configure_child_command(&mut extract, configurator);
         let (status, _) = run_archive_tool_with_timeout(
-            &mut extract,
+            extract,
             ARCHIVE_TOOL_TIMEOUT,
             MAX_ARCHIVE_LIST_STDOUT_BYTES,
             cancellation,
@@ -654,7 +657,7 @@ mod tests {
                 .as_nanos(),
         ));
         let error = run_archive_tool_with_timeout(
-            &mut Command::new(nonexistent),
+            Command::new(nonexistent),
             Duration::from_secs(1),
             4096,
             &crate::OcrCancellation::default(),
@@ -882,7 +885,7 @@ mod archive_path_validation_tests {
         cmd.args(["-c", &script]).stdout(Stdio::piped());
         let started = Instant::now();
         let result = run_archive_tool_with_timeout(
-            &mut cmd,
+            cmd,
             Duration::from_millis(250),
             4096,
             &crate::OcrCancellation::default(),

@@ -22,3 +22,6 @@ sha2.workspace = true
 tracing.workspace = true
 ureq = { workspace = true, optional = true }
 zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "job-object", "kill-on-drop", "creation-flags"] }

@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::OcrCancellation;
+use crate::process::OwnedChild;
 use cbx_domain::{OcrError, OcrOutput, OcrProvider};
 use serde_json::json;
 
@@ -23,9 +24,6 @@ const DEFAULT_RAPIDOCR_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_STDOUT_CHANNEL_BOUND: usize = 64;
 const MAX_WORKER_STDOUT_LINE_BYTES: usize = 4 * 1024 * 1024;
 const CANCELLATION_POLL: Duration = Duration::from_millis(20);
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEMP_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -119,15 +117,10 @@ pub fn validate_plugin_executable(
     Ok(resolved)
 }
 
-pub(crate) fn apply_default_background_flags(
+pub(crate) fn configure_child_command(
     cmd: &mut Command,
     configurator: Option<&ChildCommandConfigurator>,
 ) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     if let Some(hook) = configurator {
         hook(cmd);
     }
@@ -140,7 +133,7 @@ enum WorkerLineEvent {
 }
 
 struct WarmWorker {
-    child: Child,
+    child: OwnedChild,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout_rx: Receiver<WorkerLineEvent>,
     last_used: Instant,
@@ -151,23 +144,25 @@ struct WarmWorker {
 impl Drop for WarmWorker {
     fn drop(&mut self) {
         if !self.reaped {
-            crate::process::terminate_owned_child(&mut self.child);
+            self.child.stop();
         }
     }
 }
 
+#[cfg(not(windows))]
 fn is_executable_file_busy(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
 }
 
 /// Retries `Command::spawn` across transient Linux `ETXTBSY` (`os error 26`) races that can occur
 /// when another thread forks right after an executable script or extracted plugin was written.
-pub(crate) fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> Result<Child, OcrError> {
+#[cfg(not(windows))]
+fn spawn_with_etxtbsy_retry(mut cmd: Command) -> Result<OwnedChild, OcrError> {
     const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 120];
     let mut attempt = 0usize;
     loop {
         match cmd.spawn() {
-            Ok(child) => return Ok(child),
+            Ok(child) => return Ok(child.into()),
             Err(err) if is_executable_file_busy(&err) && attempt < RETRY_DELAYS_MS.len() => {
                 thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
                 attempt += 1;
@@ -478,17 +473,21 @@ impl JsonRpcOcrProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        apply_default_background_flags(&mut cmd, self.command_configurator.as_ref());
+        configure_child_command(&mut cmd, self.command_configurator.as_ref());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
 
-        let mut child = spawn_with_etxtbsy_retry(&mut cmd)?;
+        #[cfg(not(windows))]
+        let mut child = spawn_with_etxtbsy_retry(cmd)?;
+        #[cfg(windows)]
+        let mut child = OwnedChild::spawn(cmd)
+            .map_err(|err| OcrError::unavailable(format!("spawn OCR plugin failed: {err}")))?;
 
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            crate::process::terminate_owned_child(&mut child);
+        let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+            child.stop();
             return Err(OcrError::unavailable(
                 "plugin stdio pipes missing".to_owned(),
             ));
@@ -497,7 +496,7 @@ impl JsonRpcOcrProvider {
         let stdout_rx = match spawn_stdout_reader(stdout) {
             Ok(rx) => rx,
             Err(err) => {
-                crate::process::terminate_owned_child(&mut child);
+                child.stop();
                 return Err(err);
             }
         };
