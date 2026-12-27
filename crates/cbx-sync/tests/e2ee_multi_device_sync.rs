@@ -503,7 +503,72 @@ fn real_loopback_http_webdav_multi_device_e2ee_sync_and_auth_verification() -> T
         server
             .all_files()
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
-    })
+    })?;
+    // This server honors conditional creation but ignores If-Match. The probe must
+    // detect that asymmetry before any root PUT, while complete listing remains usable.
+    assert!(server.ignored_a_conditional_update_probe());
+    let files = server.all_files()?;
+    assert!(!files.keys().any(|name| name.ends_with("/manifest.cxs")));
+    assert!(
+        files
+            .keys()
+            .any(|name| name.ends_with("/.clipboardx-directory-required"))
+    );
+    assert!(
+        !files
+            .keys()
+            .any(|name| name.contains("/.clipboardx-precondition-"))
+    );
+    Ok(())
+}
+
+#[test]
+fn registry_probe_cleanup_denial_leaves_one_probe_and_forbids_root_writes() -> TestResult {
+    let server = LoopbackWebDavServer::start("fixture", "fixture")?;
+    server.deny_registry_probe_cleanup();
+    let client = WebDavTransport::new(
+        &server.endpoint_url,
+        "fixture",
+        Zeroizing::new("fixture".into()),
+        "cleanup-denied",
+    )?;
+    let source = TempDirGuard::new("cleanup_denied_source")?;
+    let peer = TempDirGuard::new("cleanup_denied_peer")?;
+    let store = open_device_store(&source)?;
+    let receiver = open_device_store(&peer)?;
+    let passphrase = b"isolated probe cleanup fixture";
+    store
+        .taxonomy()
+        .create_group("verified through directory", 1_700_000_000_000)?;
+    assert!(
+        E2eeSyncCoordinator::sync_once(&store, &client, passphrase, 1_700_000_000_000)?
+            .is_complete()
+    );
+    assert!(
+        E2eeSyncCoordinator::sync_once(&receiver, &client, passphrase, 1_700_000_000_001)?
+            .is_complete()
+    );
+    assert_eq!(
+        receiver.taxonomy().list_groups()?[0].name,
+        "verified through directory"
+    );
+    let files = server.all_files()?;
+    assert!(!files.keys().any(|path| path.ends_with("/manifest.cxs")));
+    let left: Vec<_> = files
+        .iter()
+        .filter(|(path, _)| path.contains("/.clipboardx-precondition-"))
+        .collect();
+    assert_eq!(
+        left.len(),
+        1,
+        "cleanup failure must not create repeated probes"
+    );
+    assert_eq!(
+        left[0].1.len(),
+        8,
+        "only random capability probe bytes can remain"
+    );
+    Ok(())
 }
 
 #[test]
@@ -567,6 +632,22 @@ fn counterexample_concurrent_repo_bootstrap_converges_on_first_writer_salt() -> 
     }
 
     impl SyncTransport for RacingBootstrapTransport {
+        fn list_complete_directory(
+            &self,
+            rel_dir: &str,
+        ) -> Result<Option<Vec<cbx_sync::RemoteFileMeta>>, SyncError> {
+            self.inner.list_complete_directory(rel_dir)
+        }
+
+        fn put_registry(
+            &self,
+            path: &str,
+            bytes: &[u8],
+            condition: cbx_sync::RegistryCondition<'_>,
+        ) -> Result<cbx_sync::RegistryWrite, SyncError> {
+            self.inner.put_registry(path, bytes, condition)
+        }
+
         fn watermark_scope(&self) -> &str {
             "fixture"
         }
@@ -982,7 +1063,7 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
     assert_eq!(push_a.pushed_events, 1);
     assert_eq!(transport.propfind_call_count(), 0);
     assert_eq!(transport.mkcol_call_count(), 0);
-    assert_eq!(transport.get_call_count(), 1);
+    assert_eq!(transport.get_call_count(), 2);
     assert_eq!(transport.put_call_count(), 2);
 
     let pull_b = E2eeSyncCoordinator::sync_once_cached(

@@ -57,6 +57,7 @@ pub use status::{
     sync_record_from_failure_with_rate_limit, sync_record_from_success, webdav_sync_status_path,
 };
 pub use webdav::{
-    ConditionalGetResult, InMemorySyncTransport, RemoteFileMeta, SyncTransport, WebDavTransport,
-    extract_webdav_propfind_entries, extract_webdav_propfind_filenames, parse_retry_after_secs,
+    ConditionalGetResult, InMemorySyncTransport, RegistryCondition, RegistryWrite, RemoteFileMeta,
+    SyncTransport, WebDavTransport, extract_webdav_propfind_entries,
+    extract_webdav_propfind_filenames, parse_retry_after_secs,
 };

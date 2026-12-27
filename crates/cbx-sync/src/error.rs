@@ -48,6 +48,8 @@ pub enum SyncError {
     LanDrop(String),
     /// Malformed configuration or remote repository metadata.
     InvalidConfig(String),
+    /// Neither a complete collection nor a verified registry can establish peer discovery.
+    RootDiscoveryUnavailable,
     /// A fresh repository scan could not reconcile local and remote synchronization state.
     ReconciliationRequired,
     /// Sync payload or commit plan exceeds the configured memory byte budget.
@@ -60,7 +62,9 @@ pub enum SyncError {
 impl SyncError {
     pub const fn completion_status(&self) -> SyncCompletionStatus {
         match self {
-            Self::ReconciliationRequired => SyncCompletionStatus::ReconciliationRequired,
+            Self::ReconciliationRequired | Self::RootDiscoveryUnavailable => {
+                SyncCompletionStatus::ReconciliationRequired
+            }
             Self::Busy => SyncCompletionStatus::Busy,
             _ => SyncCompletionStatus::Failed,
         }
@@ -108,6 +112,9 @@ impl fmt::Display for SyncError {
             Self::QrEncode(msg) => write!(f, "QR encoding error: {msg}"),
             Self::LanDrop(msg) => write!(f, "LAN quick-drop error: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid sync configuration: {msg}"),
+            Self::RootDiscoveryUnavailable => f.write_str(
+                "WebDAV peer discovery is incomplete; a complete directory or an atomic registry is required",
+            ),
             Self::ReconciliationRequired => {
                 write!(
                     f,
@@ -157,7 +164,9 @@ impl From<SyncError> for ClipboardXError {
             SyncError::QrEncode(msg) => Self::validation(msg),
             SyncError::LanDrop(msg) => Self::validation(msg),
             SyncError::InvalidConfig(msg) => Self::config(msg),
-            SyncError::ReconciliationRequired => Self::config(err.to_string()),
+            SyncError::ReconciliationRequired | SyncError::RootDiscoveryUnavailable => {
+                Self::config(err.to_string())
+            }
             SyncError::PayloadBudgetExceeded {
                 estimated_bytes,
                 max_bytes,

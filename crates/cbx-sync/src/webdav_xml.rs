@@ -204,7 +204,7 @@ fn propstat(
     response: Node<'_, '_>,
     resource_index: usize,
     retry_after: Option<&str>,
-) -> Result<(bool, RemoteFileMeta, Option<SyncError>), SyncError> {
+) -> Result<(bool, bool, RemoteFileMeta, Option<SyncError>), SyncError> {
     structural_text(response)?;
     reject_foreign_name(response, "propstat")?;
     let response_status = single(response, "status")?.map(status).transpose()?;
@@ -212,6 +212,7 @@ fn propstat(
         .filter(|code| !(200..300).contains(code))
         .map(|code| response_error(code, false, resource_index, retry_after));
     let mut is_collection = false;
+    let mut collection_proven = false;
     let mut has_success = false;
     let mut optional_missing = false;
     let mut meta = RemoteFileMeta::default();
@@ -243,7 +244,9 @@ fn propstat(
         }
         has_success |= has_properties;
         if let Some(kind) = single(properties, RESOURCE_TYPE)? {
-            is_collection |= children(kind, "collection").next().is_some();
+            let collection = children(kind, "collection").next().is_some();
+            is_collection |= collection;
+            collection_proven |= collection && explicit_status.is_some();
         }
         if let Some(value) = single(properties, "getetag")? {
             meta.etag = value.text().map(str::to_owned);
@@ -261,7 +264,7 @@ fn propstat(
             response_error(404, true, resource_index, retry_after),
         );
     }
-    Ok((is_collection, meta, failure))
+    Ok((is_collection, collection_proven, meta, failure))
 }
 
 /// Validates a complete listing and extracts regular direct children of the requested URL.
@@ -269,7 +272,7 @@ pub fn extract_webdav_propfind_entries(
     xml: &str,
     request_url: &str,
 ) -> Result<Vec<RemoteFileMeta>, SyncError> {
-    parse_listing(xml, request_url, None)
+    parse_listing(xml, request_url, None).map(|(entries, _)| entries)
 }
 
 /// Validates a complete listing and extracts regular direct child filenames.
@@ -287,7 +290,7 @@ pub(crate) fn parse_listing(
     xml: &str,
     request_url: &str,
     retry_after: Option<&str>,
-) -> Result<Vec<RemoteFileMeta>, SyncError> {
+) -> Result<(Vec<RemoteFileMeta>, bool), SyncError> {
     let options = ParsingOptions {
         nodes_limit: MAX_XML_NODES,
         ..Default::default()
@@ -301,6 +304,7 @@ pub(crate) fn parse_listing(
     let request: Uri = request_url.parse().map_err(|_| malformed())?;
     let expected_path = path_segments(request.path())?;
     let mut entries = BTreeMap::new();
+    let mut collection_confirmed = false;
     let mut failure = None;
     for (index, response) in root.children().filter(Node::is_element).enumerate() {
         if is_dav(response) && response.tag_name().name() == "responsedescription" {
@@ -311,7 +315,8 @@ pub(crate) fn parse_listing(
         }
         let href = text(single(response, "href")?.ok_or_else(malformed)?)?;
         // Check status even for collections and for the requested directory itself.
-        let (collection, mut entry, resource_failure) = propstat(response, index + 1, retry_after)?;
+        let (collection, collection_proven, mut entry, resource_failure) =
+            propstat(response, index + 1, retry_after)?;
         let path = href_path(href, &request)?;
         if let Some(error) = resource_failure {
             record_failure(&mut failure, error);
@@ -325,6 +330,7 @@ pub(crate) fn parse_listing(
                 if !collection && !href.ends_with('/') {
                     return Err(malformed());
                 }
+                collection_confirmed |= collection_proven;
                 continue;
             }
             return Err(malformed());
@@ -340,5 +346,5 @@ pub(crate) fn parse_listing(
     if let Some(error) = failure {
         return Err(error);
     }
-    Ok(entries.into_values().collect())
+    Ok((entries.into_values().collect(), collection_confirmed))
 }

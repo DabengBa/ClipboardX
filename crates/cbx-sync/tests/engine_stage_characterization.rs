@@ -321,7 +321,8 @@ fn characterization_staged_bidirectional_sync_commits_watermarks_and_pulls_peer_
 }
 
 #[test]
-fn characterization_push_only_skips_propfind_and_pull_while_pull_only_skips_push() -> TestResult {
+fn characterization_push_only_certifies_the_root_without_pulling_and_pull_only_does_not_publish()
+-> TestResult {
     let dir_a = TempDirGuard::new("po_a")?;
     let dir_b = TempDirGuard::new("po_b")?;
     let store_a = open_device_store(&dir_a)?;
@@ -346,8 +347,8 @@ fn characterization_push_only_skips_propfind_and_pull_while_pull_only_skips_push
     assert_eq!(r1.pulled_events, 0);
     assert_eq!(
         transport.propfind_call_count(),
-        0,
-        "PushOnly never issues PROPFIND"
+        1,
+        "initial registration certifies the root against a complete directory"
     );
 
     // B pushes nothing (PushOnly with no local events) and must not pull A's item.
@@ -380,7 +381,7 @@ fn characterization_push_only_skips_propfind_and_pull_while_pull_only_skips_push
     assert_eq!(r3.pulled_events, 1);
     assert_eq!(r3.pushed_events, 0);
     assert!(summaries(&store_b)?.contains(&"push only item".to_string()));
-    // A steady-state cached PushOnly no-op performs zero HTTP calls.
+    // A steady-state cached PushOnly no-op checks the registry without writing.
     transport.reset_call_counts();
     let noop = E2eeSyncCoordinator::sync_once_cached(
         &store_a,
@@ -392,11 +393,8 @@ fn characterization_push_only_skips_propfind_and_pull_while_pull_only_skips_push
         &mut cache_a,
     )?;
     assert_eq!(noop.pushed_events, 0);
-    assert_eq!(
-        transport.total_http_call_count(),
-        0,
-        "fast PushOnly no-op is network-free"
-    );
+    assert_eq!(transport.put_call_count(), 0);
+    assert_eq!(transport.propfind_call_count(), 0);
     Ok(())
 }
 
@@ -721,8 +719,8 @@ fn characterization_execute_network_stage_is_pure_and_leaves_local_store_untouch
     let report = E2eeSyncCoordinator::commit_remote_stage(&store, plan, 1_100)?;
     assert_eq!(report.pushed_events, 1);
     assert!(store.sync_oplog().get_sync_watermark(PUSHED_WM)? > 0);
-    // Transport saw an upload but no PROPFIND in PushOnly mode.
-    assert_eq!(transport.propfind_call_count(), 0);
+    // First registration checks a complete directory, without importing any peer events.
+    assert_eq!(transport.propfind_call_count(), 1);
     assert!(transport.put_call_count() > 0);
     Ok(())
 }
@@ -734,6 +732,22 @@ struct AppendDuringUpload<'a> {
 }
 
 impl cbx_sync::SyncTransport for AppendDuringUpload<'_> {
+    fn list_complete_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<cbx_sync::RemoteFileMeta>>, SyncError> {
+        self.transport.list_complete_directory(rel_dir)
+    }
+
+    fn put_registry(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        condition: cbx_sync::RegistryCondition<'_>,
+    ) -> Result<cbx_sync::RegistryWrite, SyncError> {
+        self.transport.put_registry(path, bytes, condition)
+    }
+
     fn watermark_scope(&self) -> &str {
         self.transport.watermark_scope()
     }

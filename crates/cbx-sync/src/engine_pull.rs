@@ -100,6 +100,9 @@ pub(super) fn execute_pull_stage(
                 }
                 continue;
             }
+            ConditionalGetResult::NotFound if discovery.using_registry || remote_fp.is_some() => {
+                return Err(SyncError::RootDiscoveryUnavailable);
+            }
             ConditionalGetResult::NotFound => {
                 if !replay_groups_only && budget.try_admit_fingerprint(peer_node_id, None) {
                     candidate_peer_fingerprints.insert(peer_node_id.clone(), None);

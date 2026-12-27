@@ -19,8 +19,7 @@ use super::{
     AAD_KEY_CHECK, AAD_ROOT_MANIFEST, COMPACT_OLDEST_BATCH_COUNT, EncryptedBatchPayload,
     KEY_CHECK_MAGIC, KEY_CHECK_PATH, KeyCheckPayload, MAX_COMPACTED_BATCH_EVENTS,
     MAX_UNCOMPACTED_NODE_BATCHES, NodeBatchDescriptor, NodeManifest, REPO_META_PATH,
-    REPO_PROTOCOL_VERSION, ROOT_MANIFEST_PATH, RepoMeta, RootManifest, is_safe_node_id,
-    put_with_dir_fallback,
+    REPO_PROTOCOL_VERSION, ROOT_MANIFEST_PATH, RepoMeta, put_with_dir_fallback,
 };
 
 pub(crate) fn bootstrap_or_verify_repository(
@@ -199,32 +198,6 @@ pub(super) fn compute_repo_epoch(repo_salt_hex: &str) -> i64 {
         .max(1)
 }
 
-pub(super) fn discover_known_nodes_from_root_manifest(
-    transport: &dyn SyncTransport,
-    master_key: &E2eeMasterKey,
-) -> Result<(BTreeSet<String>, Option<BTreeSet<String>>), SyncError> {
-    let mut nodes = BTreeSet::new();
-    let mut manifest_nodes = None;
-
-    if let Some(sealed_root) =
-        transport.get_optional_bounded(ROOT_MANIFEST_PATH, MAX_WEBDAV_MANIFEST_BYTES)?
-    {
-        let plain = open_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &sealed_root)?;
-        let root: RootManifest = serde_json::from_slice(&plain)
-            .map_err(|err| SyncError::Crypto(format!("corrupt manifest.cxs: {err}")))?;
-        let mut from_manifest = BTreeSet::new();
-        for n in root.nodes {
-            if is_safe_node_id(&n) {
-                nodes.insert(n.clone());
-                from_manifest.insert(n);
-            }
-        }
-        manifest_nodes = Some(from_manifest);
-    }
-
-    Ok((nodes, manifest_nodes))
-}
-
 /// Compacts the oldest `COMPACT_OLDEST_BATCH_COUNT` entries of `local_manifest.batches` into a
 /// single deduplicated batch file whenever the batch list exceeds `MAX_UNCOMPACTED_NODE_BATCHES`,
 /// keeping node manifest size bounded while preserving idempotent `max_seq` watermarks for peers.
@@ -312,21 +285,6 @@ pub(super) fn compact_local_batches_if_needed(
         },
     );
     Ok(true)
-}
-
-pub(super) fn save_root_manifest_cached(
-    transport: &dyn SyncTransport,
-    master_key: &E2eeMasterKey,
-    nodes: &BTreeSet<String>,
-    dirs_ensured: &mut bool,
-) -> Result<(), SyncError> {
-    let root = RootManifest {
-        nodes: nodes.clone(),
-    };
-    let plain = serde_json::to_vec(&root)
-        .map_err(|err| SyncError::Crypto(format!("serialize manifest.cxs: {err}")))?;
-    let sealed = seal_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &plain)?;
-    put_with_dir_fallback(transport, ROOT_MANIFEST_PATH, &sealed, dirs_ensured)
 }
 
 pub(super) fn load_node_manifest(

@@ -184,6 +184,7 @@ pub struct SyncRuntimeCache {
     pub persisted: PersistedSyncCache,
     pub key_session: Option<CachedKeySession>,
     pub derived_key_updated: bool,
+    pub(crate) root_registration_checked: bool,
 }
 
 impl SyncRuntimeCache {
@@ -193,6 +194,7 @@ impl SyncRuntimeCache {
             persisted: PersistedSyncCache::new_for_scope(scope_hash),
             key_session: None,
             derived_key_updated: false,
+            root_registration_checked: false,
         }
     }
 
@@ -209,6 +211,7 @@ impl SyncRuntimeCache {
             persisted,
             key_session: None,
             derived_key_updated: false,
+            root_registration_checked: false,
         };
         if let Some(seed) = seeded_key {
             cache.seed_derived_key(seed);
@@ -299,6 +302,7 @@ impl SyncRuntimeCache {
     /// Invalidates cached key, directory, and manifest assumptions so the next step falls back to
     /// full `MKCOL` + `repo_meta.json` + `Argon2id` + `key_check.cxs` verification.
     pub fn invalidate_for_reverify(&mut self) {
+        self.root_registration_checked = false;
         self.key_session = None;
         self.persisted.reset();
         self.derived_key_updated = false;

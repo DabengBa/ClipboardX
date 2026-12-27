@@ -19,6 +19,11 @@ use crate::webdav_body::{
 };
 pub use crate::webdav_xml::{extract_webdav_propfind_entries, extract_webdav_propfind_filenames};
 
+#[path = "webdav_registry.rs"]
+mod registry;
+pub(crate) use registry::strong_etag;
+pub use registry::{RegistryCondition, RegistryWrite};
+
 const WEBDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBDAV_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBDAV_USER_AGENT: &str = "ClipboardX-Sync/1.0";
@@ -196,6 +201,32 @@ pub trait SyncTransport: Send + Sync {
     fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
         self.put_bytes(rel_path, bytes)?;
         Ok(true)
+    }
+
+    /// Publishes a registry document only with an enforced precondition.
+    fn put_registry(
+        &self,
+        _rel_path: &str,
+        _bytes: &[u8],
+        _condition: RegistryCondition<'_>,
+    ) -> Result<RegistryWrite, SyncError> {
+        Ok(RegistryWrite::Unsupported)
+    }
+
+    /// Confirms that directory enumeration is available. A supported empty collection is Some.
+    fn list_complete_directory(
+        &self,
+        _rel_dir: &str,
+    ) -> Result<Option<Vec<RemoteFileMeta>>, SyncError> {
+        Ok(None)
+    }
+
+    /// Obtains affirmative proof of the requested collection alongside its entries.
+    fn list_registry_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<RemoteFileMeta>>, SyncError> {
+        self.list_complete_directory(rel_dir)
     }
 
     /// Optionally lists direct child filenames inside `rel_dir` (e.g. via WebDAV `PROPFIND Depth: 1`)
@@ -468,7 +499,7 @@ impl SyncTransport for InMemorySyncTransport {
         let Some(bytes) = guard.files.get(&norm) else {
             return Ok(ConditionalGetResult::NotFound);
         };
-        let etag = if guard.emit_fingerprints {
+        let etag = if guard.emit_fingerprints || norm == "manifest.cxs" {
             guard.etags.get(&norm).cloned()
         } else {
             None
@@ -542,6 +573,40 @@ impl SyncTransport for InMemorySyncTransport {
         Ok(true)
     }
 
+    fn put_registry(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        condition: RegistryCondition<'_>,
+    ) -> Result<RegistryWrite, SyncError> {
+        self.put_calls.fetch_add(1, Ordering::AcqRel);
+        let norm = normalize_rel_path(rel_path, false)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".into()))?;
+        let current = guard.etags.get(&norm).map(String::as_str);
+        let matches = match condition {
+            RegistryCondition::Absent => current.is_none(),
+            RegistryCondition::Matches(value) => current == Some(value),
+        };
+        if !matches {
+            return Ok(RegistryWrite::Conflict);
+        }
+        guard.next_etag_seq = guard.next_etag_seq.wrapping_add(1);
+        let etag = format!("\"mem-{}\"", guard.next_etag_seq);
+        guard.files.insert(norm.clone(), bytes.to_vec());
+        guard.etags.insert(norm, etag);
+        Ok(RegistryWrite::Stored)
+    }
+
+    fn list_complete_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<RemoteFileMeta>>, SyncError> {
+        self.list_dir_entries(rel_dir).map(Some)
+    }
+
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
         Ok(self
             .list_dir_entries(rel_dir)?
@@ -591,6 +656,7 @@ pub struct WebDavTransport {
     remote_root: String,
     watermark_scope: String,
     auth_header: Zeroizing<String>,
+    registry_preconditions: Mutex<Option<bool>>,
     agent: Agent,
 }
 
@@ -651,6 +717,7 @@ impl WebDavTransport {
             remote_root,
             watermark_scope,
             auth_header,
+            registry_preconditions: Mutex::new(None),
             agent,
         })
     }
@@ -753,6 +820,50 @@ impl WebDavTransport {
                 }
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn fetch_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<(Vec<RemoteFileMeta>, bool)>, SyncError> {
+        let segments = self.combined_rel_segments(rel_dir)?;
+        let dir_url = self.build_url(&segments, true);
+        let resp = self.execute_webdav_request(
+            "PROPFIND",
+            "PROPFIND",
+            &dir_url,
+            &[
+                ("Depth", "1"),
+                ("Content-Type", "application/xml; charset=utf-8"),
+            ],
+            PROPFIND_NODE_META_XML.as_bytes(),
+        )?;
+        match resp.status().as_u16() {
+            200 | 207 => {
+                let declared_length = response_content_length(resp.headers());
+                let retry_after = resp
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let xml_bytes = read_bounded_body(
+                    resp.into_body().into_reader(),
+                    declared_length,
+                    MAX_WEBDAV_MANIFEST_BYTES,
+                )?;
+                let xml = std::str::from_utf8(&xml_bytes).map_err(|_| {
+                    SyncError::Transport("invalid UTF-8 in WebDAV directory response".into())
+                })?;
+                crate::webdav_xml::parse_listing(xml, &dir_url, retry_after.as_deref()).map(Some)
+            }
+            // Missing collections and servers without PROPFIND use root-manifest discovery.
+            404 | 405 | 501 => Ok(None),
+            status => Err(Self::map_webdav_error_status(
+                "PROPFIND",
+                status,
+                resp.headers(),
+            )),
         }
     }
 
@@ -961,6 +1072,15 @@ impl SyncTransport for WebDavTransport {
         }
     }
 
+    fn put_registry(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        condition: RegistryCondition<'_>,
+    ) -> Result<RegistryWrite, SyncError> {
+        self.put_registry_object(rel_path, bytes, condition)
+    }
+
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
         Ok(self
             .list_dir_entries(rel_dir)?
@@ -970,44 +1090,23 @@ impl SyncTransport for WebDavTransport {
     }
 
     fn list_dir_entries(&self, rel_dir: &str) -> Result<Vec<RemoteFileMeta>, SyncError> {
-        let segments = self.combined_rel_segments(rel_dir)?;
-        let dir_url = self.build_url(&segments, true);
-        let resp = self.execute_webdav_request(
-            "PROPFIND",
-            "PROPFIND",
-            &dir_url,
-            &[
-                ("Depth", "1"),
-                ("Content-Type", "application/xml; charset=utf-8"),
-            ],
-            PROPFIND_NODE_META_XML.as_bytes(),
-        )?;
-        match resp.status().as_u16() {
-            200 | 207 => {
-                let declared_length = response_content_length(resp.headers());
-                let retry_after = resp
-                    .headers()
-                    .get("Retry-After")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let xml_bytes = read_bounded_body(
-                    resp.into_body().into_reader(),
-                    declared_length,
-                    MAX_WEBDAV_MANIFEST_BYTES,
-                )?;
-                let xml = std::str::from_utf8(&xml_bytes).map_err(|_| {
-                    SyncError::Transport("invalid UTF-8 in WebDAV directory response".into())
-                })?;
-                crate::webdav_xml::parse_listing(xml, &dir_url, retry_after.as_deref())
-            }
-            // Missing collections and servers without PROPFIND use root-manifest discovery.
-            404 | 405 | 501 => Ok(Vec::new()),
-            status => Err(Self::map_webdav_error_status(
-                "PROPFIND",
-                status,
-                resp.headers(),
-            )),
-        }
+        Ok(self.list_complete_directory(rel_dir)?.unwrap_or_default())
+    }
+
+    fn list_complete_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<RemoteFileMeta>>, SyncError> {
+        Ok(self.fetch_directory(rel_dir)?.map(|(entries, _)| entries))
+    }
+
+    fn list_registry_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<RemoteFileMeta>>, SyncError> {
+        Ok(self
+            .fetch_directory(rel_dir)?
+            .and_then(|(entries, confirmed)| confirmed.then_some(entries)))
     }
 }
 

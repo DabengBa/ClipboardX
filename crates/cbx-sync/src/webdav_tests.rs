@@ -558,3 +558,26 @@ fn read_timeout_reports_a_sanitized_transport_class() -> Result<(), Box<dyn std:
     assert!(!error.to_string().contains("canary"));
     Ok(())
 }
+
+#[test]
+fn registry_directory_requires_an_explicitly_successful_collection_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = "http://example.test/nodes/";
+    let empty = r#"<D:multistatus xmlns:D="DAV:"/>"#;
+    let ordinary = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/nodes/ab.cxs</D:href></D:response></D:multistatus>"#;
+    let self_without_status = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/nodes/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>"#;
+    let self_with_status = self_without_status.replace(
+        "</D:propstat>",
+        "<D:status>HTTP/1.1 200 OK</D:status></D:propstat>",
+    );
+    assert!(extract_webdav_propfind_entries(empty, root)?.is_empty());
+    assert_eq!(
+        extract_webdav_propfind_filenames(ordinary, root)?,
+        ["ab.cxs"]
+    );
+    for xml in [empty, ordinary, self_without_status] {
+        assert!(!crate::webdav_xml::parse_listing(xml, root, None)?.1);
+    }
+    assert!(crate::webdav_xml::parse_listing(&self_with_status, root, None)?.1);
+    Ok(())
+}

@@ -19,6 +19,8 @@ pub(super) struct LoopbackWebDavServer {
     expected_basic_auth: String,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     state: Arc<AtomicU8>,
+    ignored_probe_if_match: Arc<AtomicBool>,
+    refuse_probe_cleanup: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -44,6 +46,10 @@ impl LoopbackWebDavServer {
 
         let state = Arc::new(AtomicU8::new(FAULT_DISABLED));
         let fault_state = Arc::clone(&state);
+        let ignored_probe_if_match = Arc::new(AtomicBool::new(false));
+        let saw_ignored_probe = Arc::clone(&ignored_probe_if_match);
+        let refuse_probe_cleanup = Arc::new(AtomicBool::new(false));
+        let refuse_cleanup = Arc::clone(&refuse_probe_cleanup);
         let worker = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -57,6 +63,8 @@ impl LoopbackWebDavServer {
                             &thread_dirs,
                             &thread_files,
                             &fault_state,
+                            &saw_ignored_probe,
+                            &refuse_cleanup,
                         );
                     }
                     Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -72,9 +80,19 @@ impl LoopbackWebDavServer {
             expected_basic_auth,
             files,
             state,
+            ignored_probe_if_match,
+            refuse_probe_cleanup,
             stop_flag,
             worker: Some(worker),
         })
+    }
+
+    pub(super) fn deny_registry_probe_cleanup(&self) {
+        self.refuse_probe_cleanup.store(true, Ordering::Release);
+    }
+
+    pub(super) fn ignored_a_conditional_update_probe(&self) -> bool {
+        self.ignored_probe_if_match.load(Ordering::Acquire)
     }
 
     pub(super) fn lose_next_node_put_receipt(&self) {
@@ -140,6 +158,8 @@ fn handle_webdav_request(
     dirs: &Arc<Mutex<BTreeSet<String>>>,
     files: &Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     fault_state: &AtomicU8,
+    ignored_probe_if_match: &AtomicBool,
+    refuse_probe_cleanup: &AtomicBool,
 ) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
@@ -176,6 +196,7 @@ fn handle_webdav_request(
     let mut content_len = 0usize;
     let mut auth_val = String::new();
     let mut if_none_match = false;
+    let mut if_match = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -184,6 +205,8 @@ fn handle_webdav_request(
                 auth_val = v.trim().to_owned();
             } else if k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == "*" {
                 if_none_match = true;
+            } else if k.trim().eq_ignore_ascii_case("if-match") {
+                if_match = true;
             }
         }
     }
@@ -226,6 +249,15 @@ fn handle_webdav_request(
                     b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
                 return;
+            }
+            if if_match && clean_path.contains("/.clipboardx-precondition-") {
+                if refuse_probe_cleanup.load(Ordering::Acquire) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
+                ignored_probe_if_match.store(true, Ordering::Release);
             }
             let lose_response = clean_path.contains("/nodes/")
                 && fault_state
@@ -291,6 +323,14 @@ fn handle_webdav_request(
             }
         }
         "DELETE" => {
+            if clean_path.contains("/.clipboardx-precondition-")
+                && refuse_probe_cleanup.load(Ordering::Acquire)
+            {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
             let Ok(mut fmap) = files.lock() else {
                 return;
             };
@@ -313,7 +353,7 @@ fn handle_webdav_request(
                 r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#,
             );
             xml.push_str(&format!(
-                "<d:response><d:href>/{clean_path}/</d:href></d:response>"
+                "<d:response><d:href>/{clean_path}/</d:href><d:propstat><d:prop>                 <d:resourcetype><d:collection/></d:resourcetype></d:prop>                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
             ));
             for key in fmap.keys() {
                 if let Some(child) = key.strip_prefix(&prefix)

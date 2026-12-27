@@ -430,6 +430,22 @@ struct PeerFaultTransport {
 }
 
 impl SyncTransport for PeerFaultTransport {
+    fn list_complete_directory(
+        &self,
+        rel_dir: &str,
+    ) -> Result<Option<Vec<cbx_sync::RemoteFileMeta>>, SyncError> {
+        self.inner.list_complete_directory(rel_dir)
+    }
+
+    fn put_registry(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        condition: cbx_sync::RegistryCondition<'_>,
+    ) -> Result<cbx_sync::RegistryWrite, SyncError> {
+        self.inner.put_registry(path, bytes, condition)
+    }
+
     fn watermark_scope(&self) -> &str {
         self.inner.watermark_scope()
     }

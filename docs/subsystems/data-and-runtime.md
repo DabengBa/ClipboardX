@@ -22,6 +22,8 @@
 - **图像解码与查询上限**：图像解码统一走 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 后置过滤使用有界 overfetch；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载避免 N+1 查询。
 - **WebDAV 同步与凭据保存**：
   - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 仅在外层 `404`/`405`/`501` 或完整空目录时由上层核对根清单。`207` 按完整目录身份校验资源和属性状态，允许有成功属性的可选属性缺失，遇到失败资源、必需属性失败、无效或截断 XML 时拒绝整份结果。诊断记录响应序号与状态类别，隐藏远端地址、认证和原始报文。鉴权拒绝优先于同一响应的可重试状态；不缓存进程期 `ensured_dirs` 跳过 `MKCOL`；`test_connection` 执行真实写探测并清理；
+  - [同步节点登记](../../crates/cbx-sync/src/engine_registry.rs) 在新节点发布前以 `If-None-Match: *` 或强 ETag 的 `If-Match` 更新加密根清单。冲突或回执未知时有界读取并合并。 同目录一次性条件探针只包含随机字节。清理无法确认时不使用根条件写，记录脱敏失败并允许完整目录路径继续。旧根清单只有在目录响应明确确认集合自身、且列出的节点覆盖旧清单时才能用于降级，登记尚未发布、验证器不足或能力不明时不报告完整拉取。只拉取不更新根清单。
+  - 服务无法保证根清单条件更新时，发布未登记节点前确认独立完整目录并写入加密的目录依赖标志。标志只禁用同一集合的根清单回退，正常目录发现仍可使用。不能自动撤销标志，因为其他客户端可能已写入标志但仍在发布节点。要恢复安全回退，须使用完成全量迁移的新集合。 旧客户端可读取原有节点列表和加密对象，但它们的写入不遵守登记约束。同一集合启用根清单回退前，所有写入端必须升级或被限制为只读，并以完整目录核对已有节点。旧写入端仍在使用时须依赖完整目录发现，不能把新根清单的验证标志当作旧写入的完整性证明。
   - 写请求结果不明时，使用有界读取核对同一路径的密封字节。首次核对不能确认时保留待上传水位，下一轮先验证已发布的节点清单，再决定是否重传。HTTP 退避支持秒数和 HTTP 日期。
   - [verify_existing_repository_meta](../../crates/cbx-sync/src/engine.rs) 在 `repo_meta.json` 存在而 `key_check.cxs` 缺失时，先认证已有加密对象证明口令，再以 `put_bytes_if_absent` 补写；`compact_local_batches_if_needed` 错误严禁吞掉；
   - [同步提交](../../crates/cbx-sync/src/engine_commit.rs) 分别维护正常拉取水位与分组时钟回放水位。只有所有回放批次都已确认才在同一事务内清除待办和回放水位；仓库换代与旧水位清理同事务。预算截断保留已确认前缀。[同步状态](../../crates/cbx-sync/src/status.rs) 仅在全部完成时刷新成功时间，旧状态文件缺少终态字段时仍可读取。

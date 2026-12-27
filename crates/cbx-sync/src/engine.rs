@@ -23,6 +23,8 @@ mod engine_commit;
 #[path = "engine_pull.rs"]
 mod engine_pull;
 use engine_pull::execute_pull_stage;
+#[path = "engine_registry.rs"]
+mod engine_registry;
 #[path = "engine_repo.rs"]
 mod engine_repo;
 #[path = "watermark_v1.rs"]
@@ -30,8 +32,8 @@ mod watermark_v1;
 pub use engine_commit::{PeerBatchCommitSummary, SyncPlanCommitOutcome};
 pub(crate) use engine_repo::bootstrap_or_verify_repository;
 use engine_repo::{
-    compact_local_batches_if_needed, compute_repo_epoch, discover_known_nodes_from_root_manifest,
-    load_node_manifest, save_node_manifest_cached, save_root_manifest_cached,
+    compact_local_batches_if_needed, compute_repo_epoch, load_node_manifest,
+    save_node_manifest_cached,
 };
 
 const REPO_PROTOCOL_VERSION: u32 = 1;
@@ -131,11 +133,6 @@ pub(super) struct RepoMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct KeyCheckPayload {
     magic: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct RootManifest {
-    nodes: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,13 +690,13 @@ struct PushStageOutcome {
     pushed_blobs: usize,
     pushed_watermark_seq: Option<i64>,
     manifest_watermark_seq: Option<i64>,
-    need_root_manifest_reconcile: bool,
     needs_full_rescan: bool,
 }
 
 struct PeerDiscoveryOutcome {
     known_nodes: BTreeSet<String>,
     remote_meta_by_node: BTreeMap<String, CachedNodeFingerprint>,
+    using_registry: bool,
 }
 
 fn execute_network_stage_attempt(
@@ -718,27 +715,6 @@ fn execute_network_stage_attempt(
         ));
     }
 
-    if is_fast_push_only_noop(ctx, cache) {
-        return Ok(StageAttemptOutcome::Done(
-            SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
-                watermark_scope: ctx.snapshot.watermark_scope.clone(),
-                push_remaining: false,
-                repo_epoch,
-                repo_reset: false,
-                replayed_group_clocks: false,
-                pushed_watermark_seq: None,
-                manifest_watermark_seq: None,
-                pulled_batches: Vec::new(),
-                replay_skipped_peers: BTreeMap::new(),
-                candidate_peer_fingerprints: BTreeMap::new(),
-                pushed_events: 0,
-                pushed_blobs: 0,
-                pulled_blobs: 0,
-                truncated_by_budget: false,
-            }),
-        ));
-    }
-
     let push_out = execute_push_stage(ctx, &master_key, cache)?;
     if push_out.needs_full_rescan {
         return Ok(StageAttemptOutcome::Done(
@@ -747,12 +723,6 @@ fn execute_network_stage_attempt(
     }
 
     if ctx.direction == SyncDirection::PushOnly {
-        reconcile_root_manifest_for_push_only(
-            ctx,
-            &master_key,
-            cache,
-            push_out.need_root_manifest_reconcile,
-        )?;
         return Ok(StageAttemptOutcome::Done(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
                 watermark_scope: ctx.snapshot.watermark_scope.clone(),
@@ -773,13 +743,7 @@ fn execute_network_stage_attempt(
         ));
     }
 
-    let Some(discovery) = discover_remote_peer_nodes(
-        ctx,
-        &master_key,
-        cache,
-        push_out.need_root_manifest_reconcile || ctx.snapshot.replay_group_clocks,
-    )?
-    else {
+    let Some(discovery) = discover_remote_peer_nodes(ctx, &master_key, cache)? else {
         return Ok(StageAttemptOutcome::RetryAfterInvalidate);
     };
 
@@ -830,18 +794,6 @@ fn resolve_session_key_and_epoch(
     Ok(Some((key, epoch)))
 }
 
-fn is_fast_push_only_noop(ctx: &NetworkAttemptCtx<'_>, cache: &SyncRuntimeCache) -> bool {
-    let device_name_needs_update = ctx.snapshot.device_name.is_some()
-        && cache.persisted.local_device_name != ctx.snapshot.device_name;
-    ctx.direction == SyncDirection::PushOnly
-        && ctx.using_cached_session
-        && ctx.snapshot.pending_batches.is_empty()
-        && ctx.snapshot.trailing_empty_max_seq.is_none()
-        && cache.persisted.local_manifest_loaded
-        && cache.persisted.local_node_id.as_deref() == Some(ctx.snapshot.local_node_id.as_str())
-        && !device_name_needs_update
-}
-
 /// Pushes staged local batches and deduplicated CAS blobs and updates the local node manifest.
 fn push_remaining(ctx: &NetworkAttemptCtx<'_>, outcome: &PushStageOutcome) -> bool {
     ctx.direction != SyncDirection::PullOnly
@@ -860,8 +812,6 @@ fn execute_push_stage(
     let mut pushed_events = 0usize;
     let mut pushed_blobs = 0usize;
     let mut pushed_watermark_seq = ctx.snapshot.reset_watermarks.then_some(0);
-    let need_root_manifest_reconcile = !cache.persisted.root_manifest_synced
-        || !cache.persisted.known_nodes.contains(local_node_id);
 
     if ctx.direction == SyncDirection::PullOnly {
         return Ok(PushStageOutcome {
@@ -869,7 +819,6 @@ fn execute_push_stage(
             pushed_blobs,
             pushed_watermark_seq,
             manifest_watermark_seq: None,
-            need_root_manifest_reconcile,
             needs_full_rescan: false,
         });
     }
@@ -891,9 +840,15 @@ fn execute_push_stage(
             pushed_blobs: 0,
             pushed_watermark_seq: None,
             manifest_watermark_seq: None,
-            need_root_manifest_reconcile,
             needs_full_rescan: true,
         });
+    }
+    if ctx.direction == SyncDirection::PushOnly
+        || !cache.root_registration_checked
+        || !remote_local_existed
+    {
+        engine_registry::register_node(ctx.transport, master_key, local_node_id)?;
+        cache.root_registration_checked = remote_local_existed;
     }
     store_local_manifest_in_cache(cache, &local_manifest);
 
@@ -936,7 +891,6 @@ fn execute_push_stage(
             pushed_blobs,
             pushed_watermark_seq: Some(acknowledged_remote),
             manifest_watermark_seq: Some(acknowledged_remote),
-            need_root_manifest_reconcile,
             needs_full_rescan: false,
         });
     }
@@ -995,6 +949,7 @@ fn execute_push_stage(
             &local_manifest,
             &mut cache.persisted.dirs_ensured,
         )?;
+        cache.root_registration_checked = true;
         store_local_manifest_in_cache(cache, &local_manifest);
         wrote_local_node_manifest = true;
         node_manifest_dirty = false;
@@ -1017,6 +972,7 @@ fn execute_push_stage(
             &local_manifest,
             &mut cache.persisted.dirs_ensured,
         )?;
+        cache.root_registration_checked = true;
         store_local_manifest_in_cache(cache, &local_manifest);
     }
 
@@ -1026,7 +982,6 @@ fn execute_push_stage(
         pushed_watermark_seq,
         manifest_watermark_seq: (local_manifest.latest_seq != ctx.snapshot.local_manifest_seq)
             .then_some(local_manifest.latest_seq),
-        need_root_manifest_reconcile,
         needs_full_rescan: false,
     })
 }
@@ -1056,120 +1011,48 @@ fn upload_missing_batch_blobs(
     Ok(uploaded)
 }
 
-fn reconcile_root_manifest_for_push_only(
-    ctx: &NetworkAttemptCtx<'_>,
-    master_key: &E2eeMasterKey,
-    cache: &mut SyncRuntimeCache,
-    need_reconcile: bool,
-) -> Result<(), SyncError> {
-    if !need_reconcile {
-        return Ok(());
-    }
-    let local_node_id = &ctx.snapshot.local_node_id;
-    let (mut known, remote_manifest_nodes) =
-        discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
-    known.extend(cache.persisted.known_nodes.iter().cloned());
-    known.insert(local_node_id.clone());
-    if remote_manifest_nodes.as_ref() != Some(&known) {
-        save_root_manifest_cached(
-            ctx.transport,
-            master_key,
-            &known,
-            &mut cache.persisted.dirs_ensured,
-        )?;
-    }
-    cache.persisted.known_nodes = known;
-    cache.persisted.root_manifest_synced = true;
-    Ok(())
-}
-
-/// Discovers remote peer node manifests via 1-RTT `PROPFIND Depth: 1 nodes/`, detecting
-/// silent remote wipes and keeping `manifest.cxs` reconciled without redundant GETs.
+/// Uses authenticated registry data only when complete listing is unavailable.
 fn discover_remote_peer_nodes(
     ctx: &NetworkAttemptCtx<'_>,
     master_key: &E2eeMasterKey,
     cache: &mut SyncRuntimeCache,
-    mut need_root_manifest_reconcile: bool,
 ) -> Result<Option<PeerDiscoveryOutcome>, SyncError> {
-    let local_node_id = &ctx.snapshot.local_node_id;
-    let propfind_entries = ctx.transport.list_dir_entries("nodes")?;
-    let mut remote_meta_by_node: BTreeMap<String, CachedNodeFingerprint> = BTreeMap::new();
-    let mut propfind_nodes: BTreeSet<String> = BTreeSet::new();
-    for entry in propfind_entries {
-        if let Some(stem) = entry.name.strip_suffix(".cxs")
-            && is_safe_node_id(stem)
-        {
-            propfind_nodes.insert(stem.to_owned());
-            remote_meta_by_node.insert(
-                stem.to_owned(),
-                CachedNodeFingerprint {
-                    etag: entry.etag,
-                    last_modified: entry.last_modified,
-                    content_length: entry.content_length,
-                },
-            );
-        }
-    }
-
-    if ctx.using_cached_session && propfind_nodes.is_empty() && cache.persisted.root_manifest_synced
-    {
-        let (_, root_opt) = discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
-        if root_opt.is_none() {
-            return Ok(None);
-        }
-    }
-
-    let mut known_nodes: BTreeSet<String> =
-        if ctx.using_cached_session && !propfind_nodes.is_empty() {
-            let mut set = propfind_nodes.clone();
-            set.insert(local_node_id.clone());
-            set
-        } else {
-            let (mut from_root, remote_manifest_nodes) =
-                discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
-            from_root.extend(propfind_nodes.iter().cloned());
-            from_root.insert(local_node_id.clone());
-            if remote_manifest_nodes.as_ref() != Some(&from_root) {
-                save_root_manifest_cached(
-                    ctx.transport,
-                    master_key,
-                    &from_root,
-                    &mut cache.persisted.dirs_ensured,
-                )?;
+    let listing = ctx.transport.list_complete_directory("nodes")?;
+    let using_registry = listing.is_none();
+    let mut remote_meta_by_node = BTreeMap::new();
+    let known_nodes = if let Some(entries) = listing {
+        let names = engine_registry::listed_nodes(&entries);
+        for entry in entries {
+            if let Some(stem) = entry.name.strip_suffix(".cxs")
+                && is_safe_node_id(stem)
+            {
+                remote_meta_by_node.insert(
+                    stem.to_owned(),
+                    CachedNodeFingerprint {
+                        etag: entry.etag,
+                        last_modified: entry.last_modified,
+                        content_length: entry.content_length,
+                    },
+                );
             }
-            cache.persisted.root_manifest_synced = true;
-            need_root_manifest_reconcile = false;
-            from_root
-        };
-
-    if need_root_manifest_reconcile && !ctx.using_cached_session {
-        let (mut from_root, remote_manifest_nodes) =
-            discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
-        from_root.extend(known_nodes.iter().cloned());
-        from_root.insert(local_node_id.clone());
-        if remote_manifest_nodes.as_ref() != Some(&from_root) {
-            save_root_manifest_cached(
-                ctx.transport,
-                master_key,
-                &from_root,
-                &mut cache.persisted.dirs_ensured,
-            )?;
         }
-        known_nodes = from_root;
-        cache.persisted.root_manifest_synced = true;
-    } else if !propfind_nodes.is_empty() && !propfind_nodes.is_subset(&cache.persisted.known_nodes)
-    {
-        cache
-            .persisted
-            .known_nodes
-            .extend(known_nodes.iter().cloned());
+        if names.is_empty() {
+            if ctx.using_cached_session && !cache.persisted.known_nodes.is_empty() {
+                return Ok(None);
+            }
+            if engine_registry::empty_listing_conflicts(ctx.transport, master_key)? {
+                return Err(SyncError::RootDiscoveryUnavailable);
+            }
+        }
+        names
     } else {
-        cache.persisted.known_nodes.insert(local_node_id.clone());
-    }
-
+        engine_registry::fallback_nodes(ctx.transport, master_key)?
+    };
+    cache.persisted.known_nodes.clone_from(&known_nodes);
     Ok(Some(PeerDiscoveryOutcome {
         known_nodes,
         remote_meta_by_node,
+        using_registry,
     }))
 }
 
