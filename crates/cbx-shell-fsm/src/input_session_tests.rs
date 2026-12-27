@@ -1,4 +1,7 @@
-use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent, ShortcutAction};
+use cbx_domain::{
+    ClipboardWatchMode, ForegroundWindowToken, PassivePanelKeyEvent, PlatformCapabilities,
+    ShortcutAction,
+};
 
 use super::*;
 
@@ -7,6 +10,65 @@ const POLICY: SessionPolicy = SessionPolicy {
     foreground_window_capture: true,
 };
 const ANCHOR: ForegroundWindowToken = ForegroundWindowToken(0x42);
+
+#[test]
+fn explicit_panel_summons_activate_when_the_platform_cannot_receive_passive_input() {
+    let scenarios = [
+        (PlatformCapabilities::linux_x11(), SummonKind::Active),
+        (
+            PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable),
+            SummonKind::Active,
+        ),
+        (PlatformCapabilities::windows_desktop(), SummonKind::Passive),
+        (PlatformCapabilities::macos_cocoa(true), SummonKind::Passive),
+    ];
+    for (caps, expected) in scenarios {
+        let kind = SummonKind::for_panel(&caps, false, false);
+        assert_eq!(kind, expected);
+        assert_eq!(
+            SummonKind::for_panel(&caps, true, false),
+            SummonKind::Active
+        );
+
+        assert_eq!(SummonKind::for_panel(&caps, true, true), SummonKind::Active);
+        let mut session = InputSession::new(SessionPolicy {
+            passive_capture: caps.supports_passive_overlay_key_hook(),
+            foreground_window_capture: caps.foreground_window_capture,
+        });
+        let effects = session.step(InputEvent::Summon {
+            kind,
+            anchor: Some(ANCHOR),
+        });
+        assert!(effects.contains(&InputEffect::Show {
+            session: session.current_session(),
+            activate: expected == SummonKind::Active,
+        }));
+        assert_eq!(
+            session.is_capture_armed(),
+            caps.supports_passive_overlay_key_hook()
+        );
+        if expected == SummonKind::Active {
+            assert_eq!(session.panel_focus_mode(), PanelFocusMode::ActiveInput);
+            let _ = session.step(InputEvent::Shown {
+                session: session.current_session(),
+            });
+            let _ = focus(&mut session);
+            assert!(matches!(session.phase(), InputPhase::Editing { .. }));
+        }
+
+        let kind = SummonKind::for_panel(&caps, false, true);
+        assert_eq!(kind, SummonKind::Hover);
+        let effects = session.step(InputEvent::Summon {
+            kind,
+            anchor: Some(ANCHOR),
+        });
+        assert!(effects.contains(&InputEffect::Show {
+            session: session.current_session(),
+            activate: false,
+        }));
+        assert!(effects.contains(&InputEffect::ClickActivation { activates: false }));
+    }
+}
 
 fn shown_passive() -> InputSession {
     let mut s = InputSession::new(POLICY);

@@ -768,9 +768,11 @@ impl AppWorkspaceView {
         let cfg = self.ports.config().snapshot_config();
         let platform = Arc::clone(&self.platform);
         let opening_settings = self.page == ActivePage::Settings;
+        let caps = static_capabilities();
+        let panel_summon = SummonKind::for_panel(caps, opening_settings, from_hover);
         let use_passive_key_hook =
-            !opening_settings && static_capabilities().supports_passive_overlay_key_hook();
-        let summon_kind = summon.then(|| expand_summon_kind(opening_settings, from_hover));
+            panel_summon != SummonKind::Active && caps.supports_passive_overlay_key_hook();
+        let summon_kind = summon.then_some(panel_summon);
         (self.on_action)(ShellAction::CapsuleExpandStarted {
             summon_kind,
             geom_token,
@@ -893,7 +895,7 @@ impl AppWorkspaceView {
                 .read_with(cx, |ws, _| ws.geom_gen == geom_token)
                 .unwrap_or(false);
             if still_active {
-                if opening_settings {
+                if panel_summon == SummonKind::Active {
                     platform
                         .window_frame
                         .bring_main_window_to_front(keep_topmost);
@@ -1092,14 +1094,3 @@ impl AppWorkspaceView {
 #[cfg(test)]
 #[path = "capsule_morph_tests.rs"]
 mod tests;
-
-/// Summon kind for an expansion the view starts on its own.
-pub(crate) const fn expand_summon_kind(opening_settings: bool, from_hover: bool) -> SummonKind {
-    if opening_settings {
-        SummonKind::Active
-    } else if from_hover {
-        SummonKind::Hover
-    } else {
-        SummonKind::Passive
-    }
-}

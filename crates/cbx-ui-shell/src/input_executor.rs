@@ -116,6 +116,18 @@ impl ShellController {
                 .commit_passive_overlay_visible(self.passive_epoch, self.main_native_handle);
         }
         self.run_input(InputEvent::Shown { session }, cx);
+        if matches!(self.input.phase(), InputPhase::Activating { .. })
+            && self.current_panel_owns_focus(cx)
+        {
+            self.awaiting_initial_focus = false;
+            self.run_input(
+                InputEvent::OwnFocus {
+                    session,
+                    gained: true,
+                },
+                cx,
+            );
+        }
     }
 
     /// Whether the platform confirms the panel owns OS keyboard focus when GPUI activates it.
@@ -150,16 +162,7 @@ impl ShellController {
         {
             return;
         }
-        let window_active = self
-            .active_window
-            .as_ref()
-            .and_then(|(handle, _)| {
-                handle
-                    .update(cx, |_, window, _| window.is_window_active())
-                    .ok()
-            })
-            .unwrap_or(false);
-        let gained = self.is_panel_foreground_eligible(window_active);
+        let gained = self.current_panel_owns_focus(cx);
         let event = if gained {
             InputEvent::OwnFocus {
                 session,
@@ -169,6 +172,19 @@ impl ShellController {
             InputEvent::ActivationFailed { session }
         };
         self.run_input(event, cx);
+    }
+
+    fn current_panel_owns_focus(&self, cx: &mut App) -> bool {
+        let window_active = self
+            .active_window
+            .as_ref()
+            .and_then(|(handle, _)| {
+                handle
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .ok()
+            })
+            .unwrap_or(false);
+        self.is_panel_foreground_eligible(window_active)
     }
 
     /// Schedules placement and show of the main window and reports back stamped with the active

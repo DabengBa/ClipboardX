@@ -185,7 +185,11 @@ impl ShellController {
         let hide_capture = cfg.portable.hide_from_screen_capture;
         let currently_on_settings = view.read(cx).is_on_settings();
         self.summon_input(
-            summon_kind(req.open_settings_immediately || currently_on_settings),
+            SummonKind::for_panel(
+                env.caps,
+                req.open_settings_immediately || currently_on_settings,
+                false,
+            ),
             cx,
         );
         let focus_mode = self.panel_focus_mode();
@@ -371,13 +375,17 @@ impl ShellController {
 
     /// Opens the first borderless floating window and defers placement until the view exists.
     fn open_fresh_window(&mut self, req: &PanelOpenRequest, env: &PanelOpenEnv, cx: &mut App) {
+        let caps = env.caps;
         if self.main_window_opening {
             if !req.start_in_capsule {
                 if self.pending_open_standby {
                     self.ports.engine().set_ui_visible(true);
                     self.ports.sync().notify_panel_summoned_for_sync();
                 }
-                self.summon_input(summon_kind(req.open_settings_immediately), cx);
+                self.summon_input(
+                    SummonKind::for_panel(caps, req.open_settings_immediately, false),
+                    cx,
+                );
             }
             self.pending_open_target = (req.settings_target, req.cursor_summon_override);
             self.pending_open_standby = req.start_in_capsule;
@@ -385,13 +393,15 @@ impl ShellController {
         }
 
         let platform = Arc::clone(&env.platform);
-        let caps = env.caps;
         let cfg = &env.cfg;
         if !req.start_in_capsule {
             self.ports.capture().remember_foreground_window();
             self.ports.engine().set_ui_visible(true);
             self.ports.sync().notify_panel_summoned_for_sync();
-            self.summon_input(summon_kind(req.open_settings_immediately), cx);
+            self.summon_input(
+                SummonKind::for_panel(caps, req.open_settings_immediately, false),
+                cx,
+            );
         } else {
             self.ports.engine().set_ui_visible(false);
         }
@@ -735,15 +745,6 @@ impl ShellController {
             has_anchor: self.passive_anchor_target().is_some(),
             focused,
         });
-    }
-}
-
-/// Settings targets need real keyboard focus; every other summon starts passive.
-const fn summon_kind(opening_settings: bool) -> SummonKind {
-    if opening_settings {
-        SummonKind::Active
-    } else {
-        SummonKind::Passive
     }
 }
 
