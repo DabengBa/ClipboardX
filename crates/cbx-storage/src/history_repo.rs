@@ -103,7 +103,13 @@ pub struct HistoryStore {
 
 /// Zero-cost borrowed repository view for clip rows, multi-format records, ordering, and queries.
 #[derive(Clone, Copy)]
-pub struct ClipRepo<'a>(pub(crate) &'a HistoryStore);
+pub struct ClipRepo<'a>(
+    pub(crate) &'a HistoryStore,
+    pub(crate) Option<&'a SearchProgress>,
+);
+
+/// Callback polled by SQLite during an interruptible history read.
+pub type SearchProgress = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Zero-cost borrowed repository view for user-defined groups and `#tag` taxonomy records.
 #[derive(Clone, Copy)]
@@ -217,6 +223,7 @@ impl HistoryStore {
             })?;
 
         migrate_history_db(&conn, blobs.as_ref())?;
+        crate::history_queries::register_search_functions(&conn)?;
 
         let hlc = Arc::new(HlcClock::default());
         seed_hlc_from_existing_records(&conn, &hlc);
@@ -282,7 +289,7 @@ impl HistoryStore {
     /// Returns the aggregate repository view for clip rows, formats, pinning, and queries.
     #[inline]
     pub fn clips(&self) -> ClipRepo<'_> {
-        ClipRepo(self)
+        ClipRepo(self, None)
     }
 
     /// Returns the aggregate repository view for custom groups and `#tag` assignments.

@@ -10,6 +10,122 @@ use crate::history_repo::NewClipRecord;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn regex_query_preserves_fields_order_and_case_and_removes_cancelled_matcher() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDirGuard::new("regex_fields_scope")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    store.lock_conn()?.execute_batch(
+        "WITH RECURSIVE entries(id) AS (
+            VALUES (1) UNION ALL SELECT id + 1 FROM entries WHERE id < 10000
+        )
+        INSERT INTO clip_items (
+            id, content_hash, kind, preview_text, search_text, alias, ocr_text,
+            derived_text, is_pinned, pin_order, created_at, updated_at
+        )
+        SELECT id, 'regex-fields-' || id, 'text',
+            CASE WHEN id=2 THEN 'Needle' ELSE 'unrelated' END,
+            CASE WHEN id=3 THEN 'Needle' ELSE 'unrelated' END,
+            CASE WHEN id=1 THEN 'Needle' WHEN id=6 THEN 'needle' ELSE '' END,
+            CASE WHEN id=4 THEN 'Needle' ELSE '' END,
+            CASE WHEN id=5 THEN 'Needle' END,
+            CASE WHEN id=1 THEN 1 ELSE 0 END, CASE WHEN id=1 THEN 1 END, id, id
+        FROM entries;",
+    )?;
+    let spec = ColdSearchQuery {
+        tab: FilterTab::All,
+        group_id: None,
+        free_text: "",
+        tag_filters: &[],
+        app_filter: None,
+        exclude_favorites: false,
+        limit: 5,
+    };
+    let ids = |rows: Vec<SearchCandidate>| {
+        rows.into_iter()
+            .map(|candidate| candidate.summary.id.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(store.clips().query_regex_candidates(spec, "^Needle$")?),
+        [1, 5, 4, 3, 2]
+    );
+    assert_eq!(
+        ids(store.clips().query_regex_candidates(spec, "^needle$")?),
+        [6]
+    );
+    assert_eq!(
+        ids(store
+            .clips()
+            .query_regex_candidates(ColdSearchQuery { limit: 2, ..spec }, "(?i)^needle$")?),
+        [1, 6]
+    );
+
+    let polls = AtomicUsize::new(0);
+    let progress: crate::SearchProgress =
+        Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) > 0);
+    assert!(matches!(
+        store
+            .clips()
+            .with_search_progress(&progress)
+            .query_regex_candidates(spec, "no-such-value"),
+        Err(StorageError::QueryInterrupted)
+    ));
+    assert!(
+        store
+            .lock_conn()?
+            .prepare("SELECT cbx_history_regex('', '', '', '', '')")
+            .is_err()
+    );
+    assert_eq!(
+        ids(store.clips().query_regex_candidates(spec, "^needle$")?),
+        [6]
+    );
+    assert!(store.clips().query_regex_candidates(spec, "[")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unicode_ranked_query_plan_streams_rows_without_global_sort() -> TestResult {
+    let dir = TempDirGuard::new("unicode_rank_plan")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let tags = vec![vec!["équipe".to_owned()]];
+    let filters = direct_candidate_predicates(ColdSearchQuery {
+        tab: FilterTab::All,
+        group_id: None,
+        free_text: "équipe",
+        tag_filters: &tags,
+        app_filter: Some("éditeur"),
+        exclude_favorites: false,
+        limit: 40,
+    });
+    let sql = ranked_direct_candidate_sql(&filters);
+    let conn = store.lock_conn()?;
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let details = stmt
+        .query_map(rusqlite::params_from_iter(&filters.bind_vals), |row| {
+            Ok((row.get::<_, i64>(1)?, row.get::<_, String>(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (parent, detail) in &details {
+        eprintln!("P10_RANK_PLAN parent={parent} {detail}");
+    }
+    assert!(
+        details
+            .iter()
+            .any(|(parent, detail)| *parent == 0 && detail.starts_with("SCALAR SUBQUERY"))
+    );
+    assert!(
+        !details
+            .iter()
+            .any(|(parent, detail)| *parent == 0 && detail.contains("TEMP B-TREE FOR ORDER BY"))
+    );
+    Ok(())
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }

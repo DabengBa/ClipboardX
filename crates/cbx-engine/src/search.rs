@@ -10,7 +10,6 @@ use cbx_domain::{ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use cbx_storage::SearchCandidate;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use regex::Regex;
 
 use crate::search_match::{
     all_tokens_ascii_subsequence_ci, compute_active_app_boost_fast, contains_ci, eq_ci,
@@ -162,6 +161,39 @@ pub fn filter_and_rank_candidate_refs_top_k(
     ctx: SearchContext<'_>,
     limit: usize,
 ) -> Vec<ClipSummary> {
+    rank_candidate_refs_top_k(candidates, parsed, ctx, limit)
+        .into_iter()
+        .map(|entry| entry.summary)
+        .collect()
+}
+
+pub(crate) struct RankedSummary {
+    score: i64,
+    pub(crate) summary: ClipSummary,
+}
+
+pub(crate) fn compare_ranked_summaries(a: &RankedSummary, b: &RankedSummary) -> std::cmp::Ordering {
+    compare_search_rank(&a.summary, a.score, &b.summary, b.score)
+}
+
+fn compare_search_rank(
+    a: &ClipSummary,
+    a_score: i64,
+    b: &ClipSummary,
+    b_score: i64,
+) -> std::cmp::Ordering {
+    compare_pin_order(a, b)
+        .then_with(|| b_score.cmp(&a_score))
+        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        .then_with(|| b.id.0.cmp(&a.id.0))
+}
+
+pub(crate) fn rank_candidate_refs_top_k(
+    candidates: &[&SearchCandidate],
+    parsed: &ParsedQuery,
+    ctx: SearchContext<'_>,
+    limit: usize,
+) -> Vec<RankedSummary> {
     if limit == 0 || candidates.is_empty() {
         return Vec::new();
     }
@@ -175,9 +207,7 @@ pub fn filter_and_rank_candidate_refs_top_k(
     if parsed.free_text.is_empty() {
         let cmp = |a: &(&SearchCandidate, SnippetSource<'_>),
                    b: &(&SearchCandidate, SnippetSource<'_>)| {
-            compare_pin_order(&a.0.summary, &b.0.summary)
-                .then_with(|| b.0.summary.updated_at_ms.cmp(&a.0.summary.updated_at_ms))
-                .then_with(|| b.0.summary.id.0.cmp(&a.0.summary.id.0))
+            compare_search_rank(&a.0.summary, 0, &b.0.summary, 0)
         };
         if filtered.len() > limit {
             filtered.select_nth_unstable_by(limit, cmp);
@@ -186,7 +216,10 @@ pub fn filter_and_rank_candidate_refs_top_k(
         filtered.sort_unstable_by(cmp);
         return filtered
             .into_iter()
-            .map(|(cand, snippet)| materialize_summary(cand, snippet))
+            .map(|(cand, snippet)| RankedSummary {
+                score: 0,
+                summary: materialize_summary(cand, snippet),
+            })
             .collect();
     }
 
@@ -321,15 +354,7 @@ pub fn filter_and_rank_candidate_refs_top_k(
     );
 
     let cmp = |a: &ScoredCandidateRef<'_>, b: &ScoredCandidateRef<'_>| {
-        compare_pin_order(&a.cand.summary, &b.cand.summary)
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| {
-                b.cand
-                    .summary
-                    .updated_at_ms
-                    .cmp(&a.cand.summary.updated_at_ms)
-            })
-            .then_with(|| b.cand.summary.id.0.cmp(&a.cand.summary.id.0))
+        compare_search_rank(&a.cand.summary, a.score, &b.cand.summary, b.score)
     };
 
     if scored.len() > limit {
@@ -340,7 +365,10 @@ pub fn filter_and_rank_candidate_refs_top_k(
 
     scored
         .into_iter()
-        .map(|entry| materialize_summary(entry.cand, entry.snippet))
+        .map(|entry| RankedSummary {
+            score: entry.score,
+            summary: materialize_summary(entry.cand, entry.snippet),
+        })
         .collect()
 }
 
@@ -779,18 +807,6 @@ pub(crate) fn write_fuzzy_haystack_into(cand: &SearchCandidate, out: &mut String
     for tag in &cand.summary.tags {
         push_part(out, tag);
     }
-}
-
-pub(crate) fn regex_matches_candidate(re: &Regex, cand: &SearchCandidate) -> bool {
-    re.is_match(&cand.summary.alias)
-        || re.is_match(&cand.summary.preview_text)
-        || re.is_match(&cand.summary.ocr_text)
-        || re.is_match(&cand.search_text)
-        || cand
-            .summary
-            .derived_text
-            .as_deref()
-            .is_some_and(|d| re.is_match(d))
 }
 
 fn compare_pin_order(a: &ClipSummary, b: &ClipSummary) -> std::cmp::Ordering {

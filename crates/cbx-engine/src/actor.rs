@@ -5,13 +5,14 @@ use cbx_domain::{
     BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
     CommandId, CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand,
     DeleteItemSummary, DeleteVaultEntryCommand, DeletedClipSnapshot, FirstScreenProjection,
-    PinItemCommand, ProjectionHealth, ProjectionRevision, QueryOutcome, QueryRejectReason,
-    QueryRequest, RenderSnapshot, RestoreDeletedBatchCommand, SyncApplyReceipt, UndoCaptureBudget,
-    UpdateItemTextCommand, UpdateVaultEntryCommand, ViewFilterState, WriteOutcome,
-    WriteRejectReason,
+    PinItemCommand, ProjectionHealth, ProjectionRevision, QueryGeneration, QueryOutcome,
+    QueryRejectReason, QueryRequest, RenderSnapshot, RestoreDeletedBatchCommand, SyncApplyReceipt,
+    UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand, ViewFilterState,
+    WriteOutcome, WriteRejectReason,
 };
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -341,9 +342,34 @@ impl CoreEngineActor {
     /// Executes a normalized [`QueryRequest`] on the single-writer engine and returns an explicit
     /// terminal [`QueryOutcome`] distinguishing enqueue rejection from compute failure.
     pub fn execute_query(&self, request: QueryRequest) -> QueryOutcome {
+        self.execute_query_while_current(request, None)
+    }
+
+    /// Executes a query only while its generation remains current for this view.
+    pub fn execute_query_while_current(
+        &self,
+        request: QueryRequest,
+        latest: Option<Arc<AtomicU64>>,
+    ) -> QueryOutcome {
+        let generation = request.query_gen.0;
+        let superseded = || {
+            latest
+                .as_ref()
+                .map(|latest| latest.load(Ordering::Acquire))
+                .filter(|&new| new > generation)
+                .map(|new| QueryOutcome::Stale {
+                    superseded_by: QueryGeneration(new),
+                })
+        };
+        let revoked = crate::engine::query_epoch_guard(&request);
+        let invalidated = || revoked(self.snapshot.gate().current_epochs()).or_else(superseded);
+        if let Some(outcome) = invalidated() {
+            return outcome;
+        }
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         let cancel_gen = self.accounting.current_cancel_generation();
         let estimated_bytes = request.filter.search_query.len().saturating_add(128);
+        let task_generation = latest.clone();
         let send_res = self.accounting.try_enqueue(
             &self.work_tx,
             WorkEnvelope {
@@ -351,7 +377,8 @@ impl CoreEngineActor {
                 estimated_bytes,
                 cancel_gen,
                 task: Box::new(move |engine, reservation| {
-                    let outcome = engine.execute_query(&request);
+                    let outcome =
+                        engine.execute_query_with_generation(&request, task_generation.as_ref());
                     drop(request);
                     if reservation.reply(reply_tx, outcome).is_err() {
                         tracing::debug!("history query caller dropped before reply");
@@ -360,6 +387,9 @@ impl CoreEngineActor {
             },
         );
         if let Err(reject) = send_res {
+            if let Some(outcome) = invalidated() {
+                return outcome;
+            }
             let reason = match reject {
                 EnqueueReject::QueueFull | EnqueueReject::ByteBudgetExceeded => {
                     QueryRejectReason::QueueFull
@@ -369,10 +399,11 @@ impl CoreEngineActor {
             return QueryOutcome::RejectedNotEnqueued { reason };
         }
         match reply_rx.recv() {
+            Ok(outcome @ QueryOutcome::Applied(_)) => invalidated().unwrap_or(outcome),
             Ok(outcome) => outcome,
-            Err(_) => QueryOutcome::ComputeFailed {
+            Err(_) => invalidated().unwrap_or_else(|| QueryOutcome::ComputeFailed {
                 message: "history engine query channel closed before reply".to_owned(),
-            },
+            }),
         }
     }
 

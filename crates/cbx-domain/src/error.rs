@@ -181,6 +181,9 @@ pub enum StorageError {
     #[error("database error: {0}")]
     Database(ErrorDetail),
 
+    #[error("history query interrupted")]
+    QueryInterrupted,
+
     #[error("database commit outcome uncertain: {0}")]
     CommitUncertain(ErrorDetail),
 
@@ -247,7 +250,7 @@ impl StorageError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::Keyring(_) => ErrorCode::Keyring,
-            Self::Database(_) => ErrorCode::Database,
+            Self::Database(_) | Self::QueryInterrupted => ErrorCode::Database,
             Self::CommitUncertain(_) => ErrorCode::CommitUncertain,
             Self::Crypto(_) => ErrorCode::Crypto,
             Self::BlobIo(_) => ErrorCode::BlobIo,

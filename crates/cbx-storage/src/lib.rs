@@ -66,7 +66,7 @@ pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_a
 pub use history_queries::{ColdSearchQuery, SearchCandidate, estimate_search_candidate_bytes};
 pub use history_repo::{
     ClipRepo, HistoryStore, ImportClipOptions, NewClipRecord, RetentionRepo,
-    SQLITE3_PLAINTEXT_HEADER, SyncOplogRepo, TaxonomyRepo,
+    SQLITE3_PLAINTEXT_HEADER, SearchProgress, SyncOplogRepo, TaxonomyRepo,
 };
 pub use history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,

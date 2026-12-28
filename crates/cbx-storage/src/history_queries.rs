@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, StorageError,
 };
+use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::history_formats::load_format_descriptors_conn;
@@ -59,6 +60,21 @@ pub struct ColdSearchQuery<'a> {
     pub limit: usize,
 }
 
+impl ColdSearchQuery<'_> {
+    pub fn requires_unicode_folding(&self) -> bool {
+        self.free_text
+            .split_whitespace()
+            .take(8)
+            .any(has_non_ascii_cased_char)
+            || self.app_filter.is_some_and(has_non_ascii_cased_char)
+            || self
+                .tag_filters
+                .iter()
+                .flatten()
+                .any(|tag| has_non_ascii_cased_char(tag))
+    }
+}
+
 const CANDIDATE_EXTRA_COLUMNS: &str =
     "c.search_text, c.pinyin_index, c.paste_count, c.last_pasted_at, c.paste_apps_json";
 const ACTIVE_ORDER_BY: &str =
@@ -78,22 +94,70 @@ where
 {
     let mut stmt = conn
         .prepare(sql)
-        .map_err(|err| StorageError::database(format!("prepare {context} failed: {err}")))?;
+        .map_err(|err| search_sql_error(err, context))?;
     let rows = stmt
         .query_map(params, map_row)
-        .map_err(|err| StorageError::database(format!("execute {context} failed: {err}")))?;
+        .map_err(|err| search_sql_error(err, context))?;
     let mut out = Vec::with_capacity(capacity_hint);
     for row in rows {
-        out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
+        out.push(row.map_err(|err| search_sql_error(err, context))?);
     }
     Ok(out)
+}
+
+fn search_sql_error(err: rusqlite::Error, context: &str) -> StorageError {
+    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        StorageError::QueryInterrupted
+    } else {
+        StorageError::database(format!("{context} failed: {err}"))
+    }
+}
+
+struct SearchProgressGuard<'a>(&'a mut Connection);
+
+impl Drop for SearchProgressGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.progress_handler(0, None::<fn() -> bool>) {
+            tracing::error!(%err, "failed to remove SQLite search progress handler");
+        }
+    }
+}
+
+impl<'a> ClipRepo<'a> {
+    /// Attach a cancellation check only to repository search statements.
+    pub fn with_search_progress(mut self, check: &'a crate::history_repo::SearchProgress) -> Self {
+        self.1 = Some(check);
+        self
+    }
+
+    pub fn check_search_progress(&self) -> Result<(), StorageError> {
+        if self.1.is_some_and(|check| check()) {
+            Err(StorageError::QueryInterrupted)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_search<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let Some(check) = self.1 else {
+            return read(&conn);
+        };
+        self.check_search_progress()?;
+        let check = std::sync::Arc::clone(check);
+        conn.progress_handler(1_000, Some(move || check()))
+            .map_err(|err| search_sql_error(err, "install history search progress handler"))?;
+        let guard = SearchProgressGuard(&mut conn);
+        read(guard.0)
+    }
 }
 
 struct PreparedStructuralFilters {
     clauses: Vec<String>,
     bind_vals: Vec<rusqlite::types::Value>,
-    unicode_tag_groups: Vec<Vec<String>>,
-    unicode_app_lower: Option<String>,
 }
 
 impl PreparedStructuralFilters {
@@ -108,42 +172,75 @@ impl PreparedStructuralFilters {
             &mut bind_vals,
         );
 
-        let mut unicode_tag_groups = Vec::new();
-        append_tag_filter_clauses(
-            spec.tag_filters,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_tag_groups,
-        );
+        append_tag_filter_clauses(spec.tag_filters, &mut clauses, &mut bind_vals);
+        append_app_filter_clause(spec.app_filter, &mut clauses, &mut bind_vals);
 
-        let mut unicode_app_lower = None;
-        append_app_filter_clause(
-            spec.app_filter,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_app_lower,
-        );
-
-        Self {
-            clauses,
-            bind_vals,
-            unicode_tag_groups,
-            unicode_app_lower,
-        }
+        Self { clauses, bind_vals }
     }
+}
 
-    fn matches_unicode_post_filters(&self, cand: &SearchCandidate) -> bool {
-        if let Some(ref app_sub) = self.unicode_app_lower
-            && !cand
-                .summary
-                .source_app_name
-                .as_deref()
-                .is_some_and(|n| n.to_lowercase().contains(app_sub))
+pub(crate) fn register_search_functions(conn: &Connection) -> Result<(), StorageError> {
+    let flags = search_function_flags();
+    conn.create_scalar_function("cbx_unicode_lower", 1, flags, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .map(|text| text.to_lowercase()))
+    })
+    .map_err(|err| search_sql_error(err, "register history search lower"))?;
+    conn.create_scalar_function("cbx_unicode_contains", 2, flags, |ctx| {
+        let needle = ctx
+            .get_raw(1)
+            .as_str()
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        let haystack = ctx
+            .get_raw(0)
+            .as_str_or_null()
+            .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+        Ok(haystack.is_some_and(|haystack| {
+            if needle.is_empty() {
+                true
+            } else if haystack.is_ascii() {
+                needle.is_ascii()
+                    && haystack
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+            } else {
+                haystack.to_lowercase().contains(needle)
+            }
+        }))
+    })
+    .map_err(|err| search_sql_error(err, "register history search contains"))
+}
+
+fn search_function_flags() -> FunctionFlags {
+    FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY
+}
+
+fn optional_search_text<'a>(
+    ctx: &'a Context<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<&'a str>> {
+    ctx.get_raw(index)
+        .as_str_or_null()
+        .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))
+}
+
+const REGEX_SEARCH_FUNCTION: &str = "cbx_history_regex";
+const REGEX_SEARCH_FIELDS: i32 = 5;
+
+struct SearchRegexGuard<'a>(&'a Connection);
+
+impl Drop for SearchRegexGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self
+            .0
+            .remove_function(REGEX_SEARCH_FUNCTION, REGEX_SEARCH_FIELDS)
         {
-            return false;
+            tracing::error!(%err, "failed to remove SQLite history regex function");
         }
-        self.unicode_tag_groups.is_empty()
-            || candidate_matches_unicode_tag_groups(cand, &self.unicode_tag_groups)
     }
 }
 
@@ -280,7 +377,6 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
         let mut clauses = Vec::new();
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
         append_base_filter_clauses(
@@ -302,14 +398,16 @@ impl ClipRepo<'_> {
              {ACTIVE_ORDER_BY}
              LIMIT ?{limit_idx}"
         );
-        collect_mapped_rows(
-            &conn,
-            &sql,
-            rusqlite::params_from_iter(bind_vals),
-            "summary_rows_only",
-            0,
-            map_summary_row,
-        )
+        self.read_search(|conn| {
+            collect_mapped_rows(
+                conn,
+                &sql,
+                rusqlite::params_from_iter(bind_vals),
+                "summary_rows_only",
+                0,
+                map_summary_row,
+            )
+        })
     }
 
     /// Loads `search_text` payloads for a batch of active item IDs to restore clean previews
@@ -504,8 +602,7 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
         spec.free_text = spec.free_text.trim();
-        let conn = self.lock_conn()?;
-        self.run_candidate_query(&conn, spec)
+        self.read_search(|conn| self.run_candidate_query(conn, spec))
     }
 
     /// Streams all active candidates matching SQL-pushed structural filters (`tab`, `group_id`,
@@ -520,7 +617,6 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
 
-        let conn = self.lock_conn()?;
         let filters = PreparedStructuralFilters::from_spec(spec);
         let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
         let sql = format!(
@@ -530,27 +626,75 @@ impl ClipRepo<'_> {
              {ACTIVE_ORDER_BY}"
         );
 
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|err| StorageError::database(format!("prepare scan query failed: {err}")))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params_from_iter(filters.bind_vals.iter()),
-                map_search_candidate_row,
-            )
-            .map_err(|err| StorageError::database(format!("execute scan query failed: {err}")))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let cand = row.map_err(|err| StorageError::database(err.to_string()))?;
-            if filters.matches_unicode_post_filters(&cand) && predicate(&cand) {
-                out.push(cand);
-                if out.len() >= spec.limit {
-                    break;
+        self.read_search(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|err| search_sql_error(err, "prepare candidate scan"))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(filters.bind_vals.iter()),
+                    map_search_candidate_row,
+                )
+                .map_err(|err| search_sql_error(err, "execute candidate scan"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let cand = row.map_err(|err| search_sql_error(err, "read candidate scan"))?;
+                self.check_search_progress()?;
+                if predicate(&cand) {
+                    out.push(cand);
+                    if out.len() >= spec.limit {
+                        break;
+                    }
                 }
             }
+            Ok(out)
+        })
+    }
+
+    /// Select the first matching regex candidates in timeline order without materializing misses.
+    pub fn query_regex_candidates(
+        &self,
+        spec: ColdSearchQuery<'_>,
+        pattern: &str,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
+        if spec.tab == FilterTab::Accounts || spec.limit == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let Some(regex) = cbx_content::compile_safe_regex(pattern) else {
+            return Ok(Vec::new());
+        };
+        let mut filters = PreparedStructuralFilters::from_spec(spec);
+        filters.clauses.push(format!(
+            "{REGEX_SEARCH_FUNCTION}(c.alias, c.preview_text, c.ocr_text, c.search_text, c.derived_text)"
+        ));
+        let (sql, bind_vals) = ordered_candidate_query(filters, spec.limit);
+        self.read_search(|conn| {
+            conn.create_scalar_function(
+                REGEX_SEARCH_FUNCTION,
+                REGEX_SEARCH_FIELDS,
+                search_function_flags(),
+                move |ctx| {
+                    for index in 0..ctx.len() {
+                        if optional_search_text(ctx, index)?
+                            .is_some_and(|text| regex.is_match(text))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                },
+            )
+            .map_err(|err| search_sql_error(err, "register history regex"))?;
+            let guard = SearchRegexGuard(conn);
+            collect_mapped_rows(
+                guard.0,
+                &sql,
+                rusqlite::params_from_iter(bind_vals),
+                "regex search candidates",
+                0,
+                map_search_candidate_row,
+            )
+        })
     }
 
     fn run_candidate_query(
@@ -558,138 +702,121 @@ impl ClipRepo<'_> {
         conn: &Connection,
         spec: ColdSearchQuery<'_>,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        let mut filters = PreparedStructuralFilters::from_spec(spec);
-        let trimmed_query = spec.free_text;
-        let mut unicode_tokens_lower: Vec<String> = Vec::new();
-        if !trimmed_query.is_empty() {
-            let tokens: Vec<&str> = trimmed_query
-                .split_whitespace()
-                .filter(|t| !t.is_empty())
-                .take(8)
-                .collect();
-
-            let has_unicode_case_folding = tokens.iter().any(|t| has_non_ascii_cased_char(t));
-            if has_unicode_case_folding {
-                // SQLite `LIKE` is ASCII-only case-insensitive: keep SQL pre-filtering for tokens
-                // without non-ASCII cased letters, and filter non-ASCII cased tokens in Rust using
-                // full Unicode `.to_lowercase()` so queries like `Ä`/`É`/`Привет` never miss rows.
-                let mut ascii_like_clauses = Vec::new();
-                for tok in &tokens {
-                    if has_non_ascii_cased_char(tok) {
-                        unicode_tokens_lower.push(tok.to_lowercase());
-                    } else {
-                        ascii_like_clauses
-                            .push(build_single_token_like_clause(tok, &mut filters.bind_vals));
-                    }
-                }
-                if !ascii_like_clauses.is_empty() {
-                    filters
-                        .clauses
-                        .push(format!("({})", ascii_like_clauses.join(" AND ")));
-                }
-            } else {
-                let mut token_like_clauses = Vec::with_capacity(tokens.len());
-                for tok in &tokens {
-                    token_like_clauses
-                        .push(build_single_token_like_clause(tok, &mut filters.bind_vals));
-                }
-                let combined_like = token_like_clauses.join(" AND ");
-
-                if let Some(fts_expr) = build_fts5_match_expr(&tokens) {
-                    filters
-                        .bind_vals
-                        .push(rusqlite::types::Value::Text(fts_expr));
-                    let fts_idx = filters.bind_vals.len();
-                    filters.clauses.push(format!(
-                        "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined_like}))"
-                    ));
-                } else if !combined_like.is_empty() {
-                    filters.clauses.push(format!("({combined_like})"));
-                }
-            }
-        }
-
-        let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
-        let needs_rust_post_filter = !unicode_tokens_lower.is_empty()
-            || !filters.unicode_tag_groups.is_empty()
-            || filters.unicode_app_lower.is_some();
-        if !needs_rust_post_filter {
-            filters.bind_vals.push(rusqlite::types::Value::Integer(
-                i64::try_from(spec.limit).unwrap_or(i64::MAX),
-            ));
-            let limit_sql = format!("LIMIT ?{}", filters.bind_vals.len());
-            let sql = format!(
-                "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
-                 FROM clip_items c
-                 {where_sql}
-                 {ACTIVE_ORDER_BY}
-                 {limit_sql}"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| StorageError::database(format!("prepare query failed: {err}")))?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params_from_iter(filters.bind_vals.iter()),
-                    map_search_candidate_row,
-                )
-                .map_err(|err| StorageError::database(format!("execute query failed: {err}")))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
-            }
-            return Ok(out);
-        }
-
-        // Unicode case folding happens in Rust after the SQL prefilter. Run the query with a
-        // bounded, doubling overfetch window (never an unbounded table materialization) until
-        // either `spec.limit` post-filter matches are found or the candidate cap is reached. The
-        // original active ordering is preserved exactly by the SQL ORDER BY.
-        const POST_FILTER_MIN_WINDOW: usize = 512;
-        const POST_FILTER_MAX_WINDOW: usize = 32_768;
-        let mut window = spec
-            .limit
-            .clamp(POST_FILTER_MIN_WINDOW, POST_FILTER_MAX_WINDOW);
-        loop {
-            let sql = format!(
-                "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
-                 FROM clip_items c
-                 {where_sql}
-                 {ACTIVE_ORDER_BY}
-                 LIMIT {window}"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| StorageError::database(format!("prepare query failed: {err}")))?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params_from_iter(filters.bind_vals.iter()),
-                    map_search_candidate_row,
-                )
-                .map_err(|err| StorageError::database(format!("execute query failed: {err}")))?;
-            let mut out = Vec::new();
-            let mut scanned = 0usize;
-            for row in rows {
-                let cand = row.map_err(|err| StorageError::database(err.to_string()))?;
-                scanned += 1;
-                if filters.matches_unicode_post_filters(&cand)
-                    && (unicode_tokens_lower.is_empty()
-                        || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower))
-                {
-                    out.push(cand);
-                    if out.len() >= spec.limit {
-                        break;
-                    }
-                }
-            }
-            // Enough matches found, or the SQL side ran out of rows, or the bounded cap is hit.
-            if out.len() >= spec.limit || scanned < window || window >= POST_FILTER_MAX_WINDOW {
-                return Ok(out);
-            }
-            window = window.saturating_mul(2).min(POST_FILTER_MAX_WINDOW);
-        }
+        let (sql, bind_vals) =
+            ordered_candidate_query(direct_candidate_predicates(spec), spec.limit);
+        collect_mapped_rows(
+            conn,
+            &sql,
+            rusqlite::params_from_iter(bind_vals),
+            "direct search candidates",
+            0,
+            map_search_candidate_row,
+        )
     }
 
+    /// Streams direct matches and their shared latest activity time in one SQLite read snapshot.
+    /// The consumer must only compute in memory until the statement releases the connection.
+    pub fn visit_direct_rank_candidates(
+        &self,
+        mut spec: ColdSearchQuery<'_>,
+        mut visit: impl FnMut(SearchCandidate, i64),
+    ) -> Result<(), StorageError> {
+        if spec.tab == FilterTab::Accounts || spec.limit == 0 {
+            return Ok(());
+        }
+        spec.free_text = spec.free_text.trim();
+        let filters = direct_candidate_predicates(spec);
+        let sql = ranked_direct_candidate_sql(&filters);
+        self.read_search(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|err| search_sql_error(err, "prepare ranked search"))?;
+            let time_index = stmt.column_count() - 1;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(filters.bind_vals.iter()),
+                    |row| Ok((map_search_candidate_row(row)?, row.get(time_index)?)),
+                )
+                .map_err(|err| search_sql_error(err, "execute ranked search"))?;
+            for row in rows {
+                let (cand, latest_activity) =
+                    row.map_err(|err| search_sql_error(err, "read ranked search"))?;
+                self.check_search_progress()?;
+                visit(cand, latest_activity);
+            }
+            self.check_search_progress()
+        })
+    }
+}
+
+fn ordered_candidate_query(
+    mut filters: PreparedStructuralFilters,
+    limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
+    filters.bind_vals.push(rusqlite::types::Value::Integer(
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    ));
+    let limit_idx = filters.bind_vals.len();
+    let sql = format!(
+        "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
+         FROM clip_items c
+         {where_sql}
+         {ACTIVE_ORDER_BY}
+         LIMIT ?{limit_idx}"
+    );
+    (sql, filters.bind_vals)
+}
+
+fn ranked_direct_candidate_sql(filters: &PreparedStructuralFilters) -> String {
+    let predicate = filters.clauses.join(" AND ");
+    // Both SELECTs evaluate the same predicates against the same SQLite read snapshot.
+    format!(
+        "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS},
+            (SELECT MAX(MAX(c.updated_at, COALESCE(c.last_pasted_at, c.updated_at)))
+             FROM clip_items c WHERE {predicate})
+         FROM clip_items c WHERE {predicate}"
+    )
+}
+
+fn direct_candidate_predicates(spec: ColdSearchQuery<'_>) -> PreparedStructuralFilters {
+    let mut filters = PreparedStructuralFilters::from_spec(spec);
+    let tokens: Vec<&str> = spec.free_text.split_whitespace().take(8).collect();
+    let mut token_clauses = Vec::with_capacity(tokens.len());
+    let mut unicode_clauses = Vec::new();
+    for token in &tokens {
+        if has_non_ascii_cased_char(token) {
+            unicode_clauses.push(build_unicode_token_clause(token, &mut filters.bind_vals));
+        } else {
+            token_clauses.push(build_single_token_like_clause(
+                token,
+                &mut filters.bind_vals,
+            ));
+        }
+    }
+    let has_unicode_case_folding = !unicode_clauses.is_empty();
+    token_clauses.extend(unicode_clauses);
+    if !token_clauses.is_empty() {
+        let combined = token_clauses.join(" AND ");
+        if let Some(fts_expr) = (!has_unicode_case_folding)
+            .then(|| build_fts5_match_expr(&tokens))
+            .flatten()
+        {
+            filters
+                .bind_vals
+                .push(rusqlite::types::Value::Text(fts_expr));
+            let fts_idx = filters.bind_vals.len();
+            filters.clauses.push(format!(
+                    "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined}))"
+                ));
+        } else {
+            filters.clauses.push(format!("({combined})"));
+        }
+    }
+    filters
+}
+
+impl ClipRepo<'_> {
     /// Loads total active history item count for the filter strip counter.
     pub fn total_count(&self) -> Result<u64, StorageError> {
         let conn = self.lock_conn()?;
@@ -960,25 +1087,33 @@ fn append_tag_filter_clauses(
     tag_filters: &[Vec<String>],
     clauses: &mut Vec<String>,
     bind_vals: &mut Vec<rusqlite::types::Value>,
-    unicode_tag_groups: &mut Vec<Vec<String>>,
 ) {
     for group in tag_filters {
         if group.is_empty() {
             continue;
         }
-        if group.iter().any(|t| has_non_ascii_cased_char(t)) {
-            unicode_tag_groups.push(group.iter().map(|t| t.to_lowercase()).collect());
-            continue;
-        }
+        let unicode = group.iter().any(|t| has_non_ascii_cased_char(t));
         let mut placeholders = Vec::with_capacity(group.len());
         for tag in group {
-            bind_vals.push(rusqlite::types::Value::Text(tag.to_ascii_lowercase()));
+            let folded = if unicode {
+                tag.to_lowercase()
+            } else {
+                tag.to_ascii_lowercase()
+            };
+            bind_vals.push(rusqlite::types::Value::Text(folded));
             placeholders.push(format!("?{}", bind_vals.len()));
         }
-        clauses.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = c.id AND LOWER(t.name) IN ({}))",
-            placeholders.join(", ")
-        ));
+        let placeholders = placeholders.join(", ");
+        if unicode {
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = c.id AND it.tag_id IN
+                         (SELECT t.id FROM tags t WHERE cbx_unicode_lower(t.name) IN ({placeholders})))"
+            ));
+        } else {
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = c.id AND LOWER(t.name) IN ({placeholders}))"
+            ));
+        }
     }
 }
 
@@ -986,13 +1121,16 @@ fn append_app_filter_clause(
     app_filter: Option<&str>,
     clauses: &mut Vec<String>,
     bind_vals: &mut Vec<rusqlite::types::Value>,
-    unicode_app_lower: &mut Option<String>,
 ) {
     let Some(app_raw) = app_filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
     if has_non_ascii_cased_char(app_raw) {
-        *unicode_app_lower = Some(app_raw.to_lowercase());
+        bind_vals.push(rusqlite::types::Value::Text(app_raw.to_lowercase()));
+        clauses.push(format!(
+            "cbx_unicode_contains(c.source_app_name, ?{})",
+            bind_vals.len()
+        ));
     } else {
         let escaped = escape_like_token(app_raw);
         bind_vals.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
@@ -1003,55 +1141,32 @@ fn append_app_filter_clause(
     }
 }
 
-fn candidate_matches_unicode_tag_groups(
-    cand: &SearchCandidate,
-    unicode_tag_groups: &[Vec<String>],
-) -> bool {
-    if cand.summary.tags.is_empty() {
-        return false;
-    }
-    let item_tags_lower: Vec<String> = cand.summary.tags.iter().map(|t| t.to_lowercase()).collect();
-    unicode_tag_groups
-        .iter()
-        .all(|or_group| or_group.iter().any(|want| item_tags_lower.contains(want)))
-}
-
 pub(crate) fn has_non_ascii_cased_char(s: &str) -> bool {
     s.chars()
         .any(|c| !c.is_ascii() && c.to_lowercase().ne(c.to_uppercase()))
 }
 
-fn candidate_matches_unicode_tokens(cand: &SearchCandidate, tokens_lower: &[String]) -> bool {
-    let search_l = cand.search_text.to_lowercase();
-    let derived_l = cand
-        .summary
-        .derived_text
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let preview_l = cand.summary.preview_text.to_lowercase();
-    let alias_l = cand.summary.alias.to_lowercase();
-    let pinyin_l = cand.pinyin_index.to_lowercase();
-    let ocr_l = cand.summary.ocr_text.to_lowercase();
-    let app_l = cand
-        .summary
-        .source_app_name
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let tags_l: Vec<String> = cand.summary.tags.iter().map(|t| t.to_lowercase()).collect();
-
-    tokens_lower.iter().all(|tok| {
-        let tag_tok = tok.trim_start_matches('#');
-        search_l.contains(tok)
-            || derived_l.contains(tok)
-            || preview_l.contains(tok)
-            || alias_l.contains(tok)
-            || pinyin_l.contains(tok)
-            || ocr_l.contains(tok)
-            || app_l.contains(tok)
-            || (!tag_tok.is_empty() && tags_l.iter().any(|t| t.contains(tag_tok)))
-    })
+fn build_unicode_token_clause(tok: &str, bind_vals: &mut Vec<rusqlite::types::Value>) -> String {
+    bind_vals.push(rusqlite::types::Value::Text(tok.to_lowercase()));
+    let idx = bind_vals.len();
+    let tag_tok = tok.trim_start_matches('#');
+    let tag_idx = if tag_tok == tok {
+        idx
+    } else {
+        bind_vals.push(rusqlite::types::Value::Text(tag_tok.to_lowercase()));
+        bind_vals.len()
+    };
+    format!(
+        "(cbx_unicode_contains(c.search_text, ?{idx})
+         OR cbx_unicode_contains(c.derived_text, ?{idx})
+         OR cbx_unicode_contains(c.preview_text, ?{idx})
+         OR cbx_unicode_contains(c.alias, ?{idx})
+         OR cbx_unicode_contains(c.pinyin_index, ?{idx})
+         OR cbx_unicode_contains(c.ocr_text, ?{idx})
+         OR cbx_unicode_contains(c.source_app_name, ?{idx})
+         OR EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = c.id AND it.tag_id IN
+                    (SELECT t.id FROM tags t WHERE cbx_unicode_contains(t.name, ?{tag_idx}))))"
+    )
 }
 
 pub(crate) fn escape_like_token(raw: &str) -> String {

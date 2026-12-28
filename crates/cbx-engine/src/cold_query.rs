@@ -1,17 +1,19 @@
 //! Zero-miss cold-storage summary queries with `tag:` `AND/OR` pushdown, bounded `/regex/`
 //! cursor streaming, and global subsequence fallback when FTS5/LIKE yields no direct hits.
 
-use cbx_content::{ParsedQuery, compile_safe_regex, parse_query};
+use cbx_content::{ParsedQuery, parse_query};
 use cbx_domain::{ClipSummary, ClipboardXError, FilterTab, GroupId};
-use cbx_storage::{ColdSearchQuery, HistoryStore, SearchCandidate};
+use cbx_storage::{
+    ClipRepo, ColdSearchQuery, HistoryStore, SearchCandidate, estimate_search_candidate_bytes,
+};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::clip_ops::current_unix_ms;
 use crate::hot_index::{compute_haystack_char_mask, compute_query_required_mask};
 use crate::search::{
-    SearchContext, filter_and_rank_candidate_refs_top_k, regex_matches_candidate,
-    write_fuzzy_haystack_into,
+    RankedSummary, SearchContext, compare_ranked_summaries, filter_and_rank_candidate_refs_top_k,
+    rank_candidate_refs_top_k, write_fuzzy_haystack_into,
 };
 
 /// Queries and ranks cold history summaries without foreground application context.
@@ -48,6 +50,26 @@ pub fn query_summaries_with_search_context(
     ctx: SearchContext<'_>,
     limit: usize,
 ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+    query_summaries_using_repo(
+        store.clips(),
+        tab,
+        group_id,
+        query,
+        hide_favorites_in_all,
+        ctx,
+        limit,
+    )
+}
+
+pub(crate) fn query_summaries_using_repo(
+    clips: ClipRepo<'_>,
+    tab: FilterTab,
+    group_id: Option<GroupId>,
+    query: &str,
+    hide_favorites_in_all: bool,
+    ctx: SearchContext<'_>,
+    limit: usize,
+) -> Result<Vec<ClipSummary>, ClipboardXError> {
     if limit == 0 || tab == FilterTab::Accounts {
         return Ok(Vec::new());
     }
@@ -70,8 +92,6 @@ pub fn query_summaries_with_search_context(
     let type_conflict = parsed
         .type_filter
         .is_some_and(|want_tab| want_tab != effective_tab);
-
-    let clips = store.clips();
 
     if parsed.free_text.is_empty()
         && parsed.regex_pattern.is_none()
@@ -97,21 +117,31 @@ pub fn query_summaries_with_search_context(
         limit: usize::MAX / 2,
     };
     let candidates = if let Some(ref pat) = parsed.regex_pattern {
-        let Some(re) = compile_safe_regex(pat) else {
-            return Ok(Vec::new());
-        };
-        clips.scan_search_candidates_matching(spec, |cand| regex_matches_candidate(&re, cand))?
+        clips.query_regex_candidates(
+            ColdSearchQuery {
+                limit: if type_conflict { spec.limit } else { limit },
+                ..spec
+            },
+            pat,
+        )?
     } else if parsed.free_text.is_empty() {
         clips.query_direct_candidates(ColdSearchQuery {
             limit: if type_conflict { spec.limit } else { limit },
             ..spec
         })?
     } else {
-        let direct = clips.query_direct_candidates(ColdSearchQuery {
+        let direct_spec = ColdSearchQuery {
             free_text: &parsed.free_text,
             ..spec
-        })?;
-        let ranked_direct = rank_cold_candidates(direct, &parsed, ctx, limit);
+        };
+        let ranked_direct = if direct_spec.requires_unicode_folding() {
+            rank_streamed_direct(clips, direct_spec, &parsed, ctx, limit)?
+        } else {
+            let direct = clips.query_direct_candidates(direct_spec)?;
+            clips.check_search_progress()?;
+            rank_cold_candidates(direct, &parsed, ctx, limit)
+        };
+        clips.check_search_progress()?;
         if !ranked_direct.is_empty() || parsed.free_text.trim().chars().count() > 24 {
             return Ok(ranked_direct);
         }
@@ -141,7 +171,65 @@ pub fn query_summaries_with_search_context(
         })?
     };
 
-    Ok(rank_cold_candidates(candidates, &parsed, ctx, limit))
+    clips.check_search_progress()?;
+    let ranked = rank_cold_candidates(candidates, &parsed, ctx, limit);
+    clips.check_search_progress()?;
+    Ok(ranked)
+}
+
+fn rank_streamed_direct(
+    clips: ClipRepo<'_>,
+    spec: ColdSearchQuery<'_>,
+    parsed: &ParsedQuery,
+    ctx: SearchContext<'_>,
+    limit: usize,
+) -> Result<Vec<ClipSummary>, ClipboardXError> {
+    const BATCH_SIZE: usize = 256;
+    const BATCH_BYTES: usize = 4 * 1024 * 1024;
+    let base_now_ms = if ctx.now_ms > 0 {
+        ctx.now_ms
+    } else {
+        current_unix_ms()
+    };
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut best = Vec::<RankedSummary>::new();
+    let mut now_ms = base_now_ms;
+    let mut batch_bytes = 0usize;
+    let merge = |batch: &mut Vec<SearchCandidate>, best: &mut Vec<RankedSummary>, now_ms| {
+        let refs: Vec<_> = batch.iter().collect();
+        best.extend(rank_candidate_refs_top_k(
+            &refs,
+            parsed,
+            SearchContext {
+                active_app: ctx.active_app,
+                now_ms,
+            },
+            limit,
+        ));
+        if best.len() > limit {
+            best.select_nth_unstable_by(limit, compare_ranked_summaries);
+            best.truncate(limit);
+        }
+        batch.clear();
+    };
+    clips.visit_direct_rank_candidates(spec, |candidate, latest_activity| {
+        now_ms = base_now_ms.max(latest_activity);
+        let candidate_bytes = estimate_search_candidate_bytes(&candidate);
+        if !batch.is_empty()
+            && (batch.len() == BATCH_SIZE
+                || batch_bytes.saturating_add(candidate_bytes) > BATCH_BYTES)
+        {
+            merge(&mut batch, &mut best, now_ms);
+            batch_bytes = 0;
+        }
+        batch.push(candidate);
+        batch_bytes = batch_bytes.saturating_add(candidate_bytes);
+    })?;
+    if !batch.is_empty() {
+        merge(&mut batch, &mut best, now_ms);
+    }
+    best.sort_unstable_by(compare_ranked_summaries);
+    Ok(best.into_iter().map(|entry| entry.summary).collect())
 }
 
 fn rank_cold_candidates(

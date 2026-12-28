@@ -252,6 +252,15 @@ impl HistoryQueryPort for EngineHistory {
     fn execute_query(&self, request: cbx_domain::QueryRequest) -> cbx_domain::HistoryQueryOutcome {
         self.engine.execute_query(request).into_history_projection()
     }
+    fn execute_query_while_current(
+        &self,
+        request: cbx_domain::QueryRequest,
+        latest: Arc<std::sync::atomic::AtomicU64>,
+    ) -> cbx_domain::HistoryQueryOutcome {
+        self.engine
+            .execute_query_while_current(request, Some(latest))
+            .into_history_projection()
+    }
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.engine.set_filter(filter)
     }

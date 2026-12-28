@@ -69,10 +69,11 @@ pub(crate) enum QueryApplyDecision {
 
 /// Pure per-view state machine enforcing single-flight execution (`<= 1` in-flight, `<= 1` latest
 /// pending) plus strict generation, filter, epoch, and projection-revision monotonicity checks.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct SingleFlightQueryCoordinator {
     view_id: ViewInstanceId,
     latest_gen: u64,
+    latest_submitted: Arc<AtomicU64>,
     in_flight: Option<PendingQueryDispatch>,
     latest_pending: Option<PendingQueryDispatch>,
     applied_gen: QueryGeneration,
@@ -89,6 +90,7 @@ impl SingleFlightQueryCoordinator {
         Self {
             view_id,
             latest_gen: 0,
+            latest_submitted: Arc::new(AtomicU64::new(0)),
             in_flight: None,
             latest_pending: None,
             applied_gen: QueryGeneration(0),
@@ -99,6 +101,12 @@ impl SingleFlightQueryCoordinator {
             applied_privacy_epoch: PrivacyEpoch(0),
             applied_projection_revision: ProjectionRevision(0),
         }
+    }
+
+    fn advance_generation(&mut self) {
+        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.latest_submitted
+            .store(self.latest_gen, Ordering::Release);
     }
 
     /// Returns `true` while an asynchronous query is actively running or waiting to run.
@@ -142,7 +150,7 @@ impl SingleFlightQueryCoordinator {
         snap: &HistoryProjection,
         filter: ViewFilterState,
     ) {
-        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.advance_generation();
         self.in_flight = None;
         self.latest_pending = None;
         self.applied_gen = QueryGeneration(self.latest_gen);
@@ -183,7 +191,7 @@ impl SingleFlightQueryCoordinator {
         anchor: Option<ClipItemId>,
         center_on_anchor: bool,
     ) -> Option<PendingQueryDispatch> {
-        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.advance_generation();
         let expected_vault_epoch = expected_vault_epoch(&filter, live_epochs.1);
         let dispatch = PendingQueryDispatch {
             request: QueryRequest {
@@ -330,6 +338,12 @@ impl SingleFlightQueryCoordinator {
         };
 
         (decision, next_dispatch)
+    }
+}
+
+impl Drop for SingleFlightQueryCoordinator {
+    fn drop(&mut self) {
+        self.latest_submitted.store(u64::MAX, Ordering::Release);
     }
 }
 
@@ -481,6 +495,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let history = self.ports.query();
+        let latest_submitted = Arc::clone(&self.query_coordinator.latest_submitted);
         let request = dispatch.request;
         let query_gen = request.query_gen;
         let reset_scroll = dispatch.reset_scroll;
@@ -489,7 +504,9 @@ impl HistoryPanel {
         self.query_task = Some(cx.spawn(async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { history.execute_query(request) })
+                .spawn(
+                    async move { history.execute_query_while_current(request, latest_submitted) },
+                )
                 .await;
             let _ = weak.update(cx, |panel, cx| {
                 panel.finish_query_dispatch(

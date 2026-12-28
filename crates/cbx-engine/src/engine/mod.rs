@@ -3,14 +3,16 @@
 //! and password-free [`RenderSnapshot`] publication.
 
 mod mutations;
+mod query;
+pub(crate) use query::query_epoch_guard;
 mod vault;
 mod write_commands;
 
 use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
 use cbx_domain::{
     DataRevision, DeletedClipSnapshot, FIRST_SCREEN_MAX_ITEMS, FirstScreenProjection,
-    HistoryProjection, ProjectionHealth, ProjectionPendingKind, ProjectionRevision, QueryOutcome,
-    QueryRequest, RenderSnapshot, ViewFilterState, detect_otp_code, estimate_clip_summary_bytes,
+    HistoryProjection, ProjectionHealth, ProjectionPendingKind, ProjectionRevision, QueryRequest,
+    RenderSnapshot, ViewFilterState, detect_otp_code, estimate_clip_summary_bytes,
     project_summary_for_first_screen,
 };
 use std::ops::BitOr;
@@ -22,10 +24,9 @@ use cbx_domain::{
     ClipboardXError, FilterTab, Group, GroupId, OsKind, PendingEvictionStats, StorageError,
     TagSummary, VaultRowMeta, VaultUnlockPolicy,
 };
-use cbx_storage::HistoryStore;
+use cbx_storage::{HistoryStore, SearchProgress};
 
 use crate::clip_ops::{self, current_unix_ms};
-use crate::cold_query::query_summaries_with_search_context;
 use crate::command_receipts::{CommandReceiptStore, ProjectionRebuildTracker};
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
@@ -256,40 +257,6 @@ impl CoreEngine {
     }
 
     /// Executes a hybrid hot/cold clip summary query without mutating engine state.
-    pub fn query_summaries_hybrid(
-        &self,
-        tab: FilterTab,
-        group_id: Option<GroupId>,
-        query: &str,
-        active_app: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<ClipSummary>, ClipboardXError> {
-        if limit == 0 || tab == FilterTab::Accounts {
-            return Ok(Vec::new());
-        }
-
-        let ctx = SearchContext {
-            active_app,
-            now_ms: current_unix_ms(),
-        };
-        let hide = self.config.portable.hide_favorites_in_all;
-        let complete = self.hot_index.is_complete_mirror();
-        if complete
-            || (query.trim().is_empty() && group_id.is_none() && tab != FilterTab::Favorites)
-        {
-            let page = self.hot_index.query(tab, group_id, query, hide, ctx, limit);
-            if complete
-                || (page.len() == limit
-                    && page
-                        .last()
-                        .is_some_and(|end| self.hot_index.covers_page_end(end)))
-            {
-                return Ok(page);
-            }
-        }
-        query_summaries_with_search_context(&self.store, tab, group_id, query, hide, ctx, limit)
-    }
-
     /// Returns all unprotected (neither favorited nor top-pinned) clip IDs matching `filter`
     /// without altering the engine's active [`ViewFilterState`] or publishing a snapshot.
     pub fn query_unprotected_ids_for_filter(
@@ -372,89 +339,6 @@ impl CoreEngine {
             *vf = next;
             true
         })
-    }
-
-    /// Executes an explicit [`QueryRequest`] and returns a terminal [`QueryOutcome`].
-    ///
-    /// Always checks live revocation epochs before returning `Applied` and publishes a cleared
-    /// error snapshot when query evaluation fails so stale rows are never reused across filters.
-    pub fn execute_query(&mut self, request: &QueryRequest) -> QueryOutcome {
-        let pre_epochs = self.revocation_gate.current_epochs();
-        if let Some(expected_ds) = request.expected_dataset_epoch
-            && expected_ds != pre_epochs.dataset
-        {
-            return QueryOutcome::Revoked {
-                dataset_epoch: pre_epochs.dataset,
-                vault_epoch: pre_epochs.vault,
-                privacy_epoch: pre_epochs.privacy,
-            };
-        }
-        if request
-            .expected_privacy_epoch
-            .is_some_and(|expected| expected != pre_epochs.privacy)
-            || request
-                .expected_vault_epoch
-                .is_some_and(|expected| expected != pre_epochs.vault)
-        {
-            return QueryOutcome::Revoked {
-                dataset_epoch: pre_epochs.dataset,
-                vault_epoch: pre_epochs.vault,
-                privacy_epoch: pre_epochs.privacy,
-            };
-        }
-
-        let current_snap = self.snapshot_cell.load_full();
-        let needs_publish = self.snapshot_dirty
-            || !current_snap.confirmed
-            || current_snap.query_error.is_some()
-            || !current_snap.matches_full_filter(&request.filter)
-            || !current_snap.matches_dataset_and_privacy(pre_epochs.dataset, pre_epochs.privacy)
-            || !current_snap.matches_vault_epoch(pre_epochs.vault);
-
-        self.ui_visible = true;
-        self.view_filter = request.filter.clone();
-
-        if needs_publish && let Err(err) = self.publish_snapshot() {
-            return QueryOutcome::ComputeFailed {
-                message: err.to_string(),
-            };
-        }
-
-        let post_epochs = self.revocation_gate.current_epochs();
-        if let Some(expected_ds) = request.expected_dataset_epoch
-            && expected_ds != post_epochs.dataset
-        {
-            return QueryOutcome::Revoked {
-                dataset_epoch: post_epochs.dataset,
-                vault_epoch: post_epochs.vault,
-                privacy_epoch: post_epochs.privacy,
-            };
-        }
-        if request
-            .expected_privacy_epoch
-            .is_some_and(|expected| expected != post_epochs.privacy)
-            || request
-                .expected_vault_epoch
-                .is_some_and(|expected| expected != post_epochs.vault)
-        {
-            return QueryOutcome::Revoked {
-                dataset_epoch: post_epochs.dataset,
-                vault_epoch: post_epochs.vault,
-                privacy_epoch: post_epochs.privacy,
-            };
-        }
-
-        let sanitized = self
-            .revocation_gate
-            .sanitize_render_snapshot(&self.snapshot_cell.load_full());
-        if !sanitized.confirmed || !sanitized.matches_full_filter(&request.filter) {
-            return QueryOutcome::Revoked {
-                dataset_epoch: post_epochs.dataset,
-                vault_epoch: post_epochs.vault,
-                privacy_epoch: post_epochs.privacy,
-            };
-        }
-        QueryOutcome::Applied(sanitized)
     }
 
     pub fn set_active_tab(&mut self, tab: FilterTab) -> Result<(), ClipboardXError> {
@@ -930,14 +814,11 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
-    fn publish_query_error_snapshot(&mut self, err: &ClipboardXError) {
-        self.snapshot_dirty = true;
-        self.revision = self.revision.saturating_add(1);
-        let next_revision = self.revision;
+    fn build_query_error_snapshot(&self, err: &ClipboardXError) -> RenderSnapshot {
         let epochs = self.revocation_gate.current_epochs();
-        let snap = RenderSnapshot::new(
+        RenderSnapshot::new(
             HistoryProjection {
-                revision: next_revision,
+                revision: self.revision.saturating_add(1),
                 dataset_epoch: epochs.dataset,
                 vault_epoch: epochs.vault,
                 privacy_epoch: epochs.privacy,
@@ -963,8 +844,20 @@ impl CoreEngine {
                 query_error: Some(Arc::from(err.to_string())),
             },
             Arc::from([]),
-        );
+        )
+    }
+
+    fn store_query_error_snapshot(&mut self, snap: RenderSnapshot) -> u64 {
+        let next_revision = snap.revision;
+        self.snapshot_dirty = true;
+        self.revision = next_revision;
         self.snapshot_cell.store(Arc::new(snap));
+        next_revision
+    }
+
+    fn publish_query_error_snapshot(&mut self, err: &ClipboardXError) {
+        let snapshot = self.build_query_error_snapshot(err);
+        let next_revision = self.store_query_error_snapshot(snapshot);
         if let Some(cb) = &self.wakeup {
             cb(next_revision);
         }
@@ -977,6 +870,19 @@ impl CoreEngine {
     pub(crate) fn build_render_snapshot_without_storing(
         &mut self,
     ) -> Result<(RenderSnapshot, cbx_domain::VaultEpoch), ClipboardXError> {
+        match self.build_render_snapshot_with_progress(None) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(err) => {
+                self.publish_query_error_snapshot(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn build_render_snapshot_with_progress(
+        &mut self,
+        progress: Option<&SearchProgress>,
+    ) -> Result<(RenderSnapshot, cbx_domain::VaultEpoch), ClipboardXError> {
         let pre_vault_epoch = self.revocation_gate.current_epochs().vault;
         let parsed = parse_query(&self.view_filter.search_query);
         let invalid_regex = cbx_content::validate_query_regex(&parsed)
@@ -986,19 +892,14 @@ impl CoreEngine {
         let clips = if invalid_regex.is_some() {
             Vec::new()
         } else {
-            match self.query_summaries_hybrid(
+            self.query_summaries_hybrid_with_progress(
                 self.view_filter.active_tab,
                 self.view_filter.active_group_id,
                 &self.view_filter.search_query,
                 self.view_filter.active_app.as_deref(),
                 self.view_filter.limit,
-            ) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    self.publish_query_error_snapshot(&err);
-                    return Err(err);
-                }
-            }
+                progress,
+            )?
         };
 
         let vault_exists = self.vault.exists();
@@ -1036,10 +937,7 @@ impl CoreEngine {
                         vault_unlocked = false;
                         self.clear_vault_rows_cache();
                     }
-                    Err(err) => {
-                        self.publish_query_error_snapshot(&err);
-                        return Err(err);
-                    }
+                    Err(err) => return Err(err),
                 }
             }
             Arc::clone(&self.vault_rows_cache)
@@ -1106,11 +1004,56 @@ impl CoreEngine {
     }
 
     pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
-        self.publish_first_screen_projection();
-        let (mut snap, pre_vault_epoch) = self.build_render_snapshot_without_storing()?;
+        self.publish_snapshot_with_progress(None, None)
+    }
+
+    fn publish_snapshot_with_progress(
+        &mut self,
+        request: Option<&QueryRequest>,
+        progress: Option<&SearchProgress>,
+    ) -> Result<(), ClipboardXError> {
+        if request.is_none() {
+            self.publish_first_screen_projection();
+        }
         let gate = Arc::clone(&self.revocation_gate);
+        let revoked = request.map(query_epoch_guard);
+        let can_publish = |live| {
+            !progress.is_some_and(|check| check())
+                && !revoked
+                    .as_ref()
+                    .is_some_and(|revoked| revoked(live).is_some())
+        };
+        let (mut snap, pre_vault_epoch) = match self.build_render_snapshot_with_progress(progress) {
+            Ok(build) => build,
+            Err(err) => {
+                if !matches!(
+                    err,
+                    ClipboardXError::Storage(StorageError::QueryInterrupted)
+                ) {
+                    let mut snapshot = self.build_query_error_snapshot(&err);
+                    let revision = gate.with_vault_transition_lock(|| {
+                        let live = gate.current_epochs();
+                        if !can_publish(live) {
+                            return None;
+                        }
+                        snapshot.vault_unlocked &= snapshot.vault_epoch == live.vault;
+                        snapshot.vault_epoch = live.vault;
+                        Some(self.store_query_error_snapshot(snapshot))
+                    });
+                    if let Some(revision) = revision
+                        && let Some(cb) = &self.wakeup
+                    {
+                        cb(revision);
+                    }
+                }
+                return Err(err);
+            }
+        };
         let (next_revision, revoked_during_build) = gate.with_vault_transition_lock(|| {
             let live = gate.current_epochs();
+            if !can_publish(live) {
+                return Err(StorageError::QueryInterrupted);
+            }
             snap.dataset_epoch = live.dataset;
             snap.privacy_epoch = live.privacy;
             let revoked = snap.vault_unlocked && live.vault != pre_vault_epoch;
@@ -1120,13 +1063,15 @@ impl CoreEngine {
             }
             snap.vault_epoch = live.vault;
             let rev = self.commit_prebuilt_snapshot_locked(snap);
-            (rev, revoked)
-        });
+            Ok((rev, revoked))
+        })?;
 
         if revoked_during_build {
             self.vault.lock();
             self.vault_rows_cache = Arc::from([]);
             self.vault_cache_query = None;
+        }
+        if revoked_during_build || request.is_some() && can_publish(gate.current_epochs()) {
             self.publish_first_screen_projection();
         }
 

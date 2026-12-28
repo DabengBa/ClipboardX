@@ -13,6 +13,7 @@
 //! [`HistoryService`] composes all five ports for the single-writer host composition root only.
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_domain::{
     BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent,
@@ -21,9 +22,10 @@ use cbx_domain::{
     DeleteVaultEntryCommand, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab,
     FirstScreenProjection, GroupId, HistoryProjection, HistoryQueryOutcome, PendingEvictionStats,
     PinItemCommand, PinMoveDirection, PortablePreferences, PrivacyEpoch, ProjectionRevision,
-    QueryRequest, RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand,
-    UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultRowMeta, VaultSecretDetail, ViewFilterState, WriteOutcome,
+    QueryGeneration, QueryOutcome, QueryRequest, RestoreDeletedBatchCommand, UndoCaptureBudget,
+    UpdateItemTextCommand, UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch,
+    VaultFailureKind, VaultPassphraseChangePlan, VaultRowMeta, VaultSecretDetail, ViewFilterState,
+    WriteOutcome,
 };
 
 /// Non-secret storage and vault state summary exposed to settings surfaces without revealing
@@ -98,6 +100,30 @@ pub trait HistoryQueryPort: Send + Sync {
     }
     /// Executes an explicit query request and returns a terminal [`HistoryQueryOutcome`].
     fn execute_query(&self, request: QueryRequest) -> HistoryQueryOutcome;
+    /// Executes a history query tied to its view's most recently submitted generation.
+    fn execute_query_while_current(
+        &self,
+        request: QueryRequest,
+        latest: Arc<AtomicU64>,
+    ) -> HistoryQueryOutcome {
+        let generation = request.query_gen.0;
+        let superseded = || {
+            let current = latest.load(Ordering::Acquire);
+            (current > generation).then_some(QueryOutcome::Stale {
+                superseded_by: QueryGeneration(current),
+            })
+        };
+        if let Some(outcome) = superseded() {
+            return outcome;
+        }
+        let outcome = self.execute_query(request);
+        if matches!(outcome, QueryOutcome::Applied(_))
+            && let Some(stale) = superseded()
+        {
+            return stale;
+        }
+        outcome
+    }
     /// Updates the filter that drives the published snapshot.
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError>;
     /// Full item with its cold fields.

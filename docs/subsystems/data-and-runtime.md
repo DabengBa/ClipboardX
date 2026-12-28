@@ -9,7 +9,7 @@
 
 - **置顶顺序与迁移**：活动记录置顶序号从 `1` 连续递增；空位移直接返回不写盘也不记 `sync_oplog`。单删与批删复用同一路径；[本地写入](../../crates/cbx-storage/src/history_maintenance.rs) 与 [远端写入](../../crates/cbx-storage/src/history_sync.rs) 在事务内用 `shift_pin_neighbors`；[migrations.rs](../../crates/cbx-storage/src/migrations.rs) 负责压实异常置顶序、维护部分覆盖索引，并在修改表结构前对未来/损坏 `schema_meta.version` 执行 Fail-Closed（历史库上限 `v4`，保险箱上限 `v2`）。
 - **热索引与部分镜像**：[HotIndex](../../crates/cbx-engine/src/hot_index.rs) 维持 ID、槽位与排序表一一对应，置顶/收藏/带分组或标签项受保护且可超软上限；`upsert_batch` 批量变更仅重排一次。[引擎](../../crates/cbx-engine/src/engine/mod.rs) 以 `cold_ceiling` 约束遗漏记录上界，执行 `clear_unpinned` 时同步清空 `cold_ceiling`；仅空查询、未指定分组且非收藏页可走部分镜像快速路径，无法确认时回退 SQLite。
-- **冷搜索回退**：[HistoryStore::query_direct_candidates](../../crates/cbx-storage/src/history_queries.rs) 仅返回直接候选；[cold_query.rs](../../crates/cbx-engine/src/cold_query.rs) 在普通文本无直接命中且长度 ≤ 24 字符时流式扫描过滤后的行，长词不走该回退。
+- **冷搜索回退**：[ClipRepo::query_direct_candidates](../../crates/cbx-storage/src/history_queries.rs) 仅返回直接候选。[cold_query.rs](../../crates/cbx-engine/src/cold_query.rs) 对涉及 Unicode 大小写折叠的直接文本候选按至多 256 条、估算 4 MiB 分批排名，保留同一 SQLite 读快照中的全局时间基准和同分排序。单条超出批次资源预算的记录独立计算。正则查询在 SQLite 的当前语句中检查五个文本字段，只为匹配后进入当前页的候选装载摘要。普通文本无直接命中且长度 ≤ 24 字符时流式扫描过滤后的行，长词不进入模糊回退。
 
 ---
 
@@ -21,7 +21,7 @@
 - **保险箱会话与界面撤销**：存储独占 DEK。显式读取和写入可续期，列表、状态、TOTP 倒计时和维护检查仅读取到期状态。锁定、到期和会话切换使原 `VaultEpoch` 失效，查询、预览、凭据复制与自动填充都要核对接受动作时的代次。历史界面按代次清除保险箱搜索、编辑、选择及 TOTP 缓存，外壳关闭并清除保险箱辅助弹窗。桌面贴纸只读取普通历史项。
 - **机密剪贴板与诊断**：用户名、密码与 TOTP 通过宿主的静默机密通道复制。清理必须核对平台写入凭据，归属不明时保留现有内容并报告。入站隐私过滤先于指纹计算、合并与历史写入。诊断只保留近期日志的 `WARN`、`ERROR`、`CRASH` 类型及热键注册异常是否存在。
 - **密码保险箱与主密钥**：[VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 初始化或信封写失败时清理新建 `vault.db`/WAL/SHM；[aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 口令下限 8 字节；[fs_atomic.rs](../../crates/cbx-config/src/fs_atomic.rs) 在 Unix 用 `0o600`、Windows 用 owner-only ACL。[FileMasterKeyMigration::resolve](../../crates/cbx-storage/src/keyring.rs) 以 create-if-absent 发布 `.master.key`，并发失败方重读获胜密钥而不覆盖；凭据清除失败必须向上报错（`NotFound` 视为已清除）。
-- **图像解码与查询上限**：图像解码统一走 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 后置过滤使用有界 overfetch；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载避免 N+1 查询。
+- **图像解码与查询上限**：图像解码统一走 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 在 SQLite 里完成 Unicode 文本、应用和标签过滤，再应用结果上限。视图换代时可中止当前搜索 SQL，查询退出即移除 SQLite 进度回调；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载避免 N+1 查询。
 - **WebDAV 同步与凭据保存**：
   - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 仅在外层 `404`/`405`/`501` 或完整空目录时由上层核对根清单。`207` 按完整目录身份校验资源和属性状态，允许有成功属性的可选属性缺失，遇到失败资源、必需属性失败、无效或截断 XML 时拒绝整份结果。诊断记录响应序号与状态类别，隐藏远端地址、认证和原始报文。鉴权拒绝优先于同一响应的可重试状态；不缓存进程期 `ensured_dirs` 跳过 `MKCOL`；`test_connection` 执行真实写探测并清理；
   - [同步节点登记](../../crates/cbx-sync/src/engine_registry.rs) 在新节点发布前以 `If-None-Match: *` 或强 ETag 的 `If-Match` 更新加密根清单。冲突或回执未知时有界读取并合并。 同目录一次性条件探针只包含随机字节。清理无法确认时不使用根条件写，记录脱敏失败并允许完整目录路径继续。旧根清单只有在目录响应明确确认集合自身、且列出的节点覆盖旧清单时才能用于降级，登记尚未发布、验证器不足或能力不明时不报告完整拉取。只拉取不更新根清单。
