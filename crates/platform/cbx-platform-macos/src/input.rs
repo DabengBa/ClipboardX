@@ -16,13 +16,18 @@ use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKe
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, macos_virtual_keycode,
-    parse_hotkey_spec, plan_and_register_global_hotkeys, resolve_hotkey_event,
+    parse_hotkey_spec, resolve_hotkey_event,
 };
 use cbx_platform_shared::{
     GlobalHotkeySlots, HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription,
     InputBackend, MACOS_VK_RETURN, MACOS_VK_TAB, PasteShortcut,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
+use cbx_platform_shared::{
+    SlotRegistrationPlan, is_reserved_system_hotkey_for_os, parse_hotkey,
+    plan_and_register_global_hotkeys,
+};
+#[cfg(any(test, target_os = "macos"))]
 use global_hotkey::hotkey::HotKey;
 #[cfg(target_os = "macos")]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -289,10 +294,9 @@ fn register_hotkey_slots(
     let manager = GlobalHotKeyManager::new()
         .map_err(|err| PlatformError::hotkey(format!("init hotkey manager failed: {err}")))?;
 
-    let plan = plan_and_register_global_hotkeys(
+    let plan = plan_macos_hotkey_registration(
         slots,
         required_slot,
-        false,
         &on_issue,
         |hk| manager.register(hk).map_err(|err| err.to_string()),
         |regs| {
@@ -333,6 +337,36 @@ fn register_hotkey_slots(
         registered: plan.registered,
         guard,
     }))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn plan_macos_hotkey_registration(
+    slots: &GlobalHotkeySlots,
+    required_slot: Option<HotkeyEventKind>,
+    on_issue: &HotkeyRegistrationIssueCallback,
+    mut register: impl FnMut(HotKey) -> Result<(), String>,
+    rollback: impl FnMut(&[HotKey]),
+) -> Result<SlotRegistrationPlan, PlatformError> {
+    let mut reserved = Vec::new();
+    for (_, spec) in slots.core_entries() {
+        if is_reserved_system_hotkey_for_os(cbx_domain::OsKind::MacOs, spec) {
+            reserved.push(parse_hotkey(spec)?.id());
+        }
+    }
+    plan_and_register_global_hotkeys(
+        slots,
+        required_slot,
+        false,
+        on_issue,
+        |hotkey| {
+            if reserved.contains(&hotkey.id()) {
+                Err("reserved system shortcut cannot be overridden".to_owned())
+            } else {
+                register(hotkey)
+            }
+        },
+        rollback,
+    )
 }
 
 /// macOS CoreGraphics / Carbon hotkey backend implementing [`InputBackend`].
@@ -575,10 +609,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cbx_domain::QuickPasteHotkeyPrefix;
-    use cbx_platform_shared::{
-        HotkeyRegistrationIssue, parse_hotkey, plan_and_register_global_hotkeys,
-        resolve_hotkey_event,
-    };
+    use cbx_platform_shared::{HotkeyRegistrationIssue, resolve_hotkey_event};
 
     use super::*;
 
@@ -658,6 +689,77 @@ mod tests {
     }
 
     #[test]
+    fn configured_macos_shortcuts_use_the_same_reservation_as_settings() -> Result<(), PlatformError>
+    {
+        let mut slots = GlobalHotkeySlots {
+            toggle: "Cmd+Shift+V".to_owned(),
+            compact: Some("Cmd+Shift+Q".to_owned()),
+            pause: None,
+            queue_paste: None,
+            quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
+        };
+        let toggle = parse_hotkey(&slots.toggle)?;
+        let compact = parse_hotkey("Cmd+Shift+Q")?;
+        for reserved in [
+            "Cmd+Q",
+            "Command+Tab",
+            "Cmd+H",
+            "Cmd+W",
+            "Cmd+M",
+            "Cmd+Space",
+        ] {
+            slots.queue_paste = Some(reserved.to_owned());
+            assert!(is_reserved_system_hotkey_for_os(
+                cbx_domain::OsKind::MacOs,
+                reserved
+            ));
+            let mut attempts = Vec::new();
+            let issues = Arc::new(Mutex::new(Vec::<HotkeyRegistrationIssue>::new()));
+            let sink = Arc::clone(&issues);
+            let note_issue: HotkeyRegistrationIssueCallback = Arc::new(move |issue| {
+                if let Ok(mut issues) = sink.lock() {
+                    issues.push(issue);
+                }
+            });
+            let optional = plan_macos_hotkey_registration(
+                &slots,
+                None,
+                &note_issue,
+                |hotkey| {
+                    attempts.push(hotkey);
+                    Ok(())
+                },
+                |_| panic!("an optional reserved slot must not roll back a valid toggle"),
+            )?;
+            assert_eq!(attempts, [toggle, compact]);
+            assert_eq!(optional.registered, [toggle, compact]);
+            assert!(issues.lock().is_ok_and(|entries| {
+                entries.len() == 1
+                    && entries[0].slot == Some(HotkeyEventKind::AdvancePasteQueuePressed)
+                    && entries[0].shortcut == reserved
+                    && entries[0].reason.contains("reserved")
+            }));
+
+            attempts.clear();
+            let mut rolled_back = Vec::new();
+            let required = plan_macos_hotkey_registration(
+                &slots,
+                Some(HotkeyEventKind::AdvancePasteQueuePressed),
+                &note_issue,
+                |hotkey| {
+                    attempts.push(hotkey);
+                    Ok(())
+                },
+                |registered| rolled_back.extend_from_slice(registered),
+            );
+            assert_eq!(attempts, [toggle, compact]);
+            assert_eq!(rolled_back, [toggle, compact]);
+            assert!(required.is_err_and(|err| err.to_string().contains(reserved)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn macos_four_slot_planner_disables_windows_hook_fallback_and_tolerates_queue_conflict()
     -> Result<(), PlatformError> {
         let issues: Arc<Mutex<Vec<HotkeyRegistrationIssue>>> = Arc::new(Mutex::new(Vec::new()));
@@ -670,7 +772,7 @@ mod tests {
 
         let pause_id = parse_hotkey("Cmd+Alt+P")?.id();
         let queue_id = parse_hotkey("Cmd+Shift+G")?.id();
-        let plan = plan_and_register_global_hotkeys(
+        let plan = plan_macos_hotkey_registration(
             &GlobalHotkeySlots {
                 toggle: "Cmd+Shift+V".to_owned(),
                 compact: Some("Cmd+\\".to_owned()),
@@ -679,7 +781,6 @@ mod tests {
                 quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
-            false,
             &cb,
             |hk| {
                 if hk.id() == pause_id || hk.id() == queue_id {

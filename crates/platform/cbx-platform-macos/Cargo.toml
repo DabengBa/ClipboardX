@@ -20,4 +20,5 @@ global-hotkey.workspace = true
 tray-icon.workspace = true
 
 [dev-dependencies]
+global-hotkey.workspace = true
 proptest.workspace = true
