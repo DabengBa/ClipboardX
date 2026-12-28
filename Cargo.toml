@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["third_party/gpui-pre-windows"]
+exclude = ["third_party/gpui-pre-windows", "third_party/gpui-pre"]
 resolver = "3"
 members = [
     # Domain models, configuration, themes, geometry space, and error contracts
@@ -224,8 +224,19 @@ opt-level = 3
 [profile.release.package.cbx-engine]
 opt-level = 3
 
+# Keep hot storage and search optimized. Favor compact code in the on-demand sync and UI layers.
 [profile.release.package.cbx-sync]
-opt-level = 3
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.gpui-pre]
+codegen-units = 1
+
+[profile.release.package.cbx-ui-shell]
+codegen-units = 1
+
+[profile.release.package.cbx-ui-history]
+codegen-units = 1
 
 [profile.release.package.chacha20poly1305]
 opt-level = 3
@@ -270,6 +281,7 @@ opt-level = 3
 # Windows uses a local Apache-2.0 platform fork. Linux and macOS use the same
 # CPU rasterizer revision through the existing patches for gpui#375 and #388.
 [patch.crates-io]
+gpui-pre = { path = "third_party/gpui-pre" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
 gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
 gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
