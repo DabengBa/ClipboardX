@@ -81,6 +81,7 @@ type MacosTrayWakeupSlot =
 
 #[cfg(target_os = "macos")]
 struct MacosTrayController {
+    labels: std::cell::RefCell<NativeTrayLabels>,
     _tray: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     item_show: tray_icon::menu::MenuItem,
@@ -99,12 +100,26 @@ impl TrayController for MacosTrayController {
     }
 
     fn sync_labels(&self, labels: &NativeTrayLabels) {
+        if *self.labels.borrow() == *labels {
+            return;
+        }
+        let previous = self.labels.replace(labels.clone());
         let _pool = crate::ffi::objc::AutoreleasePool::new();
-        self.item_show.set_text(&labels.show_hide);
-        self.item_pause.set_text(&labels.pause_toggle);
-        self.item_ignore_next.set_text(&labels.ignore_next_copy);
-        self.item_settings.set_text(&labels.settings);
-        self.item_quit.set_text(&labels.quit);
+        if previous.show_hide != labels.show_hide {
+            self.item_show.set_text(&labels.show_hide);
+        }
+        if previous.pause_toggle != labels.pause_toggle {
+            self.item_pause.set_text(&labels.pause_toggle);
+        }
+        if previous.ignore_next_copy != labels.ignore_next_copy {
+            self.item_ignore_next.set_text(&labels.ignore_next_copy);
+        }
+        if previous.settings != labels.settings {
+            self.item_settings.set_text(&labels.settings);
+        }
+        if previous.quit != labels.quit {
+            self.item_quit.set_text(&labels.quit);
+        }
     }
 
     fn set_wakeup_callback(
@@ -276,6 +291,7 @@ impl DesktopBackend for MacosDesktopBackend {
 
         slot_guard.disarm();
         Ok(Box::new(MacosTrayController {
+            labels: std::cell::RefCell::new(initial_labels.clone()),
             _tray: tray,
             _menu: menu,
             item_show,

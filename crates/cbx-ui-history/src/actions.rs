@@ -162,6 +162,7 @@ impl HistoryPanel {
             && !self.has_active_ime_composition(cx)
             && self.can_dispatch_first_focused_search()
         {
+            self.pending_search_query = Some(text);
             self.flush_pending_search(cx);
             return;
         }
@@ -208,9 +209,10 @@ impl HistoryPanel {
     pub fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
         self.focused_search_first_key = None;
         self.search_debounce_task = None;
-        let pending = self.pending_search_query.take();
-        let live_text = self.search_input.read(cx).value().to_string();
-        let next = pending.unwrap_or(live_text);
+        let next = self
+            .pending_search_query
+            .take()
+            .unwrap_or_else(|| self.search_input.read(cx).value().to_string());
         if next == self.search_query {
             return false;
         }

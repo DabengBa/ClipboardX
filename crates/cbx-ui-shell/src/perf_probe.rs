@@ -28,6 +28,7 @@ pub(crate) struct ProbeHost {
     pub(crate) workspace: Option<WorkspacePorts>,
     pub(crate) shell: Option<ShellControllerPorts>,
     pub(crate) create_tray: Box<dyn Fn() -> bool>,
+    pub(crate) reclaim: Box<dyn Fn()>,
     pub(crate) shutdown: Box<dyn Fn()>,
 }
 

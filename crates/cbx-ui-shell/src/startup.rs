@@ -157,6 +157,10 @@ pub(crate) fn bootstrap_probe_host(
         platform: Arc::clone(&runtime.platform),
         workspace,
         shell,
+        reclaim: Box::new({
+            let runtime = Rc::clone(&runtime);
+            move || runtime.reclaim_storage_memory()
+        }),
         create_tray: Box::new({
             let runtime = Rc::clone(&runtime);
             move || runtime.ensure_tray_created() && runtime.has_tray()

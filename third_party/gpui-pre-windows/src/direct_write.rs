@@ -115,6 +115,16 @@ struct DirectWriteState {
 }
 
 impl DirectWriteTextSystem {
+    /// Keep font identities stable for GPUI while releasing per-layout high-water buffers.
+    pub(crate) fn release_layout_buffers(&self) {
+        let mut state = self.state.write();
+        state.layout_line_scratch = Vec::new();
+        state.glyph_utf16_starts_scratch = Vec::new();
+        state.run_order_scratch = Vec::new();
+        state.index_converter = StringIndexConverter::default();
+        state.tab_intervals = FxHashMap::default();
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let factory: IDWriteFactory5 = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         // The `IDWriteInMemoryFontFileLoader` here is supported starting from
@@ -1925,6 +1935,32 @@ mod tests {
     };
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+
+    #[test]
+    fn releasing_layout_buffers_preserves_font_ids_and_line_width() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        let font_id = fonts.font_id(&font)?;
+        let text = "a\té".repeat(128);
+        let runs = [FontRun { font_id, len: text.len() }];
+        let width = fonts.layout_line(&text, px(14.0), &runs).width;
+        assert!(!fonts.state.read().tab_intervals.is_empty());
+        fonts.release_layout_buffers();
+        {
+            let state = fonts.state.read();
+            assert_eq!(state.layout_line_scratch.capacity(), 0);
+            assert_eq!(state.glyph_utf16_starts_scratch.capacity(), 0);
+            assert_eq!(state.run_order_scratch.capacity(), 0);
+            assert_eq!(state.index_converter.utf16_to_utf8.capacity(), 0);
+            assert!(state.tab_intervals.is_empty());
+        }
+        assert_eq!(fonts.font_id(&font)?, font_id);
+        assert_eq!(fonts.layout_line(&text, px(14.0), &runs).width, width);
+        Ok(())
+    }
 
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {

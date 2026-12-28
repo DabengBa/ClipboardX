@@ -301,6 +301,16 @@ async fn close_and_verify(
                     "generation={generation};registry_dropped=true;session_detached={managed}"
                 ),
             )?;
+            cx.background_executor()
+                .timer(Duration::from_millis(
+                    cbx_shell_fsm::DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS,
+                ))
+                .await;
+            if !cx.update(|cx| cx.windows().is_empty()) {
+                return Err("window reopened during teardown".into());
+            }
+            (runtime.reclaim)();
+            events.write("reclaim_requested", &format!("generation={generation}"))?;
             return Ok(());
         }
         if Instant::now() >= deadline {

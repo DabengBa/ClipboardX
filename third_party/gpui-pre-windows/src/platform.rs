@@ -54,6 +54,11 @@ impl TrackedWindow {
     }
 }
 
+enum WindowsTextSystem {
+    WindowCapable(Arc<DirectWriteTextSystem>),
+    Headless(Arc<gpui::NoopTextSystem>),
+}
+
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
@@ -67,7 +72,7 @@ pub struct WindowsPlatform {
     icon: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
-    text_system: Arc<dyn PlatformTextSystem>,
+    text_system: WindowsTextSystem,
     drop_target_helper: Option<IDropTargetHelper>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -189,10 +194,12 @@ impl WindowsPlatform {
         }
         // A platform that can become windowed needs the real text system from the start: the app
         // keeps the one it's created with.
-        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
+        let text_system = if !headless {
+            WindowsTextSystem::WindowCapable(Arc::new(
+                DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?,
+            ))
         } else {
-            Arc::new(gpui::NoopTextSystem::new())
+            WindowsTextSystem::Headless(Arc::new(gpui::NoopTextSystem::new()))
         };
 
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
@@ -458,6 +465,9 @@ impl WindowsPlatform {
             stop.store(true, Ordering::Release);
         }
         self.inner.state.graphics.borrow_mut().take();
+        if let WindowsTextSystem::WindowCapable(fonts) = &self.text_system {
+            fonts.release_layout_buffers();
+        }
     }
 
     fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
@@ -566,7 +576,10 @@ impl Platform for WindowsPlatform {
     }
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
-        self.text_system.clone()
+        match &self.text_system {
+            WindowsTextSystem::WindowCapable(fonts) => fonts.clone(),
+            WindowsTextSystem::Headless(noop) => noop.clone(),
+        }
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {

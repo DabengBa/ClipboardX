@@ -192,7 +192,10 @@ impl Cpu {
         );
         let bounds = (left as usize, top as usize, cw as usize, ch as usize);
         if s.viewport != bounds {
-            s.pixels().fill(0);
+            // A fresh DIB is already zeroed. Only a moved viewport can leave stale borders.
+            if s.viewport.2 != 0 {
+                s.pixels().fill(0);
+            }
             s.viewport = bounds;
             self.raster.reset_frame_cache();
         }

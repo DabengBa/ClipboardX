@@ -59,7 +59,7 @@ pub fn select_ui_font_family<S: AsRef<str>>(installed_families: &[S]) -> &'stati
     for &candidate in UI_FONT_FAMILY_CANDIDATES {
         if installed_families
             .iter()
-            .any(|name| name.as_ref().trim().to_lowercase() == candidate.to_lowercase())
+            .any(|name| name.as_ref().trim().eq_ignore_ascii_case(candidate))
         {
             return candidate;
         }

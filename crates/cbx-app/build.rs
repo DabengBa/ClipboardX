@@ -9,7 +9,14 @@ fn main() {
     if target_os == "windows" && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // Keep graphics libraries out of the eager import table for CPU-only sessions.
         println!("cargo:rustc-link-lib=delayimp");
-        for dll in ["d3d11.dll", "dxgi.dll", "dcomp.dll"] {
+        for dll in [
+            "d3d11.dll",
+            "dxgi.dll",
+            "dcomp.dll",
+            "dwrite.dll",
+            "uiautomationcore.dll",
+            "gdiplus.dll",
+        ] {
             println!("cargo:rustc-link-arg-bin=clipboardx=/DELAYLOAD:{dll}");
         }
     }
