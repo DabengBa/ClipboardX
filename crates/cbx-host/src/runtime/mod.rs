@@ -15,6 +15,7 @@ mod maintenance_worker;
 mod ocr_download_worker;
 mod ocr_methods;
 pub mod paste_executor;
+mod paste_handoff;
 mod paste_queue_runtime;
 #[cfg(feature = "perf-probe")]
 mod perf_probe;
@@ -33,7 +34,7 @@ use cbx_ipc::host::UiEvent;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -568,8 +569,8 @@ impl AppRuntime {
                 ui_tx,
                 ui_wakeup,
                 pending_toast: ocr_bundle.pending_toast,
-                pending_auto_paste: Mutex::new(None),
-                input_session: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                auto_paste: Arc::default(),
+                input_session: Arc::new(AtomicU64::new(0)),
             },
             paste_queue: ocr_bundle.paste_queue,
             dispatch,

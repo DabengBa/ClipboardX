@@ -23,6 +23,105 @@ use crate::headless_decoupled_fakes_support::{build_fake_bundles, sample_clip_su
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView};
 use crate::{ActivePage, AppWorkspaceView, ShellController};
 
+#[gpui_kit::test]
+fn stale_paste_callback_in_same_session_has_no_focus_or_window_side_effects(
+    cx: &mut TestAppContext,
+) {
+    use cbx_ipc::host::PasteHandoff;
+
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    let target = Some(cbx_domain::ForegroundWindowToken(100));
+    let session = {
+        let mut shell = controller.borrow_mut();
+        shell.input = cbx_shell_fsm::InputSession::new(cbx_shell_fsm::SessionPolicy {
+            passive_capture: false,
+            foreground_window_capture: true,
+        });
+        shell.input.step(cbx_shell_fsm::InputEvent::Summon {
+            kind: cbx_shell_fsm::SummonKind::Passive,
+            anchor: target,
+        });
+        let session = shell.input.current_session();
+        shell
+            .input
+            .step(cbx_shell_fsm::InputEvent::Shown { session });
+        session
+    };
+    let previous = PasteHandoff {
+        session,
+        request: Some(1),
+        target,
+        watermark: 2,
+    };
+    let current = PasteHandoff {
+        session,
+        request: Some(2),
+        target,
+        watermark: 3,
+    };
+    fake.trace.paste_handoff.set(current);
+    let phase = controller.borrow().input.phase();
+
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(previous, cx));
+    assert_eq!(controller.borrow().input.phase(), phase);
+    assert_eq!(fake.trace.foreground_restores.get(), 0);
+    assert_eq!(fake.trace.trigger_hidden.get(), 0);
+    assert!(fake.trace.dispatched_paste.borrow().is_empty());
+    assert_eq!(*fake.trace.discarded_paste.borrow(), [previous]);
+
+    fake.trace
+        .foreground_target
+        .set(Some(cbx_domain::ForegroundWindowToken(200)));
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(current, cx));
+    assert_eq!(fake.trace.foreground_restores.get(), 0);
+    assert_eq!(*fake.trace.discarded_paste.borrow(), [previous, current]);
+    assert!(fake.trace.dispatched_paste.borrow().is_empty());
+
+    fake.trace.foreground_target.set(target);
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(current, cx));
+    assert_eq!(fake.trace.foreground_restores.get(), 1);
+    assert_eq!(*fake.trace.dispatched_paste.borrow(), [current]);
+    assert_eq!(*fake.trace.restored_paste_targets.borrow(), [target]);
+
+    let copy_only = PasteHandoff {
+        session,
+        watermark: current.watermark,
+        ..PasteHandoff::default()
+    };
+    fake.trace.paste_handoff.set(copy_only);
+    let late_pin = PasteHandoff {
+        watermark: previous.watermark,
+        ..copy_only
+    };
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(late_pin, cx));
+    assert_eq!(fake.trace.foreground_restores.get(), 1);
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(copy_only, cx));
+    assert_eq!(fake.trace.foreground_restores.get(), 2);
+    assert_eq!(*fake.trace.dispatched_paste.borrow(), [current]);
+
+    controller.borrow_mut().input =
+        cbx_shell_fsm::InputSession::new(cbx_shell_fsm::SessionPolicy {
+            passive_capture: false,
+            foreground_window_capture: false,
+        });
+    let untracked = PasteHandoff {
+        session: 0,
+        request: Some(3),
+        target,
+        watermark: 4,
+    };
+    fake.trace.paste_handoff.set(untracked);
+    cx.update(|cx| controller.borrow_mut().handle_after_paste(untracked, cx));
+    assert_eq!(*fake.trace.dispatched_paste.borrow(), [current, untracked]);
+    assert_eq!(
+        *fake.trace.restored_paste_targets.borrow(),
+        [target, target]
+    );
+}
+
 #[cfg_attr(
     not(debug_assertions),
     ignore = "GPUI debug selectors stripped in release"

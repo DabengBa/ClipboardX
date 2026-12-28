@@ -152,12 +152,20 @@ impl PastePort for HostProjection {
             .execute_quick_paste_slot(slot, target_override);
     }
 
-    fn dispatch_pending_auto_paste(&self, session: u64) {
-        self.0.paste().dispatch_pending_auto_paste(session);
+    fn pending_paste_handoff(&self) -> super::PasteHandoff {
+        self.0.paste().pending_paste_handoff()
     }
 
-    fn discard_pending_auto_paste(&self) {
-        self.0.paste().discard_pending_auto_paste();
+    fn dispatch_pending_auto_paste(
+        &self,
+        handoff: super::PasteHandoff,
+        target: Option<cbx_domain::ForegroundWindowToken>,
+    ) {
+        self.0.paste().dispatch_pending_auto_paste(handoff, target);
+    }
+
+    fn discard_pending_auto_paste(&self, handoff: super::PasteHandoff) {
+        self.0.paste().discard_pending_auto_paste(handoff);
     }
 
     fn publish_input_session(&self, session: u64) {
@@ -166,6 +174,10 @@ impl PastePort for HostProjection {
 
     fn restore_foreground_now(&self) {
         self.0.paste().restore_foreground_now();
+    }
+
+    fn restore_foreground_target_now(&self, target: Option<cbx_domain::ForegroundWindowToken>) {
+        self.0.paste().restore_foreground_target_now(target);
     }
 
     fn emit_paste_sound_cue_if_enabled(&self) {

@@ -13,6 +13,7 @@ use cbx_domain::{
     ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
 use cbx_engine::CoreEngineActor;
+use cbx_ipc::host::PasteHandoff;
 use cbx_platform::PlatformBundle;
 
 pub use crate::host::paste_worker::PasteExecutor;
@@ -22,7 +23,9 @@ pub use crate::host::quick_paste::{
     resolve_app_rule_paste_plain_mode, resolve_sound_cue_for_action,
 };
 
+use super::components::AutoPasteState;
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
+use super::paste_handoff::superseded_paste;
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
 
 pub(super) struct VaultAutofillRequest {
@@ -71,11 +74,32 @@ pub const fn resolve_auto_paste_route(
 /// another session (the panel was summoned again) before the serial paste worker reached it.
 #[derive(Debug, Clone)]
 pub struct PasteSessionGuard {
-    current: Arc<AtomicU64>,
-    requested: u64,
+    pub(super) current: Arc<AtomicU64>,
+    pub(super) requested: u64,
+    pub(super) ordinary: Option<(Arc<AutoPasteState>, u64)>,
 }
 
 impl PasteSessionGuard {
+    fn send_if_current(
+        &self,
+        label: &'static str,
+        send: &mut dyn FnMut() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let Some((state, watermark)) = &self.ordinary else {
+            return Err(superseded_paste());
+        };
+        let _transfer = state.transfer.try_lock().map_err(|_| superseded_paste())?;
+        let current = state
+            .current
+            .lock()
+            .map_err(|_| superseded_paste())?
+            .watermark;
+        if current != *watermark || !self.still_current(label) {
+            return Err(superseded_paste());
+        }
+        send()
+    }
+
     pub(super) fn still_current(&self, label: &'static str) -> bool {
         let current = self.current.load(Ordering::Acquire) == self.requested;
         if !current {
@@ -111,7 +135,9 @@ impl PasteExecutor {
                     if !guard.still_current(label) {
                         return;
                     }
-                    if let Err(err) = platform.verify_and_paste(target) {
+                    if let Err(err) = platform.verify_and_paste_guarded(target, &|send| {
+                        guard.send_if_current(label, send)
+                    }) {
                         tracing::warn!(
                             action = label,
                             error = %err,
@@ -135,7 +161,7 @@ impl PasteExecutor {
                         return;
                     }
                     if let Err(err) = platform
-                        .simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
+                        .simulate_paste_with_shortcut_guarded(cbx_platform::PasteShortcut::PrimaryV, &|send| guard.send_if_current(label, send))
                     {
                         tracing::warn!(
                             action = label,
@@ -272,53 +298,34 @@ impl AppRuntime {
     /// key-window / passive-overlay focus, and restores OS foreground focus to the last captured
     /// external application on the UI thread.
     pub fn restore_foreground_now(&self) {
-        self.platform.input.disarm_passive_overlay_capture();
-        self.platform.window_focus.hide_hover_preview_popup();
-        self.platform.window_focus.relinquish_own_window_focus();
+        self.relinquish_focus_for_restoration();
         if let Some(target) = self.current_foreground_target() {
             let _ = self.platform.window_focus.restore_foreground_window(target);
         }
     }
 
-    /// Records the input session the shell is running so queued pastes can tell whether the
-    /// panel was summoned again before they inject.
-    pub fn publish_input_session(&self, session: u64) {
-        self.ui.input_session.store(session, Ordering::Release);
-    }
-
-    /// Drops the queued paste: the input session decided not to paste.
-    pub fn discard_pending_auto_paste(&self) {
-        if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
-            guard.take();
+    pub fn restore_foreground_target_now(&self, target: Option<ForegroundWindowToken>) {
+        self.relinquish_focus_for_restoration();
+        if let Some(target) = target {
+            let _ = self.platform.window_focus.restore_foreground_window(target);
         }
     }
 
-    /// Enqueues Stage-2 background foreground verification and native paste injection onto the
-    /// serial [`PasteExecutor`] after the UI thread restored focus for input `session`.
-    pub fn dispatch_pending_auto_paste(&self, session: u64) {
-        let pending = self
-            .ui
-            .pending_auto_paste
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some((token, label)) = pending {
-            let guard = PasteSessionGuard {
-                current: Arc::clone(&self.ui.input_session),
-                requested: session,
-            };
-            self.dispatch.dispatch_auto_paste(token, label, guard);
-        }
+    fn relinquish_focus_for_restoration(&self) {
+        self.platform.input.disarm_passive_overlay_capture();
+        self.platform.window_focus.hide_hover_preview_popup();
+        self.platform.window_focus.relinquish_own_window_focus();
     }
 
     /// Returns `true` when Stage-2 synthetic auto-paste is currently queued.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_has_pending_auto_paste(&self) -> bool {
         self.ui
-            .pending_auto_paste
+            .auto_paste
+            .current
             .lock()
             .ok()
-            .is_some_and(|guard| guard.is_some())
+            .is_some_and(|guard| guard.pending.is_some())
     }
 
     /// Resolves whether a paste invocation should strip rich formatting into plain text:
@@ -402,6 +409,10 @@ impl AppRuntime {
                 explicit_plain,
                 copy_only,
             } => {
+                let origin = self.pending_paste_handoff();
+                let target = precondition
+                    .expected_foreground
+                    .or_else(|| self.current_foreground_target());
                 if !gate.authorize_clip_access(
                     version.id,
                     precondition.dataset_epoch,
@@ -463,27 +474,32 @@ impl AppRuntime {
                     };
                 }
 
-                if let Err(err) = self.write_clipboard_batch_checked(&batch) {
-                    return ActivationOutcome::FailedBeforeWrite {
-                        error: err.to_string(),
-                    };
-                }
+                let origin = match self
+                    .write_for_paste_handoff(origin, || self.write_clipboard_batch_checked(&batch))
+                {
+                    Ok(origin) => origin,
+                    Err(err) => {
+                        return ActivationOutcome::FailedBeforeWrite {
+                            error: err.to_string(),
+                        };
+                    }
+                };
 
                 // External clipboard write has now committed: record usage and enqueue Stage-2
                 // without ever auto-replaying or misreporting as cancelled.
                 self.commit_clip_usage(version.id);
                 self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
-                let stage2_enqueued = !copy_only && verify_foreground() && {
+                let stage2_enqueued = if verify_foreground() {
                     self.handle_auto_paste_dispatch(
-                        false,
+                        copy_only,
                         cfg.portable.paste_mode,
+                        origin,
+                        target,
                         "checked auto-paste",
-                    );
-                    self.ui
-                        .pending_auto_paste
-                        .lock()
-                        .ok()
-                        .is_some_and(|g| g.is_some())
+                    )
+                } else {
+                    self.discard_pending_auto_paste(origin);
+                    false
                 };
                 ActivationOutcome::Executed { stage2_enqueued }
             }
@@ -547,10 +563,11 @@ impl AppRuntime {
                         let stage2_enqueued = !copy_only
                             && self
                                 .ui
-                                .pending_auto_paste
+                                .auto_paste
+                                .current
                                 .lock()
                                 .ok()
-                                .is_some_and(|g| g.is_some());
+                                .is_some_and(|g| g.pending.is_some());
                         ActivationOutcome::Executed { stage2_enqueued }
                     }
                     Err(err) => ActivationOutcome::FailedBeforeWrite {
@@ -638,6 +655,8 @@ impl AppRuntime {
         effective_plain: bool,
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
+        let origin = self.pending_paste_handoff();
+        let target = self.current_foreground_target();
         let cfg = self.snapshot_config();
         let mut batch = self.engine.load_write_batch(
             id,
@@ -650,12 +669,19 @@ impl AppRuntime {
             effective_plain,
             &self.paths.data_dir.join("paste_staging"),
         );
-        self.write_clipboard_batch_checked(&batch)?;
+        let origin =
+            self.write_for_paste_handoff(origin, || self.write_clipboard_batch_checked(&batch))?;
 
         self.commit_clip_usage(id);
 
         self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
-        self.handle_auto_paste_dispatch(copy_only, cfg.portable.paste_mode, "auto-paste");
+        self.handle_auto_paste_dispatch(
+            copy_only,
+            cfg.portable.paste_mode,
+            origin,
+            target,
+            "auto-paste",
+        );
 
         Ok(())
     }
@@ -664,19 +690,29 @@ impl AppRuntime {
     /// text) to the OS clipboard and queues Stage-2 verification + paste when `AutoPaste` is enabled.
     #[must_use = "handle raw text clipboard write failures before recording usage or dismissing"]
     pub fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
+        let origin = self.pending_paste_handoff();
+        let target = self.current_foreground_target();
         let payload = ClipboardPayload::Text { plain };
-        self.write_clipboard_payload_checked(&payload)?;
+        let origin = self
+            .write_for_paste_handoff(origin, || self.write_clipboard_payload_checked(&payload))?;
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, false);
-        self.handle_auto_paste_dispatch(false, cfg.portable.paste_mode, "raw text auto-paste");
+        self.handle_auto_paste_dispatch(
+            false,
+            cfg.portable.paste_mode,
+            origin,
+            target,
+            "raw text auto-paste",
+        );
         Ok(())
     }
 
     /// Writes an ad-hoc plain-text string to the OS clipboard without dispatching auto-paste.
     #[must_use = "handle raw text clipboard write failures before showing copied feedback"]
     pub fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError> {
+        let origin = self.pending_paste_handoff();
         let payload = ClipboardPayload::Text { plain };
-        self.write_clipboard_payload_checked(&payload)?;
+        self.write_for_paste_handoff(origin, || self.write_clipboard_payload_checked(&payload))?;
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, true);
         Ok(())
@@ -734,7 +770,9 @@ impl AppRuntime {
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
-        self.write_clipboard_payload_checked(payload)?;
+        self.write_for_paste_handoff(self.pending_paste_handoff(), || {
+            self.write_clipboard_payload_checked(payload)
+        })?;
         if self.snapshot_config().portable.sound_on_copy {
             self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
         }
@@ -766,16 +804,18 @@ impl AppRuntime {
         &self,
         copy_only: bool,
         paste_mode: PasteActionMode,
+        origin: PasteHandoff,
+        target: Option<ForegroundWindowToken>,
         label: &'static str,
-    ) {
+    ) -> bool {
         let caps = self.capabilities();
         match classify_auto_paste_dispatch(copy_only, paste_mode, &caps) {
-            AutoPasteDispatch::SkipCopyOnly | AutoPasteDispatch::DegradeSilentUnsupported => {}
+            AutoPasteDispatch::SkipCopyOnly | AutoPasteDispatch::DegradeSilentUnsupported => {
+                self.discard_pending_auto_paste(origin);
+                false
+            }
             AutoPasteDispatch::EnqueueVerifyAndPaste => {
-                let token = self.current_foreground_target();
-                if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
-                    *guard = Some((token, label));
-                }
+                self.queue_auto_paste(origin, target, label)
             }
             AutoPasteDispatch::BlockedMissingAccessibility => {
                 if self
@@ -783,11 +823,9 @@ impl AppRuntime {
                     .input
                     .request_accessibility_permission_prompt()
                 {
-                    let token = self.current_foreground_target();
-                    if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
-                        *guard = Some((token, label));
-                    }
+                    self.queue_auto_paste(origin, target, label)
                 } else {
+                    self.discard_pending_auto_paste(origin);
                     tracing::warn!(
                         action = label,
                         "Accessibility permission missing for auto-paste; triggered system prompt and copied item to clipboard"
@@ -797,6 +835,7 @@ impl AppRuntime {
                     ) {
                         self.push_toast(msg);
                     }
+                    false
                 }
             }
         }
@@ -826,6 +865,7 @@ impl AppRuntime {
         let session = PasteSessionGuard {
             current: Arc::clone(&self.ui.input_session),
             requested: self.ui.input_session.load(Ordering::Acquire),
+            ordinary: None,
         };
         self.dispatch.dispatch_vault_autofill(
             id,
@@ -873,6 +913,10 @@ impl AppRuntime {
 }
 
 #[cfg(test)]
+#[path = "tests/paste_handoff_tests.rs"]
+mod handoff_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::Mutex;
@@ -881,9 +925,63 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use crate::runtime::components::PendingAutoPaste;
+    use crate::runtime::paste_handoff::{matches_handoff_target, take_pending_paste};
     use cbx_domain::{ClipboardWriteBatch, PlatformCapabilities};
 
     use super::*;
+
+    #[test]
+    fn deferred_handoff_cannot_take_a_newer_request_or_change_its_target() {
+        let stale = PasteHandoff {
+            session: 1,
+            request: Some(9),
+            target: Some(ForegroundWindowToken(15)),
+            watermark: 10,
+        };
+        let target = Some(ForegroundWindowToken(15));
+        let current = PasteHandoff {
+            session: 2,
+            request: Some(10),
+            target,
+            watermark: 11,
+        };
+        let mut queue = Some(PendingAutoPaste {
+            handoff: current,
+            label: "test paste",
+        });
+        assert!(take_pending_paste(&mut queue, stale).is_none());
+        assert!(
+            take_pending_paste(
+                &mut queue,
+                PasteHandoff {
+                    session: 2,
+                    request: Some(9),
+                    target,
+                    watermark: 10,
+                },
+            )
+            .is_none()
+        );
+        let request =
+            take_pending_paste(&mut queue, current).expect("current paste remains queued");
+        assert!(!matches_handoff_target(
+            &request,
+            Some(ForegroundWindowToken(16))
+        ));
+        assert!(!matches_handoff_target(&request, None));
+        assert!(matches_handoff_target(&request, target));
+        let tokenless = PendingAutoPaste {
+            handoff: PasteHandoff {
+                target: None,
+                ..request.handoff
+            },
+            ..request
+        };
+        assert!(matches_handoff_target(&tokenless, None));
+        assert!(!matches_handoff_target(&tokenless, target));
+        assert!(queue.is_none());
+    }
 
     #[test]
     fn paste_executor_serializes_rapid_back_to_back_jobs_without_interleaving() {
@@ -1154,6 +1252,7 @@ mod tests {
         let guard = super::PasteSessionGuard {
             current: std::sync::Arc::clone(&current),
             requested: 7,
+            ordinary: None,
         };
         assert!(
             guard.still_current("test"),

@@ -288,6 +288,7 @@ impl AppWorkspaceView {
         let lifetime = Arc::new(());
         let weak_lifetime = Arc::downgrade(&lifetime);
         let dispatch = Rc::clone(&self.on_action);
+        let paste = Rc::clone(&self.ports.paste);
         let undo = cx
             .try_global::<cbx_ui_history::HistoryUndo>()
             .cloned()
@@ -302,7 +303,15 @@ impl AppWorkspaceView {
                 ports,
                 images,
                 Rc::new(move |request| {
-                    dispatch(ShellAction::Panel(weak_lifetime.clone(), request));
+                    let action = if matches!(request, cbx_ui_history::PanelRequest::AfterPaste) {
+                        ShellAction::AfterPaste(
+                            weak_lifetime.clone(),
+                            paste.pending_paste_handoff(),
+                        )
+                    } else {
+                        ShellAction::Panel(weak_lifetime.clone(), request)
+                    };
+                    dispatch(action);
                 }),
                 navigation,
                 window,

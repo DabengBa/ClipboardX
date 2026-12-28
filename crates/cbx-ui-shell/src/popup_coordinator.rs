@@ -1147,6 +1147,7 @@ impl ShellController {
         });
 
         let weak_ctrl = self.weak_self.clone();
+        let pin_handoff = self.ports.paste().pending_paste_handoff();
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
@@ -1178,8 +1179,11 @@ impl ShellController {
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
                         schedule_pin_sticker_window_bind(opened_native, cx);
-                        if shell.ports.config().snapshot_config().portable.pin_hide_panel_after_pin {
-                            shell.handle_after_paste(cx);
+                        if pin_handoff.request.is_none()
+                            && !shell.main_window_hidden
+                            && shell.ports.config().snapshot_config().portable.pin_hide_panel_after_pin
+                        {
+                            shell.handle_after_paste(pin_handoff, cx);
                         }
                     }
                     (Err(err), _) => {

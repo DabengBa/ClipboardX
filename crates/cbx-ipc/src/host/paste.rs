@@ -1,9 +1,20 @@
 //! Paste, copy and the sequential paste queue.
 use cbx_domain::{
     ActivationOutcome, ActivationPrecondition, AutofillAction, CheckedActivationKind, ClipItemId,
-    ClipboardPayload, ClipboardXError, PlatformError, QuickPasteTargetOverride, VaultEntryId,
+    ClipboardPayload, ClipboardXError, ForegroundWindowToken, PlatformError,
+    QuickPasteTargetOverride, VaultEntryId,
 };
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
+
+/// Identifies the input session and its prepared auto-paste at panel callback emission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PasteHandoff {
+    pub session: u64,
+    pub request: Option<u64>,
+    pub target: Option<ForegroundWindowToken>,
+    /// Latest request watermark, retained even when there is no pending request.
+    pub watermark: u64,
+}
 
 /// Narrow clipboard copy surface for preview consumers without secret-clipboard or autofill
 /// authority.
@@ -58,15 +69,22 @@ pub trait PastePort: PreviewCopyPort {
     );
     /// Pastes history slot `slot` (1..=9) without opening the panel.
     fn execute_quick_paste_slot(&self, slot: u8, target_override: Option<QuickPasteTargetOverride>);
-    /// Sends the paste keystroke queued for input `session`; it is dropped if the shell has
-    /// started another session by the time the paste worker reaches it.
-    fn dispatch_pending_auto_paste(&self, session: u64);
-    /// Drops the queued paste keystroke.
-    fn discard_pending_auto_paste(&self);
+    /// Snapshots the prepared request when the panel emits its handoff callback.
+    fn pending_paste_handoff(&self) -> PasteHandoff;
+    /// Sends the matching queued paste after confirming its session and target.
+    fn dispatch_pending_auto_paste(
+        &self,
+        handoff: PasteHandoff,
+        target: Option<ForegroundWindowToken>,
+    );
+    /// Drops only the paste request identified by the callback.
+    fn discard_pending_auto_paste(&self, handoff: PasteHandoff);
     /// Records the input session the shell currently runs.
     fn publish_input_session(&self, session: u64);
     /// Gives focus back to the remembered target immediately.
     fn restore_foreground_now(&self);
+    /// Gives focus back to the target bound to this paste, without consulting a newer snapshot.
+    fn restore_foreground_target_now(&self, target: Option<ForegroundWindowToken>);
     /// Plays the paste sound when enabled.
     fn emit_paste_sound_cue_if_enabled(&self);
     /// Records that `id` was used (move-to-top and frecency).

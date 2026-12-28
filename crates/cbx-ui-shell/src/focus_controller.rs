@@ -294,14 +294,30 @@ impl ShellController {
         }
     }
 
-    pub(super) fn handle_after_paste(&mut self, cx: &mut App) {
+    pub(super) fn handle_after_paste(
+        &mut self,
+        handoff: cbx_ipc::host::PasteHandoff,
+        cx: &mut App,
+    ) {
+        if self.input.current_session() != handoff.session
+            || self.ports.paste().pending_paste_handoff() != handoff
+            || (handoff.request.is_some()
+                && (self.ports.capture().current_foreground_target() != handoff.target
+                    || self
+                        .input
+                        .anchor()
+                        .is_some_and(|anchor| Some(anchor) != handoff.target)))
+        {
+            self.ports.paste().discard_pending_auto_paste(handoff);
+            return;
+        }
         self.close_hover_preview(cx);
         let is_favorite = !self.main_window_hidden
             && self
                 .active_window
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-        self.hand_off_paste(is_favorite, cx);
+        self.hand_off_paste(handoff, is_favorite, cx);
     }
 
     /// Keeps an explicitly pinned panel visible while every keystroke goes to the external

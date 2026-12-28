@@ -130,10 +130,19 @@ mod tests {
             _target_override: Option<QuickPasteTargetOverride>,
         ) {
         }
-        fn dispatch_pending_auto_paste(&self, _session: u64) {}
-        fn discard_pending_auto_paste(&self) {}
+        fn pending_paste_handoff(&self) -> cbx_ipc::host::PasteHandoff {
+            cbx_ipc::host::PasteHandoff::default()
+        }
+        fn dispatch_pending_auto_paste(
+            &self,
+            _handoff: cbx_ipc::host::PasteHandoff,
+            _target: Option<ForegroundWindowToken>,
+        ) {
+        }
+        fn discard_pending_auto_paste(&self, _handoff: cbx_ipc::host::PasteHandoff) {}
         fn publish_input_session(&self, _session: u64) {}
         fn restore_foreground_now(&self) {}
+        fn restore_foreground_target_now(&self, _target: Option<ForegroundWindowToken>) {}
         fn emit_paste_sound_cue_if_enabled(&self) {}
         fn commit_clip_usage(&self, id: ClipItemId) {
             if let Ok(mut g) = self.usage_commits.lock() {

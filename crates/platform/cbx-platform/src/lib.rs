@@ -423,6 +423,7 @@ impl PlatformBundle {
         &self,
         shortcut: PasteShortcut,
         verified_target: Option<ForegroundWindowToken>,
+        dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         self.input.send_native_ordinary_paste(shortcut, &|send| {
             if self.clipboard.has_confidential_marker() {
@@ -438,7 +439,12 @@ impl PlatformBundle {
             if self.system.is_secure_event_input_enabled() {
                 return Err(PlatformError::SecureInputBlocked);
             }
-            send()
+            dispatch(&mut || {
+                if !self.input.is_accessibility_trusted() {
+                    return Err(PlatformError::AccessibilityPermissionDenied);
+                }
+                send()
+            })
         })
     }
 
@@ -601,6 +607,15 @@ impl PlatformBundle {
         &self,
         shortcut: PasteShortcut,
     ) -> Result<(), PlatformError> {
+        self.simulate_paste_with_shortcut_guarded(shortcut, &|send| send())
+    }
+
+    /// Simulates ordinary paste only while the caller's clipboard write remains current.
+    pub fn simulate_paste_with_shortcut_guarded(
+        &self,
+        shortcut: PasteShortcut,
+        dispatch: &OrdinaryPasteDispatch<'_>,
+    ) -> Result<(), PlatformError> {
         self.simulate_paste_with_plan(
             QuirkPlan {
                 paste_shortcut: Some(shortcut),
@@ -608,6 +623,7 @@ impl PlatformBundle {
             },
             None,
             &|| Ok(()),
+            dispatch,
         )
     }
 
@@ -616,6 +632,7 @@ impl PlatformBundle {
         plan: QuirkPlan,
         target: Option<ForegroundWindowToken>,
         authorize: &dyn Fn() -> Result<(), PlatformError>,
+        dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
@@ -668,7 +685,7 @@ impl PlatformBundle {
 
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         if target.is_none() {
-            return self.send_ordinary_paste(shortcut, None);
+            return self.send_ordinary_paste(shortcut, None, dispatch);
         }
         authorize()?;
         match self.input.send_native_paste_with_shortcut(shortcut) {
@@ -688,9 +705,21 @@ impl PlatformBundle {
 
     /// Verifies an already-restored target window and dispatches the appropriate paste shortcut.
     pub fn verify_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
-        self.verify_and_paste_with_timing(target, PasteTiming::DEFAULT, || {
-            self.input.are_any_modifiers_held()
-        })
+        self.verify_and_paste_guarded(target, &|send| send())
+    }
+
+    /// Verifies the given target and gates native delivery at the emission boundary.
+    pub fn verify_and_paste_guarded(
+        &self,
+        target: ForegroundWindowToken,
+        dispatch: &OrdinaryPasteDispatch<'_>,
+    ) -> Result<(), PlatformError> {
+        self.verify_and_paste_with_timing_guarded(
+            target,
+            PasteTiming::DEFAULT,
+            || self.input.are_any_modifiers_held(),
+            dispatch,
+        )
     }
 
     /// Verifies an already-restored target window and dispatches a modifier-preserving paste
@@ -730,6 +759,16 @@ impl PlatformBundle {
         target: ForegroundWindowToken,
         timing: PasteTiming,
         modifiers_held: impl FnMut() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.verify_and_paste_with_timing_guarded(target, timing, modifiers_held, &|send| send())
+    }
+
+    fn verify_and_paste_with_timing_guarded(
+        &self,
+        target: ForegroundWindowToken,
+        timing: PasteTiming,
+        modifiers_held: impl FnMut() -> bool,
+        dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
@@ -804,7 +843,11 @@ impl PlatformBundle {
         }
 
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
-        self.send_ordinary_paste(shortcut, caps.foreground_window_capture.then_some(target))
+        self.send_ordinary_paste(
+            shortcut,
+            caps.foreground_window_capture.then_some(target),
+            dispatch,
+        )
     }
 
     /// Executes vault credential autofill using zeroizing [`VaultSecretDetail`].
@@ -975,7 +1018,7 @@ impl AutofillTargetDriver for PlatformBundle {
         let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
         // Inside, after the modifier-release wait and immediately before injection, the bundle
         // re-verifies `target` (when provided) so focus changes during the wait cannot misdirect.
-        self.simulate_paste_with_plan(plan, target, authorize)
+        self.simulate_paste_with_plan(plan, target, authorize, &|send| send())
     }
 
     fn simulate_key_tap(

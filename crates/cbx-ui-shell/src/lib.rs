@@ -100,7 +100,7 @@ use crate::effect_executor::{
 use crate::hover_preview::HoverPreviewPopupView;
 use crate::pin_sticker::PinStickerView;
 use crate::tray_menu::TrayMenuCommand;
-use cbx_ipc::host::{HotkeyTriggerDecision, UiEvent};
+use cbx_ipc::host::{HotkeyTriggerDecision, PasteHandoff, UiEvent};
 use cbx_ui_history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
 pub(crate) use effect_executor::{
@@ -135,6 +135,7 @@ pub(crate) struct HotkeyReleaseWatchBinding {
 
 pub(crate) enum ShellAction {
     Panel(std::sync::Weak<()>, PanelRequest),
+    AfterPaste(std::sync::Weak<()>, PasteHandoff),
     CapsuleExpandFull,
     WakeStandby,
     ContextPopupAction(cbx_ui_history::ContextMenuAction),
@@ -455,7 +456,8 @@ impl ShellController {
 
         while let Ok(act) = self.action_rx.try_recv() {
             self.focus_dirty = true;
-            if matches!(&act, ShellAction::Panel(lifetime, _) if lifetime.strong_count() == 0) {
+            if matches!(&act, ShellAction::Panel(lifetime, _) | ShellAction::AfterPaste(lifetime, _) if lifetime.strong_count() == 0)
+            {
                 continue;
             }
             match act {
@@ -466,7 +468,8 @@ impl ShellController {
                     self.ports.paste().restore_foreground_now();
                     self.dismiss_panel_explicitly(520, cx);
                 }
-                ShellAction::Panel(_, PanelRequest::AfterPaste) => self.handle_after_paste(cx),
+                ShellAction::AfterPaste(_, handoff) => self.handle_after_paste(handoff, cx),
+                ShellAction::Panel(_, PanelRequest::AfterPaste) => {}
                 ShellAction::Panel(_, PanelRequest::OpenSettings) => self.show_settings_inline(cx),
                 ShellAction::Panel(_, PanelRequest::OpenSettingsAbout) => {
                     self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)

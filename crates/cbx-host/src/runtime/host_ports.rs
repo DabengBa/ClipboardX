@@ -618,17 +618,27 @@ impl PastePort for AppRuntime {
     ) {
         AppRuntime::execute_quick_paste_slot(self, slot, target_override);
     }
-    fn dispatch_pending_auto_paste(&self, session: u64) {
-        AppRuntime::dispatch_pending_auto_paste(self, session);
+    fn pending_paste_handoff(&self) -> cbx_ipc::host::PasteHandoff {
+        AppRuntime::pending_paste_handoff(self)
     }
-    fn discard_pending_auto_paste(&self) {
-        AppRuntime::discard_pending_auto_paste(self);
+    fn dispatch_pending_auto_paste(
+        &self,
+        handoff: cbx_ipc::host::PasteHandoff,
+        target: Option<cbx_domain::ForegroundWindowToken>,
+    ) {
+        AppRuntime::dispatch_pending_auto_paste(self, handoff, target);
+    }
+    fn discard_pending_auto_paste(&self, handoff: cbx_ipc::host::PasteHandoff) {
+        AppRuntime::discard_pending_auto_paste(self, handoff);
     }
     fn publish_input_session(&self, session: u64) {
         AppRuntime::publish_input_session(self, session);
     }
     fn restore_foreground_now(&self) {
         AppRuntime::restore_foreground_now(self);
+    }
+    fn restore_foreground_target_now(&self, target: Option<cbx_domain::ForegroundWindowToken>) {
+        AppRuntime::restore_foreground_target_now(self, target);
     }
     fn emit_paste_sound_cue_if_enabled(&self) {
         AppRuntime::emit_paste_sound_cue_if_enabled(self);

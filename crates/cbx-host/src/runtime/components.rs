@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use cbx_config::DataDirSource;
-use cbx_domain::ForegroundWindowToken;
+use cbx_ipc::host::PasteHandoff;
 
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 
@@ -50,7 +50,25 @@ pub struct RuntimeUiBridge {
     pub ui_tx: Sender<UiEvent>,
     pub ui_wakeup: UiWakeupSlot,
     pub pending_toast: PendingToastSlot,
-    pub pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
+    pub(crate) auto_paste: Arc<AutoPasteState>,
     /// Input session the shell currently runs; a queued paste checks it before injecting.
     pub input_session: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AutoPasteState {
+    pub transfer: Mutex<()>,
+    pub current: Mutex<AutoPasteRequest>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AutoPasteRequest {
+    pub pending: Option<PendingAutoPaste>,
+    pub watermark: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingAutoPaste {
+    pub handoff: PasteHandoff,
+    pub label: &'static str,
 }

@@ -213,7 +213,7 @@ fn counterexample_hide_hands_input_back_before_the_window_hides() {
         vec![
             InputEffect::ReleaseFocus {
                 session,
-                target: Some(ANCHOR)
+                target: None
             },
             InputEffect::Hide { session }
         ]
@@ -261,6 +261,58 @@ fn counterexample_keys_captured_before_the_window_shows_are_not_lost() {
         [InputEffect::RouteToPanel { stroke, .. }]
             if stroke.key == PassivePanelKeyEvent::Action(ShortcutAction::SelectNext)
     ));
+}
+
+#[test]
+fn ordinary_paste_keeps_async_target_verification_without_a_ui_thread_focus_probe() {
+    let mut state = shown_passive();
+    let session = state.current_session();
+    assert_eq!(
+        state.step(InputEvent::Paste {
+            kind: PasteKind::Regular,
+            keep_visible: false,
+        }),
+        vec![
+            InputEffect::DisarmPassiveCapture,
+            InputEffect::ReleaseFocus {
+                session,
+                target: None,
+            },
+            InputEffect::Hide { session },
+        ],
+    );
+    assert_eq!(
+        state.step(InputEvent::ForegroundRestored {
+            session,
+            confirmed: false,
+        }),
+        vec![InputEffect::RequestPaste {
+            session,
+            target: Some(ANCHOR),
+            kind: PasteKind::Regular,
+        }],
+    );
+
+    let mut sensitive = shown_passive();
+    let session = sensitive.current_session();
+    let effects = sensitive.step(InputEvent::Paste {
+        kind: PasteKind::Sensitive,
+        keep_visible: false,
+    });
+    assert!(effects.contains(&InputEffect::ReleaseFocus {
+        session,
+        target: Some(ANCHOR),
+    }));
+    assert_eq!(
+        sensitive.step(InputEvent::ForegroundRestored {
+            session,
+            confirmed: false,
+        }),
+        vec![InputEffect::AbortPaste {
+            session,
+            kind: PasteKind::Sensitive,
+        }],
+    );
 }
 
 #[test]

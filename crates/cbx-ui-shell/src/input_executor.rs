@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_domain::{ForegroundWindowToken, HotkeyKeyDecision, PassivePanelKeyEvent, ShortcutAction};
+use cbx_ipc::host::PasteHandoff;
 use cbx_shell_fsm::{
     FocusInput, InputEffect, InputEvent, InputPhase, KeyStroke, PanelFocusMode, PasteKind,
     SessionId, SummonKind, resolve_visible_panel_topmost,
@@ -24,7 +25,10 @@ use crate::{ShellAction, ShellController};
 /// What the input session decided for a paste hand-off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PasteDecision {
-    Paste(SessionId),
+    Paste {
+        session: SessionId,
+        target: Option<ForegroundWindowToken>,
+    },
     Abort,
 }
 
@@ -68,7 +72,12 @@ impl ShellController {
     /// Hands the selected entry over to the external target after a paste request: focus goes
     /// back to the target first, the panel hides (or stays pinned), then the queued paste runs
     /// if the session confirmed it.
-    pub(crate) fn hand_off_paste(&mut self, keep_visible: bool, cx: &mut App) {
+    pub(crate) fn hand_off_paste(
+        &mut self,
+        handoff: PasteHandoff,
+        keep_visible: bool,
+        cx: &mut App,
+    ) {
         self.paste_decision = None;
         let composing = matches!(self.input.phase(), InputPhase::Composing { .. });
         self.run_input(
@@ -81,14 +90,22 @@ impl ShellController {
         if composing {
             // Do not dismiss the panel or overwrite paste hand-off while an IME composition is
             // still uncommitted; discard the queued auto-paste cleanly.
-            self.ports.paste().discard_pending_auto_paste();
+            self.ports.paste().discard_pending_auto_paste(handoff);
             return;
         }
         if self.paste_decision.is_none() {
             // The session was not tracking a visible panel (for example a pinned panel that
             // never took input); return focus and paste for the current session directly.
-            self.ports.paste().restore_foreground_now();
-            self.paste_decision = Some(PasteDecision::Paste(self.input.current_session()));
+            let target = handoff.target;
+            if handoff.request.is_some() {
+                self.ports.paste().restore_foreground_target_now(target);
+            } else {
+                self.ports.paste().restore_foreground_now();
+            }
+            self.paste_decision = Some(PasteDecision::Paste {
+                session: self.input.current_session(),
+                target,
+            });
         }
         if keep_visible {
             self.enter_pinned_bystander(cx);
@@ -96,10 +113,14 @@ impl ShellController {
             self.dismiss_panel_explicitly(420, cx);
         }
         match self.paste_decision.take() {
-            Some(PasteDecision::Paste(session)) => {
-                self.ports.paste().dispatch_pending_auto_paste(session);
+            Some(PasteDecision::Paste { session, target })
+                if session == handoff.session && handoff.request.is_some() =>
+            {
+                self.ports
+                    .paste()
+                    .dispatch_pending_auto_paste(handoff, target);
             }
-            Some(PasteDecision::Abort) | None => self.ports.paste().discard_pending_auto_paste(),
+            _ => self.ports.paste().discard_pending_auto_paste(handoff),
         }
     }
 
@@ -286,13 +307,21 @@ impl ShellController {
                 self.request_panel_activation(session, cx)
             }
             InputEffect::ReleaseFocus { session, target } => {
-                self.ports.paste().restore_foreground_now();
+                if matches!(self.input.phase(), InputPhase::Restoring { .. }) {
+                    self.ports
+                        .paste()
+                        .restore_foreground_target_now(self.input.anchor());
+                } else {
+                    self.ports.paste().restore_foreground_now();
+                }
                 let confirmed = target
                     .is_some_and(|tok| platform.window_focus.is_anchor_context_foreground(tok));
                 Some(InputEvent::ForegroundRestored { session, confirmed })
             }
-            InputEffect::RequestPaste { session, .. } => {
-                self.paste_decision = Some(PasteDecision::Paste(session));
+            InputEffect::RequestPaste {
+                session, target, ..
+            } => {
+                self.paste_decision = Some(PasteDecision::Paste { session, target });
                 None
             }
             InputEffect::AbortPaste { .. } => {

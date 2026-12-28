@@ -188,7 +188,7 @@ pub enum InputEffect {
     RequestActivation {
         session: SessionId,
     },
-    /// Give OS focus back to `target` (or just relinquish it when unknown).
+    /// Restore external focus and optionally confirm the target for a sensitive paste.
     ReleaseFocus {
         session: SessionId,
         target: Option<ForegroundWindowToken>,
@@ -664,7 +664,7 @@ impl InputSession {
         if had_focus {
             fx.push(InputEffect::ReleaseFocus {
                 session,
-                target: self.anchor,
+                target: None,
             });
         }
         if hide_window && was_visible {
@@ -701,7 +701,10 @@ impl InputSession {
         self.clear_handoff();
         fx.push(InputEffect::ReleaseFocus {
             session,
-            target: self.anchor,
+            target: match kind {
+                PasteKind::Sensitive => self.anchor,
+                PasteKind::Regular => None,
+            },
         });
         if !keep_visible {
             fx.push(InputEffect::Hide { session });

@@ -102,7 +102,12 @@ pub(crate) struct FakeTrace {
     compact_toggles: RefCell<Vec<bool>>,
     pub(crate) paused: Cell<bool>,
     ignore_next: Cell<bool>,
-    foreground_restores: Cell<usize>,
+    pub(crate) foreground_restores: Cell<usize>,
+    pub(crate) foreground_target: Cell<Option<ForegroundWindowToken>>,
+    pub(crate) restored_paste_targets: RefCell<Vec<Option<ForegroundWindowToken>>>,
+    pub(crate) paste_handoff: Cell<cbx_ipc::host::PasteHandoff>,
+    pub(crate) dispatched_paste: RefCell<Vec<cbx_ipc::host::PasteHandoff>>,
+    pub(crate) discarded_paste: RefCell<Vec<cbx_ipc::host::PasteHandoff>>,
     pub(crate) shutdown_calls: Cell<usize>,
     pub(crate) trigger_shown: Cell<usize>,
     pub(crate) trigger_hidden: Cell<usize>,
@@ -190,7 +195,7 @@ impl CapturePort for FakePortsImpl {
     }
     fn remember_foreground_window(&self) {}
     fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
-        None
+        self.trace.foreground_target.get()
     }
     fn last_foreground_app_name(&self) -> Option<String> {
         Some("FakeTarget".to_owned())
@@ -263,8 +268,19 @@ impl PastePort for FakePortsImpl {
         _target_override: Option<QuickPasteTargetOverride>,
     ) {
     }
-    fn dispatch_pending_auto_paste(&self, _session: u64) {}
-    fn discard_pending_auto_paste(&self) {}
+    fn pending_paste_handoff(&self) -> cbx_ipc::host::PasteHandoff {
+        self.trace.paste_handoff.get()
+    }
+    fn dispatch_pending_auto_paste(
+        &self,
+        handoff: cbx_ipc::host::PasteHandoff,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
+    ) {
+        self.trace.dispatched_paste.borrow_mut().push(handoff);
+    }
+    fn discard_pending_auto_paste(&self, handoff: cbx_ipc::host::PasteHandoff) {
+        self.trace.discarded_paste.borrow_mut().push(handoff);
+    }
     fn publish_input_session(&self, _session: u64) {}
     fn restore_foreground_now(&self) {
         self.trace
@@ -272,6 +288,10 @@ impl PastePort for FakePortsImpl {
             .set(self.trace.foreground_restores.get() + 1);
     }
     fn emit_paste_sound_cue_if_enabled(&self) {}
+    fn restore_foreground_target_now(&self, target: Option<ForegroundWindowToken>) {
+        self.trace.restored_paste_targets.borrow_mut().push(target);
+        self.restore_foreground_now();
+    }
     fn commit_clip_usage(&self, _id: ClipItemId) {}
     fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
         PasteQueueSnapshot::default()
