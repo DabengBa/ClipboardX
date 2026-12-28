@@ -623,8 +623,9 @@ fn counterexample_explicit_data_dir_instances_never_share_the_default_lock_file(
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
-fn counterexample_nonexistent_data_dir_hashes_identically_before_and_after_creation() {
+fn windows_nonexistent_data_dir_matches_extended_canonical_path() {
     let win_before = normalize_explicit_data_dir_with(
         OsKind::Windows,
         r"C:\tmp\cbx-new\",
@@ -648,7 +649,10 @@ fn counterexample_nonexistent_data_dir_hashes_identically_before_and_after_creat
         data_dir_instance_hash(OsKind::Windows, &win_after),
         "Windows extended-length canonicalization must not change the instance hash"
     );
+}
 
+#[test]
+fn macos_nonexistent_data_dir_matches_canonical_parent_alias() {
     let mac_before = normalize_explicit_data_dir_with(
         OsKind::MacOs,
         "/var/folders/cbx-new/",
@@ -672,6 +676,38 @@ fn counterexample_nonexistent_data_dir_hashes_identically_before_and_after_creat
         data_dir_instance_hash(OsKind::MacOs, &mac_after),
         "macOS /var -> /private/var symlink resolution must not change the instance hash"
     );
+}
+
+#[test]
+fn native_nonexistent_data_dir_hashes_identically_before_and_after_creation() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "cbx-path-normalization-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    ));
+    let os = OsKind::from_std_env();
+    let raw = root.to_string_lossy();
+    let normalize = || {
+        normalize_explicit_data_dir_with(
+            os,
+            &raw,
+            |path| fs::canonicalize(path),
+            std::env::current_dir,
+        )
+    };
+    assert!(!root.exists());
+    let before = normalize();
+    fs::create_dir(&root)?;
+    let after = normalize();
+    fs::remove_dir(root)?;
+    assert_eq!(before, after);
+    assert_eq!(
+        data_dir_instance_hash(os, &before),
+        data_dir_instance_hash(os, &after)
+    );
+    Ok(())
 }
 
 #[test]
