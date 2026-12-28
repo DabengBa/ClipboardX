@@ -621,11 +621,7 @@ impl SettingsView {
                                 return false;
                             };
                             let alive = guard.is_alive();
-                            let mut captured = None;
-                            while let Some(ev) = guard.try_recv() {
-                                captured = Some(ev);
-                            }
-                            if let Some(ev) = captured {
+                            if let Some(ev) = hotkeys::poll_capture_event(guard.as_ref()) {
                                 view.apply_captured_hotkey_event(active_slot, ev);
                                 cx.notify();
                             } else if !alive {
@@ -710,21 +706,19 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        // Recording owns Escape even if another field still holds marked text or the hook stalled.
+        if self.hotkeys.recording_hotkey.is_some() && ev.keystroke.key.as_str() == "escape" {
+            self.stop_hotkey_recording();
+            self.hotkeys.error = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.has_active_ime_composition(cx) {
             return;
         }
 
         if let Some(slot) = self.hotkeys.recording_hotkey {
-            let key = ev.keystroke.key.as_str();
-            // Always allow Esc to abort recording even if an OS-level capture hook stalled or
-            // lost permission, guaranteeing the recorder can never trap the user.
-            if key == "escape" {
-                self.stop_hotkey_recording();
-                self.hotkeys.error = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
             if let Some(guard) = self.hotkeys.capture_guard.as_ref() {
                 if guard.is_alive() {
                     cx.stop_propagation();

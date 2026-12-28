@@ -80,11 +80,62 @@ fn platform_valid_spec(spec: &str) -> bool {
     cbx_platform_shared::parse_hotkey(spec).is_ok()
 }
 
+#[test]
+fn recording_respects_first_terminal_event_in_a_single_native_poll() {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use cbx_domain::{CapturedHotkeyEvent, HotkeyCaptureSubscription};
+
+    struct QueuedCapture {
+        events: RefCell<VecDeque<CapturedHotkeyEvent>>,
+        polls: Cell<usize>,
+    }
+
+    impl HotkeyCaptureSubscription for QueuedCapture {
+        fn try_recv(&self) -> Option<CapturedHotkeyEvent> {
+            self.polls.set(self.polls.get() + 1);
+            self.events.borrow_mut().pop_front()
+        }
+    }
+
+    use CapturedHotkeyEvent::{Cancelled, Captured, MissingModifier, ReservedBlocked, Unsupported};
+    for terminal in [
+        Captured("Ctrl+`".into()),
+        Cancelled,
+        ReservedBlocked("Win+L".into()),
+    ] {
+        let capture = QueuedCapture {
+            events: RefCell::new(VecDeque::from([
+                MissingModifier,
+                terminal.clone(),
+                Unsupported("unrelated".into()),
+                Captured("Ctrl+V".into()),
+            ])),
+            polls: Cell::new(0),
+        };
+        assert_eq!(crate::hotkeys::poll_capture_event(&capture), Some(terminal));
+        assert_eq!(capture.polls.get(), 2);
+    }
+
+    let only_invalid = QueuedCapture {
+        events: RefCell::new(VecDeque::from([
+            MissingModifier,
+            Unsupported("last".into()),
+        ])),
+        polls: Cell::new(0),
+    };
+    assert_eq!(
+        crate::hotkeys::poll_capture_event(&only_invalid),
+        Some(Unsupported("last".into()))
+    );
+}
+
 #[gpui_kit::test]
 fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cleanly(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,7 +144,9 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
     use cbx_host::runtime::AppRuntime;
     use cbx_host::test_support::IsolatedTestDir;
     use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
-    use gpui_kit::{AppContext, Keystroke, VisualTestContext, px, size};
+    use gpui_kit::{
+        AppContext, EntityInputHandler, KeyDownEvent, Keystroke, VisualTestContext, px, size,
+    };
 
     struct StubCapture {
         alive: Arc<AtomicBool>,
@@ -125,12 +178,14 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
     let view_slot: Rc<RefCell<Option<gpui_kit::Entity<SettingsView>>>> =
         Rc::new(RefCell::new(None));
     let view_capture = Rc::clone(&view_slot);
+    let closes = Rc::new(Cell::new(0));
+    let close_calls = Rc::clone(&closes);
     let rt = Rc::clone(&runtime);
     let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
         let view = cx.new(|cx| {
             SettingsView::new(
                 crate::ports::test_ports_from_host(&cbx_client::Host::new(rt.clone())),
-                Rc::new(|_, _| {}),
+                Rc::new(move |_, _| close_calls.set(close_calls.get() + 1)),
                 window,
                 cx,
             )
@@ -191,6 +246,56 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
         assert!(v.hotkeys.error.is_some());
     });
     assert_eq!(drops.load(Ordering::Acquire), 2);
+
+    // Marked text in another field cannot prevent Escape from releasing the recorder.
+    alive.store(true, Ordering::Release);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let input = v.sync.endpoint_input.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+            assert!(v.has_active_ime_composition(cx));
+            v.hotkeys.recording_hotkey = Some(HotkeySlot::Toggle);
+            v.hotkeys.capture_guard = Some(Box::new(StubCapture {
+                alive: Arc::clone(&alive),
+                drops: Arc::clone(&drops),
+            }));
+            v.handle_capture_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").expect("valid Escape keystroke"),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+            assert!(v.has_active_ime_composition(cx));
+        });
+    });
+    vcx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.hotkeys.recording_hotkey, None);
+        assert!(v.hotkeys.capture_guard.is_none());
+        assert_eq!(v.hotkeys.error, None);
+    });
+    assert_eq!(drops.load(Ordering::Acquire), 3);
+    let previous_closes = closes.get();
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_capture_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").expect("valid Escape keystroke"),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+            assert!(v.has_active_ime_composition(cx));
+        });
+    });
+    assert_eq!(closes.get(), previous_closes);
 
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();

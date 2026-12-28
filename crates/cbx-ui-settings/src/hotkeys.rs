@@ -6,7 +6,8 @@
 use std::rc::Rc;
 
 use cbx_domain::{
-    AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton, QuickPasteHotkeyPrefix,
+    AppConfig, CapturedHotkeyEvent, HotkeyCaptureSubscription, HotkeyTriggerMode, LayoutSpec,
+    MouseTriggerButton, QuickPasteHotkeyPrefix,
 };
 use cbx_ui_primitives::{
     ThemePalette, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
@@ -24,6 +25,23 @@ use super::shared::{
     bento_subcard, bento_switch_card, sec_head, sec_pill_btn, segmented_track_bar, spx,
     status_banner, two_col_row,
 };
+
+pub(super) fn poll_capture_event(
+    subscription: &dyn HotkeyCaptureSubscription,
+) -> Option<CapturedHotkeyEvent> {
+    let mut last_warning = None;
+    while let Some(event) = subscription.try_recv() {
+        match event {
+            CapturedHotkeyEvent::Cancelled
+            | CapturedHotkeyEvent::ReservedBlocked(_)
+            | CapturedHotkeyEvent::Captured(_) => return Some(event),
+            CapturedHotkeyEvent::MissingModifier | CapturedHotkeyEvent::Unsupported(_) => {
+                last_warning = Some(event);
+            }
+        }
+    }
+    last_warning
+}
 
 impl SettingsView {
     fn render_hotkey_win_v_section(
