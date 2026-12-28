@@ -147,23 +147,6 @@ mod imp {
         update_main_window_sizing(None, None);
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn stage_minimum_is_reapplied_after_scale_change_but_not_rebound_to_the_next_window() {
-            let mut sizing = MainWindowSizing::for_window(42);
-            assert!(sizing.update(42, None, Some((38.0, 58.0))));
-            assert!(sizing.update(42, Some(1.5), None));
-            assert_eq!(sizing.minimum, Some((38.0, 58.0)));
-            assert!(!sizing.update(42, Some(1.5), None));
-            assert!(sizing.update(43, Some(2.0), None));
-            assert_eq!(sizing.minimum, None);
-            assert_eq!(sizing.scale, 2.0);
-        }
-    }
-
     pub(super) fn apply_bound_role_chrome(role: WindowRole, raw: usize) {
         let win = usize_to_ulong(raw);
         let _ = with_x11(|conn| {
@@ -382,6 +365,23 @@ mod imp {
 
     pub(super) fn flush_main_window_paint() {
         let _ = with_x11(|conn| conn.flush());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stage_minimum_is_reapplied_after_scale_change_but_not_rebound_to_the_next_window() {
+            let mut sizing = MainWindowSizing::for_window(42);
+            assert!(sizing.update(42, None, Some((38.0, 58.0))));
+            assert!(sizing.update(42, Some(1.5), None));
+            assert_eq!(sizing.minimum, Some((38.0, 58.0)));
+            assert!(!sizing.update(42, Some(1.5), None));
+            assert!(sizing.update(43, Some(2.0), None));
+            assert_eq!(sizing.minimum, None);
+            assert_eq!(sizing.scale, 2.0);
+        }
     }
 }
 

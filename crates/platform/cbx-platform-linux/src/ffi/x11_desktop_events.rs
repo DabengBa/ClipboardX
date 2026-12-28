@@ -988,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_randr_listener_does_not_remove_other_subscriptions() {
+    fn removing_a_randr_listener_does_not_remove_other_subscriptions() -> Result<(), &'static str> {
         let listeners = RandrListeners::default();
         let first = Arc::new(AtomicUsize::new(0));
         let second = Arc::new(AtomicUsize::new(0));
@@ -1000,10 +1000,8 @@ mod tests {
         };
 
         assert!(!listeners.active());
-        let (Some(old), Some(new)) = (add_counter(&first), add_counter(&second)) else {
-            assert!(false, "test listener registration failed");
-            return;
-        };
+        let old = add_counter(&first).ok_or("first test listener registration failed")?;
+        let new = add_counter(&second).ok_or("second test listener registration failed")?;
         listeners.report_change();
         listeners.remove(&old);
         listeners.report_change();
@@ -1012,6 +1010,7 @@ mod tests {
         assert_eq!(second.load(Ordering::Relaxed), 2);
         listeners.remove(&new);
         assert!(!listeners.active());
+        Ok(())
     }
 
     #[test]
