@@ -866,46 +866,53 @@ impl AppWorkspaceView {
                     .resize_main_window_clamped(phys_w, phys_h, None, phys_margin)
                     .is_some()
             };
-            if placed {
-                platform.window_frame.flush_main_window_paint();
-            } else {
+            if !placed {
                 let _ = win_handle.update(cx, |_, window, _| {
                     resize_visual_window(window, target_w, target_h);
                 });
             }
 
-            let _ = win_handle.update(cx, |_, window, cx| {
-                let mut active_gen = false;
-                let _ = this.update(cx, |ws, cx| {
-                    if ws.geom_gen != geom_token {
-                        return;
-                    }
-                    active_gen = true;
-                    if opening_settings {
-                        if let Some(settings) = ws.settings_view() {
-                            settings.update(cx, |s, cx| s.focus_self(window, cx));
+            let ready_for_paint = win_handle
+                .update(cx, |_, window, cx| {
+                    let mut active_gen = false;
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.geom_gen != geom_token {
+                            return;
                         }
-                    } else if !from_hover && !use_passive_key_hook {
-                        ws.update_history(cx, |h, cx| {
-                            h.focus_for_trigger(
-                                SearchFocusTrigger::PanelSummonOrRestore,
-                                window,
-                                cx,
-                            )
-                        });
+                        active_gen = true;
+                        if opening_settings {
+                            if let Some(settings) = ws.settings_view() {
+                                settings.update(cx, |s, cx| s.focus_self(window, cx));
+                            }
+                        } else if !from_hover && !use_passive_key_hook {
+                            ws.update_history(cx, |h, cx| {
+                                h.focus_for_trigger(
+                                    SearchFocusTrigger::PanelSummonOrRestore,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }
+                        ws.schedule_animation_frame(window, cx);
+                        cx.notify();
+                    });
+                    if active_gen {
+                        window.refresh();
                     }
-                    ws.schedule_animation_frame(window, cx);
-                    cx.notify();
-                });
-                if active_gen {
-                    window.refresh();
-                }
-            });
+                    active_gen
+                })
+                .unwrap_or(false);
+            // Flush after focus, animation, and the refresh are ready. Some backends repaint
+            // synchronously here, while others rely on the scheduled refresh.
+            if placed && ready_for_paint {
+                platform.window_frame.flush_main_window_paint();
+            }
             // Perform OS window show/focus changes strictly outside `win_handle.update` so
             // cross-monitor callbacks never re-enter an active GPUI `App` borrow.
-            let still_active = this
-                .read_with(cx, |ws, _| ws.geom_gen == geom_token)
-                .unwrap_or(false);
+            let still_active = ready_for_paint
+                && this
+                    .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                    .unwrap_or(false);
             if still_active {
                 if panel_summon == SummonKind::Active {
                     platform

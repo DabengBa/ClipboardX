@@ -117,6 +117,7 @@ impl ShellController {
         cbx_host::perf_trace::mark("ensure_window");
         let open_settings_immediately = settings_target.is_some();
         if !start_in_capsule {
+            // Closing an existing popup can change the foreground window during the summon.
             self.ports.capture().remember_foreground_window();
             self.transition_machine(ShellInput::PanelShown);
             self.quiet_idle_since = None;
@@ -395,7 +396,6 @@ impl ShellController {
         let platform = Arc::clone(&env.platform);
         let cfg = &env.cfg;
         if !req.start_in_capsule {
-            self.ports.capture().remember_foreground_window();
             self.ports.engine().set_ui_visible(true);
             self.ports.sync().notify_panel_summoned_for_sync();
             self.summon_input(
@@ -752,8 +752,65 @@ impl ShellController {
 mod tests {
     use super::*;
     use crate::headless_decoupled_fakes_support::build_fake_bundles;
+    use cbx_domain::ForegroundWindowToken;
+    use cbx_ipc::host::CapturePort;
     use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
     use gpui_kit::TestAppContext;
+
+    #[derive(Default)]
+    struct ChangingForeground {
+        remembered: Cell<Option<ForegroundWindowToken>>,
+    }
+
+    impl CapturePort for ChangingForeground {
+        fn toggle_pause(&self) -> bool {
+            false
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn ignore_next_copy(&self) {}
+
+        fn is_ignore_next_copy_armed(&self) -> bool {
+            false
+        }
+
+        fn remember_foreground_window(&self) {
+            self.remembered.set(Some(match self.remembered.get() {
+                None => ForegroundWindowToken(17),
+                Some(_) => ForegroundWindowToken(29),
+            }));
+        }
+
+        fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+            self.remembered.get()
+        }
+
+        fn last_foreground_app_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[gpui_kit::test]
+    fn first_panel_open_preserves_the_foreground_at_summon(cx: &mut TestAppContext) {
+        let _guard = acquire_headless_ui_test_lock();
+        let (_, _, mut ports) = build_fake_bundles(Vec::new());
+        let foreground = Rc::new(ChangingForeground::default());
+        ports.capture = foreground.clone();
+        cx.update(gpui_kit::init);
+        let shell = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+
+        cx.update(|cx| shell.borrow_mut().ensure_window(None, None, cx));
+        cx.run_until_parked();
+
+        assert!(shell.borrow().active_window.is_some());
+        assert_eq!(
+            foreground.current_foreground_target(),
+            Some(ForegroundWindowToken(17))
+        );
+    }
 
     #[gpui_kit::test]
     fn each_resident_panel_show_announces_visibility_and_sync_once(cx: &mut TestAppContext) {
