@@ -213,6 +213,9 @@ fn render_vault_passphrase_box(
     s: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
+    let Some(inputs) = state.inputs() else {
+        return div().into_any_element();
+    };
     let on_toggle_mask = Rc::clone(on_action);
     let eye_icon = if state.reveal_unlock_passphrase {
         KitIcon::EyeOff
@@ -239,7 +242,7 @@ fn render_vault_passphrase_box(
                 .line_height(px(spx(s, 16.0)))
                 .child(input_shield(
                     "vault-passphrase-shield",
-                    Input::new(&state.passphrase_input)
+                    Input::new(&inputs.passphrase_input)
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)

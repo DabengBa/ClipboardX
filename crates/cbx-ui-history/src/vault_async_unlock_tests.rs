@@ -30,6 +30,21 @@ mod tests {
     use crate::vault_auth::VaultAuthRequestKind;
     use crate::{HistoryPanel, PanelRequest};
 
+    fn enter_passphrase(
+        panel: &mut HistoryPanel,
+        value: &'static str,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<'_, HistoryPanel>,
+    ) {
+        panel.ensure_vault_inputs(window, cx);
+        panel
+            .vault_ui
+            .inputs()
+            .expect("mounted")
+            .passphrase_input
+            .update(cx, |s, cx| s.set_value(value, window, cx));
+    }
+
     fn open_vault_panel_with_host(
         cx: &mut gpui_kit::TestAppContext,
         host: cbx_client::Host,
@@ -297,9 +312,7 @@ mod tests {
                 p.search_input.update(cx, |s, cx| {
                     s.set_value("typing-while-stalled", window, cx);
                 });
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("vault-unlock-test-pass", window, cx);
-                });
+                enter_passphrase(p, "vault-unlock-test-pass", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert!(p.vault_ui.unlock_in_flight);
                 assert_eq!(
@@ -336,9 +349,7 @@ mod tests {
         vcx_init.update(|window, cx| {
             panel_init.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("fresh-vault-init-pass-99", window, cx);
-                });
+                enter_passphrase(p, "fresh-vault-init-pass-99", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert!(p.vault_ui.unlock_in_flight);
             });
@@ -426,9 +437,7 @@ mod tests {
         // 2. Burst 5 duplicate passphrase clicks while writer is paused: coalesced to 1 op_id.
         let op_id_after_burst = vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("coalesce-pass-123", window, cx);
-                });
+                enter_passphrase(p, "coalesce-pass-123", window, cx);
                 let before_gen = p.vault_auth_gen;
                 for _ in 0..5 {
                     p.submit_vault_unlock_passphrase(window, cx);
@@ -575,9 +584,7 @@ mod tests {
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("correct-pass-777", window, cx);
-                });
+                enter_passphrase(p, "correct-pass-777", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
             });
         });
@@ -611,9 +618,7 @@ mod tests {
         let _ = release_tx.send(());
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("wrong-pass-000", window, cx);
-                });
+                enter_passphrase(p, "wrong-pass-000", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
             });
         });
@@ -629,9 +634,7 @@ mod tests {
         let _ = release_tx.send(());
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("correct-pass-777", window, cx);
-                });
+                enter_passphrase(p, "correct-pass-777", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
             });
         });
@@ -641,7 +644,15 @@ mod tests {
             let p = panel.read(cx);
             assert!(!p.vault_ui.unlock_in_flight);
             assert!(p.vault_ui.unlock_error.is_none());
-            assert!(p.vault_ui.passphrase_input.read(cx).value().is_empty());
+            assert!(
+                p.vault_ui
+                    .inputs()
+                    .expect("mounted")
+                    .passphrase_input
+                    .read(cx)
+                    .value()
+                    .is_empty()
+            );
             assert!(p.vault_auth_task.is_none());
         });
     }
@@ -1160,9 +1171,7 @@ mod tests {
         let loads_before_wrong = secrets.load_count();
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("wrong-passphrase-000", window, cx);
-                });
+                enter_passphrase(p, "wrong-passphrase-000", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert_eq!(
                     p.vault_auth_in_flight,
@@ -1189,9 +1198,7 @@ mod tests {
         // Valid explicit passphrase succeeds once and clears lock suppression.
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("dataset-a-pass-111", window, cx);
-                });
+                enter_passphrase(p, "dataset-a-pass-111", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert_eq!(
                     p.vault_auth_in_flight,
@@ -1409,9 +1416,7 @@ mod tests {
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("handoff-race-pass-42", window, cx);
-                });
+                enter_passphrase(p, "handoff-race-pass-42", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert!(p.vault_ui.unlock_in_flight);
                 p.search_input.update(cx, |s, cx| {
@@ -1432,9 +1437,7 @@ mod tests {
         // Fresh explicit unlock succeeds once and zeroes passphrase input.
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
-                p.vault_ui.passphrase_input.update(cx, |s, cx| {
-                    s.set_value("handoff-race-pass-42", window, cx);
-                });
+                enter_passphrase(p, "handoff-race-pass-42", window, cx);
                 p.submit_vault_unlock_passphrase(window, cx);
                 assert_eq!(
                     p.vault_auth_in_flight,
@@ -1448,7 +1451,15 @@ mod tests {
             let p = panel.read(cx);
             assert!(!p.vault_ui.unlock_in_flight);
             assert!(p.vault_auth_task.is_none());
-            assert!(p.vault_ui.passphrase_input.read(cx).value().is_empty());
+            assert!(
+                p.vault_ui
+                    .inputs()
+                    .expect("mounted")
+                    .passphrase_input
+                    .read(cx)
+                    .value()
+                    .is_empty()
+            );
         });
     }
 }

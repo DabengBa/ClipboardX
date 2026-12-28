@@ -964,6 +964,9 @@ fn render_editor_fields_body(
     s: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
+    let Some(inputs) = state.inputs() else {
+        return div().into_any_element();
+    };
     let EditorFieldsExtras {
         pass_header_right,
         pass_input_trailing,
@@ -1008,7 +1011,7 @@ fn render_editor_fields_body(
         .child(render_editor_field_block(
             "title",
             &title_label,
-            &state.title_input,
+            &inputs.title_input,
             false,
             None,
             None,
@@ -1018,7 +1021,7 @@ fn render_editor_fields_body(
         .child(render_editor_field_block(
             "username",
             &user_label,
-            &state.user_input,
+            &inputs.user_input,
             true,
             None,
             None,
@@ -1034,7 +1037,7 @@ fn render_editor_fields_body(
                 .child(render_editor_field_block(
                     "password",
                     &pass_label,
-                    &state.pass_input,
+                    &inputs.pass_input,
                     true,
                     Some(pass_header_right),
                     Some(pass_input_trailing),
@@ -1051,7 +1054,7 @@ fn render_editor_fields_body(
         .child(render_editor_field_block(
             "url",
             &url_label,
-            &state.url_input,
+            &inputs.url_input,
             true,
             None,
             None,
@@ -1061,7 +1064,7 @@ fn render_editor_fields_body(
         .child(render_editor_field_block(
             "totp",
             &totp_label,
-            &state.totp_input,
+            &inputs.totp_input,
             true,
             None,
             None,
@@ -1071,7 +1074,7 @@ fn render_editor_fields_body(
         .child(render_editor_field_block(
             "note",
             &note_label,
-            &state.note_input,
+            &inputs.note_input,
             false,
             None,
             None,

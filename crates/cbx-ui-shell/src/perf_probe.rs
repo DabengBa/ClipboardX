@@ -14,7 +14,6 @@ use std::time::Instant;
 
 use cbx_host::perf_probe::{PerfProbeDirectory, PerfProbeHostOptions, PerfProbeSeed};
 use cbx_platform::PlatformBundle;
-use cbx_ui_primitives::init_gpui_kit_with_fonts;
 use gpui_kit::AsyncApp;
 
 use crate::perf_probe_args::options::{Options, Stage};
@@ -174,7 +173,6 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
                 Arc::clone(&runtime.platform.window_frame),
             );
         }
-        init_gpui_kit_with_fonts(cx);
         cx.spawn(async move |cx| {
             let result = run_gui(&options, &mut runtime, &events_in_app, cx).await;
             shutdown_inside_app();

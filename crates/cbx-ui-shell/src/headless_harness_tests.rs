@@ -13,5 +13,11 @@ pub(crate) fn test_history_panel(
     let ws_ports = crate::startup::project_runtime_to_workspace_ports(rt);
     let images =
         cbx_ui_core::image_registry::ImageRegistry::new(ws_ports.query(), ws_ports.desktop());
-    cbx_ui_history::HistoryPanel::new(ws_ports.history, Rc::new(images), on_request, window, cx)
+    cbx_ui_history::HistoryPanel::new(
+        (ws_ports.history)(),
+        Rc::new(images),
+        on_request,
+        window,
+        cx,
+    )
 }

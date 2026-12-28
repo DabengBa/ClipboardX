@@ -99,16 +99,29 @@ mod tests {
             let ui_t0 = Instant::now();
             vcx.update(|window, cx| {
                 panel.update(cx, |p, cx| {
+                    p.ensure_vault_inputs(window, cx);
                     p.vault_ui.open_new(window, cx);
-                    p.vault_ui.title_input.update(cx, |s, cx| {
-                        s.set_value("AsyncCreated", window, cx);
-                    });
-                    p.vault_ui.user_input.update(cx, |s, cx| {
-                        s.set_value("async@example.com", window, cx);
-                    });
-                    p.vault_ui.pass_input.update(cx, |s, cx| {
-                        s.set_value("ASYNC_SECRET_CREATE", window, cx);
-                    });
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .title_input
+                        .update(cx, |s, cx| {
+                            s.set_value("AsyncCreated", window, cx);
+                        });
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .user_input
+                        .update(cx, |s, cx| {
+                            s.set_value("async@example.com", window, cx);
+                        });
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .pass_input
+                        .update(cx, |s, cx| {
+                            s.set_value("ASYNC_SECRET_CREATE", window, cx);
+                        });
                     // Duplicate click back-to-back while writer is stalled.
                     p.save_vault_editor(window, cx);
                     p.save_vault_editor(window, cx);
@@ -127,10 +140,15 @@ mod tests {
                     p.vault_ui.clear_sensitive_editor(window, cx);
                     assert!(!p.vault_ui.editor_open);
                     assert!(!p.vault_ui.save_in_flight);
+                    p.ensure_vault_inputs(window, cx);
                     p.vault_ui.open_new(window, cx);
-                    p.vault_ui.title_input.update(cx, |s, cx| {
-                        s.set_value("NewSessionDraft", window, cx);
-                    });
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .title_input
+                        .update(cx, |s, cx| {
+                            s.set_value("NewSessionDraft", window, cx);
+                        });
                 });
             });
 
@@ -156,7 +174,13 @@ mod tests {
                     "late completion from cancelled session must not close newer session"
                 );
                 assert_eq!(
-                    p.vault_ui.title_input.read(cx).value().as_str(),
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .title_input
+                        .read(cx)
+                        .value()
+                        .as_str(),
                     "NewSessionDraft"
                 );
             });
@@ -186,10 +210,15 @@ mod tests {
             let ui_t0 = Instant::now();
             vcx.update(|window, cx| {
                 panel.update(cx, |p, cx| {
+                    p.ensure_vault_inputs(window, cx);
                     p.vault_ui.open_edit(&row_meta, &secret, window, cx);
-                    p.vault_ui.title_input.update(cx, |s, cx| {
-                        s.set_value("UnauthorizedUpdateShouldNotCommit", window, cx);
-                    });
+                    p.vault_ui
+                        .inputs()
+                        .expect("mounted")
+                        .title_input
+                        .update(cx, |s, cx| {
+                            s.set_value("UnauthorizedUpdateShouldNotCommit", window, cx);
+                        });
                     p.save_vault_editor(window, cx);
                 });
             });

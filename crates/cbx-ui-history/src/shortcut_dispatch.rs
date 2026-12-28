@@ -420,6 +420,7 @@ impl HistoryPanel {
                                 .vault_data()
                                 .load_vault_secret(row_meta.id, self.vault_view_epoch)
                             {
+                                self.ensure_vault_inputs(window, cx);
                                 self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                                 cx.notify();
                             }
@@ -453,6 +454,7 @@ impl HistoryPanel {
                     if self.is_slim {
                         self.toggle_compact(window, cx);
                     }
+                    self.ensure_vault_inputs(window, cx);
                     self.vault_ui.open_new(window, cx);
                 }
                 true

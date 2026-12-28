@@ -81,6 +81,9 @@ impl Render for HistoryPanel {
         let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
+        if drawer.is_accounts {
+            self.ensure_vault_inputs(window, cx);
+        }
         let mut pre =
             self.prepare_history_render(&cfg, drawer.slim_visual, drawer.is_accounts, window, cx);
         let layout = self.compute_history_layout_metrics(

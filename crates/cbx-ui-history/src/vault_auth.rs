@@ -54,6 +54,18 @@ fn format_vault_auth_failure(kind: VaultFailureKind) -> (bool, String) {
 }
 
 impl HistoryPanel {
+    pub(super) fn ensure_vault_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.vault_ui.mount(|| {
+            cbx_ui_vault::VaultInputs::new(
+                window,
+                cx,
+                |panel, cx| panel.sync_ime_composition(cx),
+                |panel, window, cx| panel.submit_vault_unlock_passphrase(window, cx),
+                |panel, window, cx| panel.save_vault_editor(window, cx),
+            )
+        });
+    }
+
     /// Cancels any in-flight off-thread vault authentication task and advances the operation
     /// generation so late completions cannot update UI state or caches.
     pub(crate) fn cancel_in_flight_vault_auth(&mut self) {
@@ -242,7 +254,10 @@ impl HistoryPanel {
         if self.vault_auth_in_flight == Some(VaultAuthRequestKind::Passphrase) {
             return;
         }
-        let pass_str = Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
+        let Some(inputs) = self.vault_ui.inputs() else {
+            return;
+        };
+        let pass_str = Zeroizing::new(inputs.passphrase_input.read(cx).value().to_string());
         let pass_bytes = Zeroizing::new(pass_str.as_bytes().to_vec());
         drop(pass_str);
 
@@ -300,10 +315,7 @@ impl HistoryPanel {
                     {
                         panel.vault_ui.unlock_error = None;
                         panel.vault_ui.unlock_key_mismatch = false;
-                        panel
-                            .vault_ui
-                            .passphrase_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        panel.vault_ui.clear_passphrase(window, cx);
                         panel.focus_for_trigger(
                             cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
                             window,
@@ -318,10 +330,7 @@ impl HistoryPanel {
                         panel.vault_ui.unlock_key_mismatch = false;
                         panel.vault_ui.unlock_error =
                             Some(cbx_config::t!("vault.unlock_hint").to_string());
-                        panel
-                            .vault_ui
-                            .passphrase_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        panel.vault_ui.clear_passphrase(window, cx);
                         cx.notify();
                     }
                     Ok(VaultAsyncAuthOutcome::Unlocked { .. })

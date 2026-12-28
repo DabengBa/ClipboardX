@@ -285,6 +285,17 @@ async fn close_and_verify(
     cx: &mut AsyncApp,
 ) -> ProbeResult<()> {
     let generation = probe.generation;
+    let (workspace, history) = cx.update(|cx| {
+        probe.handle.update(cx, |root, _, cx| {
+            let workspace = root.workspace.as_ref();
+            (
+                workspace.map(Entity::downgrade),
+                workspace
+                    .and_then(|view| view.read(cx).history())
+                    .map(Entity::downgrade),
+            )
+        })
+    })?;
     let registry = Rc::downgrade(probe.images.as_ref().ok_or("missing image registry")?);
     let managed =
         cbx_ui_core::platform_bridge::static_capabilities().supports_windowless_graphics_session();
@@ -294,11 +305,15 @@ async fn close_and_verify(
         let retired = cx.update(|cx| {
             cx.windows().is_empty() && (!managed || cx.graphical_environment().is_none())
         });
-        if retired && registry.upgrade().is_none() {
+        if retired
+            && registry.upgrade().is_none()
+            && workspace.as_ref().is_none_or(|w| w.upgrade().is_none())
+            && history.as_ref().is_none_or(|h| h.upgrade().is_none())
+        {
             events.write(
                 "retired",
                 &format!(
-                    "generation={generation};registry_dropped=true;session_detached={managed}"
+                    "generation={generation};registry_dropped=true;session_detached={managed};views_released=true"
                 ),
             )?;
             cx.background_executor()
@@ -314,7 +329,7 @@ async fn close_and_verify(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("window, image registry or managed session still retained".into());
+            return Err("window, views, image registry or managed session still retained".into());
         }
         cx.background_executor().timer(POLL_INTERVAL).await;
     }

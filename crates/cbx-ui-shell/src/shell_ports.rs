@@ -1,6 +1,6 @@
 //! Narrow capability port bundles for [`crate::AppWorkspaceView`] and [`crate::ShellController`].
 //!
-//! Neither bundle retains `AppRuntime`, `Host`, or `HostPorts`; concrete host binding happens once
+//! Neither bundle exposes `AppRuntime`, `Host`, or `HostPorts`; concrete host binding happens once
 //! at the composition root (`startup.rs` / `smoke.rs`).
 
 use std::rc::Rc;
@@ -27,8 +27,8 @@ pub struct WorkspacePorts {
     pub query: QueryCapability,
     pub lifecycle: LifecycleCapability,
     pub desktop: Arc<dyn DesktopPort>,
-    pub history: HistoryPanelPorts,
-    pub settings: SettingsViewPorts,
+    pub history: Rc<dyn Fn() -> HistoryPanelPorts>,
+    pub settings: Rc<dyn Fn() -> SettingsViewPorts>,
 }
 
 impl WorkspacePorts {

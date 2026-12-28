@@ -97,7 +97,7 @@ impl Arena {
     pub fn new(chunk_size: usize) -> Self {
         let chunk_size = NonZeroUsize::try_from(chunk_size).unwrap();
         Self {
-            chunks: vec![Chunk::new(chunk_size)],
+            chunks: Vec::new(),
             elements: Vec::new(),
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
@@ -158,8 +158,8 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
-            self.chunks[chunk_index].reset();
+        for chunk in self.chunks.iter_mut().take(self.current_chunk_index + 1) {
+            chunk.reset();
         }
         self.current_chunk_index = 0;
     }
@@ -179,6 +179,9 @@ impl Arena {
         }
 
         let layout = alloc::Layout::new::<T>();
+        if self.chunks.is_empty() {
+            self.chunks.push(Chunk::new(self.chunk_size));
+        }
         let current_chunk = &mut self.chunks[self.current_chunk_index];
         let ptr = if let Some(ptr) = current_chunk.allocate(layout) {
             ptr.as_ptr()
@@ -285,7 +288,9 @@ mod tests {
         assert!(arena.capacity() > 16);
         arena.clear();
         arena.release_idle_storage();
-        assert_eq!(arena.capacity(), 16);
+        assert_eq!(arena.capacity(), 0);
+        arena.clear();
+        arena.release_idle_storage();
         assert_eq!(*arena.alloc(|| 42u64), 42);
     }
 

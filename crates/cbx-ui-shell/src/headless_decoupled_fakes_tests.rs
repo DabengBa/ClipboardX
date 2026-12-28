@@ -346,12 +346,18 @@ fn fake_vault_ui_state_operates_standalone_without_runtime(cx: &mut TestAppConte
     let cap = Rc::clone(&slot);
     let win = cx.open_window(size(px(400.0), px(300.0)), move |window, cx| {
         let view = cx.new(|cx| {
-            let vault_ui = VaultUiState::new(
-                window,
-                cx,
-                |this: &mut StandaloneVaultHost, _, _| this.unlock_hits += 1,
-                |this: &mut StandaloneVaultHost, _, _| this.save_hits += 1,
-            );
+            let mut vault_ui = VaultUiState::default();
+            assert!(vault_ui.inputs().is_none());
+            vault_ui.mount(|| {
+                cbx_ui_vault::VaultInputs::new(
+                    window,
+                    cx,
+                    |_, _| {},
+                    |this: &mut StandaloneVaultHost, _, _| this.unlock_hits += 1,
+                    |this: &mut StandaloneVaultHost, _, _| this.save_hits += 1,
+                )
+            });
+            vault_ui.mount(|| panic!("inputs mounted twice"));
             StandaloneVaultHost {
                 vault_ui,
                 unlock_hits: 0,
@@ -365,15 +371,24 @@ fn fake_vault_ui_state_operates_standalone_without_runtime(cx: &mut TestAppConte
     let Some(host_view) = slot.borrow().clone() else {
         panic!("expected StandaloneVaultHost");
     };
-    vcx.update(|window, cx| {
+    let field = vcx.update(|window, cx| {
         host_view.update(cx, |this, cx| {
             this.vault_ui.open_new(window, cx);
             assert!(this.vault_ui.editor_open);
+            let field = this
+                .vault_ui
+                .inputs()
+                .expect("mounted")
+                .pass_input
+                .downgrade();
             this.vault_ui.clear_sensitive_editor(window, cx);
             assert!(!this.vault_ui.editor_open);
-        });
-        let _ = window.draw(cx);
+            this.vault_ui = VaultUiState::default();
+            field
+        })
     });
+    vcx.run_until_parked();
+    assert!(field.upgrade().is_none());
 }
 
 #[gpui_kit::test]
@@ -390,7 +405,7 @@ fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
     let (fake, bg, shell_ports) = build_fake_bundles(items);
 
     // 1. SettingsView driven solely by minimal SettingsViewPorts.
-    let settings_ports = shell_ports.workspace.settings.clone();
+    let settings_ports = (shell_ports.workspace.settings)();
     let settings_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
     let s_cap = Rc::clone(&settings_slot);
     let s_win = cx.open_window(size(px(820.0), px(580.0)), move |window, cx| {
@@ -412,7 +427,7 @@ fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
     });
 
     // 2. HistoryPanel driven solely by minimal HistoryPanelPorts.
-    let history_ports = shell_ports.workspace.history.clone();
+    let history_ports = (shell_ports.workspace.history)();
     let history_images = Rc::new(ImageRegistry::new(
         shell_ports.query(),
         shell_ports.desktop(),
@@ -455,7 +470,14 @@ fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
     );
 
     // 3. AppWorkspaceView driven solely by minimal WorkspacePorts.
-    let ws_ports = shell_ports.workspace.clone();
+    let mut ws_ports = shell_ports.workspace.clone();
+    let builds = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&builds);
+    let factory = ws_ports.settings;
+    ws_ports.settings = Rc::new(move || {
+        count.set(count.get() + 1);
+        factory()
+    });
     let ws_platform = Arc::clone(&shell_ports.platform);
     let ws_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> = Rc::new(RefCell::new(None));
     let ws_cap = Rc::clone(&ws_slot);
@@ -470,13 +492,25 @@ fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
     let Some(ws_view) = ws_slot.borrow().clone() else {
         panic!("expected AppWorkspaceView");
     };
-    ws_vcx.update(|window, cx| {
-        ws_view.update(cx, |ws, cx| {
-            ws.open_settings(None, window, cx);
-            assert_eq!(ws.page, ActivePage::Settings);
-            ws.exit_settings(window, cx);
-            assert_eq!(ws.page, ActivePage::History);
+    assert_eq!(builds.get(), 0);
+    for expected in 1..=2 {
+        let previous = ws_vcx.update(|window, cx| {
+            ws_view.update(cx, |ws, cx| {
+                assert!(ws.settings_view().is_none());
+                ws.open_settings(None, window, cx);
+                assert_eq!(ws.page, ActivePage::Settings);
+                let previous = ws.ensure_settings_view(window, cx).downgrade();
+                assert_eq!(builds.get(), expected);
+                ws.exit_settings(window, cx);
+                assert_eq!(ws.page, ActivePage::History);
+                ws.reclaim_light_idle_caches(window, cx);
+                previous
+            })
         });
+        ws_vcx.run_until_parked();
+        assert!(previous.upgrade().is_none());
+    }
+    ws_vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
 

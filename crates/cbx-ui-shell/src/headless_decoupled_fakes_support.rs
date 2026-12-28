@@ -1230,8 +1230,8 @@ pub(crate) fn build_fake_bundles(
         query: query.clone(),
         lifecycle: lifecycle.clone(),
         desktop: Arc::clone(&desktop),
-        history: history_ports,
-        settings: settings_ports,
+        history: Rc::new(move || history_ports.clone()),
+        settings: Rc::new(move || settings_ports.clone()),
     };
 
     let view_ports = ShellViewPorts::new(

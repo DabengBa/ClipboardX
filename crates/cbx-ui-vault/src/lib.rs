@@ -31,13 +31,7 @@ pub use self::list_pane::{VaultRowRenderSpec, render_vault_category_tabs, render
 /// Local UI state managing vault unlock prompts, inline credential editor fields,
 /// category selection, and password masking visibility.
 pub struct VaultUiState {
-    pub passphrase_input: Entity<InputState>,
-    pub title_input: Entity<InputState>,
-    pub user_input: Entity<InputState>,
-    pub pass_input: Entity<InputState>,
-    pub url_input: Entity<InputState>,
-    pub totp_input: Entity<InputState>,
-    pub note_input: Entity<InputState>,
+    inputs: Option<Box<VaultInputs>>,
     pub editor_open: bool,
     pub editing_id: Option<VaultEntryId>,
     pub editing_updated_at_ms: Option<i64>,
@@ -55,14 +49,25 @@ pub struct VaultUiState {
     pub reveal_unlock_passphrase: bool,
     pub reveal_editor_password: bool,
     pub confirm_delete_id: Option<VaultEntryId>,
-    pub _subscriptions: Vec<Subscription>,
 }
 
-impl VaultUiState {
+pub struct VaultInputs {
+    pub passphrase_input: Entity<InputState>,
+    pub title_input: Entity<InputState>,
+    pub user_input: Entity<InputState>,
+    pub pass_input: Entity<InputState>,
+    pub url_input: Entity<InputState>,
+    pub totp_input: Entity<InputState>,
+    pub note_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl VaultInputs {
     /// Initializes masked passphrase and credential editor `InputState` entities.
     pub fn new<V: 'static>(
         window: &mut Window,
         cx: &mut Context<'_, V>,
+        on_ime: fn(&mut V, &mut Context<'_, V>),
         on_unlock_submit: impl Fn(&mut V, &mut Window, &mut Context<'_, V>) + 'static,
         on_editor_submit: impl Fn(&mut V, &mut Window, &mut Context<'_, V>) + 'static,
     ) -> Self {
@@ -123,6 +128,17 @@ impl VaultUiState {
             );
         }
 
+        for input in [
+            &passphrase_input,
+            &title_input,
+            &user_input,
+            &pass_input,
+            &url_input,
+            &totp_input,
+            &note_input,
+        ] {
+            subs.push(cx.observe(input, move |view, _, cx| on_ime(view, cx)));
+        }
         Self {
             passphrase_input,
             title_input,
@@ -131,6 +147,14 @@ impl VaultUiState {
             url_input,
             totp_input,
             note_input,
+            _subscriptions: subs,
+        }
+    }
+}
+impl Default for VaultUiState {
+    fn default() -> Self {
+        Self {
+            inputs: None,
             editor_open: false,
             editing_id: None,
             editing_updated_at_ms: None,
@@ -148,20 +172,38 @@ impl VaultUiState {
             reveal_unlock_passphrase: false,
             reveal_editor_password: false,
             confirm_delete_id: None,
-            _subscriptions: subs,
+        }
+    }
+}
+impl VaultUiState {
+    pub fn inputs(&self) -> Option<&VaultInputs> {
+        self.inputs.as_deref()
+    }
+    pub fn mount(&mut self, build: impl FnOnce() -> VaultInputs) {
+        self.inputs.get_or_insert_with(|| Box::new(build()));
+    }
+
+    pub fn clear_passphrase(&self, window: &mut Window, cx: &mut App) {
+        if let Some(inputs) = self.inputs() {
+            inputs
+                .passphrase_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
     /// Returns whether any vault input field currently has an active IME preedit composition.
     pub fn has_ime_composition(&self, cx: &App) -> bool {
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
         [
-            &self.passphrase_input,
-            &self.title_input,
-            &self.user_input,
-            &self.pass_input,
-            &self.url_input,
-            &self.totp_input,
-            &self.note_input,
+            &inputs.passphrase_input,
+            &inputs.title_input,
+            &inputs.user_input,
+            &inputs.pass_input,
+            &inputs.url_input,
+            &inputs.totp_input,
+            &inputs.note_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).is_composing())
@@ -169,6 +211,9 @@ impl VaultUiState {
 
     /// Resets and opens the inline editor for creating a new vault entry.
     pub fn open_new(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
         self.editor_session_id = self.editor_session_id.wrapping_add(1);
         self.save_in_flight = false;
         self.editor_open = true;
@@ -179,21 +224,28 @@ impl VaultUiState {
         self.editor_error = None;
         self.confirm_delete_id = None;
         self.reveal_editor_password = false;
-        self.pass_input
+        inputs
+            .pass_input
             .update(cx, |s, cx| s.set_masked(true, window, cx));
-        self.title_input
+        inputs
+            .title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.user_input
+        inputs
+            .user_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.pass_input
+        inputs
+            .pass_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.url_input
+        inputs
+            .url_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.totp_input
+        inputs
+            .totp_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.note_input
+        inputs
+            .note_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        focus_text_input(&self.title_input, None, window, cx);
+        focus_text_input(&inputs.title_input, None, window, cx);
     }
 
     /// Populates and opens the inline editor from password-free row metadata and an on-demand secret.
@@ -204,6 +256,9 @@ impl VaultUiState {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
         self.editor_session_id = self.editor_session_id.wrapping_add(1);
         self.save_in_flight = false;
         self.editor_open = true;
@@ -219,46 +274,63 @@ impl VaultUiState {
         } else {
             secret.login_url.clone()
         };
-        self.pass_input
+        inputs
+            .pass_input
             .update(cx, |s, cx| s.set_masked(true, window, cx));
-        self.title_input
+        inputs
+            .title_input
             .update(cx, |s, cx| s.set_value(row.title.clone(), window, cx));
-        self.user_input
+        inputs
+            .user_input
             .update(cx, |s, cx| s.set_value(row.username.clone(), window, cx));
-        self.pass_input
+        inputs
+            .pass_input
             .update(cx, |s, cx| s.set_value(secret.password.clone(), window, cx));
-        self.url_input
+        inputs
+            .url_input
             .update(cx, |s, cx| s.set_value(resolved_url, window, cx));
-        self.totp_input.update(cx, |s, cx| {
+        inputs.totp_input.update(cx, |s, cx| {
             s.set_value(secret.totp_secret.clone(), window, cx)
         });
-        self.note_input
+        inputs
+            .note_input
             .update(cx, |s, cx| s.set_value(row.note.clone(), window, cx));
-        focus_text_input(&self.title_input, None, window, cx);
+        focus_text_input(&inputs.title_input, None, window, cx);
     }
 
     /// Toggles password masking on the vault unlock passphrase input.
     pub fn toggle_passphrase_mask(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
         self.reveal_unlock_passphrase = !self.reveal_unlock_passphrase;
         let masked = !self.reveal_unlock_passphrase;
-        self.passphrase_input
+        inputs
+            .passphrase_input
             .update(cx, |s, cx| s.set_masked(masked, window, cx));
     }
 
     /// Toggles password masking on the credential editor password input.
     pub fn toggle_editor_pass_mask(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
         self.reveal_editor_password = !self.reveal_editor_password;
         let masked = !self.reveal_editor_password;
-        self.pass_input
+        inputs
+            .pass_input
             .update(cx, |s, cx| s.set_masked(masked, window, cx));
     }
 
     /// Fills the editor password input with a newly generated 16-character strong password
     /// and reveals it so the user can verify before saving.
     pub fn fill_generated_password(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
         let generated = generate_strong_password(16);
         self.reveal_editor_password = true;
-        self.pass_input.update(cx, |s, cx| {
+        inputs.pass_input.update(cx, |s, cx| {
             s.set_masked(false, window, cx);
             s.set_value(generated, window, cx);
         });
@@ -279,38 +351,47 @@ impl VaultUiState {
         self.reveal_unlock_passphrase = false;
         self.reveal_editor_password = false;
         self.confirm_delete_id = None;
-        self.passphrase_input.update(cx, |s, cx| {
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
+        inputs.passphrase_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.set_masked(true, window, cx);
         });
-        self.title_input
+        inputs
+            .title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.user_input
+        inputs
+            .user_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.pass_input.update(cx, |s, cx| {
+        inputs.pass_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.set_masked(true, window, cx);
         });
-        self.url_input
+        inputs
+            .url_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.totp_input
+        inputs
+            .totp_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.note_input
+        inputs
+            .note_input
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     /// Reads the current inline credential editor form values into a zeroizing draft.
-    pub fn read_draft(&self, cx: &App) -> VaultEntryDraft {
-        VaultEntryDraft {
-            title: self.title_input.read(cx).value().to_string(),
-            username: self.user_input.read(cx).value().to_string(),
-            password: self.pass_input.read(cx).value().to_string(),
-            login_url: self.url_input.read(cx).value().trim().to_owned(),
+    pub fn read_draft(&self, cx: &App) -> Option<VaultEntryDraft> {
+        let inputs = self.inputs()?;
+        Some(VaultEntryDraft {
+            title: inputs.title_input.read(cx).value().to_string(),
+            username: inputs.user_input.read(cx).value().to_string(),
+            password: inputs.pass_input.read(cx).value().to_string(),
+            login_url: inputs.url_input.read(cx).value().trim().to_owned(),
             category: self.editor_category,
-            totp_secret: self.totp_input.read(cx).value().trim().to_owned(),
-            note: self.note_input.read(cx).value().to_string(),
+            totp_secret: inputs.totp_input.read(cx).value().trim().to_owned(),
+            note: inputs.note_input.read(cx).value().to_string(),
             auto_submit: self.editor_auto_submit,
-        }
+        })
     }
 }
 

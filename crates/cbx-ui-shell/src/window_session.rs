@@ -166,6 +166,12 @@ pub(crate) fn open_window<V: 'static + Render>(
     options: WindowOptions,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> Task<gpui_kit::Result<WindowHandle<V>>> {
+    struct ComponentsReady;
+    impl Global for ComponentsReady {}
+    if !cx.has_global::<ComponentsReady>() {
+        cbx_ui_primitives::init_gpui_kit_with_fonts(cx);
+        cx.set_global(ComponentsReady);
+    }
     let Some(global) = cx.try_global::<WindowSessionGlobal>() else {
         return enqueue_window(cx, None, options, build);
     };

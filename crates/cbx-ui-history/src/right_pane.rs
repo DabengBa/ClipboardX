@@ -236,7 +236,9 @@ impl HistoryPanel {
         if self.vault_ui.save_in_flight {
             return;
         }
-        let draft = self.vault_ui.read_draft(cx);
+        let Some(draft) = self.vault_ui.read_draft(cx) else {
+            return;
+        };
         if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
             let is_zh = cbx_config::i18n::current_locale()
                 .to_ascii_lowercase()
@@ -896,9 +898,7 @@ impl HistoryPanel {
                 self.revealed_vault_secret = None;
                 self.vault_ui.unlock_error = None;
                 self.vault_ui.unlock_key_mismatch = false;
-                self.vault_ui
-                    .passphrase_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.vault_ui.clear_passphrase(window, cx);
                 self.refresh_items(cx);
             }
             VaultAction::Lock => self.lock_vault_now(window, cx),
@@ -986,6 +986,7 @@ impl HistoryPanel {
                     .load_vault_secret(id, self.vault_view_epoch)
                 {
                     Ok(secret) => {
+                        self.ensure_vault_inputs(window, cx);
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
                     }
@@ -1061,8 +1062,11 @@ impl HistoryPanel {
             });
         });
 
+        let Some(inputs) = self.vault_ui.inputs() else {
+            return div().into_any_element();
+        };
         let editor_password_snapshot =
-            Zeroizing::new(self.vault_ui.pass_input.read(cx).value().to_string());
+            Zeroizing::new(inputs.pass_input.read(cx).value().to_string());
         let revealed_password = if self.vault_ui.reveal_password {
             self.selected_vault.as_ref().and_then(|sel| {
                 self.revealed_vault_secret

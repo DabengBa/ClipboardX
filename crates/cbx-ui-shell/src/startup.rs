@@ -21,7 +21,6 @@ use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
     ShellMachine, TrayRetryState,
 };
-use cbx_ui_primitives::init_gpui_kit_with_fonts;
 use gpui_kit::App;
 
 use cbx_host::runtime::AppRuntime;
@@ -39,38 +38,44 @@ use crate::shell_ports::{ShellControllerPorts, WorkspacePorts};
 /// the composition-root boundary.
 pub(crate) fn project_runtime_to_workspace_ports(runtime: &Rc<AppRuntime>) -> WorkspacePorts {
     let host = cbx_client::Host::new(Rc::clone(runtime) as Rc<dyn HostPorts>);
-    let data = host.data_port();
-    let paste_for_settings = host.paste_port();
-    let maint = host.settings_capability().maintenance();
-    let maint_rebuild = Arc::clone(&maint);
-    let maint_reclaim = Arc::clone(&maint);
-    let maint_clear = Arc::clone(&maint);
+    let history_runtime = Rc::clone(runtime);
+    let history = Rc::new(move || {
+        let host = cbx_client::Host::new(Rc::clone(&history_runtime) as Rc<dyn HostPorts>);
+        let data = host.data_port();
+        let maint = host.settings_capability().maintenance();
+        let maint_rebuild = Arc::clone(&maint);
+        let maint_reclaim = Arc::clone(&maint);
+        let maint_clear = Arc::clone(&maint);
 
-    let history = HistoryPanelPorts {
-        query: host.query_capability(),
-        commands: host.command_capability(),
-        vault: host.vault_capability(),
-        capture: host.capture_port(),
-        config: host.config_port(),
-        sync: host.sync_port(),
-        ocr: host.ocr_port(),
-        updates: host.update_port(),
-        shell: host.shell_port(),
-        desktop: host.desktop(),
-        backup_dir: Rc::new(move || data.backup_dir()),
-        rebuild_projections: Arc::new(move || maint_rebuild.rebuild_projections()),
-        reclaim_disk_space: Arc::new(move || maint_reclaim.reclaim_disk_space()),
-        clear_unprotected: Arc::new(move || maint_clear.clear_unprotected()),
-    };
-
-    let settings = SettingsViewPorts {
-        settings: host.settings_capability(),
-        lifecycle: host.lifecycle_capability(),
-        desktop: host.desktop(),
-        copy: Rc::clone(&paste_for_settings) as Rc<dyn PreviewCopyPort>,
-        reconcile_paste_queue: Rc::new(move || paste_for_settings.reconcile_paste_queue()),
-    };
-
+        HistoryPanelPorts {
+            query: host.query_capability(),
+            commands: host.command_capability(),
+            vault: host.vault_capability(),
+            capture: host.capture_port(),
+            config: host.config_port(),
+            sync: host.sync_port(),
+            ocr: host.ocr_port(),
+            updates: host.update_port(),
+            shell: host.shell_port(),
+            desktop: host.desktop(),
+            backup_dir: Rc::new(move || data.backup_dir()),
+            rebuild_projections: Arc::new(move || maint_rebuild.rebuild_projections()),
+            reclaim_disk_space: Arc::new(move || maint_reclaim.reclaim_disk_space()),
+            clear_unprotected: Arc::new(move || maint_clear.clear_unprotected()),
+        }
+    });
+    let settings_runtime = Rc::clone(runtime);
+    let settings = Rc::new(move || {
+        let host = cbx_client::Host::new(Rc::clone(&settings_runtime) as Rc<dyn HostPorts>);
+        let paste_for_settings = host.paste_port();
+        SettingsViewPorts {
+            settings: host.settings_capability(),
+            lifecycle: host.lifecycle_capability(),
+            desktop: host.desktop(),
+            copy: Rc::clone(&paste_for_settings) as Rc<dyn PreviewCopyPort>,
+            reconcile_paste_queue: Rc::new(move || paste_for_settings.reconcile_paste_queue()),
+        }
+    });
     WorkspacePorts {
         config: host.config_port(),
         capture: host.capture_port(),
@@ -579,7 +584,6 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
                 Arc::clone(&runtime.platform.window_frame),
             );
         }
-        init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         runtime.emit_startup_migration_toast_if_any();
         let controller =

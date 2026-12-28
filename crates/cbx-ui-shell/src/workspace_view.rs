@@ -284,7 +284,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let ports = self.ports.history.clone();
+        let ports = (self.ports.history)();
         let lifetime = Arc::new(());
         let weak_lifetime = Arc::downgrade(&lifetime);
         let dispatch = Rc::clone(&self.on_action);
@@ -655,7 +655,7 @@ impl AppWorkspaceView {
             .mounted
             .as_ref()
             .map(|workspace| Arc::downgrade(&workspace.action_lifetime));
-        let settings_ports = self.ports.settings.clone();
+        let settings_ports = (self.ports.settings)();
         let created = cx.new(|cx| {
             SettingsView::new(
                 settings_ports,

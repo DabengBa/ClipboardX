@@ -623,6 +623,7 @@ impl HistoryPanel {
                     .load_vault_secret(row_meta.id, self.vault_view_epoch)
                 {
                     Ok(secret) => {
+                        self.ensure_vault_inputs(window, cx);
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
                     }
@@ -652,8 +653,13 @@ impl HistoryPanel {
         {
             return true;
         }
-        let pass_focus = self.vault_ui.passphrase_input.read(cx).focus_handle(cx);
-        pass_focus.is_focused(window)
+        self.vault_ui.inputs().is_some_and(|inputs| {
+            inputs
+                .passphrase_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
     }
 
     /// Reports IME composition edges in the panel's text inputs to the shell's input session.
@@ -812,18 +818,15 @@ impl HistoryPanel {
             }
             super::ActiveOverlay::None => {}
         }
-        let pass_focused = self
-            .vault_ui
-            .passphrase_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        if pass_focused {
-            let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
-            if has_val {
-                self.vault_ui
-                    .passphrase_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(inputs) = self.vault_ui.inputs()
+            && inputs
+                .passphrase_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            if !inputs.passphrase_input.read(cx).value().is_empty() {
+                self.vault_ui.clear_passphrase(window, cx);
             } else {
                 self.active_tab = FilterTab::All;
                 self.retarget_tab_spring(FilterTab::All);
