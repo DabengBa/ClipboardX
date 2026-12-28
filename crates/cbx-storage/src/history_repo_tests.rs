@@ -107,6 +107,98 @@ fn history_db_sets_busy_timeout_memory_temp_store_and_waits_out_transient_write_
 }
 
 #[test]
+fn failed_trigger_refresh_rolls_back_and_preserves_fts_writes() -> TestResult {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let dir = TempDirGuard::new("trigger_refresh_rollback")?;
+    let db_path = dir.path().join("history.db");
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs.clone())?;
+    let mut conn = Connection::open(&db_path)?;
+    let triggers = |conn: &Connection| -> rusqlite::Result<Vec<(String, String)>> {
+        conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    };
+    let before = triggers(&conn)?;
+    assert!(before.iter().any(|(name, _)| name == "clip_items_au"));
+    conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::CreateTrigger {
+            trigger_name: "clip_items_au",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let outcome = migrate_history_db(&conn, blobs.as_ref());
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    assert!(outcome.is_err(), "the selected CREATE TRIGGER must fail");
+    assert!(conn.is_autocommit());
+    assert_eq!(triggers(&conn)?, before);
+    store
+        .clips()
+        .upsert_item(&sample_text_rec(&"a".repeat(64), "rollbackfts", 1000, None))?;
+    assert_eq!(fts_hit_count(&conn, "rollbackfts")?, 1);
+    conn.execute("UPDATE clip_items SET search_text = 'replacedfts'", [])?;
+    assert_eq!(fts_hit_count(&conn, "rollbackfts")?, 0);
+    assert_eq!(fts_hit_count(&conn, "replacedfts")?, 1);
+    conn.execute("DELETE FROM clip_items", [])?;
+    assert_eq!(fts_hit_count(&conn, "replacedfts")?, 0);
+    Ok(())
+}
+
+#[test]
+fn concurrent_history_opens_keep_fts_in_sync() -> TestResult {
+    let dir = TempDirGuard::new("concurrent_trigger_refresh")?;
+    let path = dir.path().join("history.db");
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&path, blobs.clone())?;
+    let opened = std::sync::Barrier::new(3);
+    let rounds = 16;
+    std::thread::scope(|scope| -> TestResult {
+        let reopen = || {
+            let mut result = Ok(());
+            for _ in 0..rounds {
+                opened.wait();
+                let attempt = HistoryStore::open(&path, blobs.clone()).map(drop);
+                result = result.and(attempt);
+            }
+            result
+        };
+        let first = scope.spawn(reopen);
+        let second = scope.spawn(reopen);
+        let mut writes = Ok(());
+        for i in 1..=rounds {
+            opened.wait();
+            let record = sample_text_rec(&format!("{i:064x}"), "concurrentfts", i, None);
+            writes = writes.and(store.clips().upsert_item(&record).map(drop));
+        }
+        let first = first.join().map_err(|_| "first history open panicked")?;
+        let second = second.join().map_err(|_| "second history open panicked")?;
+        first?;
+        second?;
+        writes?;
+        Ok(())
+    })?;
+    let conn = Connection::open(&path)?;
+    assert_eq!(fts_hit_count(&conn, "concurrentfts")?, rounds);
+    conn.execute(
+        "UPDATE clip_items SET search_text = 'postopenfts' WHERE id = 1",
+        [],
+    )?;
+    assert_eq!(fts_hit_count(&conn, "concurrentfts")?, rounds - 1);
+    assert_eq!(fts_hit_count(&conn, "postopenfts")?, 1);
+    Ok(())
+}
+
+fn fts_hit_count(conn: &Connection, term: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM clip_items_fts WHERE clip_items_fts MATCH ?1",
+        [term],
+        |row| row.get(0),
+    )
+}
+
+#[test]
 fn touch_if_content_hash_exists_and_query_summary_rows_only_and_checkpoint_wal() -> TestResult {
     let dir = TempDirGuard::new("touch_and_summary_fastpath")?;
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);

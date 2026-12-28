@@ -13,7 +13,7 @@ use cbx_domain::{
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipKind, HlcTimestamp, OsKind, StorageError,
     UuidV7,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const LEGACY_INLINE_FORMAT_LIMIT_BYTES: usize = 64 * 1024;
 const MIGRATION_PREVIEW_MAX_CHARS: usize = 240;
@@ -262,13 +262,7 @@ pub fn migrate_history_db(
 ) -> Result<(), StorageError> {
     reject_future_meta_version(conn, "schema_meta", 4, "history")?;
     if !table_exists(conn, "clip_items")? {
-        conn.execute_batch(HISTORY_SCHEMA_V4_FRESH).map_err(|err| {
-            StorageError::database(format!("history schema v4 init failed: {err}"))
-        })?;
-        conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
-            .map_err(|err| {
-                StorageError::database(format!("history schema v4 triggers failed: {err}"))
-            })?;
+        refresh_history_v4_triggers(conn, true)?;
         ensure_v4_covering_indexes(conn)?;
         ensure_sync_group_clocks_table(conn)?;
         conn.execute_batch(
@@ -287,10 +281,7 @@ pub fn migrate_history_db(
         migrate_history_v4(conn, blobs)?;
         ensure_sync_group_clocks_table(conn)?;
     } else {
-        conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
-            .map_err(|err| {
-                StorageError::database(format!("history schema v4 trigger refresh failed: {err}"))
-            })?;
+        refresh_history_v4_triggers(conn, false)?;
         crate::history_maintenance::compact_pin_orders(conn)?;
         ensure_v4_covering_indexes(conn)?;
         ensure_sync_group_clocks_table(conn)?;
@@ -303,6 +294,29 @@ pub fn migrate_history_db(
     }
 
     Ok(())
+}
+
+fn refresh_history_v4_triggers(conn: &Connection, initialize: bool) -> Result<(), StorageError> {
+    // Hold the write lock across all DROP/CREATE pairs so no writer sees a partial trigger set.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|err| {
+        StorageError::database(format!(
+            "begin history schema v4 trigger refresh failed: {err}"
+        ))
+    })?;
+    if initialize {
+        tx.execute_batch(HISTORY_SCHEMA_V4_FRESH).map_err(|err| {
+            StorageError::database(format!("history schema v4 init failed: {err}"))
+        })?;
+    }
+    tx.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
+        .map_err(|err| {
+            StorageError::database(format!("history schema v4 trigger refresh failed: {err}"))
+        })?;
+    tx.commit().map_err(|err| {
+        StorageError::database(format!(
+            "commit history schema v4 trigger refresh failed: {err}"
+        ))
+    })
 }
 
 fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError> {
