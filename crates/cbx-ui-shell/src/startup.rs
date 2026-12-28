@@ -331,19 +331,10 @@ impl ShellController {
     fn spawn_wakeup_pump(controller: &Rc<RefCell<Self>>, cx: &mut App) {
         let control_for_wake = Rc::clone(&controller.borrow().ports.control);
         let platform_for_wake = Arc::clone(&controller.borrow().ports.platform);
-        let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let bg_signal = ext_wake_tx.clone();
-        // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, CLI wakeup)
-        // must drain queued events promptly without resetting `quiet_idle_since`; only explicit
-        // user interactions emit `ShellAction::WakeStandby`.
-        control_for_wake.set_ui_wakeup(Arc::new(move || {
-            let _ = bg_signal.try_send(());
-        }));
-        let passive_wake_tx = controller.borrow().action_tx.clone();
-        let remote_signal = ext_wake_tx.clone();
-        let remote_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = remote_signal.try_send(());
-        });
+        use cbx_host::resident::{ResidentInbox, WakeReason};
+        let mut inbox = ResidentInbox::default();
+        let remote_wake = inbox.signal(WakeReason::Background);
+        control_for_wake.set_ui_wakeup(Arc::clone(&remote_wake));
         controller
             .borrow_mut()
             .install_focus_event_sources(Arc::clone(&remote_wake));
@@ -353,28 +344,28 @@ impl ShellController {
             Ok(watch) => controller.borrow_mut().capability_changes = watch,
             Err(error) => tracing::warn!(%error, "desktop capability change subscription failed"),
         }
-        let passive_signal = ext_wake_tx;
         platform_for_wake
             .input
-            .set_passive_overlay_wakeup(Some(Arc::new(move || {
-                let _ = passive_wake_tx.send(ShellAction::WakeStandby);
-                let _ = passive_signal.try_send(());
-            })));
-        let ext_wake_ctrl = Rc::clone(controller);
+            .set_passive_overlay_wakeup(Some(inbox.signal(WakeReason::Interaction)));
+        let close = inbox.close_handle();
+        cx.on_app_quit(move |_| {
+            close();
+            std::future::ready(())
+        })
+        .detach();
+        let owner = Rc::clone(controller);
         cx.spawn(async move |cx| {
-            loop {
-                let rx = ext_wake_rx.clone();
-                let ok = cx
-                    .background_executor()
-                    .spawn(async move { rx.recv().is_ok() })
-                    .await;
-                if !ok {
-                    break;
-                }
-                cx.update(|cx| {
-                    ext_wake_ctrl.borrow_mut().drain_and_reconcile(cx);
-                });
-            }
+            inbox
+                .run(|reason| {
+                    cx.update(|cx| {
+                        let mut shell = owner.borrow_mut();
+                        if reason == WakeReason::Interaction {
+                            let _ = shell.action_tx.send(ShellAction::WakeStandby);
+                        }
+                        shell.drain_and_reconcile(cx);
+                    });
+                })
+                .await;
         })
         .detach();
     }

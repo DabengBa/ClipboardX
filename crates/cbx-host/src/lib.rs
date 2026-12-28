@@ -12,6 +12,7 @@ pub mod logging;
 pub mod perf_probe;
 pub mod perf_trace;
 pub mod platform_bundle;
+pub mod resident;
 pub mod runtime;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
