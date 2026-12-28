@@ -551,6 +551,10 @@ impl VaultAuthService for FakeVaultAuth {
 }
 
 impl VaultSessionPort for FakePortsImpl {
+    fn supports_trusted_vault_keyring(&self) -> bool {
+        false
+    }
+
     fn begin_vault_auth_ticket(
         &self,
         origin: cbx_domain::VaultAuthOrigin,

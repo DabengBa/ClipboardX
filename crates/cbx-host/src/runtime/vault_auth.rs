@@ -164,6 +164,10 @@ impl VaultSessionPort for AppRuntime {
             events: self.event_sink(),
         })
     }
+
+    fn supports_trusted_vault_keyring(&self) -> bool {
+        self.cached_capabilities.supports_trusted_vault_keyring()
+    }
     fn lock_vault_session_with_reason(
         &self,
         reason: cbx_domain::VaultLockReason,
@@ -181,9 +185,48 @@ impl VaultSessionPort for AppRuntime {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) struct TestVaultSystem(PlatformCapabilities);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestVaultSystem {
+    pub(super) fn new(caps: PlatformCapabilities, policy: cbx_domain::SecretStorePolicy) -> Self {
+        Self(caps.with_secret_store_policy(policy))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl cbx_platform::SystemBackend for TestVaultSystem {
+    fn detect_capabilities(&self) -> PlatformCapabilities {
+        self.0.clone()
+    }
+
+    fn local_utc_offset_seconds(&self) -> i32 {
+        0
+    }
+
+    fn trim_allocator_caches(&self) {}
+
+    fn show_native_confirm_dialog(&self, _: &str, _: &str, _: &str) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    fn open_external_url(&self, _: &str) -> Result<(), cbx_domain::PlatformError> {
+        Err(cbx_domain::PlatformError::unsupported(
+            "isolated vault test cannot open a browser".to_owned(),
+        ))
+    }
+
+    fn reveal_file_in_os(&self, _: &str) -> Result<(), cbx_domain::PlatformError> {
+        Err(cbx_domain::PlatformError::unsupported(
+            "isolated vault test cannot open a file manager".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -202,6 +245,8 @@ mod tests {
         credential: Mutex<Option<Zeroizing<Vec<u8>>>>,
         fail_save: AtomicBool,
         fail_clear: AtomicBool,
+        trusted_reads_unavailable: AtomicBool,
+        reads: AtomicUsize,
         read_latch: Mutex<Option<ReadLatch>>,
     }
 
@@ -229,6 +274,10 @@ mod tests {
         }
 
         fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.trusted_reads_unavailable.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
             let latch = self
                 .read_latch
                 .lock()
@@ -350,6 +399,84 @@ mod tests {
             reopened.shutdown_gracefully();
             reopened.engine.shutdown();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn degraded_secret_store_reopens_locked_with_passphrase_recovery() -> TestResult {
+        let _serial = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("vault_policy_degraded_reopen");
+        let keys = Arc::new(PolicyTestKeyring::default());
+        let passphrase = b"test-only-passphrase";
+        let trusted = VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        let rt = AppRuntime::new_for_headless_ui_test_with_vault_secret(dir.path(), keys.clone())?;
+        rt.engine.init_vault_with_passphrase(passphrase, false)?;
+        assert!(matches!(
+            rt.vault()
+                .auth_service()
+                .change_vault_policy(ticket(&rt), trusted)?,
+            VaultPolicyChangeOutcome::Applied { .. }
+        ));
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
+        drop(rt);
+
+        keys.trusted_reads_unavailable.store(true, Ordering::SeqCst);
+        let reopened = AppRuntime::new_for_headless_ui_test_with_vault_secret_policy(
+            dir.path(),
+            keys.clone(),
+            cbx_domain::SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+        )?;
+        assert!(!reopened.vault().supports_trusted_vault_keyring());
+        assert_eq!(
+            reopened.snapshot_config().local.vault_unlock_policy,
+            trusted
+        );
+        assert!(keys.has_credential());
+        assert!(!reopened.render_snapshot().vault_unlocked);
+        // Even if the backend can read the old credential again, the host must refuse it.
+        keys.trusted_reads_unavailable
+            .store(false, Ordering::SeqCst);
+        let auth = reopened.vault().auth_service();
+        let reads = keys.reads.load(Ordering::SeqCst);
+        for origin in [
+            VaultAuthOrigin::AutoTrustedRefresh,
+            VaultAuthOrigin::ExplicitTrusted,
+        ] {
+            let accepted = reopened.vault().begin_vault_auth_ticket(origin);
+            assert_eq!(
+                auth.try_unlock_vault_trusted(accepted)
+                    .map_err(|err| format!("{err:?}"))?,
+                VaultAsyncAuthOutcome::NotUnlocked
+            );
+        }
+        assert_eq!(
+            auth.change_vault_policy(ticket(&reopened), trusted)?,
+            VaultPolicyChangeOutcome::CredentialUnavailable
+        );
+        assert!(!reopened.render_snapshot().vault_unlocked);
+        let passphrase_ticket = reopened
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        keys.fail_save.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            auth.unlock_or_init_vault_with_passphrase(
+                passphrase_ticket,
+                Zeroizing::new(passphrase.to_vec()),
+            )
+            .map_err(|err| format!("{err:?}"))?,
+            VaultAsyncAuthOutcome::Unlocked { .. }
+        ));
+        assert!(reopened.render_snapshot().vault_unlocked);
+        assert_eq!(keys.reads.load(Ordering::SeqCst), reads);
+        assert!(keys.fail_save.load(Ordering::SeqCst));
+        assert_eq!(
+            reopened.snapshot_config().local.vault_unlock_policy,
+            trusted
+        );
+        assert!(keys.has_credential());
+        reopened.shutdown_gracefully();
+        reopened.engine.shutdown();
         Ok(())
     }
 

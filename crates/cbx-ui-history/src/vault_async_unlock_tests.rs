@@ -27,6 +27,7 @@ mod tests {
     use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
     use zeroize::Zeroizing;
 
+    use crate::vault_auth::VaultAuthRequestKind;
     use crate::{HistoryPanel, PanelRequest};
 
     fn open_vault_panel_with_host(
@@ -67,6 +68,31 @@ mod tests {
             cx,
             cbx_client::Host::new(Rc::clone(runtime) as Rc<dyn HostPorts>),
         )
+    }
+
+    fn wait_for_vault_auth_completion(
+        vcx: &mut VisualTestContext,
+        panel: &Entity<HistoryPanel>,
+        runtime: &AppRuntime,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            vcx.run_until_parked();
+            assert!(runtime.engine.sync_barrier().is_ok());
+            if vcx.update(|_, cx| {
+                let panel = panel.read(cx);
+                panel.vault_auth_in_flight.is_none()
+                    && panel.vault_auth_task.is_none()
+                    && !panel.vault_ui.unlock_in_flight
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "vault authentication did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Blocking, countable `VaultAuthService` proxy for deterministic latch-controlled interleaving.
@@ -143,6 +169,10 @@ mod tests {
     }
 
     impl VaultSessionPort for ControlledVaultHost {
+        fn supports_trusted_vault_keyring(&self) -> bool {
+            self.runtime.vault().supports_trusted_vault_keyring()
+        }
+
         fn begin_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket {
             self.runtime.vault().begin_vault_auth_ticket(origin)
         }
@@ -737,28 +767,35 @@ mod tests {
         let (mut vcx, panel) = open_vault_panel(cx, &runtime);
 
         // 1. Positive baseline: initial entry under TrustedDeviceNoPrompt auto-unlocks.
+        assert!(
+            runtime
+                .vault()
+                .lock_vault_session_with_reason(VaultLockReason::InitialEntry)
+                .is_ok()
+        );
+        assert!(runtime.engine.sync_barrier().is_ok());
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        let loads_before_initial_unlock = secrets.load_count();
         vcx.update(|_window, cx| {
             panel.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
                 p.refresh_items(cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::AutoTrusted)
+                );
             });
         });
-        for _ in 0..8 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(
             runtime.render_snapshot().vault_unlocked,
             "baseline initial entry with valid trusted credential must auto-unlock"
         );
         assert!(runtime.engine.load_vault_secret(entry_id).is_ok());
         let loads_after_initial_unlock = secrets.load_count();
-        assert!(
-            loads_after_initial_unlock >= 1,
+        assert_eq!(
+            loads_after_initial_unlock,
+            loads_before_initial_unlock + 1,
             "baseline auto-unlock must have consulted the trusted credential store"
         );
 
@@ -772,11 +809,11 @@ mod tests {
             vcx.update(|_window, cx| {
                 panel.update(cx, |p, cx| {
                     p.refresh_items(cx);
+                    assert!(p.vault_auth_in_flight.is_none());
                 });
             });
             vcx.run_until_parked();
             let _ = runtime.engine.sync_barrier();
-            std::thread::sleep(Duration::from_millis(15));
         }
         vcx.run_until_parked();
         let _ = runtime.engine.sync_barrier();
@@ -815,16 +852,13 @@ mod tests {
         vcx.update(|window, cx| {
             panel.update(cx, |p, cx| {
                 p.schedule_explicit_trusted_vault_unlock(window, cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::ExplicitTrusted)
+                );
             });
         });
-        for _ in 0..10 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(
             runtime.render_snapshot().vault_unlocked,
             "explicit trusted unlock must still succeed after manual lock"
@@ -1075,25 +1109,32 @@ mod tests {
         let (mut vcx, panel) = open_vault_panel(cx, &runtime);
 
         // InitialEntry allows automatic trusted unlock.
+        assert!(
+            runtime
+                .vault()
+                .lock_vault_session_with_reason(VaultLockReason::InitialEntry)
+                .is_ok()
+        );
+        assert!(runtime.engine.sync_barrier().is_ok());
+        assert!(!runtime.render_snapshot().vault_unlocked);
         assert_eq!(
             runtime.vault().vault_lock_reason(),
             VaultLockReason::InitialEntry
         );
+        let loads_before_initial_refresh = secrets.load_count();
         vcx.update(|_window, cx| {
             panel.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
                 p.refresh_items(cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::AutoTrusted)
+                );
             });
         });
-        for _ in 0..10 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(runtime.render_snapshot().vault_unlocked);
+        assert_eq!(secrets.load_count(), loads_before_initial_refresh + 1);
 
         // IdleTimeout and SystemSleep must both suppress automatic trusted re-unlock.
         for reason in [VaultLockReason::IdleTimeout, VaultLockReason::SystemSleep] {
@@ -1103,6 +1144,7 @@ mod tests {
             vcx.update(|_window, cx| {
                 panel.update(cx, |p, cx| {
                     p.refresh_items(cx);
+                    assert!(p.vault_auth_in_flight.is_none());
                 });
             });
             vcx.run_until_parked();
@@ -1122,10 +1164,13 @@ mod tests {
                     s.set_value("wrong-passphrase-000", window, cx);
                 });
                 p.submit_vault_unlock_passphrase(window, cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::Passphrase)
+                );
             });
         });
-        vcx.run_until_parked();
-        let _ = runtime.engine.sync_barrier();
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(!runtime.render_snapshot().vault_unlocked);
         assert!(
             !runtime.vault().allows_auto_trusted_unlock(),
@@ -1148,16 +1193,13 @@ mod tests {
                     s.set_value("dataset-a-pass-111", window, cx);
                 });
                 p.submit_vault_unlock_passphrase(window, cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::Passphrase)
+                );
             });
         });
-        for _ in 0..10 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(runtime.render_snapshot().vault_unlocked);
         assert_eq!(
             runtime.vault().vault_lock_reason(),
@@ -1191,16 +1233,13 @@ mod tests {
             panel.update(cx, |p, cx| {
                 p.active_tab = FilterTab::Accounts;
                 p.refresh_items(cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::AutoTrusted)
+                );
             });
         });
-        for _ in 0..10 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(
             runtime.render_snapshot().vault_unlocked,
             "DatasetSwitched must permit normal trusted auto-unlock for the reloaded dataset"
@@ -1397,16 +1436,13 @@ mod tests {
                     s.set_value("handoff-race-pass-42", window, cx);
                 });
                 p.submit_vault_unlock_passphrase(window, cx);
+                assert_eq!(
+                    p.vault_auth_in_flight,
+                    Some(VaultAuthRequestKind::Passphrase)
+                );
             });
         });
-        for _ in 0..10 {
-            vcx.run_until_parked();
-            let _ = runtime.engine.sync_barrier();
-            if runtime.render_snapshot().vault_unlocked {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        wait_for_vault_auth_completion(&mut vcx, &panel, &runtime);
         assert!(runtime.render_snapshot().vault_unlocked);
         vcx.update(|_, cx| {
             let p = panel.read(cx);

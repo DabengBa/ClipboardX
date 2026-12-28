@@ -277,7 +277,27 @@ impl AppRuntime {
         root: std::path::PathBuf,
         secret_store: Arc<dyn cbx_domain::SecretStore>,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        let platform = crate::platform_bundle::resolve_headless_test_platform_bundle();
+        Self::new_for_headless_ui_test_with_vault_secret_policy(
+            root,
+            secret_store,
+            cbx_domain::SecretStorePolicy::OsKeyring,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn new_for_headless_ui_test_with_vault_secret_policy(
+        root: std::path::PathBuf,
+        secret_store: Arc<dyn cbx_domain::SecretStore>,
+        policy: cbx_domain::SecretStorePolicy,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        let mut platform = crate::platform_bundle::resolve_headless_test_platform_bundle();
+        let bundle = Arc::get_mut(&mut platform).ok_or_else(|| {
+            cbx_domain::PlatformError::unsupported("headless test bundle is shared".to_owned())
+        })?;
+        bundle.system = Arc::new(vault_auth::TestVaultSystem::new(
+            bundle.capabilities(),
+            policy,
+        ));
         let defaults = cbx_engine::EngineQueueLimits::default();
         Self::bootstrap_with_platform(
             AppPaths::from_root(root),

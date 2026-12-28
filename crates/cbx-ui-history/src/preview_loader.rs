@@ -16,7 +16,6 @@ use cbx_ui_core::image_registry::{
     CachedGpuImage, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE, release_gpu_image,
     resolve_image_preview_load_tier,
 };
-use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 
 pub(crate) use super::preview_cache::{
     MAX_SINGLE_CACHED_ITEM_BYTES, compute_centered_scroll_top_index,
@@ -129,12 +128,7 @@ impl HistoryPanel {
         center_on_anchor: bool,
     ) {
         self.pointer_hovered_index = None;
-        let pre_snap = self.ports.query().render_snapshot();
-        if self.active_tab == FilterTab::Accounts
-            && supports_trusted_vault_keyring()
-            && !pre_snap.vault_unlocked
-            && self.ports.vault().allows_auto_trusted_unlock()
-        {
+        if self.active_tab == FilterTab::Accounts {
             self.schedule_auto_trusted_vault_unlock(cx);
         }
         self.schedule_single_flight_query(cx, reset_scroll, anchor, center_on_anchor);

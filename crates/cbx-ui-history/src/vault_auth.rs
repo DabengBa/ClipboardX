@@ -7,7 +7,6 @@
 
 use cbx_domain::{FilterTab, VaultAuthOrigin, VaultFailureKind};
 use cbx_ipc::host::VaultAsyncAuthOutcome;
-use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use gpui_kit::{Context, Window};
 use zeroize::Zeroizing;
 
@@ -68,7 +67,7 @@ impl HistoryPanel {
     /// tab is active, locked, and the authoritative lock reason permits automatic unlock,
     /// coalescing duplicate refresh requests while one is in flight.
     pub(crate) fn schedule_auto_trusted_vault_unlock(&mut self, cx: &mut Context<'_, Self>) {
-        if !supports_trusted_vault_keyring()
+        if !self.ports.vault().supports_trusted_vault_keyring()
             || self.vault_auth_in_flight.is_some()
             || !self.ports.vault().allows_auto_trusted_unlock()
         {
@@ -133,7 +132,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !supports_trusted_vault_keyring() {
+        if !self.ports.vault().supports_trusted_vault_keyring() {
             return;
         }
         if matches!(

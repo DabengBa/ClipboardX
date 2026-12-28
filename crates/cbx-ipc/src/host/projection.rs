@@ -265,6 +265,10 @@ impl VaultSessionPort for HostProjection {
         self.0.vault().auth_service()
     }
 
+    fn supports_trusted_vault_keyring(&self) -> bool {
+        self.0.vault().supports_trusted_vault_keyring()
+    }
+
     fn lock_vault_session_with_reason(
         &self,
         reason: cbx_domain::VaultLockReason,

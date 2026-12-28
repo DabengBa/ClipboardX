@@ -59,6 +59,8 @@ pub trait VaultSessionPort {
     fn begin_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket;
     /// Background-safe vault authentication service for off-UI-thread unlock and policy work.
     fn auth_service(&self) -> Arc<dyn VaultAuthService>;
+    /// Reports the session's cached trusted keyring capability without probing the OS.
+    fn supports_trusted_vault_keyring(&self) -> bool;
     /// Locks the vault due to an explicit user action (`ManualUserLock`) without blocking.
     fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
         self.lock_vault_session_with_reason(VaultLockReason::ManualUserLock)

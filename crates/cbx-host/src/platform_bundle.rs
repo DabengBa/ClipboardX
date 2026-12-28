@@ -28,8 +28,7 @@ pub fn resolve_runtime_platform_bundle(isolated: bool) -> Arc<PlatformBundle> {
 }
 
 /// Builds an isolated [`PlatformBundle`] for headless unit and GPUI UI tests with an in-memory
-/// [`cbx_platform::ClipboardBackend`] so copy/paste assertions run deterministically on headless
-/// CI runners without X11/Wayland displays and never mutate the developer's host clipboard.
+/// clipboard and tray so tests can exercise shell behavior without a native desktop thread.
 #[cfg(any(test, feature = "test-support"))]
 pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
     use std::sync::Mutex;
@@ -37,12 +36,41 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
 
     use cbx_domain::{
         ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
-        PlatformError,
+        NativeTrayLabels, PlatformError, TrayAction,
     };
     use cbx_platform::{
         CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ClipboardWriteReceipt,
-        ForegroundWindowProbe, SelfWriteSuppressor,
+        DesktopBackend, ForegroundWindowProbe, SelfWriteSuppressor, TrayController,
     };
+
+    struct HeadlessTestTray;
+
+    impl TrayController for HeadlessTestTray {
+        fn poll_action(&self) -> Option<TrayAction> {
+            None
+        }
+
+        fn sync_labels(&self, _labels: &NativeTrayLabels) {}
+    }
+
+    struct HeadlessTestDesktop;
+
+    impl DesktopBackend for HeadlessTestDesktop {
+        fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
+            Some(Box::new(()))
+        }
+
+        fn sync_launch_at_startup(&self, _enabled: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn create_tray(
+            &self,
+            _labels: &NativeTrayLabels,
+        ) -> Result<Box<dyn TrayController>, PlatformError> {
+            Ok(Box::new(HeadlessTestTray))
+        }
+    }
 
     struct InMemoryTestClipboard {
         seq: AtomicU64,
@@ -179,6 +207,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
         batch: Mutex::new(None),
         png_format,
     });
+    bundle.desktop = Arc::new(HeadlessTestDesktop);
     Arc::new(bundle)
 }
 
@@ -202,12 +231,6 @@ pub fn supports_edge_capsule_docking() -> bool {
 /// Wayland sessions that cannot dock floating capsules to screen edges.
 pub fn effective_blur_behavior(cfg: &AppConfig) -> WindowBlurBehavior {
     cfg.effective_blur_behavior(static_capabilities())
-}
-
-/// Returns `true` when the active runtime has a stable OS credential store capable of
-/// caching a trusted passwordless vault DEK.
-pub fn supports_trusted_vault_keyring() -> bool {
-    static_capabilities().supports_trusted_vault_keyring()
 }
 
 /// Returns the outer transparent shadow expansion margin in logical pixels around custom-shadow
@@ -341,5 +364,21 @@ mod tests {
 
         let isolated = resolve_runtime_platform_bundle(true);
         assert!(!Arc::ptr_eq(&isolated, global_platform_bundle()));
+    }
+
+    #[test]
+    fn headless_bundle_creates_tray_on_the_test_thread() -> Result<(), cbx_domain::PlatformError> {
+        let bundle = resolve_headless_test_platform_bundle();
+        let labels = cbx_domain::NativeTrayLabels {
+            show_hide: "Show".to_owned(),
+            pause_toggle: "Pause".to_owned(),
+            ignore_next_copy: "Ignore".to_owned(),
+            settings: "Settings".to_owned(),
+            quit: "Quit".to_owned(),
+        };
+        let tray = bundle.desktop.create_tray(&labels)?;
+        tray.sync_labels(&labels);
+        assert!(tray.poll_action().is_none());
+        Ok(())
     }
 }

@@ -54,11 +54,6 @@ pub fn effective_blur_behavior(cfg: &AppConfig) -> WindowBlurBehavior {
     cfg.effective_blur_behavior(static_capabilities())
 }
 
-/// Returns `true` when the active runtime has a stable OS credential store for trusted vault unlock.
-pub fn supports_trusted_vault_keyring() -> bool {
-    static_capabilities().supports_trusted_vault_keyring()
-}
-
 /// Returns the outer transparent shadow expansion margin in logical pixels around custom-shadow windows.
 pub fn window_shadow_margin() -> f32 {
     WindowRole::Main.shadow_margin(static_capabilities())

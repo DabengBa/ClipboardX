@@ -20,7 +20,6 @@ use crate::preview::{
 };
 use cbx_ipc::host::UiEvent;
 use cbx_ui_core::image_registry::CachedGpuImage;
-use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use cbx_ui_vault::{VaultAction, VaultActionHandler, VaultPaneProps, render_vault_right_pane};
 
 use super::{HistoryPanel, PanelRequest, RowEntry};
@@ -1114,7 +1113,7 @@ impl HistoryPanel {
                 vault_initialized: self.vault_initialized,
                 has_passphrase: self.vault_has_passphrase,
                 policy: cfg.local.vault_unlock_policy,
-                supports_trusted_keyring: supports_trusted_vault_keyring(),
+                supports_trusted_keyring: self.ports.vault().supports_trusted_vault_keyring(),
                 selected_entry: self.selected_vault.as_ref().filter(|_| vault_unlocked),
                 revealed_password: revealed_password.filter(|_| vault_unlocked),
                 editor_password_value: if vault_unlocked {
