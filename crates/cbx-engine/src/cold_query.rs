@@ -137,7 +137,7 @@ pub(crate) fn query_summaries_using_repo(
         let ranked_direct = if direct_spec.requires_unicode_folding() {
             rank_streamed_direct(clips, direct_spec, &parsed, ctx, limit)?
         } else {
-            let direct = clips.query_direct_candidates(direct_spec)?;
+            let direct = clips.query_all_direct_candidates_for_ranking(direct_spec)?;
             clips.check_search_progress()?;
             rank_cold_candidates(direct, &parsed, ctx, limit)
         };

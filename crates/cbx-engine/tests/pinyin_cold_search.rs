@@ -94,6 +94,97 @@ fn seed_large_pinyin_history(seed: &Connection, count: i64) -> rusqlite::Result<
 }
 
 #[test]
+fn cold_global_rank_matches_ranked_storage_order_for_shuffled_dense_history() -> TestResult {
+    let dir = TempDirGuard::new("direct_global_rank")?;
+    let (store, _) = open_services(dir.path())?;
+    let seed = Connection::open(dir.path().join("history.db"))?;
+    seed_large_pinyin_history(&seed, 10_002)?;
+    seed.execute_batch(
+        "UPDATE clip_items SET updated_at = (id * 11197) % 10007;
+         UPDATE clip_items SET is_pinned = 1 WHERE id = 1;
+         UPDATE clip_items SET pin_order = 1 WHERE id = 17;
+         UPDATE clip_items SET lifecycle_state = 'tombstone' WHERE id = 34;
+         UPDATE clip_items SET lifecycle_state = 'pending_eviction' WHERE id = 51;
+         UPDATE clip_items SET updated_at = 110000 WHERE id IN (68, 85);
+         UPDATE clip_items SET paste_count = 19, last_pasted_at = 150000, source_app_name = 'Review'
+         WHERE id = 102;
+         INSERT INTO tags(id,name,created_at) VALUES (1,'focus',1);
+         INSERT INTO item_tags VALUES (17,1), (34,1), (51,1), (102,1);",
+    )?;
+    let clips = store.clips();
+    let ctx = SearchContext {
+        active_app: Some("Review"),
+        now_ms: 120_000,
+    };
+    for (phrase, count) in [
+        ("jiance", 586),
+        ("jc", 586),
+        ("raresuffix", 1),
+        ("release", 10_000),
+        ("lease", 10_000),
+        ("app:review tag:focus jiance", 1),
+    ] {
+        let parsed = cbx_content::parse_query(phrase);
+        let spec = ColdSearchQuery {
+            tab: FilterTab::All,
+            group_id: None,
+            free_text: &parsed.free_text,
+            tag_filters: &parsed.tag_filters,
+            app_filter: parsed.app_filter.as_deref(),
+            exclude_favorites: false,
+            limit: usize::MAX / 2,
+        };
+        let ordered = clips.query_direct_candidates(spec)?;
+        assert_eq!(ordered.len(), count, "{phrase}");
+        let now_ms = ordered.iter().fold(ctx.now_ms, |latest, candidate| {
+            latest.max(candidate.summary.updated_at_ms).max(
+                candidate
+                    .last_pasted_at_ms
+                    .unwrap_or(candidate.summary.updated_at_ms),
+            )
+        });
+        let expected = filter_and_rank_candidate_refs_top_k(
+            &ordered.iter().collect::<Vec<_>>(),
+            &parsed,
+            SearchContext { now_ms, ..ctx },
+            32,
+        );
+        let actual = query_summaries_with_search_context(
+            &store,
+            FilterTab::All,
+            None,
+            phrase,
+            true,
+            ctx,
+            32,
+        )?;
+        assert_eq!(actual, expected, "{phrase}");
+    }
+
+    let spec = ColdSearchQuery {
+        tab: FilterTab::All,
+        group_id: None,
+        free_text: "raresuffix",
+        tag_filters: &[],
+        app_filter: None,
+        exclude_favorites: true,
+        limit: 1,
+    };
+    assert!(
+        clips
+            .query_all_direct_candidates_for_ranking(spec)?
+            .is_empty()
+    );
+    let should_not_read: cbx_storage::SearchProgress =
+        std::sync::Arc::new(|| panic!("zero limit must finish before reading"));
+    let disabled = clips
+        .with_search_progress(&should_not_read)
+        .query_all_direct_candidates_for_ranking(ColdSearchQuery { limit: 0, ..spec })?;
+    assert!(disabled.is_empty());
+    Ok(())
+}
+
+#[test]
 #[ignore = "manual release benchmark on synthetic databases"]
 fn cold_pinyin_release_samples() -> TestResult {
     for count in [10_000, 100_000] {

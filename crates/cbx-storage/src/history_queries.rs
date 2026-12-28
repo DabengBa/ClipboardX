@@ -83,6 +83,11 @@ const ACTIVE_ORDER_BY: &str =
 const ASCII_WORD_MAX_BYTES: usize = 24;
 const ASCII_WORD_FIELD_MAX_BYTES: usize = 16 * 1024;
 
+enum CandidateOrder {
+    Storage,
+    GlobalRanking,
+}
+
 pub(crate) fn collect_mapped_rows<T, P, F>(
     conn: &Connection,
     sql: &str,
@@ -644,7 +649,20 @@ impl ClipRepo<'_> {
             return Ok(Vec::new());
         }
         spec.free_text = spec.free_text.trim();
-        self.read_search(|conn| self.run_candidate_query(conn, spec))
+        self.read_search(|conn| self.run_candidate_query(conn, spec, CandidateOrder::Storage))
+    }
+
+    /// Returns every direct candidate so the caller can apply a global ranking.
+    /// A zero limit disables the query. All other limits leave pagination to the caller.
+    pub fn query_all_direct_candidates_for_ranking(
+        &self,
+        mut spec: ColdSearchQuery<'_>,
+    ) -> Result<Vec<SearchCandidate>, StorageError> {
+        if spec.tab == FilterTab::Accounts || spec.limit == 0 {
+            return Ok(Vec::new());
+        }
+        spec.free_text = spec.free_text.trim();
+        self.read_search(|conn| self.run_candidate_query(conn, spec, CandidateOrder::GlobalRanking))
     }
 
     /// Streams all active candidates matching SQL-pushed structural filters (`tab`, `group_id`,
@@ -743,9 +761,27 @@ impl ClipRepo<'_> {
         &self,
         conn: &Connection,
         spec: ColdSearchQuery<'_>,
+        order: CandidateOrder,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        let (sql, bind_vals) =
-            ordered_candidate_query(direct_candidate_predicates(spec), spec.limit);
+        let filters = direct_candidate_predicates(spec);
+        let (sql, bind_vals) = match order {
+            CandidateOrder::Storage => ordered_candidate_query(filters, spec.limit),
+            CandidateOrder::GlobalRanking if is_broad_ascii_search(spec) => {
+                let scan_table = prefer_direct_table_scan(conn)?;
+                self.check_search_progress()?;
+                if scan_table {
+                    let predicate = filters.clauses.join(" AND ");
+                    let sql = format!(
+                        "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
+                         FROM clip_items c NOT INDEXED WHERE {predicate}"
+                    );
+                    (sql, filters.bind_vals)
+                } else {
+                    ordered_candidate_query(filters, usize::MAX)
+                }
+            }
+            CandidateOrder::GlobalRanking => ordered_candidate_query(filters, usize::MAX),
+        };
         collect_mapped_rows(
             conn,
             &sql,
@@ -810,6 +846,43 @@ fn ordered_candidate_query(
     (sql, filters.bind_vals)
 }
 
+fn is_bounded_ascii_word(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= ASCII_WORD_MAX_BYTES
+        && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn is_broad_ascii_search(spec: ColdSearchQuery<'_>) -> bool {
+    spec.tab == FilterTab::All
+        && spec.group_id.is_none()
+        && spec.app_filter.is_none()
+        && spec.tag_filters.is_empty()
+        && !spec.exclude_favorites
+        && is_bounded_ascii_word(spec.free_text)
+}
+
+fn prefer_direct_table_scan(conn: &Connection) -> Result<bool, StorageError> {
+    const MIN_ACTIVE_ROWS: i64 = 10_000;
+    const MAX_INACTIVE_ROWS: i64 = 1_024;
+    // Probe indexed ranges only until each threshold is known. Histories with
+    // many inactive rows keep the lifecycle index for the text scan.
+    conn.query_row(
+        "SELECT CASE WHEN EXISTS (
+             SELECT 1 FROM (
+                 SELECT 1 FROM clip_items WHERE lifecycle_state > 'active'
+                 UNION ALL
+                 SELECT 1 FROM clip_items WHERE lifecycle_state < 'active'
+             )
+             LIMIT 1 OFFSET ?1
+         ) THEN 0 ELSE EXISTS (
+             SELECT 1 FROM clip_items WHERE lifecycle_state = 'active' LIMIT 1 OFFSET ?2
+         ) END",
+        [MAX_INACTIVE_ROWS, MIN_ACTIVE_ROWS - 1],
+        |row| row.get(0),
+    )
+    .map_err(|err| search_sql_error(err, "select search plan from history lifecycle ranges"))
+}
+
 fn ranked_direct_candidate_sql(filters: &PreparedStructuralFilters) -> String {
     let predicate = filters.clauses.join(" AND ");
     // Both SELECTs evaluate the same predicates against the same SQLite read snapshot.
@@ -827,8 +900,7 @@ fn direct_candidate_predicates(spec: ColdSearchQuery<'_>) -> PreparedStructuralF
     let mut token_clauses = Vec::with_capacity(tokens.len());
     let mut unicode_clauses = Vec::new();
     if let [token] = tokens.as_slice()
-        && token.len() <= ASCII_WORD_MAX_BYTES
-        && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && is_bounded_ascii_word(token)
     {
         token_clauses.push(build_ascii_word_clause(token, &mut filters.bind_vals));
     } else {

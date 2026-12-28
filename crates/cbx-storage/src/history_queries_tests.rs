@@ -43,6 +43,73 @@ fn ids(rows: Vec<SearchCandidate>) -> Vec<i64> {
 }
 
 #[test]
+fn direct_scan_probes_both_lifecycle_thresholds_and_short_circuits() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDirGuard::new("direct_scan_thresholds")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let insert = |first, last, active| -> TestResult {
+        store.lock_conn()?.execute(
+            "WITH RECURSIVE entries(id) AS (
+                VALUES (?1) UNION ALL SELECT id + 1 FROM entries WHERE id < ?2
+            )
+            INSERT INTO clip_items (
+                id, content_hash, kind, preview_text, search_text, created_at, updated_at,
+                lifecycle_state
+            )
+            SELECT id, 'direct-scan-threshold-' || id, 'text', 'fixture', 'fixture', id, id,
+                CASE WHEN ?3 THEN 'active' WHEN id % 2 = 0 THEN 'pending_eviction' ELSE 'tombstone' END
+            FROM entries",
+            params![first, last, active],
+        )?;
+        Ok(())
+    };
+    let check = || -> Result<(bool, usize), StorageError> {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let callback_polls = Arc::clone(&polls);
+        let progress: crate::SearchProgress = Arc::new(move || {
+            callback_polls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let use_table_scan = store
+            .clips()
+            .with_search_progress(&progress)
+            .read_search(prefer_direct_table_scan)?;
+        Ok((use_table_scan, polls.load(Ordering::Relaxed)))
+    };
+
+    insert(1, 9_999, true)?;
+    assert!(!check()?.0);
+    insert(10_000, 10_000, true)?;
+    assert!(check()?.0);
+    insert(10_001, 11_024, false)?;
+    let (at_limit, full_probe) = check()?;
+    assert!(at_limit);
+    insert(11_025, 11_025, false)?;
+    let (over_limit, short_probe) = check()?;
+    assert!(!over_limit);
+    assert!(
+        short_probe * 3 < full_probe,
+        "{short_probe} vs {full_probe}"
+    );
+    store.lock_conn()?.execute(
+        "UPDATE clip_items SET lifecycle_state = 'pending_eviction' WHERE id > 1000",
+        [],
+    )?;
+    let (mostly_inactive, low_active_probe) = check()?;
+    assert!(!mostly_inactive);
+    assert!(
+        low_active_probe * 3 < full_probe,
+        "{low_active_probe} vs {full_probe}"
+    );
+    eprintln!(
+        "DIRECT_SCAN_THRESHOLD_POLLS full={full_probe} over_inactive_limit={short_probe} low_active={low_active_probe}"
+    );
+    Ok(())
+}
+
+#[test]
 fn ascii_word_candidates_preserve_legacy_matches_with_fewer_vm_steps() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
