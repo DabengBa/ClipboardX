@@ -128,7 +128,7 @@ async fn create(
             appears_transparent: true,
             ..Default::default()
         });
-        cx.open_window(options, move |window, cx| {
+        crate::window_session::open_window(cx, options, move |window, cx| {
             native_for_window.set(bind_gpui_frame_window_role(
                 &platform,
                 WindowRole::Main,
@@ -278,6 +278,38 @@ async fn remove(
     }
 }
 
+async fn close_and_verify(
+    probe: ProbeWindow,
+    runtime: &ProbeHost,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let generation = probe.generation;
+    let registry = Rc::downgrade(probe.images.as_ref().ok_or("missing image registry")?);
+    let managed =
+        cbx_ui_core::platform_bridge::static_capabilities().supports_windowless_graphics_session();
+    remove(probe, runtime, events, cx).await?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let retired = cx.update(|cx| {
+            cx.windows().is_empty() && (!managed || cx.graphical_environment().is_none())
+        });
+        if retired && registry.upgrade().is_none() {
+            events.write(
+                "retired",
+                &format!(
+                    "generation={generation};registry_dropped=true;session_detached={managed}"
+                ),
+            )?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("window, image registry or managed session still retained".into());
+        }
+        cx.background_executor().timer(POLL_INTERVAL).await;
+    }
+}
+
 pub(super) async fn run(
     options: &Options,
     runtime: &ProbeHost,
@@ -328,7 +360,15 @@ pub(super) async fn run(
                     .timer(Duration::from_millis(300))
                     .await;
             }
-            remove(first, runtime, events, cx).await?;
+            close_and_verify(first, runtime, events, cx).await?;
+            cx.background_executor().timer(options.hold).await;
+            events.write("rebuild_requested", "generation=2")?;
+            let rebuilt = create(stage, 2, runtime, events, cx).await?;
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            close_and_verify(rebuilt, runtime, events, cx).await?;
+            cx.background_executor().timer(options.hold).await;
         }
         Stage::HRetain | Stage::HDestroy | Stage::HRebuild => {
             cx.background_executor()

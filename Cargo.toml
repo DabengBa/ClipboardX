@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["third_party/gpui-pre-windows"]
 resolver = "3"
 members = [
     # Domain models, configuration, themes, geometry space, and error contracts
@@ -262,10 +263,14 @@ opt-level = 3
 [profile.release.package.simd-adler32]
 opt-level = 3
 
-# Temporary upstream GPUI patches: shared CPU 2D software rasterizer default on Linux
-# (`wl_shm`/X11-SHM) and macOS (`IOSurface` + `CALayer`, zero Metal), plus fixes tracked in
-# zed-industries/gpui#375 and #388.
+# Keep the shared CPU rasterizer optimized even when minimizing binary size.
+[profile.release.package.gpui-pre-swrast]
+opt-level = 3
+
+# Windows uses a local Apache-2.0 platform fork. Linux and macOS use the same
+# CPU rasterizer revision through the existing patches for gpui#375 and #388.
 [patch.crates-io]
+gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
 gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
 gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
 gpui-pre-apple = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }

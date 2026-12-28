@@ -157,7 +157,22 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
     let shutdown_inside_app = Rc::clone(&shutdown_outside_app);
     runtime.shutdown = Box::new(|| {});
     let events_in_app = Rc::clone(&events);
-    build_gpui_application().run(move |cx| {
+    let managed = options.stage == Stage::FWake
+        && cbx_ui_core::platform_bridge::static_capabilities()
+            .supports_windowless_graphics_session();
+    let app = build_gpui_application();
+    let app = if managed {
+        app.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        app
+    };
+    app.run(move |cx| {
+        if managed {
+            crate::window_session::manage_windowless_session(
+                cx,
+                Arc::clone(&runtime.platform.window_frame),
+            );
+        }
         init_gpui_kit_with_fonts(cx);
         cx.spawn(async move |cx| {
             let result = run_gui(&options, &mut runtime, &events_in_app, cx).await;

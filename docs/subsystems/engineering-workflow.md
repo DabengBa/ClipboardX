@@ -42,6 +42,13 @@
    - 改动涉及 `cbx-platform-macos`、`cbx-platform-linux`、`cbx-updater` 或 `cfg(unix)` 时，在 Windows 宿主机须使用 `cargo clippy --target {aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu} -- -D warnings` 做交叉静态校验。
    - 未真机实测的平台行为，必须在 Commit Body 与汇报中如实注明“未真机实测”。
 
+### 单进程渲染与关窗回归
+
+- 三端共用 GPUI 视图与同一修订的 `gpui-pre-swrast`。默认由 Windows 分层窗口、macOS IOSurface 和 Linux 共享内存呈现。对照时分别在测试子进程设置 `GPUI_WINDOWS_RENDERER=d3d11`、`GPUI_MACOS_RENDERER=metal`、`GPUI_LINUX_RENDERER=wgpu`，记录实际后端与可执行文件哈希。Windows 的系统合成器仍可能使用 GPU。
+- Windows 适配层位于 `third_party/gpui-pre-windows`，基于 Apache-2.0 的 `gpui-pre-windows 0.3.16`。升级时核对 `Cargo.toml` 中的上游修订、许可证、字体子像素顺序、会话恢复、窗口样式和软件绘制缓冲区。MSVC 构建检查延迟导入表，另外核对运行时模块和显存。保留 D3D11 对照入口。
+- 通过 `cargo build --release -p cbx-app --features cbx-ui-shell/perf-probe` 构建。用独立空路径运行 `--perf-stage f-wake --data-dir <新的绝对路径> --perf-hold-ms 2400`。检查五次 `awake`、两次 `retired`、第二次窗口帧回调和 `finish`。Windows 还应确认两次会话均已断开。其他平台须另查原生窗口和缓冲池释放。帧回调、实体销毁、进程内存与实际显示分别记录。
+- 正式切换前覆盖透明边缘、缩放、字体、图像、预览、拖放、输入法、焦点、快速重开和多窗口并存。单项探针不代表包含监听、托盘和后台服务的完整常驻。
+
 ---
 
 ## 3. 多 Agent 协作、Git 纪律与发版准则
