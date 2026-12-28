@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn search_debounce_is_immediate_for_clear_and_60ms_for_non_empty() {
+fn fallback_search_delay_is_immediate_for_clear_and_60ms_for_non_empty() {
     assert_eq!(search_debounce_delay_ms(""), 0);
     assert_eq!(search_debounce_delay_ms("r"), 60);
     assert_eq!(search_debounce_delay_ms("rust"), 60);

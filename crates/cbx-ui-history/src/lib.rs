@@ -323,6 +323,7 @@ pub struct HistoryPanel {
     pub(crate) active_group: Option<GroupId>,
     pub(crate) groups: Vec<Group>,
     pub search_query: String,
+    focused_search_first_key: Option<u8>,
     pub(crate) pending_search_query: Option<String>,
     pub(crate) search_debounce_task: Option<Task<()>>,
     pub(crate) list_invalid_regex: Option<String>,
@@ -538,10 +539,12 @@ impl HistoryPanel {
             }),
         ];
 
-        let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let text = state.read(cx).value().to_string();
-                this.schedule_search_query(text, cx);
+        let search_sub = cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
+            this.handle_search_input_edit(event, window, cx);
+        });
+        let search_blur_sub = cx.subscribe(&search_input, |this, _, event: &InputEvent, _| {
+            if matches!(event, InputEvent::Blur) {
+                this.focused_search_first_key = None;
             }
         });
 
@@ -612,7 +615,7 @@ impl HistoryPanel {
             vault_ui,
             _subscriptions: ime_subs
                 .into_iter()
-                .chain([search_sub, alias_sub, group_sub, tag_sub])
+                .chain([search_sub, search_blur_sub, alias_sub, group_sub, tag_sub])
                 .collect(),
             ime_composing: false,
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
@@ -635,6 +638,7 @@ impl HistoryPanel {
             active_group,
             groups: Vec::new(),
             search_query,
+            focused_search_first_key: None,
             pending_search_query: None,
             search_debounce_task: None,
             list_invalid_regex: None,

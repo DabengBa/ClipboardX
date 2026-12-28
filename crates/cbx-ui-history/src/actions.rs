@@ -9,6 +9,7 @@ use cbx_domain::{
 };
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
+use gpui_kit::component::input::InputEditsEvent;
 use gpui_kit::{App, Context, Focusable, Global, KeyBinding, KeyDownEvent, Window};
 
 use super::{
@@ -51,8 +52,7 @@ pub(super) fn ensure_history_panel_key_bindings(cx: &mut App) {
     ]);
 }
 
-/// Returns the search debounce delay in milliseconds:
-/// `0ms` for clearing the search query (immediate reset), `60ms` for non-empty typing.
+/// Delay for edits that do not qualify for the first-key fast path. Clearing is immediate.
 pub(crate) fn search_debounce_delay_ms(query: &str) -> u64 {
     if query.is_empty() {
         0
@@ -133,7 +133,43 @@ impl HistoryPanel {
         )
     }
 
-    /// Schedules search refresh: `0ms` immediate reset when clearing input, `60ms` debounce for typing.
+    fn can_dispatch_first_focused_search(&self) -> bool {
+        self.search_query.is_empty()
+            && self.search_debounce_task.is_none()
+            && self.first_screen_confirmed
+            && self.is_query_settled_for_activation()
+            && self.query_coordinator.applied_epochs() == self.ports.query().live_epochs()
+    }
+
+    pub(super) fn handle_search_input_edit(
+        &mut self,
+        event: &InputEditsEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let input = self.search_input.read(cx);
+        let text = input.value().to_string();
+        // A key packet can precede the committed edit (for example, WM_CHAR on Windows).
+        // The edit snapshot must be an insertion into an empty, still-focused editor.
+        if let Some(key) = self.focused_search_first_key.take()
+            && let [(edit, committed)] = event.edits()
+            && edit.start_byte == 0
+            && edit.old_end_byte == 0
+            && edit.new_end_byte == 1
+            && committed == input.text()
+            && text.as_bytes() == [key]
+            && self.is_search_focused(window, cx)
+            && !self.has_active_ime_composition(cx)
+            && self.can_dispatch_first_focused_search()
+        {
+            self.flush_pending_search(cx);
+            return;
+        }
+
+        self.schedule_search_query(text, cx);
+    }
+
+    /// Clears immediately and coalesces other edits before requesting a query.
     pub(super) fn schedule_search_query(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let delay_ms = search_debounce_delay_ms(&text);
         if delay_ms == 0 {
@@ -170,6 +206,7 @@ impl HistoryPanel {
     /// Synchronously applies any pending debounced search query (called before `Enter` / paste
     /// activation so fast typists never paste a stale pre-filter entry).
     pub fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        self.focused_search_first_key = None;
         self.search_debounce_task = None;
         let pending = self.pending_search_query.take();
         let live_text = self.search_input.read(cx).value().to_string();
@@ -620,6 +657,9 @@ impl HistoryPanel {
     /// Reports IME composition edges in the panel's text inputs to the shell's input session.
     pub(super) fn sync_ime_composition(&mut self, cx: &App) {
         let composing = self.has_active_ime_composition(cx);
+        if composing {
+            self.focused_search_first_key = None;
+        }
         if composing != self.ime_composing {
             self.ime_composing = composing;
             (self.on_request)(PanelRequest::ImeComposition(composing));
@@ -800,6 +840,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.focused_search_first_key = None;
         if self.has_active_ime_composition(cx) {
             return;
         }
@@ -906,6 +947,19 @@ impl HistoryPanel {
         {
             cx.stop_propagation();
             return;
+        }
+
+        if search_focused
+            && search_empty
+            && !ev.is_held
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && let Some([key]) = ev.keystroke.key_char.as_deref().map(str::as_bytes)
+            && key.is_ascii_alphanumeric()
+            && self.can_dispatch_first_focused_search()
+        {
+            self.focused_search_first_key = Some(*key);
         }
 
         // Direct type-to-search while list/panel root holds focus (consistent across Windows,

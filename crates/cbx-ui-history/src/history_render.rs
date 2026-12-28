@@ -169,6 +169,7 @@ impl Render for HistoryPanel {
             .on_action(cx.listener(Self::handle_cycle_next_filter_tab))
             .on_action(cx.listener(Self::handle_cycle_prev_filter_tab))
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .capture_key_up(cx.listener(|this, _, _, _| this.focused_search_first_key = None))
             .relative()
             .size_full()
             .rounded(px(cbx_domain::LayoutSpec::WINDOW_RADIUS))

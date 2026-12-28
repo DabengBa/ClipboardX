@@ -278,6 +278,226 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn focused_first_key_dispatches_once_and_followups_remain_debounced(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use cbx_ui_core::test_support::redraw_headless;
+        use gpui_kit::{EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, PlatformInput};
+
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("focused-first-search-key");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "zulu", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "alpha", "Notes", 1_700_000_002_000);
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+
+        let reset_search = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.search_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    p.test_set_search_query("", cx);
+                    p.focus_search_for_typing(window, cx);
+                    assert!(p.first_screen_confirmed);
+                    assert!(p.is_query_settled_for_activation());
+                });
+            });
+            redraw_headless(vcx);
+        };
+        reset_search(&mut vcx);
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input
+                    .update(cx, |s, cx| s.set_value("p", window, cx));
+            });
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert_eq!(p.search_input.read(cx).value().as_ref(), "p");
+            assert!(p.search_query.is_empty());
+            assert!(p.pending_search_query.is_none());
+        });
+        reset_search(&mut vcx);
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input
+                    .update(cx, |s, cx| s.replace_all("p", window, cx));
+            });
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.search_query.is_empty());
+            assert_eq!(p.pending_search_query.as_deref(), Some("p"));
+        });
+        reset_search(&mut vcx);
+
+        let press_z = |vcx: &mut VisualTestContext, prefer_character_input| {
+            vcx.update(|window, cx| {
+                let result = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers::default(),
+                            key: "z".into(),
+                            key_char: Some("z".into()),
+                        },
+                        is_held: false,
+                        prefer_character_input,
+                    }),
+                    cx,
+                );
+                assert!(result.propagate);
+            });
+        };
+        // A raw key followed by marked text must not authorize an eager commit.
+        press_z(&mut vcx, true);
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input.update(cx, |s, cx| {
+                    EntityInputHandler::replace_and_mark_text_in_range(
+                        s,
+                        None,
+                        "z",
+                        Some(1..1),
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.search_input.read(cx).is_composing());
+            assert!(p.search_query.is_empty());
+            assert!(p.pending_search_query.is_none());
+        });
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input.update(cx, |s, cx| {
+                    EntityInputHandler::replace_text_in_range(s, None, "z", window, cx);
+                });
+            });
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(!p.search_input.read(cx).is_composing());
+            assert!(p.search_query.is_empty());
+            assert_eq!(p.pending_search_query.as_deref(), Some("z"));
+        });
+        reset_search(&mut vcx);
+
+        press_z(&mut vcx, false);
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.search_input.read(cx).value().is_empty());
+            assert!(p.search_query.is_empty());
+            assert!(p.pending_search_query.is_none());
+        });
+        // Windows delivers the key packet and the actual text in separate updates.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                assert!(p.is_search_focused(window, cx));
+                p.search_input.update(cx, |s, cx| {
+                    EntityInputHandler::replace_text_in_range(s, None, "z", window, cx);
+                });
+            });
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert_eq!(p.search_input.read(cx).value().as_ref(), "z");
+            assert_eq!(
+                p.search_query, "z",
+                "the committed first key must dispatch without advancing the debounce clock"
+            );
+            assert!(p.pending_search_query.is_none());
+        });
+        vcx.run_until_parked();
+        redraw_headless(&mut vcx);
+        let first = vcx.read(|cx| {
+            let p = panel.read(cx);
+            let first = p.test_first_clip_id().expect("the confirmed z row");
+            p.capture_clip_intent_for_id(first)
+                .expect("confirmed intent")
+        });
+
+        vcx.update(|window, cx| {
+            let key = Keystroke::parse("u").expect("following search key");
+            assert!(window.dispatch_keystroke(key, cx));
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert_eq!(p.search_input.read(cx).value().as_ref(), "zu");
+            assert_eq!(p.search_query, "z");
+            assert_eq!(p.pending_search_query.as_deref(), Some("zu"));
+            assert!(!p.is_query_settled_for_activation());
+        });
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                assert_eq!(
+                    p.activate_captured_clip_intent(first, false, None, false, cx),
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::QueryUnsettled,
+                    },
+                );
+            });
+        });
+        assert!(checked_calls.lock().expect("paste log").is_empty());
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.search_input.read(cx).value().is_empty());
+            assert!(p.search_query.is_empty());
+            assert!(p.pending_search_query.is_none());
+        });
+
+        reset_search(&mut vcx);
+        let writer =
+            IndependentWriterLatch::start(&runtime, Duration::from_secs(30)).expect("writer latch");
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                let filter = p.current_view_filter();
+                let epochs = p.ports.query().live_epochs();
+                p.enqueue_single_flight_query(cx, filter, epochs, true, None, false);
+                assert!(p.query_coordinator.has_in_flight());
+            });
+        });
+        vcx.update(|window, cx| {
+            let key = Keystroke::parse("z").expect("first search key while busy");
+            assert!(window.dispatch_keystroke(key, cx));
+        });
+        vcx.read(|cx| {
+            let p = panel.read(cx);
+            assert!(p.search_query.is_empty());
+            assert_eq!(p.pending_search_query.as_deref(), Some("z"));
+        });
+        drop(writer);
+        runtime.shell().shutdown_gracefully();
+    }
+
+    #[gpui_kit::test]
     fn clearing_search_waits_for_an_activatable_first_row(cx: &mut gpui_kit::TestAppContext) {
         let _lock = acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);

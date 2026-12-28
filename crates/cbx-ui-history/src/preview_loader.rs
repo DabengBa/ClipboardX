@@ -901,8 +901,7 @@ impl HistoryPanel {
             return false;
         }
 
-        // Clear search fields BEFORE syncing `search_input` so the `InputEvent::Change` listener
-        // sees `"" == self.search_query` and becomes a zero-side-effect no-op.
+        // Reset the query and editor together. Programmatic `set_value` emits no edit event.
         self.search_debounce_task = None;
         self.pending_search_query = None;
         self.search_query.clear();
