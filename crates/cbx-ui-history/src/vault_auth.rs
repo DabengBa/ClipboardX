@@ -54,6 +54,30 @@ fn format_vault_auth_failure(kind: VaultFailureKind) -> (bool, String) {
 }
 
 impl HistoryPanel {
+    #[cfg(feature = "perf-probe")]
+    pub fn probe_vault_lifetime(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<impl Fn() -> bool + use<>> {
+        if self.vault_ui.inputs().is_some() {
+            return None;
+        }
+        self.ensure_vault_inputs(window, cx);
+        let i = self.vault_ui.inputs()?;
+        let fields = [
+            &i.passphrase_input,
+            &i.title_input,
+            &i.user_input,
+            &i.pass_input,
+            &i.url_input,
+            &i.totp_input,
+            &i.note_input,
+        ]
+        .map(|input| input.downgrade());
+        Some(move || fields.iter().all(|field| field.upgrade().is_none()))
+    }
+
     pub(super) fn ensure_vault_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.vault_ui.mount(|| {
             cbx_ui_vault::VaultInputs::new(

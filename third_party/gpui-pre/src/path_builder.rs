@@ -404,8 +404,8 @@ impl Path {
 
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
-    pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        crate::path_winding::bin(&self.curves, self.even_odd, scale)
+    pub(crate) fn bin(&self, scale: f32, scratch: &mut crate::path_winding::Binner) -> PathTiles {
+        crate::path_winding::bin(scratch, &self.curves, self.even_odd, scale)
     }
 }
 

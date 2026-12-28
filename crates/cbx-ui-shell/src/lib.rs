@@ -637,6 +637,7 @@ impl ShellController {
                 ShellAction::Deadline(kind, armed_for) => self.on_deadline(kind, armed_for, cx),
             }
         }
+        self.drain_host_deadlines(cx);
         self.drain_passive_overlay_keys(cx);
         self.pump_focus(cx);
         self.sync_deadlines(cx);

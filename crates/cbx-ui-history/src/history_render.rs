@@ -83,6 +83,8 @@ impl Render for HistoryPanel {
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
         if drawer.is_accounts {
             self.ensure_vault_inputs(window, cx);
+        } else {
+            self.vault_ui.retire_inactive_inputs(window, cx);
         }
         let mut pre =
             self.prepare_history_render(&cfg, drawer.slim_visual, drawer.is_accounts, window, cx);

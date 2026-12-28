@@ -340,10 +340,6 @@ slotmap::new_key_type! {
 }
 
 thread_local! {
-    /// Fallback arena used when no app-specific arena is active.
-    /// In production, each window draw sets CURRENT_ELEMENT_ARENA to the app's arena.
-    pub(crate) static ELEMENT_ARENA: RefCell<Arena> = RefCell::new(Arena::new(1024 * 1024));
-
     /// Points to the current App's element arena during draw operations.
     /// This allows multiple test Apps to have isolated arenas, preventing
     /// cross-session corruption when the scheduler interleaves their tasks.
@@ -364,8 +360,7 @@ pub(crate) fn draw_in_progress() -> bool {
     CURRENT_ELEMENT_ARENA.with(|current| current.get().is_some())
 }
 
-/// Allocates an element in the current arena. Uses the app-specific arena if one
-/// is active (during draw), otherwise falls back to the thread-local ELEMENT_ARENA.
+/// Allocate only during a draw. Outside a frame, the caller owns the element.
 #[inline(always)]
 pub(crate) fn with_element_arena<R>(callback: impl FnOnce(&mut Arena) -> R) -> R {
     let mut callback = Some(callback);
@@ -1459,6 +1454,7 @@ pub struct Window {
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
+    path_binner: crate::path_winding::Binner,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -2670,6 +2666,7 @@ impl Window {
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
+            path_binner: Default::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -5538,12 +5535,15 @@ impl Window {
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.next_frame.scene.insert_primitive(PaintedPath::new(
-            path,
-            scale_factor,
-            content_mask,
-            color.opacity(opacity),
-        ));
+        self.next_frame
+            .scene
+            .insert_primitive(PaintedPath::with_scratch(
+                path,
+                scale_factor,
+                content_mask,
+                color.opacity(opacity),
+                &mut self.path_binner,
+            ));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -8840,7 +8840,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
         callback(&mut arena_cell.borrow_mut());
         Ok(())
     } else {
-        ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
+        unreachable!("frame allocation outside a draw")
     }
 }
 

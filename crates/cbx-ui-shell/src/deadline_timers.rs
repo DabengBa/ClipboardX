@@ -66,7 +66,7 @@ impl ShellDeadline {
 #[derive(Default)]
 pub(crate) struct DeadlineTimers {
     slots: [Option<Instant>; 9],
-    host: Option<cbx_host::resident_timers::ResidentTimers<ShellAction, 9>>,
+    host: Option<cbx_host::resident_timers::ResidentTimers<9>>,
     fallback: [Option<Task<()>>; 9],
 }
 
@@ -127,8 +127,7 @@ impl ShellController {
                 && self.deadlines.host.is_none()
                 && let Some(wake) = self.remote_wake.clone()
             {
-                match cbx_host::resident_timers::ResidentTimers::start(self.action_tx.clone(), wake)
-                {
+                match cbx_host::resident_timers::ResidentTimers::start(wake) {
                     Ok(clock) => self.deadlines.host = Some(clock),
                     Err(err) => tracing::warn!(%err,"using UI deadline fallback"),
                 }
@@ -136,9 +135,21 @@ impl ShellController {
             self.deadlines.slots[index] = due;
             self.deadlines.fallback[index] = None;
             if let Some(clock) = &self.deadlines.host {
-                clock.replace(index, due.map(|at| (at, ShellAction::Deadline(kind, at))));
+                clock.replace(index, due);
             } else if let Some(at) = due {
                 self.deadlines.fallback[index] = Some(self.spawn_deadline(kind, at, cx));
+            }
+        }
+    }
+
+    pub(crate) fn drain_host_deadlines(&mut self, cx: &mut App) {
+        let Some(clock) = &self.deadlines.host else {
+            return;
+        };
+        for (kind, at) in ShellDeadline::ALL.into_iter().zip(clock.take_ready()) {
+            if let Some(at) = at {
+                self.focus_dirty = true;
+                self.on_deadline(kind, at, cx);
             }
         }
     }

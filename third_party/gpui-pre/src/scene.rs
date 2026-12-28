@@ -1265,8 +1265,24 @@ impl PaintedPath {
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
+        Self::with_scratch(
+            path,
+            scale_factor,
+            content_mask,
+            color,
+            &mut Default::default(),
+        )
+    }
+
+    pub(crate) fn with_scratch(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<Pixels>,
+        color: Background,
+        scratch: &mut crate::path_winding::Binner,
+    ) -> Self {
         let content_mask = content_mask.scale(scale_factor);
-        let mut tiles = path.bin(scale_factor);
+        let mut tiles = path.bin(scale_factor, scratch);
         tiles.retain_visible(content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),

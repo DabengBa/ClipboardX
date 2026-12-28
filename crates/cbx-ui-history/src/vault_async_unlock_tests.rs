@@ -250,6 +250,39 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn inactive_vault_releases_controls_only_after_pending_work(cx: &mut gpui_kit::TestAppContext) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("vault_control_retirement");
+        let runtime = AppRuntime::new_for_headless_ui_test(dir.path()).expect("isolated runtime");
+        let (mut vcx, panel) = open_vault_panel(cx, &runtime);
+        let old = vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                assert!(p.vault_ui.inputs().is_none());
+                enter_passphrase(p, "synthetic", window, cx);
+                let inputs = p.vault_ui.inputs().expect("mounted");
+                let old = inputs.passphrase_input.downgrade();
+                p.vault_ui.unlock_in_flight = true;
+                p.vault_ui.retire_inactive_inputs(window, cx);
+                assert!(p.vault_ui.inputs().is_some());
+                p.vault_ui.unlock_in_flight = false;
+                p.vault_ui.retire_inactive_inputs(window, cx);
+                assert!(p.vault_ui.inputs().is_none());
+                old
+            })
+        });
+        vcx.run_until_parked();
+        assert!(old.upgrade().is_none());
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.ensure_vault_inputs(window, cx);
+                let inputs = p.vault_ui.inputs().expect("remounted");
+                assert!(inputs.passphrase_input.read(cx).value().is_empty());
+            })
+        });
+    }
+
     /// Under a 2-second stalled engine writer, Accounts refresh, explicit trusted unlock,
     /// passphrase unlock, and fresh vault initialization all return immediately off the UI thread,
     /// allow live typing/hide while stalled, and never render secret rows while locked.

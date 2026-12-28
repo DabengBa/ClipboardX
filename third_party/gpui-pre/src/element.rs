@@ -662,7 +662,34 @@ where
 }
 
 /// A dynamically typed element that can be used to store any element type.
-pub struct AnyElement(ArenaBox<dyn ElementObject>);
+pub struct AnyElement(ElementStorage);
+
+// Outside a frame there is no arena reset. Own those elements until their last
+// container drops, including any view handles captured in event callbacks.
+enum ElementStorage {
+    Frame(ArenaBox<dyn ElementObject>),
+    Owned(Box<dyn ElementObject>),
+}
+
+impl std::ops::Deref for ElementStorage {
+    type Target = dyn ElementObject;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Frame(element) => &**element,
+            Self::Owned(element) => &**element,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ElementStorage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Frame(element) => &mut **element,
+            Self::Owned(element) => &mut **element,
+        }
+    }
+}
 
 impl AnyElement {
     /// Boxes `element` into an `AnyElement`, erasing its concrete type.
@@ -675,9 +702,12 @@ impl AnyElement {
         E: 'static + Element,
         E::RequestLayoutState: Any,
     {
+        if !crate::window::draw_in_progress() {
+            return AnyElement(ElementStorage::Owned(Box::new(Drawable::new(element))));
+        }
         let element = with_element_arena(|arena| arena.alloc(|| Drawable::new(element)))
             .map(|element| element as &mut dyn ElementObject);
-        AnyElement(element)
+        AnyElement(ElementStorage::Frame(element))
     }
 
     /// Attempt to downcast a reference to the boxed element to a specific type.
@@ -874,6 +904,28 @@ fn prepare_inspector_id(
         source_location: source,
     };
     window.build_inspector_element_id(path)
+}
+
+#[cfg(test)]
+mod element_lifetime_tests {
+    use super::*;
+    use crate::{InteractiveElement, StatefulInteractiveElement, div};
+    use std::rc::Rc;
+
+    #[test]
+    fn off_frame_elements_release_callbacks_on_drop() {
+        let held = Rc::new(());
+        let weak = Rc::downgrade(&held);
+        let element = div()
+            .id("owned")
+            .on_click(move |_, _, _| {
+                let _ = &held;
+            })
+            .into_any_element();
+        assert!(weak.upgrade().is_some());
+        drop(element);
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 #[cfg(test)]

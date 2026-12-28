@@ -26,7 +26,6 @@
 //! and an interior.
 
 use crate::{Bounds, PathCurve, PathTile, Point, ScaledPixels, point};
-use std::cell::RefCell;
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -98,27 +97,30 @@ impl PathTiles {
     }
 }
 
-pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
+pub(crate) fn bin(
+    binner: &mut Binner,
+    curves: &[PathCurve],
+    even_odd: bool,
+    scale: f32,
+) -> PathTiles {
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     if curves.is_empty() {
         return PathTiles::default();
     }
-    BINNER.with_borrow_mut(|binner| {
-        let (min, max, length) = binner.scale(curves, scale);
-        let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
-            log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
-            return PathTiles::default();
-        };
-        binner.find_spans(&grid);
-        binner.fill_cells();
-        let (tiles, curves) = binner.merge_cells(&grid, even_odd);
-        let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
-        PathTiles {
-            bounds: Bounds::from_corners(device(min), device(max)),
-            tiles,
-            curves,
-        }
-    })
+    let (min, max, length) = binner.scale(curves, scale);
+    let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
+        log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
+        return PathTiles::default();
+    };
+    binner.find_spans(&grid);
+    binner.fill_cells();
+    let (tiles, curves) = binner.merge_cells(&grid, even_odd);
+    let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
+    PathTiles {
+        bounds: Bounds::from_corners(device(min), device(max)),
+        tiles,
+        curves,
+    }
 }
 
 /// Picks the power-of-two cell size that minimizes the estimated time spent
@@ -186,7 +188,7 @@ fn fills(winding: i32, even_odd: bool) -> bool {
 }
 
 #[derive(Default)]
-struct Binner {
+pub(crate) struct Binner {
     /// The path's curves, scaled into device pixels.
     input: Vec<PathCurve>,
     spans: Vec<Span>,
@@ -204,10 +206,6 @@ struct Binner {
     runs: Vec<Run>,
     /// The previous row's runs, whose tiles the current row can extend down.
     above: Vec<Run>,
-}
-
-thread_local! {
-    static BINNER: RefCell<Binner> = Default::default();
 }
 
 /// A curve's run of consecutive cells within a row.
@@ -715,7 +713,7 @@ mod tests {
     #[test]
     fn rectangle_is_nine_tiles() {
         let path = square(100., 40., 900., 600.);
-        assert_eq!(path.bin(1.25).tiles().len(), 9);
+        assert_eq!(path.bin(1.25, &mut Binner::default()).tiles().len(), 9);
     }
 
     /// A path far larger than the window is binned coarsely, and painting it
@@ -723,7 +721,7 @@ mod tests {
     #[test]
     fn huge_path_paints_only_visible_tiles() {
         let path = square(-20000., -20000., 20000., 20000.);
-        let tile_count = path.bin(1.5).tiles().len();
+        let tile_count = path.bin(1.5, &mut Binner::default()).tiles().len();
         assert!(tile_count < 10_000, "{tile_count} tiles");
 
         let mask = Bounds {
@@ -747,11 +745,11 @@ mod tests {
     fn overflowing_paths_are_skipped() {
         let radius = f32::MAX / 4.0;
         let path = square(-radius, -radius, radius, radius);
-        assert!(!path.bin(1.0).tiles().is_empty());
-        assert!(path.bin(4.0).tiles().is_empty());
+        assert!(!path.bin(1.0, &mut Binner::default()).tiles().is_empty());
+        assert!(path.bin(4.0, &mut Binner::default()).tiles().is_empty());
         let radius = f32::MAX * 0.75;
         let path = square(-radius, -radius, radius, radius);
-        assert!(path.bin(1.0).tiles().is_empty());
+        assert!(path.bin(1.0, &mut Binner::default()).tiles().is_empty());
     }
 
     /// A non-finite point fails the whole path. Dropping only its segments

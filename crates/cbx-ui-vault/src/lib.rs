@@ -336,6 +336,21 @@ impl VaultUiState {
         });
     }
 
+    /// Retire inactive controls only after pending edits and input composition have settled.
+    pub fn retire_inactive_inputs(&mut self, window: &mut Window, cx: &mut App) {
+        if self.inputs.is_none()
+            || self.editor_open
+            || self.save_in_flight
+            || self.delete_in_flight_id.is_some()
+            || self.unlock_in_flight
+            || self.has_ime_composition(cx)
+        {
+            return;
+        }
+        self.clear_sensitive_editor(window, cx);
+        self.inputs = None;
+    }
+
     /// Clears every sensitive credential editor field (including unlock passphrase, URL, and TOTP
     /// secret) and resets editor/reveal state whenever the vault locks or an edit is cancelled.
     pub fn clear_sensitive_editor(&mut self, window: &mut Window, cx: &mut App) {
