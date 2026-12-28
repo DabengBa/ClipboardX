@@ -1,4 +1,5 @@
 #![allow(unsafe_code)]
+#![cfg(target_os = "windows")]
 
 //! Isolated Win32 Window Station (`HWINSTA`) and Desktop (`HDESK`) integration test for
 //! [`WinClipboardBackend`] single-lock multi-format batch writes, raw binary round-trips,
@@ -8,22 +9,41 @@
 //! Window Station and Desktop before touching any clipboard API, guaranteeing zero interference
 //! with the host user's interactive `WinSta0` clipboard.
 
-#[cfg(not(target_os = "windows"))]
-#[test]
-fn isolated_window_station_clipboard_batch_roundtrip_and_blacklist() {}
-
-#[cfg(target_os = "windows")]
 mod win_isolated_winsta {
-    use std::ffi::{OsStr, c_void};
-    use std::process::Command;
-    use std::ptr::{null, null_mut};
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::ptr::null_mut;
     use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::DataExchange::GetClipboardOwner;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+        DESKTOP_CONTROL_FLAGS, GetProcessWindowStation, GetThreadDesktop,
+        GetUserObjectInformationW, HDESK, HWINSTA, SetProcessWindowStation, SetThreadDesktop,
+        UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW, GetCurrentThreadId,
+        GetExitCodeProcess, LOGON_NETCREDENTIALS_ONLY, PROCESS_INFORMATION, STARTUPINFOW,
+        TerminateProcess, WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, PM_NOREMOVE, PeekMessageW, WM_DESTROYCLIPBOARD,
+    };
+    use windows::core::{PCWSTR, PWSTR, w};
 
     use cbx_domain::{CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, OsKind};
     use cbx_platform_shared::{
-        ClipboardBackend, SelfWriteSuppressor, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
-        WIN_FORMAT_CAN_UPLOAD_TO_CLOUD, WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE,
-        WIN_FORMAT_EXCLUDE_MONITOR, encode_rgba8_to_png,
+        ClipboardBackend, ClipboardWriteReceipt, SelfWriteSuppressor,
+        WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
+        WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE, WIN_FORMAT_EXCLUDE_MONITOR, encode_rgba8_to_png,
     };
     use cbx_platform_win::WinClipboardBackend;
 
@@ -31,8 +51,10 @@ mod win_isolated_winsta {
     const TEST_FN_NAME: &str =
         "win_isolated_winsta::isolated_window_station_clipboard_batch_roundtrip_and_blacklist";
 
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    const WINSTA_ALL_ACCESS: u32 = 0x037F;
+    const CWF_CREATE_ONLY: u32 = 1;
+    const WSF_VISIBLE: u32 = 1;
+    const TEST_WINSTA_ACCESS: u32 = 0x001F;
+    const SUCCESS_MARKER: &str = "CBX_PRIVATE_CLIPBOARD_OK";
     const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
     const CF_DIB_ID: u32 = 8;
     const CF_UNICODETEXT_ID: u32 = 13;
@@ -41,7 +63,6 @@ mod win_isolated_winsta {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetLastError() -> u32;
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalSize(h_mem: *mut c_void) -> usize;
@@ -56,26 +77,6 @@ mod win_isolated_winsta {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetProcessWindowStation() -> *mut c_void;
-        fn CreateWindowStationW(
-            lpwinsta: *const u16,
-            dw_flags: u32,
-            dw_desired_access: u32,
-            lpsa: *const c_void,
-        ) -> *mut c_void;
-        fn SetProcessWindowStation(hwinsta: *mut c_void) -> i32;
-        fn CloseWindowStation(hwinsta: *mut c_void) -> i32;
-        fn CreateDesktopW(
-            lpsz_desktop: *const u16,
-            lpsz_device: *const u16,
-            p_devmode: *const c_void,
-            dw_flags: u32,
-            dw_desired_access: u32,
-            lpsa: *const c_void,
-        ) -> *mut c_void;
-        fn SetThreadDesktop(hdesktop: *mut c_void) -> i32;
-        fn CloseDesktop(hdesktop: *mut c_void) -> i32;
-
         fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
@@ -177,7 +178,10 @@ mod win_isolated_winsta {
         write_res
     }
 
-    fn verify_clipboard_inside_isolated_desktop() -> Result<(), String> {
+    fn verify_clipboard_inside_isolated_desktop(
+        desktop: HDESK,
+        log: &mut File,
+    ) -> Result<(), String> {
         let backend = WinClipboardBackend::new();
         let suppressor = SelfWriteSuppressor::new();
 
@@ -189,7 +193,7 @@ mod win_isolated_winsta {
         let Some(seq_before) = backend.sequence_number() else {
             return Err("expected non-zero clipboard sequence number after priming".to_owned());
         };
-        verify_confidential_write_ownership(&backend, &suppressor)?;
+        verify_confidential_write_ownership(&backend, desktop, log)?;
 
         let custom_biff_name = "ClipboardX.Spreadsheet.Biff12";
         let biff_payload: Vec<u8> = vec![
@@ -359,61 +363,126 @@ mod win_isolated_winsta {
 
     fn verify_confidential_write_ownership(
         backend: &WinClipboardBackend,
-        suppressor: &SelfWriteSuppressor,
+        desktop: HDESK,
+        log: &mut File,
     ) -> Result<(), String> {
         const SECRET: &str = "V01-FAKE-TRACKED-CREDENTIAL";
+        let suppressor = SelfWriteSuppressor::new();
         let prior = ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
             plain: "V01-PRIOR-CLIPBOARD".to_owned(),
         });
-        for external in [SECRET, "V01-EXTERNAL-DIFFERENT"] {
-            let receipt = backend
-                .write_owned_confidential_text(SECRET, None, suppressor)
-                .map_err(|err| err.to_string())?;
-            assert_eq!(backend.sequence_number(), Some(receipt.sequence));
-            let external = ClipboardPayload::Text {
-                plain: external.to_owned(),
-            };
-            backend
-                .write_payload(&external, suppressor)
-                .map_err(|err| err.to_string())?;
-            assert!(
-                backend
-                    .write_owned_confidential_text(SECRET, Some(receipt.sequence), suppressor)
-                    .is_err()
-            );
-            assert!(
-                !backend
-                    .finish_confidential_write(receipt, None, suppressor)
-                    .map_err(|err| err.to_string())?
-            );
-            assert!(
-                !backend
-                    .finish_confidential_write(receipt, Some(&prior), suppressor)
-                    .map_err(|err| err.to_string())?
-            );
-            assert_eq!(
-                backend.read_snapshot().map_err(|err| err.to_string())?,
-                Some(external)
-            );
-        }
+        let before = backend
+            .sequence_number()
+            .ok_or("missing initial clipboard sequence")?;
         let receipt = backend
-            .write_owned_confidential_text(SECRET, None, suppressor)
+            .write_owned_confidential_text(SECRET, Some(before), &suppressor)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(backend.sequence_number(), Some(receipt.sequence));
+        assert!((1..=32).contains(&receipt.sequence.saturating_sub(before)));
+        assert!(!suppressor.should_ignore_sequence(Some(before)));
+        assert!(
+            ((before + 1)..=receipt.sequence)
+                .all(|sequence| suppressor.should_ignore_sequence(Some(sequence)))
+        );
+        assert!(!suppressor.should_ignore_sequence(receipt.sequence.checked_add(1)));
+        log_step(
+            log,
+            format_args!(
+                "owned_write_suppressed={before}..={}; excludes_start=true; excludes_next=true",
+                receipt.sequence
+            ),
+        )?;
+
+        // A later write through the same message-window owner must not revive the old receipt,
+        // even when every secret byte is identical and the new write is also confidential.
+        let replacement = backend
+            .write_owned_confidential_text(
+                SECRET,
+                Some(receipt.sequence),
+                &SelfWriteSuppressor::new(),
+            )
+            .map_err(|err| err.to_string())?;
+        assert_eq!(replacement.owner, receipt.owner);
+        assert_ne!(replacement.sequence, receipt.sequence);
+        assert!(!suppressor.should_ignore_sequence(Some(replacement.sequence)));
+        verify_stale_receipt(backend, receipt, &prior, &suppressor)?;
+        assert_eq!(backend.sequence_number(), Some(replacement.sequence));
+        assert!(backend.has_confidential_marker());
+        log_step(log, "same_owner_identical_replacement=preserved")?;
+
+        // The desktop was already proven private by the caller. The other worker obtains its
+        // own message-only window, so this case replaces the secret with a different HWND owner.
+        let address = desktop.0 as usize;
+        let contender_prior = prior.clone();
+        let worker = thread::Builder::new()
+            .name("cbx-private-clipboard-contender".to_owned())
+            .spawn(move || {
+                // SAFETY: The supplying thread keeps this verified private desktop live through join.
+                unsafe { SetThreadDesktop(HDESK(address as *mut c_void)) }.map_err(|error| {
+                    format!("bind competing writer to private desktop: {error}")
+                })?;
+                let contender = WinClipboardBackend::new();
+                let external = ClipboardPayload::Text {
+                    plain: "V01-EXTERNAL-DIFFERENT".to_owned(),
+                };
+                contender
+                    .write_payload(&external, &SelfWriteSuppressor::new())
+                    .map_err(|err| err.to_string())?;
+                // SAFETY: The test process and competing worker are bound to the verified private station.
+                let owner = unsafe { GetClipboardOwner() }.map_err(|err| err.to_string())?;
+                assert_ne!(owner.0 as usize as u64, replacement.owner);
+                assert!(!suppressor.should_ignore_sequence(contender.sequence_number()));
+                verify_stale_receipt(&contender, replacement, &contender_prior, &suppressor)?;
+                assert_eq!(
+                    contender.read_snapshot().map_err(|err| err.to_string())?,
+                    Some(external)
+                );
+                Ok::<_, String>(())
+            })
+            .map_err(|error| format!("spawn competing clipboard writer: {error}"))?;
+        let owner = HWND(replacement.owner as usize as *mut c_void);
+        while !worker.is_finished() {
+            let mut message = MSG::default();
+            // SAFETY: Allows synchronous WM_DESTROYCLIPBOARD delivery to this worker's own
+            // private message window while the contender takes ownership. No input is retrieved.
+            unsafe {
+                let _ = PeekMessageW(
+                    &mut message,
+                    Some(owner),
+                    WM_DESTROYCLIPBOARD,
+                    WM_DESTROYCLIPBOARD,
+                    PM_NOREMOVE,
+                );
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        worker
+            .join()
+            .map_err(|_| "competing clipboard writer panicked".to_owned())??;
+        log_step(log, "different_owner_replacement=preserved")?;
+
+        let suppressor = SelfWriteSuppressor::new();
+        let receipt = backend
+            .write_owned_confidential_text(SECRET, None, &suppressor)
             .map_err(|err| err.to_string())?;
         assert!(
             backend
-                .finish_confidential_write(receipt, Some(&prior), suppressor)
+                .finish_confidential_write(receipt, Some(&prior), &suppressor)
                 .map_err(|err| err.to_string())?
         );
         assert_eq!(
             backend.read_snapshot().map_err(|err| err.to_string())?,
             Some(prior.primary)
         );
+        assert!(!backend.has_confidential_marker());
+        log_step(log, "unchanged_owner_restore=passed")?;
+
         let receipt = backend
-            .write_owned_confidential_text(SECRET, None, suppressor)
+            .write_owned_confidential_text(SECRET, None, &suppressor)
             .map_err(|err| err.to_string())?;
         assert!(
             backend
-                .finish_confidential_write(receipt, None, suppressor)
+                .finish_confidential_write(receipt, None, &suppressor)
                 .map_err(|err| err.to_string())?
         );
         assert!(
@@ -422,7 +491,32 @@ mod win_isolated_winsta {
                 .map_err(|err| err.to_string())?
                 .is_none()
         );
-        println!("isolated confidential clipboard ownership, restoration, and cleanup verified");
+        assert!(!backend.has_confidential_marker());
+        assert!(suppressor.should_ignore_sequence(backend.sequence_number()));
+        log_step(log, "unchanged_owner_clear_and_suppression=passed")
+    }
+
+    fn verify_stale_receipt(
+        backend: &WinClipboardBackend,
+        receipt: ClipboardWriteReceipt,
+        prior: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), String> {
+        assert!(
+            backend
+                .write_owned_confidential_text("V01-STALE", Some(receipt.sequence), suppressor)
+                .is_err()
+        );
+        assert!(
+            !backend
+                .finish_confidential_write(receipt, None, suppressor)
+                .map_err(|err| err.to_string())?
+        );
+        assert!(
+            !backend
+                .finish_confidential_write(receipt, Some(prior), suppressor)
+                .map_err(|err| err.to_string())?
+        );
         Ok(())
     }
 
@@ -733,168 +827,303 @@ mod win_isolated_winsta {
         read_res
     }
 
-    fn run_isolated_child() -> Result<(), String> {
-        let pid = std::process::id();
-        let winsta_name = encode_wide_nul(&format!("CbxIsoWinSta_{pid}"));
-        let desk_name = encode_wide_nul(&format!("CbxIsoDesk_{pid}"));
-
-        // SAFETY: Queries the child process's initial Window Station handle so it can be restored
-        // before closing the private isolated Window Station.
-        let orig_winsta = unsafe { GetProcessWindowStation() };
-
-        // SAFETY: Creates a private Window Station uniquely named for this child PID with clipboard,
-        // global-atom, and desktop-creation rights.
-        let hwinsta =
-            unsafe { CreateWindowStationW(winsta_name.as_ptr(), 0, WINSTA_ALL_ACCESS, null()) };
-        if hwinsta.is_null() {
-            // SAFETY: Reads thread-local Win32 error immediately after `CreateWindowStationW` failed.
-            let err = unsafe { GetLastError() };
-            if err == ERROR_ACCESS_DENIED {
-                println!(
-                    "Skipping isolated Window Station clipboard test: CreateWindowStationW denied by OS sandbox (ERROR_ACCESS_DENIED)"
-                );
-                return Ok(());
-            }
-            return Err(format!(
-                "CreateWindowStationW failed unexpectedly with Win32 error {err}"
-            ));
+    fn object_name(handle: HANDLE) -> Result<String, String> {
+        let mut name = [0u16; 256];
+        // SAFETY: The caller supplies a live user-object handle and the buffer is writable.
+        unsafe {
+            GetUserObjectInformationW(handle, UOI_NAME, Some(name.as_mut_ptr().cast()), 512, None)
         }
+        .map_err(|error| format!("GetUserObjectInformationW(UOI_NAME): {error}"))?;
+        let end = name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(name.len());
+        String::from_utf16(&name[..end])
+            .map_err(|error| format!("invalid user-object name: {error}"))
+    }
 
-        if hwinsta == orig_winsta {
-            // SAFETY: Closes the duplicate Window Station handle without touching `WinSta0`.
-            unsafe {
-                let _ = CloseWindowStation(hwinsta);
-            }
-            return Err(
-                "CreateWindowStationW unexpectedly returned the host Window Station".to_owned(),
-            );
-        }
-
-        // SAFETY: Switches this dedicated child process to the newly created private Window Station
-        // before any `HWND` or clipboard connection is initialized.
-        if unsafe { SetProcessWindowStation(hwinsta) } == 0 {
-            // SAFETY: Captures failure code and releases `hwinsta` without touching host clipboard.
-            let err = unsafe { GetLastError() };
-            // SAFETY: `hwinsta` is not bound to the process because `SetProcessWindowStation` failed.
-            unsafe {
-                let _ = CloseWindowStation(hwinsta);
-            }
-            if err == ERROR_ACCESS_DENIED {
-                println!(
-                    "Skipping isolated Window Station clipboard test: SetProcessWindowStation denied by OS sandbox (ERROR_ACCESS_DENIED)"
-                );
-                return Ok(());
-            }
-            return Err(format!(
-                "SetProcessWindowStation failed with Win32 error {err}"
-            ));
-        }
-
-        // SAFETY: Creates an isolated Desktop inside `hwinsta` with `DESKTOP_CREATEWINDOW` rights.
-        let hdesk = unsafe {
-            CreateDesktopW(
-                desk_name.as_ptr(),
-                null(),
-                null(),
-                0,
-                DESKTOP_ALL_ACCESS,
-                null(),
+    fn station_identity(station: HWINSTA) -> Result<(String, bool), String> {
+        let handle = HANDLE(station.0);
+        let mut flags = USEROBJECTFLAGS::default();
+        // SAFETY: The station is live and `flags` is sized for UOI_FLAGS.
+        unsafe {
+            GetUserObjectInformationW(
+                handle,
+                UOI_FLAGS,
+                Some(std::ptr::from_mut(&mut flags).cast()),
+                std::mem::size_of::<USEROBJECTFLAGS>() as u32,
+                None,
             )
+        }
+        .map_err(|error| format!("GetUserObjectInformationW(UOI_FLAGS): {error}"))?;
+        Ok((object_name(handle)?, flags.dwFlags & WSF_VISIBLE != 0))
+    }
+
+    fn current_station() -> Result<HWINSTA, String> {
+        // SAFETY: Retrieves the process-owned station handle without changing state.
+        unsafe { GetProcessWindowStation() }
+            .map_err(|error| format!("GetProcessWindowStation: {error}"))
+    }
+
+    fn log_step(log: &mut File, step: impl std::fmt::Display) -> Result<(), String> {
+        writeln!(log, "{step}").map_err(|error| format!("write private clipboard receipt: {error}"))
+    }
+
+    fn verify_on_desktop(
+        log: &mut File,
+        desktop: HDESK,
+        name: &str,
+        station_name: &str,
+    ) -> Result<(), String> {
+        // SAFETY: This fresh worker explicitly binds the desktop created for this test.
+        unsafe { SetThreadDesktop(desktop) }
+            .map_err(|error| format!("SetThreadDesktop: {error}"))?;
+        // SAFETY: Queries the desktop of this worker thread. The handle is borrowed from Windows.
+        let bound = unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+            .map_err(|error| format!("GetThreadDesktop: {error}"))?;
+        let actual = object_name(HANDLE(bound.0))?;
+        if actual != name
+            || station_identity(current_station()?)? != (station_name.to_owned(), false)
+        {
+            return Err(format!(
+                "unexpected worker desktop or station: desktop={actual}"
+            ));
+        }
+        log_step(log, format_args!("desktop_verified={actual}"))?;
+        verify_clipboard_inside_isolated_desktop(desktop, log)?;
+        log_step(log, "clipboard_assertions=passed")
+    }
+
+    fn verify_isolated_station(
+        log: &mut File,
+        original: HWINSTA,
+        station: HWINSTA,
+    ) -> Result<(), String> {
+        let (original_name, _) = station_identity(original)?;
+        let (name, visible) = station_identity(station)?;
+        if visible
+            || name.eq_ignore_ascii_case(&original_name)
+            || name.eq_ignore_ascii_case("WinSta0")
+        {
+            return Err(format!(
+                "isolation refused: original={original_name} candidate={name} interactive={visible}"
+            ));
+        }
+        // SAFETY: The new, invisible station has been checked before binding this dedicated process.
+        unsafe { SetProcessWindowStation(station) }
+            .map_err(|error| format!("SetProcessWindowStation: {error}"))?;
+        let result = (|| {
+            if station_identity(current_station()?)? != (name.clone(), false) {
+                return Err("process did not bind the new noninteractive station".to_owned());
+            }
+            log_step(
+                log,
+                format_args!("station_verified={name}; inherited={original_name}; visible=false"),
+            )?;
+            let desktop_name = format!("CbxIsoDesk_{}", std::process::id());
+            let desktop_wide = encode_wide_nul(&desktop_name);
+            let (desktop, result) = thread::scope(|scope| {
+                thread::Builder::new()
+                    .name("cbx-private-clipboard".to_owned())
+                    .spawn_scoped(scope, || {
+                        // SAFETY: Creates a desktop in the already-verified private process station.
+                        let desktop = unsafe {
+                            CreateDesktopW(
+                                PCWSTR(desktop_wide.as_ptr()),
+                                PCWSTR::null(),
+                                None,
+                                DESKTOP_CONTROL_FLAGS(0),
+                                DESKTOP_ALL_ACCESS,
+                                None,
+                            )
+                        }
+                        .map_err(|error| format!("CreateDesktopW: {error}"))?;
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            verify_on_desktop(log, desktop, &desktop_name, &name)
+                        }))
+                        .unwrap_or_else(|panic| {
+                            let message = panic
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| panic.downcast_ref::<&str>().copied())
+                                .unwrap_or("non-string panic payload");
+                            Err(format!("desktop worker panicked: {message}"))
+                        });
+                        Ok::<_, String>((desktop.0 as usize, result))
+                    })
+                    .map_err(|error| format!("spawn desktop worker: {error}"))?
+                    .join()
+                    .map_err(|_| "desktop worker panicked".to_owned())?
+            })?;
+            // SAFETY: Worker and its thread-local clipboard window have exited; the handle is owned.
+            let closed = unsafe { CloseDesktop(HDESK(desktop as *mut c_void)) }
+                .map_err(|error| format!("CloseDesktop: {error}"))
+                .and_then(|()| log_step(log, "desktop_closed=true"));
+            combine_results(result, closed)
+        })();
+        // SAFETY: Restores the process's borrowed original station before closing the new station.
+        let restored = unsafe { SetProcessWindowStation(original) }
+            .map_err(|error| format!("restore original station: {error}"))
+            .and_then(|()| log_step(log, "station_restored=true"));
+        combine_results(result, restored)
+    }
+
+    fn combine_results(
+        result: Result<(), String>,
+        cleanup: Result<(), String>,
+    ) -> Result<(), String> {
+        match (result, cleanup) {
+            (Err(problem), Err(cleanup)) => Err(format!("{problem}; cleanup: {cleanup}")),
+            (result, cleanup) => result.and(cleanup),
+        }
+    }
+
+    fn run_isolated_child(log: &mut File) -> Result<(), String> {
+        let original = current_station()?;
+        // SAFETY: A null name uses this child logon session's station name. CREATE_ONLY forbids
+        // opening any pre-existing station, including in a service or concurrent CI session.
+        let station = unsafe {
+            CreateWindowStationW(PCWSTR::null(), CWF_CREATE_ONLY, TEST_WINSTA_ACCESS, None)
+        }
+        .map_err(|error| format!("CreateWindowStationW(create-only): {error}"))?;
+        let result = verify_isolated_station(log, original, station);
+        // SAFETY: The process has attempted to restore the original station. The result is checked.
+        let closed = unsafe { CloseWindowStation(station) }
+            .map_err(|error| format!("CloseWindowStation: {error}"))
+            .and_then(|()| log_step(log, "station_closed=true"));
+        combine_results(result, closed)
+    }
+
+    fn require_fixed_disk(path: &Path) -> Result<(), String> {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Err(format!("expected local drive path: {}", path.display()));
         };
-        if hdesk.is_null() {
-            // SAFETY: Reads Win32 error code immediately after `CreateDesktopW` failure.
-            let err = unsafe { GetLastError() };
-            if !orig_winsta.is_null() {
-                // SAFETY: Restores original Window Station before closing `hwinsta`.
-                unsafe {
-                    let _ = SetProcessWindowStation(orig_winsta);
-                }
-            }
-            // SAFETY: Closes the private `hwinsta` created above.
-            unsafe {
-                let _ = CloseWindowStation(hwinsta);
-            }
-            if err == ERROR_ACCESS_DENIED {
-                println!(
-                    "Skipping isolated Window Station clipboard test: CreateDesktopW denied by OS sandbox (ERROR_ACCESS_DENIED)"
-                );
-                return Ok(());
-            }
-            return Err(format!("CreateDesktopW failed with Win32 error {err}"));
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return Err(format!("refusing non-drive path: {}", path.display())),
+        };
+        let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: Passes a null-terminated UTF-16 drive root without opening a remote resource.
+        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
+            return Err(format!("refusing non-fixed drive: {}", path.display()));
         }
+        Ok(())
+    }
 
-        // Execute all clipboard operations on a fresh worker thread that binds `SetThreadDesktop`
-        // prior to creating its thread-local `HWND_MESSAGE` owner window, ensuring all window
-        // handles on `hdesk` are destroyed when the worker thread exits.
-        let hdesk_addr = hdesk as usize;
-        let worker_join = thread::spawn(move || -> Result<(), String> {
-            let desk_ptr = hdesk_addr as *mut c_void;
-            // SAFETY: Binds this fresh GUI-free thread to the isolated desktop `desk_ptr`.
-            if unsafe { SetThreadDesktop(desk_ptr) } == 0 {
-                // SAFETY: Reads thread-local Win32 error immediately after `SetThreadDesktop` failure.
-                let err = unsafe { GetLastError() };
-                return Err(format!("SetThreadDesktop failed with Win32 error {err}"));
-            }
-            verify_clipboard_inside_isolated_desktop()
-        })
-        .join();
-
-        // SAFETY: Worker thread has exited and destroyed its thread-local `HWND_MESSAGE`, so
-        // `hdesk` has zero attached threads or windows and can be closed cleanly.
+    fn launch_private_test(exe: &Path, directory: &Path) -> Result<u32, String> {
+        require_fixed_disk(exe)?;
+        require_fixed_disk(directory)?;
+        let mut command = vec![u16::from(b'"')];
+        command.extend(exe.as_os_str().encode_wide());
+        command.extend(encode_wide_nul(&format!(
+            "\" --exact {TEST_FN_NAME} --nocapture --test-threads=1"
+        )));
+        let exe = exe.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let wide_directory = directory
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>();
+        // Supply only local paths to the child and avoid loading a profile for the synthetic identity.
+        let mut environment = Vec::new();
+        for key in [CHILD_ENV_KEY, "TEMP", "TMP"] {
+            environment.extend(format!("{key}=").encode_utf16());
+            environment.extend(&wide_directory);
+        }
+        environment.push(0);
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut child = PROCESS_INFORMATION::default();
+        // SAFETY: Buffers and process structures are valid for the call. NETCREDENTIALS_ONLY
+        // retains local permissions and opens a fresh logon session without validating this fixture
+        // identity. The worker uses local paths and never requests a network connection.
         unsafe {
-            let _ = CloseDesktop(hdesk);
+            CreateProcessWithLogonW(
+                w!("cbx-synthetic"),
+                w!("cbx.invalid"),
+                w!("cbx-test"),
+                LOGON_NETCREDENTIALS_ONLY,
+                PCWSTR(exe.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                Some(environment.as_ptr().cast()),
+                PCWSTR(wide_directory.as_ptr()),
+                &startup,
+                &mut child,
+            )
         }
-        if !orig_winsta.is_null() {
-            // SAFETY: Restores the child process's original Window Station prior to closing `hwinsta`.
-            unsafe {
-                let _ = SetProcessWindowStation(orig_winsta);
-            }
+        .map_err(|error| format!("CreateProcessWithLogonW(private test): {error}"))?;
+        // SAFETY: A successful launch transfers unique process and primary thread handles.
+        let _process = unsafe { OwnedHandle::from_raw_handle(child.hProcess.0) };
+        // SAFETY: This is the other unique handle returned by the same launch.
+        let _thread = unsafe { OwnedHandle::from_raw_handle(child.hThread.0) };
+        // SAFETY: The process handle is valid and remains owned until the function returns.
+        let wait = unsafe { WaitForSingleObject(child.hProcess, 30_000) };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: Stops only the dedicated test child, using the owned launch handle.
+            unsafe { TerminateProcess(child.hProcess, 124) }
+                .map_err(|error| format!("wait={wait:?}; terminate private child: {error}"))?;
+            // SAFETY: Reaps the terminated dedicated child before releasing the handle.
+            let reaped = unsafe { WaitForSingleObject(child.hProcess, 3_000) };
+            return Err(format!(
+                "private child wait={wait:?}; post-termination wait={reaped:?}"
+            ));
         }
-        // SAFETY: Releases the private Window Station handle created by this child process.
-        unsafe {
-            let _ = CloseWindowStation(hwinsta);
-        }
-
-        match worker_join {
-            Ok(res) => res,
-            Err(_) => Err("isolated desktop worker thread terminated unexpectedly".to_owned()),
-        }
+        let mut code = 0;
+        // SAFETY: `code` is writable and the child is still represented by an owned handle.
+        unsafe { GetExitCodeProcess(child.hProcess, &mut code) }
+            .map_err(|error| format!("GetExitCodeProcess(private test): {error}"))?;
+        Ok(code)
     }
 
     #[test]
     fn isolated_window_station_clipboard_batch_roundtrip_and_blacklist() -> Result<(), String> {
-        if std::env::var_os(CHILD_ENV_KEY).as_deref() == Some(OsStr::new("1")) {
-            return run_isolated_child();
+        if let Some(path) = std::env::var_os(CHILD_ENV_KEY) {
+            let directory = PathBuf::from(path);
+            require_fixed_disk(&directory)?;
+            let mut log = File::create_new(directory.join("receipt.log"))
+                .map_err(|error| format!("create private worker receipt: {error}"))?;
+            log_step(&mut log, "child_started=true")?;
+            let result = run_isolated_child(&mut log);
+            if let Err(error) = &result {
+                log_step(&mut log, format_args!("failure={error}"))?;
+            }
+            return result.and_then(|()| log_step(&mut log, SUCCESS_MARKER));
         }
 
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("failed to resolve current test executable path: {e}"))?;
-        let output = Command::new(current_exe)
-            .env(CHILD_ENV_KEY, "1")
-            .args(["--exact", TEST_FN_NAME, "--nocapture", "--test-threads=1"])
-            .output()
-            .map_err(|e| format!("failed to spawn isolated Window Station child process: {e}"))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.trim().is_empty() {
-            print!("{stdout}");
+        let exe =
+            std::env::current_exe().map_err(|error| format!("resolve test binary: {error}"))?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("measure fixture lifetime: {error}"))?
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "cbx-private-clipboard-{}-{stamp}",
+            std::process::id()
+        ));
+        require_fixed_disk(&directory)?;
+        std::fs::create_dir(&directory)
+            .map_err(|error| format!("create private clipboard fixture: {error}"))?;
+        let guard = TempImageDirGuard(directory);
+        let outcome = launch_private_test(&exe, &guard.0);
+        let receipt = std::fs::read_to_string(guard.0.join("receipt.log"));
+        let result = match (outcome, receipt) {
+            (Ok(0), Ok(log)) if log.lines().last() == Some(SUCCESS_MARKER) => {
+                print!("{log}");
+                Ok(())
+            }
+            (outcome, receipt) => Err(format!(
+                "private clipboard child returned {outcome:?}; receipt={receipt:?}"
+            )),
+        };
+        let cleanup = std::fs::remove_dir_all(&guard.0)
+            .map_err(|error| format!("remove private clipboard fixture: {error}"));
+        if cleanup.is_ok() {
+            println!("isolated_fixture_removed=true");
         }
-        if !stderr.trim().is_empty() {
-            eprint!("{stderr}");
-        }
-
-        if !output.status.success() {
-            return Err(format!(
-                "isolated Window Station child test process failed (status={}): stdout={stdout}, stderr={stderr}",
-                output.status
-            ));
-        }
-        if !stdout.contains("1 passed") {
-            return Err(format!(
-                "isolated Window Station child process did not execute target test `{TEST_FN_NAME}`: stdout={stdout}"
-            ));
-        }
-        Ok(())
+        combine_results(result, cleanup)
     }
 }
