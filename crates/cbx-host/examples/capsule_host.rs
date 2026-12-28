@@ -9,49 +9,79 @@ use cbx_host::perf_probe::{PerfProbeDirectory, PerfProbeHostOptions, PerfProbeSe
 use cbx_host::runtime::AppRuntime;
 
 fn serve(host: &AppRuntime, mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut serial = 0;
     let mut command = [0_u8; 1];
-    let mut serial = 0_u32;
     while input.read(&mut command)? != 0 {
         match command[0] {
-            b'l' | b'd' => {}
-            b'x' => {
-                serial = serial
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("fixture limit"))?;
-                let event = CapturedClipboardEvent {
-                    payload: ClipboardPayload::Text {
-                        plain: format!("Synthetic capsule event {serial}"),
-                    },
-                    native_formats: Vec::new(),
-                    source_app_name: None,
-                    source_app_id: None,
-                    source_window_title: None,
-                    captured_at_ms: 1_700_001_000_000 + i64::from(serial) * 1000,
-                };
-                if host
-                    .engine
-                    .ingest_event(event)
-                    .map_err(io::Error::other)?
-                    .is_none()
-                {
-                    return Err(io::Error::other("synthetic event rejected"));
-                }
-                host.engine.sync_barrier().map_err(io::Error::other)?;
-            }
             b'q' => break,
             b'\n' | b'\r' => continue,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unknown action",
-                ));
+            key => {
+                let count = dispatch(host, key, &mut serial)?;
+                writeln!(output, "{} {count}", char::from(key))?;
+                output.flush()?;
             }
         }
-        let count = host.render_snapshot().total_clip_count;
-        writeln!(output, "{} {count}", char::from(command[0]))?;
-        output.flush()?;
     }
     Ok(())
+}
+
+pub fn dispatch(host: &AppRuntime, key: u8, serial: &mut u32) -> io::Result<u64> {
+    match key {
+        b'l' | b'd' => {}
+        b'x' => {
+            *serial = serial
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("fixture limit"))?;
+            let event = CapturedClipboardEvent {
+                payload: ClipboardPayload::Text {
+                    plain: format!("Synthetic capsule event {serial}"),
+                },
+                native_formats: Vec::new(),
+                source_app_name: None,
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 1_700_001_000_000 + i64::from(*serial) * 1000,
+            };
+            if host
+                .engine
+                .ingest_event(event)
+                .map_err(io::Error::other)?
+                .is_none()
+            {
+                return Err(io::Error::other("synthetic event rejected"));
+            }
+            host.engine.sync_barrier().map_err(io::Error::other)?;
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown action",
+            ));
+        }
+    }
+    Ok(host.render_snapshot().total_clip_count)
+}
+
+/// The caller owns a dedicated desktop and runs its event loop on this thread.
+/// Native notifications stay armed with capture paused, even on tray actions.
+pub fn with_desktop(
+    path: &Path,
+    run: impl FnOnce(&AppRuntime, bool) -> io::Result<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = PerfProbeDirectory::create(path)?;
+    let host = AppRuntime::bootstrap_perf_probe(
+        &dir,
+        PerfProbeHostOptions {
+            seed: PerfProbeSeed::History51,
+            listener: true,
+            isolated_listener: true,
+        },
+    )?;
+    let tray = host.ensure_tray_created() && host.has_tray();
+    let result = run(&host, tray);
+    host.destroy_tray();
+    host.shutdown_gracefully();
+    Ok(result?)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

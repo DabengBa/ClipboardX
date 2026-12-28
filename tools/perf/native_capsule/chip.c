@@ -94,7 +94,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT m, WPARAM a, LPARAM b) {
   }
   return DefWindowProcW(hwnd, m, a, b);
 }
-static void start(void) {
+static void private_desktop(void) {
   wchar_t desk[80];
   swprintf_s(desk, 80, L"ClipboardXCost%lu", GetCurrentProcessId());
   HDESK hd = CreateDesktopW(
@@ -102,6 +102,9 @@ static void start(void) {
       DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, 0);
   if (!hd || !SetThreadDesktop(hd))
     exit(34);
+}
+static void start(void) {
+  private_desktop();
   SetProcessDPIAware();
   WNDCLASSW c = {0};
   c.lpfnWndProc = proc;
@@ -149,7 +152,9 @@ static int paints;
 static void start(void) {
   [NSApplication sharedApplication];
   [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+#ifndef CBX_EMBED
   [NSApp finishLaunching];
+#endif
   panel =
       [[NSPanel alloc] initWithContentRect:NSMakeRect(32, 32, w, h)
                                  styleMask:NSWindowStyleMaskBorderless |
@@ -200,6 +205,7 @@ static void start(void) {
                     32, w * 4);
   if (!im || im->bits_per_pixel != 32)
     exit(9);
+  XSelectInput(d, win, ExposureMask);
   XMapWindow(d, win);
   XSync(d, False);
 }
@@ -208,6 +214,7 @@ static void paint(void) {
   XSync(d, False);
 }
 #endif
+#ifndef CBX_EMBED
 static int run(void) {
   start();
   int count = 0;
@@ -238,3 +245,116 @@ int main(int argc, char **argv) {
   return run();
 #endif
 }
+#else
+// Linked into a diagnostic driver. Only notify is called from worker threads.
+#ifdef _WIN32
+static DWORD owner;
+#elif !defined(__APPLE__)
+#include <errno.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+static int doorbell;
+#endif
+
+void capsule_init(int visible) {
+#ifdef __APPLE__
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+  }
+#elif !defined(_WIN32)
+  doorbell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (doorbell < 0)
+    exit(15);
+#endif
+  if (visible) {
+    assets();
+    start();
+  }
+#ifdef _WIN32
+  if (!visible)
+    private_desktop();
+  MSG msg;
+  owner = GetCurrentThreadId();
+  PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+#endif
+}
+
+void capsule_notify(void) {
+#ifdef _WIN32
+  if (!PostThreadMessageW(owner, WM_APP + 1, 0, 0))
+    exit(16);
+#elif defined(__APPLE__)
+  @autoreleasepool {
+    NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                     location:NSZeroPoint modifierFlags:0
+                                    timestamp:0 windowNumber:0 context:nil
+                                      subtype:123 data1:0 data2:0];
+    [NSApp postEvent:ev atStart:NO];
+  }
+#else
+  eventfd_t one = 1;
+  while (eventfd_write(doorbell, one) != 0) {
+    if (errno == EAGAIN)
+      break;
+    if (errno != EINTR)
+      exit(16);
+  }
+#endif
+}
+
+void capsule_wait(void) {
+  for (;;) {
+#ifdef _WIN32
+    MSG msg;
+    if (GetMessageW(&msg, NULL, 0, 0) <= 0)
+      exit(17);
+    if (!msg.hwnd && msg.message == WM_APP + 1)
+      return;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+#elif defined(__APPLE__)
+    @autoreleasepool {
+      NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                       untilDate:NSDate.distantFuture
+                                          inMode:NSDefaultRunLoopMode dequeue:YES];
+      if (ev.type == NSEventTypeApplicationDefined && ev.subtype == 123)
+        return;
+      if (ev)
+        [NSApp sendEvent:ev];
+      [NSApp updateWindows];
+    }
+#else
+    while (d && XPending(d)) {
+      XEvent ev;
+      XNextEvent(d, &ev);
+      if (ev.type == Expose && !ev.xexpose.count)
+        paint();
+    }
+    struct pollfd fds[2] = {{doorbell, POLLIN, 0},
+                            {d ? ConnectionNumber(d) : -1, POLLIN, 0}};
+    if (poll(fds, 2, -1) < 0) {
+      if (errno == EINTR)
+        continue;
+      exit(17);
+    }
+    if ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))
+      exit(17);
+    if (fds[0].revents & POLLIN) {
+      eventfd_t value;
+      if (eventfd_read(doorbell, &value) == 0)
+        return;
+      if (errno != EINTR && errno != EAGAIN)
+        exit(17);
+    }
+#endif
+  }
+}
+
+void capsule_draw(int key) {
+  raster(2, key == 'd', key == 'x');
+  paint();
+}
+#endif

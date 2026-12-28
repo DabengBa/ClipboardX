@@ -276,6 +276,27 @@ fn minimized_start_keeps_workspace_unmounted_until_explicit_summon(cx: &mut Test
         controller.borrow_mut().show_panel(cx);
     });
     cx.run_until_parked();
+    for _ in 0..3 {
+        let old = cx.update(|cx| {
+            let history = view.read(cx).test_history().downgrade();
+            window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |ws, cx| {
+                        ws.test_enter_capsule_stage_immediate(window, cx)
+                    });
+                })
+                .expect("capsule window remains live");
+            history
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(old.upgrade().is_none());
+            assert!(view.read(cx).history().is_none());
+            assert!(view.read(cx).settings_view().is_none());
+            controller.borrow_mut().show_panel(cx);
+        });
+        cx.run_until_parked();
+    }
     cx.update(|cx| {
         let (current, view) = controller
             .borrow()
