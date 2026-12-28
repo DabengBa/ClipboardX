@@ -145,7 +145,7 @@ impl HistoryPanel {
                 self.active_index = None;
                 self.pointer_hovered_index = None;
                 self.multi_selection.clear();
-                self.apply_nonblocking_summon_projection(cx, true);
+                self.apply_search_clear_projection(cx);
             }
             return;
         }
@@ -182,7 +182,11 @@ impl HistoryPanel {
         self.active_index = None;
         self.pointer_hovered_index = None;
         self.multi_selection.clear();
-        self.refresh_items_with_scroll(cx, true);
+        if self.search_query.is_empty() {
+            self.apply_search_clear_projection(cx);
+        } else {
+            self.refresh_items_with_scroll(cx, true);
+        }
         true
     }
 

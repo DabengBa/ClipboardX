@@ -491,7 +491,7 @@ impl HistoryPanel {
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
                     self.focus_panel_host(window, cx);
-                    self.apply_nonblocking_summon_projection(cx, true);
+                    self.apply_search_clear_projection(cx);
                 } else {
                     self.request_hide_window(cx);
                 }

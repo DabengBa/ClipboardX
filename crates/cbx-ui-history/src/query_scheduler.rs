@@ -373,6 +373,10 @@ impl HistoryPanel {
                 .is_some_and(|applied| *applied == self.current_view_filter())
     }
 
+    pub(super) fn is_waiting_for_confirmed_rows(&self) -> bool {
+        !self.first_screen_confirmed && self.query_coordinator.has_in_flight()
+    }
+
     /// Schedules a single-flight asynchronous query for the panel's current filter without ever
     /// blocking the UI thread on `sync_barrier()`.
     pub(crate) fn schedule_single_flight_query(
@@ -400,6 +404,25 @@ impl HistoryPanel {
             return;
         }
 
+        self.enqueue_single_flight_query(
+            cx,
+            filter,
+            live_epochs,
+            reset_scroll,
+            anchor,
+            center_on_anchor,
+        );
+    }
+
+    pub(super) fn enqueue_single_flight_query(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        filter: ViewFilterState,
+        live_epochs: (DatasetEpoch, VaultEpoch, PrivacyEpoch),
+        reset_scroll: bool,
+        anchor: Option<ClipItemId>,
+        center_on_anchor: bool,
+    ) {
         if let Some(dispatch) = self.query_coordinator.submit(
             filter,
             live_epochs,

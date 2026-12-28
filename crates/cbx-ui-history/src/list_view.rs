@@ -459,6 +459,7 @@ impl HistoryPanel {
                 is_accounts,
                 self.list_invalid_regex.as_deref(),
                 self.list_query_error.as_deref(),
+                self.is_waiting_for_confirmed_rows(),
                 ui_scale,
                 ctx.palette,
             );

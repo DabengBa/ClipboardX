@@ -4,19 +4,20 @@
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use cbx_domain::{
         ActivationCancelReason, ActivationOutcome, ActivationPrecondition, AutofillAction,
         CapturedClipboardEvent, CheckedActivationKind, ClipItemId, ClipVersionFingerprint,
         ClipboardPayload, ClipboardXError, CommandId, DeleteItemCommand, ForegroundWindowToken,
-        PlatformError, QuickPasteTargetOverride, VaultEntryId,
+        PlatformError, QuickPasteTargetOverride, ShortcutAction, VaultEntryId,
     };
     use cbx_host::runtime::AppRuntime;
-    use cbx_host::test_support::{IsolatedTestDir, ingest_text};
+    use cbx_host::test_support::{IndependentWriterLatch, IsolatedTestDir, ingest_text};
     use cbx_ipc::host::{
         CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
         OcrPort, PastePort, ShellPort, SyncPort, UpdatePort, VaultSessionPort,
@@ -274,6 +275,167 @@ mod tests {
             panic!("panel missing");
         };
         (vcx, panel)
+    }
+
+    #[gpui_kit::test]
+    fn clearing_search_waits_for_an_activatable_first_row(cx: &mut gpui_kit::TestAppContext) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("clear-search-activation");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "older-filtered-row", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "new-first-row", "Notes", 1_700_000_002_000);
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+        let expected = vcx.read(|cx| {
+            panel
+                .read(cx)
+                .test_first_clip_id()
+                .expect("initial first row")
+        });
+        let filtered_intent = vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input
+                    .update(cx, |input, cx| input.set_value("older", window, cx));
+                p.test_set_search_query("older", cx);
+                let filtered = p.test_first_clip_id().expect("filtered row");
+                assert_ne!(filtered, expected);
+                p.capture_clip_intent_for_id(filtered)
+                    .expect("filtered intention")
+            })
+        });
+
+        let writer =
+            IndependentWriterLatch::start(&runtime, Duration::from_secs(30)).expect("writer latch");
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                p.schedule_search_query(String::new(), cx);
+                assert!(p.dispatch_shortcut_action(
+                    ShortcutAction::PasteOrAutofill,
+                    true,
+                    true,
+                    window,
+                    cx
+                ));
+                assert!(!p.is_query_settled_for_activation());
+                assert!(
+                    p.rows.is_empty(),
+                    "clearing must not show an unconfirmed first row"
+                );
+                assert!(
+                    p.active_index.is_none()
+                        && p.selected_item.is_none()
+                        && p.prepared_preview.is_none()
+                );
+            });
+        });
+        assert!(!writer.is_released());
+        assert!(checked_calls.lock().expect("paste log").is_empty());
+        assert_eq!(after_paste.load(Ordering::Acquire), 0);
+        drop(writer);
+        vcx.run_until_parked();
+        assert!(checked_calls.lock().expect("paste log").is_empty());
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                assert!(p.is_query_settled_for_activation());
+                assert_eq!(p.test_first_clip_id(), Some(expected));
+                assert_eq!(p.active_index, Some(0));
+                assert_eq!(
+                    p.activate_captured_clip_intent(filtered_intent, false, None, false, cx),
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ViewOrQueryGenerationMismatch
+                    }
+                );
+                assert!(p.dispatch_shortcut_action(
+                    ShortcutAction::PasteOrAutofill,
+                    true,
+                    true,
+                    window,
+                    cx
+                ));
+                let fresh_intent = p
+                    .capture_clip_intent_for_id(expected)
+                    .expect("confirmed intention");
+                assert!(
+                    p.ports
+                        .commands()
+                        .execute_delete_item(DeleteItemCommand {
+                            command_id: CommandId(907_001),
+                            id: expected,
+                            expected_dataset_epoch: None,
+                            expected_updated_at_ms: None,
+                        })
+                        .is_committed()
+                );
+                assert_eq!(
+                    p.activate_captured_clip_intent(fresh_intent, false, None, false, cx),
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked
+                    }
+                );
+            });
+        });
+        let calls = checked_calls.lock().expect("paste log");
+        assert!(
+            matches!(&calls[..], [(CheckedActivationKind::Clip { version, .. }, _)] if version.id == expected)
+        );
+        assert_eq!(after_paste.load(Ordering::Acquire), 1);
+        drop(calls);
+
+        let hide_requests = Rc::new(Cell::new(0));
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                let hides = Rc::clone(&hide_requests);
+                p.on_request = Rc::new(move |request| {
+                    if matches!(request, PanelRequest::HideWindow) {
+                        hides.set(hides.get() + 1);
+                    }
+                });
+                p.search_input
+                    .update(cx, |input, cx| input.set_value("older", window, cx));
+                p.test_set_search_query("older", cx);
+                assert!(p.dispatch_shortcut_action(
+                    ShortcutAction::HideOrClearSearch,
+                    true,
+                    false,
+                    window,
+                    cx
+                ));
+                assert!(p.search_query.is_empty());
+                assert!(p.search_input.read(cx).value().is_empty());
+                assert_eq!(hide_requests.get(), 0);
+                assert!(p.dispatch_shortcut_action(
+                    ShortcutAction::HideOrClearSearch,
+                    true,
+                    true,
+                    window,
+                    cx
+                ));
+                assert_eq!(hide_requests.get(), 1);
+            });
+        });
+        runtime.history().shutdown();
     }
 
     #[gpui_kit::test]

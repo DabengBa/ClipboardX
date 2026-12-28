@@ -723,9 +723,25 @@ pub(super) fn render_list_empty_state(
     is_accounts: bool,
     invalid_regex: Option<&str>,
     query_error: Option<&str>,
+    waiting_for_rows: bool,
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> AnyElement {
+    if waiting_for_rows {
+        return div()
+            .size_full()
+            .rounded(px(spx(ui_scale, 10.0)))
+            .bg(palette.bg_surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(kit_icon(
+                KitIcon::LoaderCircle,
+                spx(ui_scale, 18.0),
+                palette.text_muted,
+            ))
+            .into_any_element();
+    }
     let (badge, badge_bg, badge_fg, title, hint) = if let Some(err) = query_error {
         (
             "ERR",

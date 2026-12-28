@@ -26,6 +26,20 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
         reset_scroll: bool,
     ) {
+        self.apply_nonblocking_projection(cx, reset_scroll, true);
+    }
+
+    /// Clearing a query shows rows only when the complete replacement page is confirmed.
+    pub(super) fn apply_search_clear_projection(&mut self, cx: &mut Context<'_, Self>) {
+        self.apply_nonblocking_projection(cx, true, false);
+    }
+
+    fn apply_nonblocking_projection(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        reset_scroll: bool,
+        allow_provisional_first_screen: bool,
+    ) {
         let prev_scroll = self.list_state.logical_scroll_top();
         let cfg = self.ports.config().snapshot_config();
         let full_filter = self.current_view_filter();
@@ -131,7 +145,7 @@ impl HistoryPanel {
                 // and cancel any superseded background query task from an earlier summon.
                 self.query_task = None;
                 self.query_coordinator
-                    .note_direct_snapshot(&snap, full_filter);
+                    .note_direct_snapshot(&snap, full_filter.clone());
             } else {
                 self.query_coordinator.note_provisional_projection(
                     snap.dataset_epoch,
@@ -140,7 +154,11 @@ impl HistoryPanel {
                     snap.projection_revision,
                 );
             }
-        } else if is_default_first_screen && first.confirmed && first_epochs_ok {
+        } else if allow_provisional_first_screen
+            && is_default_first_screen
+            && first.confirmed
+            && first_epochs_ok
+        {
             // Instant bounded context-independent first-screen safe projection (`<= 40` rows,
             // `<= 128 KiB`): rendered immediately as provisional until the full-context cold query
             // confirms pagination limit and source-app context.
@@ -174,11 +192,17 @@ impl HistoryPanel {
             // pagination limit changed, or epochs advanced): render a safe input-ready unconfirmed
             // state and enqueue an asynchronous full-context engine query without blocking UI.
             let (ds, _vault, priv_ep) = live_epochs;
+            let minimum_revision = if is_default_first_screen && first.confirmed && first_epochs_ok
+            {
+                first.projection_revision
+            } else {
+                ProjectionRevision(0)
+            };
             self.query_coordinator.note_provisional_projection(
                 ds,
                 cbx_domain::VaultEpoch(0),
                 priv_ep,
-                ProjectionRevision(0),
+                minimum_revision,
             );
             self.groups = Vec::new();
             self.vault_initialized = snap.vault_exists || first.vault_exists;
@@ -194,7 +218,7 @@ impl HistoryPanel {
             need_async_filter = true;
         }
 
-        if need_async_filter {
+        if need_async_filter && allow_provisional_first_screen {
             self.schedule_single_flight_query(cx, reset_scroll, None, false);
         }
 
@@ -234,6 +258,16 @@ impl HistoryPanel {
             self.active_index = resolve_anchored_active_index(&self.rows, self.active_index, None);
             self.warm_visible_thumbnails(0, cx);
             self.populate_summon_preview_nonblocking(cx);
+        }
+        if need_async_filter && !allow_provisional_first_screen {
+            self.enqueue_single_flight_query(
+                cx,
+                full_filter,
+                live_epochs,
+                reset_scroll,
+                None,
+                false,
+            );
         }
         cx.notify();
     }

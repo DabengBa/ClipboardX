@@ -9,7 +9,7 @@ use cbx_domain::{
     evaluate_totp_at,
 };
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_consumed};
-use gpui_kit::{AnyElement, Context, Window};
+use gpui_kit::{AnyElement, Context, IntoElement, Window, div};
 use zeroize::Zeroizing;
 
 use crate::preview::media_file::{clamp_preview_image_pan, step_preview_image_zoom};
@@ -394,6 +394,9 @@ impl HistoryPanel {
 
         if is_vault_context {
             return self.build_vault_right_pane(vault_unlocked, cfg, right_pane_width, palette, cx);
+        }
+        if self.rows.is_empty() && self.is_waiting_for_confirmed_rows() {
+            return div().into_any_element();
         }
 
         let callbacks = self.build_preview_callbacks(right_pane_width, cfg, cx);
