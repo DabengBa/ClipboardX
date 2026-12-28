@@ -134,6 +134,7 @@ pub(crate) fn bootstrap_probe_host(
         Stage::E
         | Stage::F
         | Stage::FSearch
+        | Stage::FWake
         | Stage::GGlyph
         | Stage::GImageBaseline
         | Stage::GImage
@@ -141,7 +142,16 @@ pub(crate) fn bootstrap_probe_host(
         | Stage::HRetain
         | Stage::HDestroy
         | Stage::HRebuild => (Some(project_runtime_to_workspace_ports(&runtime)), None),
-        _ => (None, None),
+        Stage::A
+        | Stage::BStorage
+        | Stage::BIndex
+        | Stage::BEmpty
+        | Stage::B40
+        | Stage::B51
+        | Stage::CListener
+        | Stage::CTray
+        | Stage::CBoth
+        | Stage::D => (None, None),
     };
     Ok(crate::perf_probe::ProbeHost {
         platform: Arc::clone(&runtime.platform),

@@ -395,10 +395,55 @@ fn spawn_engine_actor_with_audit_inner(
         },
     );
 
+    let repositories = open_repositories(
+        paths,
+        &config,
+        caps.secret_store_policy,
+        isolated_local_secret,
+        caps.secret_store_state().is_supported(),
+        vault_secret_override,
+        before_opening_data,
+    )?;
+    let audit_store = repositories.history_store.clone();
+    let audit_blobs_dir = paths.blobs_dir.clone();
+    let OpenedRepositories {
+        history_store,
+        vault,
+        sync_credentials,
+        blobs_canon,
+    } = repositories;
+    let engine = build_index(history_store, vault, config, wakeup)?;
+    let actor = CoreEngineActor::spawn_with_limits(engine, queue_limits)?;
+    let audit_handle = StartupAuditWorkerHandle::spawn(
+        audit_store,
+        audit_blobs_dir,
+        blobs_canon,
+        Duration::from_secs(600),
+        audit_budget,
+    );
+    Ok((actor, sync_credentials, audit_handle))
+}
+
+struct OpenedRepositories {
+    history_store: HistoryStore,
+    vault: VaultService,
+    sync_credentials: SyncCredentialsStore,
+    blobs_canon: std::path::PathBuf,
+}
+
+fn open_repositories(
+    paths: &AppPaths,
+    config: &AppConfig,
+    policy: SecretStorePolicy,
+    isolated_local_secret: bool,
+    trusted_unlock: bool,
+    vault_secret_override: Option<Arc<dyn cbx_domain::SecretStore>>,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<OpenedRepositories, ClipboardXError> {
     let secret_store = Arc::new(if isolated_local_secret {
         OsSecretStore::local_file_only(paths.data_dir.as_path())
     } else {
-        OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path())
+        OsSecretStore::with_policy(policy, paths.data_dir.as_path())
     });
 
     before_opening_data()?;
@@ -426,9 +471,6 @@ fn spawn_engine_actor_with_audit_inner(
         );
     }
 
-    let audit_store = history_store.clone();
-    let audit_blobs_dir = paths.blobs_dir.clone();
-
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault_secret: Arc<dyn cbx_domain::SecretStore> =
@@ -436,28 +478,58 @@ fn spawn_engine_actor_with_audit_inner(
     let vault = VaultService::new(vault_store, vault_secret);
 
     if !isolated_local_secret
-        && caps.secret_store_state().is_supported()
+        && trusted_unlock
         && vault.exists()
         && let Err(err) = vault.try_unlock_trusted(config.local.vault_unlock_policy)
     {
         tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
     }
-    let engine = CoreEngine::with_options(
+    Ok(OpenedRepositories {
+        history_store,
+        vault,
+        sync_credentials,
+        blobs_canon,
+    })
+}
+
+fn build_index(
+    history_store: HistoryStore,
+    vault: VaultService,
+    config: AppConfig,
+    wakeup: Option<EngineWakeup>,
+) -> Result<CoreEngine, ClipboardXError> {
+    CoreEngine::with_options(
         history_store,
         vault,
         config,
         DEFAULT_HOT_INDEX_SOFT_CAP,
         wakeup,
+    )
+}
+
+#[cfg(feature = "perf-probe")]
+pub fn probe_repositories(
+    directory: &crate::perf_probe::PerfProbeDirectory,
+    indexed: bool,
+) -> Result<impl Sized, ClipboardXError> {
+    let paths = directory.claim()?;
+    super::shared::ensure_runtime_dirs(&paths)?;
+    let config = AppConfig::default();
+    let repositories = open_repositories(
+        &paths,
+        &config,
+        SecretStorePolicy::OsKeyring,
+        true,
+        false,
+        None,
+        || Ok(()),
     )?;
-    let actor = CoreEngineActor::spawn_with_limits(engine, queue_limits)?;
-    let audit_handle = StartupAuditWorkerHandle::spawn(
-        audit_store,
-        audit_blobs_dir,
-        blobs_canon,
-        Duration::from_secs(600),
-        audit_budget,
-    );
-    Ok((actor, sync_credentials, audit_handle))
+    if indexed {
+        let engine = build_index(repositories.history_store, repositories.vault, config, None)?;
+        Ok((None, Some(engine), Some(repositories.sync_credentials)))
+    } else {
+        Ok((Some(repositories), None, None))
+    }
 }
 
 /// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]

@@ -93,6 +93,19 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
     }
 
     let stage = options.stage;
+    if matches!(stage, Stage::BStorage | Stage::BIndex) {
+        let indexed = stage == Stage::BIndex;
+        let state = cbx_host::host::storage_worker::probe_repositories(&directory, indexed)?;
+        let events = Events::open(directory.path(), started, stage)?;
+        events.write(
+            "ready",
+            &format!("storage=true;index={indexed};platform=false;gpui=false"),
+        )?;
+        std::thread::sleep(options.hold);
+        drop(state);
+        events.write("finish", "")?;
+        return Ok(());
+    }
     let seed = match stage {
         Stage::BEmpty => PerfProbeSeed::Empty,
         Stage::B40 => PerfProbeSeed::History40,

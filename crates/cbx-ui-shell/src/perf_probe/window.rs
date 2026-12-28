@@ -285,12 +285,51 @@ pub(super) async fn run(
     cx: &mut AsyncApp,
 ) -> ProbeResult<()> {
     let stage = options.stage;
+    events.write("open", "")?;
     let first = create(stage, 1, runtime, events, cx).await?;
     if stage == Stage::FSearch {
         search(&first, events, cx).await?;
     }
     events.write("ready", "generation=1")?;
     match stage {
+        Stage::FWake => {
+            cx.background_executor().timer(options.hold).await;
+            for _ in 0..5 {
+                if !runtime.platform.window_frame.set_main_window_visible(false) {
+                    return Err("native hide failed".into());
+                }
+                events.write("hide", "")?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                events.write("wake", "")?;
+                if !runtime.platform.window_frame.set_main_window_visible(true) {
+                    return Err("native show failed".into());
+                }
+                let seen = Rc::new(Cell::new(false));
+                let flag = Rc::clone(&seen);
+                cx.update(|cx| {
+                    first.handle.update(cx, |_, window, _| {
+                        window.on_next_frame(move |_, _| flag.set(true));
+                        window.refresh();
+                    })
+                })?;
+                let start = Instant::now();
+                while !seen.get() {
+                    if start.elapsed() >= Duration::from_secs(2) {
+                        return Err("wake frame timed out".into());
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                }
+                events.write("awake", "")?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+            }
+            remove(first, runtime, events, cx).await?;
+        }
         Stage::HRetain | Stage::HDestroy | Stage::HRebuild => {
             cx.background_executor()
                 .timer(Duration::from_millis(250))

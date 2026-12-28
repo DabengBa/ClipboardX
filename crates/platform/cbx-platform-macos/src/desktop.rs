@@ -99,6 +99,7 @@ impl TrayController for MacosTrayController {
     }
 
     fn sync_labels(&self, labels: &NativeTrayLabels) {
+        let _pool = crate::ffi::objc::AutoreleasePool::new();
         self.item_show.set_text(&labels.show_hide);
         self.item_pause.set_text(&labels.pause_toggle);
         self.item_ignore_next.set_text(&labels.ignore_next_copy);
@@ -187,6 +188,7 @@ impl DesktopBackend for MacosDesktopBackend {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
+        let _pool = crate::ffi::objc::AutoreleasePool::new();
         let mut slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
         while TrayIconEvent::receiver().try_recv().is_ok() {}
         while MenuEvent::receiver().try_recv().is_ok() {}

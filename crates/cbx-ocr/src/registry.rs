@@ -46,8 +46,9 @@ impl OcrRuntimeRegistry {
         command_configurator: Option<ChildCommandConfigurator>,
         initial_active_plugin: Option<&str>,
     ) -> Self {
-        let native_available = native_fallback.is_available();
         let normalized = normalize_plugin_id(initial_active_plugin);
+        // Plugin refresh probes the native provider only if verification fails.
+        let native_available = normalized.is_none() && native_fallback.is_available();
         let registry = Self {
             plugins_dir,
             native_fallback,
@@ -203,13 +204,13 @@ mod tests {
     use cbx_domain::{OcrError, OcrOutput};
 
     use super::*;
-    use crate::UnavailableNativeOcrProvider;
     use crate::catalog::compute_file_sha256_hex;
     use cbx_domain::{OcrPluginManifest, OcrPluginProtocol};
 
     static REGISTRY_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     struct StubNativeProvider {
+        probes: AtomicU64,
         available: bool,
     }
 
@@ -227,6 +228,7 @@ mod tests {
         }
 
         fn is_available(&self) -> bool {
+            self.probes.fetch_add(1, Ordering::Relaxed);
             self.available
         }
 
@@ -264,8 +266,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         write_valid_plugin(&root, "demo.ocr", b"valid-binary-bytes");
 
-        let fallback: Arc<dyn OcrProvider> = Arc::new(UnavailableNativeOcrProvider);
-        let registry = OcrRuntimeRegistry::new(root.clone(), fallback, None, Some("demo.ocr"));
+        let fallback = Arc::new(StubNativeProvider {
+            probes: AtomicU64::new(0),
+            available: false,
+        });
+        let registry =
+            OcrRuntimeRegistry::new(root.clone(), fallback.clone(), None, Some("demo.ocr"));
+        assert_eq!(fallback.probes.load(Ordering::Relaxed), 0);
         assert!(registry.is_available_fast());
         assert_eq!(registry.verify_count(), 1);
 
@@ -287,6 +294,7 @@ mod tests {
         assert!(fs::write(root.join("demo.ocr").join("runner.bin"), b"tampered").is_ok());
         let gen_before = registry.generation();
         assert!(!registry.refresh(Some("demo.ocr")));
+        assert_eq!(fallback.probes.load(Ordering::Relaxed), 1);
         assert!(!registry.is_available_fast());
         assert_eq!(registry.verify_count(), 2);
         assert!(registry.generation() > gen_before);
@@ -311,6 +319,7 @@ mod tests {
 
         for native_available in [false, true] {
             let fallback: Arc<dyn OcrProvider> = Arc::new(StubNativeProvider {
+                probes: AtomicU64::new(0),
                 available: native_available,
             });
             let registry = OcrRuntimeRegistry::new(root.clone(), fallback, None, None);

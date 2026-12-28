@@ -16,6 +16,9 @@ pub(crate) mod options {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Stage {
         A,
+        BStorage,
+        BIndex,
+        FWake,
         BEmpty,
         B40,
         B51,
@@ -41,6 +44,9 @@ pub(crate) mod options {
         fn parse(value: &str) -> Option<Self> {
             Some(match value.to_ascii_lowercase().as_str() {
                 "a" => Self::A,
+                "b-storage" => Self::BStorage,
+                "b-index" => Self::BIndex,
+                "f-wake" => Self::FWake,
                 "b-empty" => Self::BEmpty,
                 "b-40" => Self::B40,
                 "b-51" => Self::B51,
@@ -67,6 +73,9 @@ pub(crate) mod options {
         pub(crate) const fn name(self) -> &'static str {
             match self {
                 Self::A => "A",
+                Self::BStorage => "B-storage",
+                Self::BIndex => "B-index",
+                Self::FWake => "F-wake",
                 Self::BEmpty => "B-empty",
                 Self::B40 => "B-40",
                 Self::B51 => "B-51",
@@ -190,6 +199,11 @@ mod tests {
                 dir.clone().into_os_string(),
             ]
         };
+        for stage in ["B-storage", "B-index", "F-wake"] {
+            let parsed = Options::parse(&base(stage)).expect("isolated stage");
+            assert_eq!(parsed.stage.name(), stage);
+            assert!(!parsed.stage.listener());
+        }
         assert!(Options::parse(&base("C-listener")).is_err());
         assert!(Options::parse(&base("typo")).is_err());
         assert!(Options::parse(&base("A")[..3]).is_err());
