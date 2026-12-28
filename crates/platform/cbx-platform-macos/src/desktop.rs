@@ -4,9 +4,8 @@
 
 use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
-    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
-    sync_launch_at_startup_for_os,
+    DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook, ShutdownFlushSlot,
+    ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController, sync_launch_at_startup_for_os,
 };
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{DesktopCapabilityChangeSink, DesktopCapabilitySubscription};
@@ -37,13 +36,8 @@ fn run_registered_macos_shutdown_flush() {
     MACOS_SHUTDOWN_SLOT.invoke_lock_free();
 }
 
-fn decode_tray_template() -> Result<image::RgbaImage, PlatformError> {
-    image::load_from_memory(BRAND_TRAY_TEMPLATE_PNG)
-        .map(image::DynamicImage::into_rgba8)
-        .map_err(|err| {
-            PlatformError::tray(format!("decode macOS tray template icon failed: {err}"))
-        })
-}
+#[cfg(any(target_os = "macos", test))]
+const TRAY_RGBA: &[u8; 44 * 44 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/tray.rgba"));
 
 struct TraySlotGuard<'a> {
     slot: &'a TrayCallbackDispatchSlot,
@@ -201,17 +195,12 @@ impl DesktopBackend for MacosDesktopBackend {
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         use cbx_platform_shared::{TRAY_APP_TITLE, TRAY_ICON_ID};
         use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-        use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+        use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
         let _pool = crate::ffi::objc::AutoreleasePool::new();
         let mut slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
         while TrayIconEvent::receiver().try_recv().is_ok() {}
         while MenuEvent::receiver().try_recv().is_ok() {}
-
-        let template = decode_tray_template()?;
-        let (width, height) = template.dimensions();
-        let icon = Icon::from_rgba(template.into_raw(), width, height)
-            .map_err(|err| PlatformError::tray(format!("build tray icon pixels failed: {err}")))?;
 
         let item_show =
             MenuItem::with_id(MENU_ID_SHOW_OR_HIDE, &initial_labels.show_hide, true, None);
@@ -249,13 +238,19 @@ impl DesktopBackend for MacosDesktopBackend {
 
         let tray = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
-            .with_tooltip(TRAY_APP_TITLE)
-            .with_icon_templated(icon)
             .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
             .build()
             .map_err(|err| PlatformError::tray(format!("create tray icon failed: {err}")))?;
+        if !crate::ffi::appkit::install_status_template(&tray, TRAY_RGBA) {
+            return Err(PlatformError::tray(
+                "cannot install status item template".to_owned(),
+            ));
+        }
+        // Setting the tooltip after the image refreshes the tray target's hit area.
+        tray.set_tooltip(Some(TRAY_APP_TITLE))
+            .map_err(|err| PlatformError::tray(format!("set status item tooltip failed: {err}")))?;
 
         let (tx, rx) = std::sync::mpsc::channel();
         let wakeup: MacosTrayWakeupSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -310,7 +305,6 @@ impl DesktopBackend for MacosDesktopBackend {
         _initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         let _slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
-        decode_tray_template()?;
         Err(PlatformError::unsupported(
             "macOS desktop tray requires macOS".to_owned(),
         ))
@@ -323,7 +317,10 @@ mod tests {
 
     #[test]
     fn embedded_macos_tray_template_is_a_monochrome_mask() -> Result<(), PlatformError> {
-        let template = decode_tray_template()?;
+        let template = image::load_from_memory(cbx_platform_shared::BRAND_TRAY_TEMPLATE_PNG)
+            .map_err(|err| PlatformError::tray(err.to_string()))?
+            .into_rgba8();
+        assert_eq!(template.as_raw().as_slice(), TRAY_RGBA);
         let (width, height) = template.dimensions();
         assert_eq!((width, height), (44, 44));
         assert_eq!(template.as_raw().len(), (width * height * 4) as usize);

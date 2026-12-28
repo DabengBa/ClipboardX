@@ -22,3 +22,6 @@ tray-icon.workspace = true
 [dev-dependencies]
 global-hotkey.workspace = true
 proptest.workspace = true
+
+[build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
