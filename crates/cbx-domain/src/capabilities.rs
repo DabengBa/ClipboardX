@@ -790,6 +790,14 @@ impl PlatformCapabilities {
         matches!(self.session, DisplaySession::WindowsWin32)
     }
 
+    /// Whether the native frame backend can hide and show the same live surface.
+    pub const fn supports_resident_window_visibility(&self) -> bool {
+        matches!(
+            self.session,
+            DisplaySession::WindowsWin32 | DisplaySession::MacOsCocoa | DisplaySession::LinuxX11
+        )
+    }
+
     /// Returns whether the history panel can be opened and summoned without claiming OS foreground
     /// application focus (`WindowOptions::focus = false`), either via a passive low-level keyboard
     /// hook (Windows) or a non-activating key panel (macOS `NSPanel`).

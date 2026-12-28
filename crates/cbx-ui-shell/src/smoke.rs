@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use cbx_config::AppPaths;
@@ -65,7 +65,7 @@ pub fn parse_smoke_launch_config(
 /// Boots an isolated runtime and verifies tray, resident hide/show reuse, and full window
 /// close/reopen lifecycles before reporting `CLIPBOARDX_SMOKE_OK` or a failure sentinel.
 pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
-    let (data_dir, _cleanup_guard) = launch::smoke_dir(data_dir_override, "clipboardx_smoke");
+    let (data_dir, cleanup_guard) = launch::smoke_dir(data_dir_override, "clipboardx_smoke");
     let completed = launch::smoke_watchdog(
         "clipboardx-smoke-watchdog",
         25,
@@ -91,23 +91,48 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let ok_flag = Arc::new(AtomicBool::new(false));
-    let ok_in_app = Arc::clone(&ok_flag);
+    let completion = Rc::new(SmokeCompletion::default());
+    let completion_in_app = Rc::clone(&completion);
     let completed_in_app = Arc::clone(&completed);
 
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
 
+        let active_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
+        let active_native: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let finish: SmokeFinish = {
+            let cleanup_guard = RefCell::new(Some(cleanup_guard));
+            let completed = Arc::clone(&completed_in_app);
+            let rt = Rc::clone(&runtime);
+            let active_handle = Rc::clone(&active_handle);
+            let active_native = Rc::clone(&active_native);
+            Rc::new(move |cx: &mut App, verification| {
+                let Some(passed) = completion_in_app.finish(
+                    verification,
+                    || {
+                        let closed = close_smoke_window(cx, &rt, &active_handle, &active_native);
+                        rt.shell().shutdown_gracefully();
+                        rt.history().shutdown();
+                        drop(cleanup_guard.borrow_mut().take());
+                        closed
+                    },
+                    std::io::stdout(),
+                    std::io::stderr(),
+                ) else {
+                    return;
+                };
+                completed.store(true, Ordering::Release);
+                if !passed {
+                    // AppKit can exit from quit without returning to the caller.
+                    std::process::exit(1);
+                }
+                cx.quit();
+            })
+        };
+
         if runtime.shell().capabilities().uses_native_tray_menu {
             if !runtime.ensure_tray_created() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
-                );
-                completed_in_app.store(true, Ordering::Release);
-                runtime.shell().shutdown_gracefully();
-                runtime.history().shutdown();
-                cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+                finish(cx, Err("native tray creation failed"));
                 return;
             }
             let _ = runtime.capture().toggle_pause();
@@ -115,53 +140,13 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             runtime.capture().ignore_next_copy();
         }
 
-        let active_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
-        let active_native: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
-        let finish_once = Arc::new(AtomicBool::new(false));
-        let finish: SmokeFinish = {
-            let finish_once = Arc::clone(&finish_once);
-            let ok_flag = Arc::clone(&ok_in_app);
-            let completed = Arc::clone(&completed_in_app);
-            let rt = Rc::clone(&runtime);
-            let active_handle = Rc::clone(&active_handle);
-            let active_native = Rc::clone(&active_native);
-            Rc::new(move |cx: &mut App| {
-                if finish_once.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                if let Some(handle) = active_handle.borrow_mut().take() {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
-                if let Some(expected) = active_native.take() {
-                    rt.platform
-                        .window_frame
-                        .unbind_window_role(WindowRole::Main, Some(expected));
-                }
-                rt.shell().shutdown_gracefully();
-                rt.history().shutdown();
-                ok_flag.store(true, Ordering::Release);
-                completed.store(true, Ordering::Release);
-                cx.quit();
-            })
-        };
-
         // Exercise both resident window hide/show reuse and full close -> async DestroyWindow -> reopen
         // lifecycles on live native windows.
-        spawn_smoke_window_lifecycle(
-            cx,
-            &runtime,
-            &completed_in_app,
-            &finish,
-            &active_handle,
-            &active_native,
-        );
+        spawn_smoke_window_lifecycle(cx, &runtime, &finish, &active_handle, &active_native);
     });
 
     completed.store(true, Ordering::Release);
-    if ok_flag.load(Ordering::Acquire) {
-        let _ = writeln!(std::io::stdout(), "CLIPBOARDX_SMOKE_OK");
+    if completion.0.get() == Some(true) {
         ExitCode::SUCCESS
     } else {
         let _ = writeln!(
@@ -204,12 +189,67 @@ pub fn smoke_window_options(compositor: &str) -> WindowOptions {
     options
 }
 
-type SmokeFinish = Rc<dyn Fn(&mut App)>;
+type SmokeVerification = Result<(), &'static str>;
+type SmokeFinish = Rc<dyn Fn(&mut App, SmokeVerification)>;
+
+#[derive(Default)]
+struct SmokeCompletion(Cell<Option<bool>>);
+
+impl SmokeCompletion {
+    fn finish(
+        &self,
+        verification: SmokeVerification,
+        cleanup: impl FnOnce() -> SmokeVerification,
+        mut stdout: impl Write,
+        mut stderr: impl Write,
+    ) -> Option<bool> {
+        if self.0.get().is_some() {
+            return None;
+        }
+        self.0.set(Some(false));
+        let cleaned = cleanup();
+        let result = verification.and(cleaned).and_then(|()| {
+            writeln!(stdout, "CLIPBOARDX_SMOKE_OK")
+                .and_then(|()| stdout.flush())
+                .map_err(|_| "could not write or flush the success marker")
+        });
+        if let Err(reason) = result {
+            let _ = writeln!(stderr, "CLIPBOARDX_SMOKE_FAILED: {reason}");
+        }
+        let passed = result.is_ok();
+        self.0.set(Some(passed));
+        Some(passed)
+    }
+}
+
+fn close_smoke_window(
+    cx: &mut App,
+    runtime: &AppRuntime,
+    active_handle: &RefCell<Option<AnyWindowHandle>>,
+    active_native: &Cell<Option<NativeWindowHandle>>,
+) -> SmokeVerification {
+    let active = active_handle.borrow_mut().take();
+    let closed = active.is_none_or(|handle| {
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+    });
+    if let Some(expected) = active_native.take() {
+        runtime
+            .platform
+            .window_frame
+            .unbind_window_role(WindowRole::Main, Some(expected));
+    }
+    if closed {
+        Ok(())
+    } else {
+        Err("live smoke window could not be closed")
+    }
+}
 
 fn spawn_smoke_window_lifecycle(
     cx: &mut App,
     runtime: &Rc<AppRuntime>,
-    completed: &Arc<AtomicBool>,
     finish: &SmokeFinish,
     active_handle: &Rc<RefCell<Option<AnyWindowHandle>>>,
     active_native: &Rc<Cell<Option<NativeWindowHandle>>>,
@@ -218,8 +258,11 @@ fn spawn_smoke_window_lifecycle(
     let active_for_cycle = Rc::clone(active_handle);
     let native_for_cycle = Rc::clone(active_native);
     let rt_for_cycle = Rc::clone(runtime);
-    let completed_fail = Arc::clone(completed);
     let compositor = cx.compositor_name().to_owned();
+    let hide_resident = runtime
+        .shell()
+        .capabilities()
+        .supports_resident_window_visibility();
     cx.spawn(async move |cx| {
         let rt_first = Rc::clone(&rt_for_cycle);
         let native_first = Rc::clone(&native_for_cycle);
@@ -249,15 +292,14 @@ fn spawn_smoke_window_lifecycle(
         });
 
         let Ok(first_handle) = first_task.await else {
-            completed_fail.store(true, Ordering::Release);
-            cx.update(|cx| {
-                rt_for_cycle.shell().shutdown_gracefully();
-                rt_for_cycle.history().shutdown();
-                cx.quit();
-            });
+            cx.update(|cx| finish_cycle(cx, Err("initial window creation failed")));
             return;
         };
         *active_for_cycle.borrow_mut() = Some(first_handle.into());
+        if native_for_cycle.get().is_none() {
+            cx.update(|cx| finish_cycle(cx, Err("initial window has no native handle")));
+            return;
+        }
         let _ = rt_for_cycle
             .platform
             .window_frame
@@ -266,36 +308,31 @@ fn spawn_smoke_window_lifecycle(
         cx.background_executor()
             .timer(Duration::from_millis(80))
             .await;
-        if rt_for_cycle
-            .platform
-            .window_frame
-            .set_main_window_visible(false)
-        {
+        if hide_resident {
+            let frame = &rt_for_cycle.platform.window_frame;
+            if !frame.set_main_window_visible(false) {
+                cx.update(|cx| finish_cycle(cx, Err("resident window could not be hidden")));
+                return;
+            }
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
-            let _ = rt_for_cycle
-                .platform
-                .window_frame
-                .set_main_window_visible(true);
+            if !frame.set_main_window_visible(true) {
+                cx.update(|cx| finish_cycle(cx, Err("resident window could not be shown")));
+                return;
+            }
         }
 
         cx.background_executor()
             .timer(Duration::from_millis(80))
             .await;
-        cx.update(|cx| {
-            if let Some(handle) = active_for_cycle.borrow_mut().take() {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            }
-            if let Some(expected) = native_for_cycle.take() {
-                rt_for_cycle
-                    .platform
-                    .window_frame
-                    .unbind_window_role(WindowRole::Main, Some(expected));
-            }
+        let closed = cx.update(|cx| {
+            close_smoke_window(cx, &rt_for_cycle, &active_for_cycle, &native_for_cycle)
         });
+        if closed.is_err() {
+            cx.update(|cx| finish_cycle(cx, closed));
+            return;
+        }
 
         cx.background_executor()
             .timer(Duration::from_millis(160))
@@ -339,34 +376,34 @@ fn spawn_smoke_window_lifecycle(
             })
         });
 
-        match second_task.await {
-            Ok(second_handle) => {
-                let any_second: AnyWindowHandle = second_handle.into();
-                *active_for_cycle.borrow_mut() = Some(any_second);
-                let finish_on_second = Rc::clone(&finish_cycle);
-                cx.update(|cx| {
-                    let _ = any_second.update(cx, |_, window, _| {
-                        window.refresh();
-                        window.on_next_frame(move |_, cx| {
-                            finish_on_second(cx);
-                        });
-                    });
-                });
-            }
-            Err(_) => {
-                cx.update(|cx| {
-                    finish_cycle(cx);
-                });
-                return;
-            }
+        let Ok(second_handle) = second_task.await else {
+            cx.update(|cx| finish_cycle(cx, Err("reopened window creation failed")));
+            return;
+        };
+        let any_second: AnyWindowHandle = second_handle.into();
+        *active_for_cycle.borrow_mut() = Some(any_second);
+        if native_for_cycle.get().is_none() {
+            cx.update(|cx| finish_cycle(cx, Err("reopened window has no native handle")));
+            return;
         }
 
-        cx.background_executor()
-            .timer(Duration::from_millis(700))
-            .await;
-        cx.update(|cx| {
-            finish_cycle(cx);
+        let drawn = cx.update(|cx| {
+            any_second.update(cx, |_, window, cx| {
+                // A passive window may not receive a display-link callback. Exercise GPUI's
+                // real draw pipeline on the live native surface before requesting presentation.
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.refresh();
+            })
         });
+        if drawn.is_err() {
+            cx.update(|cx| finish_cycle(cx, Err("could not draw reopened native window")));
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(80))
+            .await;
+        cx.update(|cx| finish_cycle(cx, Ok(())));
     })
     .detach();
 }
@@ -375,10 +412,67 @@ fn spawn_smoke_window_lifecycle(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{parse_smoke_launch_config, smoke_test_event, smoke_window_options};
+    use super::{
+        SmokeCompletion, parse_smoke_launch_config, smoke_test_event, smoke_window_options,
+    };
     use crate::startup::should_preinit_logging_for_cli;
     use cbx_domain::ClipboardPayload;
     use cbx_host::{cli, launch};
+
+    #[test]
+    fn smoke_marker_is_emitted_once_after_verification_and_cleanup() {
+        let completion = SmokeCompletion::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            completion.finish(Ok(()), || Ok(()), &mut out, &mut err),
+            Some(true)
+        );
+        assert_eq!(
+            completion.finish(
+                Err("late timeout"),
+                || panic!("cleanup already ran"),
+                &mut out,
+                &mut err
+            ),
+            None
+        );
+        assert_eq!(out, b"CLIPBOARDX_SMOKE_OK\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn smoke_verification_or_cleanup_failure_prevents_success_marker() {
+        for (verification, cleanup) in [
+            (Err("reopened window creation failed"), Ok(())),
+            (Err("could not draw reopened native window"), Ok(())),
+            (Ok(()), Err("live smoke window could not be closed")),
+        ] {
+            let completion = SmokeCompletion::default();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut cleanup_ran = false;
+            assert_eq!(
+                completion.finish(
+                    verification,
+                    || {
+                        cleanup_ran = true;
+                        cleanup
+                    },
+                    &mut out,
+                    &mut err
+                ),
+                Some(false)
+            );
+            assert!(cleanup_ran);
+            assert_eq!(
+                completion.finish(Ok(()), || Ok(()), &mut out, &mut err),
+                None
+            );
+            assert!(out.is_empty());
+            assert!(err.starts_with(b"CLIPBOARDX_SMOKE_FAILED"));
+        }
+    }
 
     #[test]
     fn smoke_launch_config_parses_cli_and_env_overrides() {
