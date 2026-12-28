@@ -36,7 +36,6 @@ cbx-ui-history.workspace = true
 cbx-ui-primitives.workspace = true
 cbx-ui-settings.workspace = true
 cbx-ui-vault.workspace = true
-crossbeam-channel.workspace = true
 gpui-kit.workspace = true
 tracing.workspace = true
 

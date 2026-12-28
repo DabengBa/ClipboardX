@@ -65,16 +65,18 @@ impl ShellDeadline {
 /// Pending housekeeping timers and the instant each was armed for.
 #[derive(Default)]
 pub(crate) struct DeadlineTimers {
-    slots: [Option<(Instant, Task<()>)>; 9],
+    slots: [Option<Instant>; 9],
+    host: Option<cbx_host::resident_timers::ResidentTimers<ShellAction, 9>>,
+    fallback: [Option<Task<()>>; 9],
 }
 
 impl DeadlineTimers {
     fn armed_for(&self, kind: ShellDeadline) -> Option<Instant> {
-        self.slots[kind.slot()].as_ref().map(|(at, _)| *at)
+        self.slots[kind.slot()]
     }
 
     pub(crate) fn clear_all(&mut self) {
-        self.slots = Default::default();
+        *self = Self::default();
     }
 }
 
@@ -120,8 +122,24 @@ impl ShellController {
             if due == self.deadlines.armed_for(kind) {
                 continue;
             }
-            self.deadlines.slots[kind.slot()] =
-                due.map(|at| (at, self.spawn_deadline(kind, at, cx)));
+            let index = kind.slot();
+            if due.is_some()
+                && self.deadlines.host.is_none()
+                && let Some(wake) = self.remote_wake.clone()
+            {
+                match cbx_host::resident_timers::ResidentTimers::start(self.action_tx.clone(), wake)
+                {
+                    Ok(clock) => self.deadlines.host = Some(clock),
+                    Err(err) => tracing::warn!(%err,"using UI deadline fallback"),
+                }
+            }
+            self.deadlines.slots[index] = due;
+            self.deadlines.fallback[index] = None;
+            if let Some(clock) = &self.deadlines.host {
+                clock.replace(index, due.map(|at| (at, ShellAction::Deadline(kind, at))));
+            } else if let Some(at) = due {
+                self.deadlines.fallback[index] = Some(self.spawn_deadline(kind, at, cx));
+            }
         }
     }
 
@@ -191,6 +209,7 @@ impl ShellController {
             return;
         }
         self.deadlines.slots[kind.slot()] = None;
+        self.deadlines.fallback[kind.slot()] = None;
         let now = armed_for.max(Instant::now());
         match kind {
             ShellDeadline::IdleReclaim => self.advance_idle_reclaim_state(now, cx),
