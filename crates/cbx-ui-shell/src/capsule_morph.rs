@@ -839,7 +839,9 @@ impl AppWorkspaceView {
                             h.apply_nonblocking_summon_projection(cx, false);
                         });
                     }
-                    ws.shell_morph = Some(
+                    // An explicit history summon needs an opaque, interactive first frame.
+                    // Keep the spatial transition for hover and settings navigation.
+                    ws.shell_morph = (from_hover || opening_settings).then(|| {
                         ShellMorphAnim::new(
                             (from_x, from_y, start_w, start_h, CAPSULE_IDLE_RADIUS),
                             (0.0, 0.0, target_w, target_h, LayoutSpec::WINDOW_RADIUS),
@@ -847,8 +849,8 @@ impl AppWorkspaceView {
                             Instant::now(),
                             MotionSpec::FULL_EXPAND_MS,
                         )
-                        .with_fade(true),
-                    );
+                        .with_fade(true)
+                    });
                 });
             });
             if !still_valid {

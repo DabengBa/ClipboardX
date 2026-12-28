@@ -91,6 +91,19 @@ fn counterexample_first_cli_toggle_after_minimized_start_expands_parked_capsule(
     );
 
     runtime.shell().notify_ui(UiEvent::TogglePanelFromCli);
+    cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+    cx.run_until_parked();
+    let immediate = cx.update(|cx| {
+        ctrl.borrow().active_window.as_ref().map(|(_, view)| {
+            let ws = view.read(cx);
+            (ws.stage, ws.shell_morph.is_none(), ws.history().is_some())
+        })
+    });
+    assert_eq!(
+        immediate,
+        Some((FloatingStage::FullPanel, true, true)),
+        "an explicit summon must expose the mounted history without waiting for a fade"
+    );
     settle(&ctrl, cx, 1_000);
     assert_eq!(
         main_window_state(&ctrl, cx),
