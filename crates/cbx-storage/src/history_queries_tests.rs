@@ -10,6 +10,281 @@ use crate::history_repo::NewClipRecord;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+fn legacy_word_candidates(
+    clips: &ClipRepo<'_>,
+    spec: ColdSearchQuery<'_>,
+) -> Result<Vec<SearchCandidate>, StorageError> {
+    let mut legacy = PreparedStructuralFilters::from_spec(spec);
+    let like = build_single_token_like_clause(spec.free_text, &mut legacy.bind_vals);
+    if let Some(fts) = build_fts5_match_expr(&[spec.free_text]) {
+        legacy.bind_vals.push(rusqlite::types::Value::Text(fts));
+        legacy.clauses.push(format!(
+            "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{}) OR ({like}))",
+            legacy.bind_vals.len()
+        ));
+    } else {
+        legacy.clauses.push(like);
+    }
+    let (sql, binds) = ordered_candidate_query(legacy, spec.limit);
+    clips.read_search(|conn| {
+        collect_mapped_rows(
+            conn,
+            &sql,
+            rusqlite::params_from_iter(binds),
+            "legacy pinyin candidates",
+            0,
+            map_search_candidate_row,
+        )
+    })
+}
+
+fn ids(rows: Vec<SearchCandidate>) -> Vec<i64> {
+    rows.into_iter().map(|row| row.summary.id.0).collect()
+}
+
+#[test]
+fn ascii_word_candidates_preserve_legacy_matches_with_fewer_vm_steps() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDirGuard::new("ascii_word_candidate_cost")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    store.lock_conn()?.execute_batch(
+        "WITH RECURSIVE entries(id) AS (
+            VALUES (1) UNION ALL SELECT id + 1 FROM entries WHERE id < 10000
+        )
+        INSERT INTO clip_items (
+            id, content_hash, kind, preview_text, search_text, alias, derived_text, pinyin_index,
+            source_app_name, ocr_text, created_at, updated_at
+        )
+        SELECT id, 'pinyin-fields-' || id, 'text', 'ordinary fixture',
+            CASE id WHEN 5 THEN 'prefixJIA' ELSE 'ordinary fixture' END,
+            CASE id WHEN 5 THEN 'NCEsuffix' WHEN 8 THEN 'jiancé' ELSE '' END,
+            CASE id WHEN 3 THEN 'a' || char(0) || 'jiance'
+                WHEN 4 THEN 'JIANCE' || char(0) || 'a'
+                WHEN 9 THEN CAST('unrelated' AS BLOB) END,
+            CASE id WHEN 1 THEN 'zcj zhongJIANCE' WHEN 2 THEN 'jc jiance' ELSE '' END,
+            CASE id WHEN 6 THEN 'app-jiance' END, CASE id WHEN 10 THEN 'ocrjiance' ELSE '' END,
+            id, id
+        FROM entries;
+        INSERT INTO tags (id, name, created_at) VALUES (1, 'anything-jiance', 1);
+        INSERT INTO item_tags (item_id, tag_id) VALUES (7, 1);",
+    )?;
+
+    let spec = ColdSearchQuery {
+        tab: FilterTab::All,
+        group_id: None,
+        free_text: "JiAnCe",
+        tag_filters: &[],
+        app_filter: None,
+        exclude_favorites: false,
+        limit: 20,
+    };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let search_polls = Arc::clone(&polls);
+    let progress: crate::SearchProgress = Arc::new(move || {
+        search_polls.fetch_add(1, Ordering::Relaxed);
+        false
+    });
+    let clips = store.clips().with_search_progress(&progress);
+    let expected = ids(legacy_word_candidates(&clips, spec)?);
+    let legacy_polls = polls.swap(0, Ordering::Relaxed);
+    let current = clips.query_direct_candidates(spec)?;
+    let current_polls = polls.load(Ordering::Relaxed);
+    assert_eq!(ids(current), expected);
+    for recalled in [1, 2, 4, 6, 7, 8, 10] {
+        assert!(
+            expected.contains(&recalled),
+            "missing fixture row {recalled}"
+        );
+    }
+    for excluded in [3, 5] {
+        assert!(
+            !expected.contains(&excluded),
+            "unexpected fixture row {excluded}"
+        );
+    }
+    assert!(
+        current_polls * 4 < legacy_polls * 3,
+        "candidate query polled {current_polls} times, legacy query polled {legacy_polls} times"
+    );
+    eprintln!("ASCII_WORD_VM_POLLS legacy={legacy_polls} current={current_polls}");
+    let (sql, binds) = ordered_candidate_query(direct_candidate_predicates(spec), spec.limit);
+    let conn = store.lock_conn()?;
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    for detail in stmt.query_map(rusqlite::params_from_iter(binds), |row| {
+        row.get::<_, String>(3)
+    })? {
+        eprintln!("ASCII_WORD_QUERY_PLAN {}", detail?);
+    }
+    Ok(())
+}
+
+#[test]
+fn ascii_word_bounds_preserve_long_fields_dense_tags_and_interruption() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDirGuard::new("ascii_word_bounds")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let prefix = "a".repeat(ASCII_WORD_MAX_BYTES - 1);
+    let bounded_word = format!("{prefix}x");
+    let long_word = format!("{prefix}ay");
+    let repeated_prefix = "a".repeat(4096);
+    let oversized_field = "a".repeat(ASCII_WORD_FIELD_MAX_BYTES);
+    let conn = store.lock_conn()?;
+    conn.execute(
+        "WITH RECURSIVE entries(id) AS (
+            VALUES (1) UNION ALL SELECT id + 1 FROM entries WHERE id < 800
+        )
+        INSERT INTO clip_items (id, content_hash, kind, preview_text, search_text,
+            derived_text, created_at, updated_at)
+        SELECT id, 'ascii-word-bounds-' || id, 'text', '', '',
+            CASE id WHEN 1 THEN ?1 || ?2 WHEN 2 THEN ?1 || ?3 ELSE ?4 END, id, id
+        FROM entries",
+        params![oversized_field, bounded_word, long_word, repeated_prefix],
+    )?;
+    conn.execute_batch(
+        "INSERT INTO tags(id, name, created_at) VALUES (1, 'densetag', 1);
+         INSERT INTO item_tags(item_id, tag_id) SELECT id, 1 FROM clip_items WHERE id % 5 <> 0;",
+    )?;
+    drop(conn);
+
+    let clips = store.clips();
+    for (term, accelerated, expected) in [
+        (bounded_word.as_str(), true, &[1][..]),
+        (long_word.as_str(), false, &[2]),
+        ("a", true, &[800, 799, 798]),
+        ("DENSEtag", true, &[799, 798, 797]),
+        ("missing_needle%", false, &[]),
+    ] {
+        let spec = ColdSearchQuery {
+            tab: FilterTab::All,
+            group_id: None,
+            free_text: term,
+            tag_filters: &[],
+            app_filter: None,
+            exclude_favorites: false,
+            limit: 3,
+        };
+        let filters = direct_candidate_predicates(spec);
+        assert_eq!(
+            filters.clauses.join(" ").contains("cbx_ascii_word_matches"),
+            accelerated,
+            "{term}"
+        );
+        assert_eq!(
+            ids(legacy_word_candidates(&clips, spec)?),
+            expected,
+            "{term}"
+        );
+        assert_eq!(
+            ids(clips.query_direct_candidates(spec)?),
+            expected,
+            "{term}"
+        );
+    }
+
+    let absent = format!("{prefix}z");
+    let spec = ColdSearchQuery {
+        tab: FilterTab::All,
+        group_id: None,
+        free_text: &absent,
+        tag_filters: &[],
+        app_filter: None,
+        exclude_favorites: false,
+        limit: 3,
+    };
+    let polls = AtomicUsize::new(0);
+    let cancel: crate::SearchProgress =
+        Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 2);
+    assert!(matches!(
+        store
+            .clips()
+            .with_search_progress(&cancel)
+            .query_direct_candidates(spec),
+        Err(StorageError::QueryInterrupted)
+    ));
+    assert!(clips.query_direct_candidates(spec)?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual release comparison of candidate SQL costs on synthetic databases"]
+fn ascii_word_release_missing_and_dense_controls() -> TestResult {
+    use std::time::Instant;
+
+    for count in [10_000, 100_000] {
+        let dir = TempDirGuard::new("ascii_word_release_controls")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+        let conn = store.lock_conn()?;
+        conn.execute(
+            "WITH RECURSIVE entries(id) AS (
+                VALUES (1) UNION ALL SELECT id + 1 FROM entries WHERE id < ?1
+            )
+            INSERT INTO clip_items (
+                id, content_hash, kind, preview_text, search_text, pinyin_index, derived_text,
+                created_at, updated_at
+            )
+            SELECT id, 'ascii-word-control-' || id, 'text', 'ordinary fixture', 'ordinary fixture ' || id,
+                CASE WHEN id % 17 = 0 THEN 'jc jiance' ELSE '' END,
+                CASE WHEN id % 200 = 0 THEN ?2 END, id, id
+            FROM entries",
+            params![count, "a".repeat(4096)],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO tags(id, name, created_at) VALUES (1, 'densetag', 1);
+             INSERT INTO item_tags(item_id, tag_id) SELECT id, 1 FROM clip_items WHERE id % 5 <> 0;",
+        )?;
+        drop(conn);
+
+        let clips = store.clips();
+        let repeated = format!("{}z", "a".repeat(ASCII_WORD_MAX_BYTES - 1));
+        let long = format!("a{repeated}");
+        let newest = count - count % 17;
+        for (term, expected) in [
+            ("missingword", &[][..]),
+            ("jc", &[newest, newest - 17]),
+            ("densetag", &[count - 1, count - 2]),
+            (repeated.as_str(), &[]),
+            (long.as_str(), &[]),
+        ] {
+            let spec = ColdSearchQuery {
+                tab: FilterTab::All,
+                group_id: None,
+                free_text: term,
+                tag_filters: &[],
+                app_filter: None,
+                exclude_favorites: false,
+                limit: 2,
+            };
+            for pair in 0..7 {
+                let paths = if pair % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                for accelerated in paths {
+                    let started = Instant::now();
+                    let rows = if accelerated {
+                        clips.query_direct_candidates(spec)?
+                    } else {
+                        legacy_word_candidates(&clips, spec)?
+                    };
+                    let elapsed_us = started.elapsed().as_micros();
+                    let result = ids(rows);
+                    eprintln!(
+                        "ASCII_WORD_SQL_SAMPLE count={count} term={term} pair={pair} candidate={accelerated} elapsed_us={elapsed_us} ids={result:?}"
+                    );
+                    assert_eq!(result, expected, "{count} {term}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn regex_query_preserves_fields_order_and_case_and_removes_cancelled_matcher() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};

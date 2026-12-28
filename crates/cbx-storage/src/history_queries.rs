@@ -7,6 +7,7 @@ use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, StorageError,
 };
 use rusqlite::functions::{Context, FunctionFlags};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::history_formats::load_format_descriptors_conn;
@@ -79,6 +80,8 @@ const CANDIDATE_EXTRA_COLUMNS: &str =
     "c.search_text, c.pinyin_index, c.paste_count, c.last_pasted_at, c.paste_apps_json";
 const ACTIVE_ORDER_BY: &str =
     "ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC";
+const ASCII_WORD_MAX_BYTES: usize = 24;
+const ASCII_WORD_FIELD_MAX_BYTES: usize = 16 * 1024;
 
 pub(crate) fn collect_mapped_rows<T, P, F>(
     conn: &Connection,
@@ -210,7 +213,46 @@ pub(crate) fn register_search_functions(conn: &Connection) -> Result<(), Storage
             }
         }))
     })
-    .map_err(|err| search_sql_error(err, "register history search contains"))
+    .map_err(|err| search_sql_error(err, "register history search contains"))?;
+    conn.create_scalar_function("cbx_ascii_word_matches", 7, flags, |ctx| {
+        let needle = optional_search_text(ctx, 0)?.unwrap_or_default().as_bytes();
+        for index in 1..ctx.len() {
+            match ctx.get_raw(index) {
+                ValueRef::Text(text) if text.len() <= ASCII_WORD_FIELD_MAX_BYTES => {
+                    if sqlite_ascii_word_contains(text, needle) {
+                        return Ok(Some(true));
+                    }
+                }
+                ValueRef::Null => {}
+                // Leave long fields and SQLite's non-text coercion to the native matcher.
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(false))
+    })
+    .map_err(|err| search_sql_error(err, "register ASCII history word matcher"))
+}
+
+fn sqlite_ascii_word_contains(text: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let tail_index = needle.len() - 1;
+    let last = needle[tail_index];
+    for window in text.windows(needle.len()) {
+        let head = window[0];
+        // LIKE treats an embedded NUL as the end of text.
+        if head == 0 {
+            break;
+        }
+        if head.to_ascii_lowercase() == first
+            && window[tail_index].to_ascii_lowercase() == last
+            && window.eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn search_function_flags() -> FunctionFlags {
@@ -784,14 +826,21 @@ fn direct_candidate_predicates(spec: ColdSearchQuery<'_>) -> PreparedStructuralF
     let tokens: Vec<&str> = spec.free_text.split_whitespace().take(8).collect();
     let mut token_clauses = Vec::with_capacity(tokens.len());
     let mut unicode_clauses = Vec::new();
-    for token in &tokens {
-        if has_non_ascii_cased_char(token) {
-            unicode_clauses.push(build_unicode_token_clause(token, &mut filters.bind_vals));
-        } else {
-            token_clauses.push(build_single_token_like_clause(
-                token,
-                &mut filters.bind_vals,
-            ));
+    if let [token] = tokens.as_slice()
+        && token.len() <= ASCII_WORD_MAX_BYTES
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        token_clauses.push(build_ascii_word_clause(token, &mut filters.bind_vals));
+    } else {
+        for token in &tokens {
+            if has_non_ascii_cased_char(token) {
+                unicode_clauses.push(build_unicode_token_clause(token, &mut filters.bind_vals));
+            } else {
+                token_clauses.push(build_single_token_like_clause(
+                    token,
+                    &mut filters.bind_vals,
+                ));
+            }
         }
     }
     let has_unicode_case_folding = !unicode_clauses.is_empty();
@@ -1079,7 +1128,34 @@ fn build_single_token_like_clause(
     };
 
     format!(
-        "(c.search_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.derived_text, '') LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\' OR EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = c.id AND t.name LIKE ?{tag_idx} ESCAPE '\\'))"
+        "({} OR EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id = it.tag_id
+                       WHERE it.item_id = c.id AND t.name LIKE ?{tag_idx} ESCAPE '\\'))",
+        text_like_clause(idx)
+    )
+}
+
+fn build_ascii_word_clause(token: &str, bind_vals: &mut Vec<rusqlite::types::Value>) -> String {
+    let word = token.to_ascii_lowercase();
+    bind_vals.push(rusqlite::types::Value::Text(format!("%{word}%")));
+    let like_index = bind_vals.len();
+    bind_vals.push(rusqlite::types::Value::Text(word));
+    let word_index = bind_vals.len();
+    let fallback = text_like_clause(like_index);
+    // Score and projection stay with the caller. The shared tag set is evaluated once per query.
+    format!(
+        "(COALESCE(cbx_ascii_word_matches(?{word_index}, c.pinyin_index, c.search_text,
+                                         c.derived_text, c.alias, c.ocr_text, c.source_app_name),
+                   ({fallback}))
+          OR c.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_id IN
+                      (SELECT t.id FROM tags t WHERE t.name LIKE ?{like_index} ESCAPE '\\')))"
+    )
+}
+
+fn text_like_clause(index: usize) -> String {
+    format!(
+        "c.search_text LIKE ?{index} ESCAPE '\\' OR COALESCE(c.derived_text, '') LIKE ?{index} ESCAPE '\\'
+         OR c.alias LIKE ?{index} ESCAPE '\\' OR c.pinyin_index LIKE ?{index} ESCAPE '\\'
+         OR c.ocr_text LIKE ?{index} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{index} ESCAPE '\\'"
     )
 }
 
