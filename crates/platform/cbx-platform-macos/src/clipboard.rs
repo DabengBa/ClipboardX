@@ -5,8 +5,8 @@
 //! honoring password-manager concealed/transient UTIs and Microsoft Word deferred link-object
 //! promises (`com.microsoft.Link-Source` + `com.microsoft.ObjectLink`).
 
-#[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::mpsc;
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
@@ -21,7 +21,7 @@ use cbx_platform_shared::{
 use cbx_platform_shared::{
     ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     RawClipboardData, classify_raw_clipboard_data, execute_suppressed_clear,
-    execute_suppressed_write, execute_suppressed_write_batch, sleep_interruptible,
+    execute_suppressed_write, execute_suppressed_write_batch,
 };
 
 #[cfg(target_os = "macos")]
@@ -177,16 +177,25 @@ fn probe_macos_pasteboard(
     }
 }
 
+// One deadline per poll. Dropping the only sender interrupts both waits immediately.
+#[cfg(any(target_os = "macos", test))]
+fn wait_for_poll(stop: &mpsc::Receiver<()>, ms: u64) -> bool {
+    matches!(
+        stop.recv_timeout(std::time::Duration::from_millis(ms)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    )
+}
+
 #[cfg(target_os = "macos")]
 struct MacosWatcherSubscription {
-    stop_flag: Arc<AtomicBool>,
+    stop: Option<mpsc::Sender<()>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[cfg(target_os = "macos")]
 impl ClipboardWatchSubscription for MacosWatcherSubscription {
     fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
+        drop(self.stop.take());
         if let Ok(mut slot) = self.worker.lock()
             && let Some(handle) = slot.take()
             && handle.thread().id() != thread::current().id()
@@ -372,8 +381,7 @@ impl ClipboardBackend for MacosClipboardBackend {
                 foreground_probe,
                 on_event,
             );
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop_flag);
+            let (stop, worker_stop) = mpsc::channel();
             let handle = thread::Builder::new()
                 .name("cbx-macos-pasteboard-watcher".to_owned())
                 .spawn(move || {
@@ -381,17 +389,14 @@ impl ClipboardBackend for MacosClipboardBackend {
                         appkit::general_pasteboard_change_count(),
                         MACOS_CAPTURE_ATTEMPTS,
                     );
-                    while !worker_stop.load(Ordering::Acquire) {
-                        if !sleep_interruptible(&worker_stop, MACOS_CHANGE_POLL_MS) {
-                            break;
-                        }
+                    while wait_for_poll(&worker_stop, MACOS_CHANGE_POLL_MS) {
                         let current = appkit::general_pasteboard_change_count();
                         if tracker.should_process(current) {
-                            if !sleep_interruptible(&worker_stop, MACOS_COALESCE_MS) {
+                            if !wait_for_poll(&worker_stop, MACOS_COALESCE_MS) {
                                 break;
                             }
                             let observed = appkit::general_pasteboard_change_count();
-                            if worker_stop.load(Ordering::Acquire) {
+                            if !matches!(worker_stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                                 break;
                             }
                             capture_pasteboard_change(
@@ -419,7 +424,7 @@ impl ClipboardBackend for MacosClipboardBackend {
                 })?;
 
             Ok(Box::new(MacosWatcherSubscription {
-                stop_flag,
+                stop: Some(stop),
                 worker: Mutex::new(Some(handle)),
             }))
         }
@@ -438,6 +443,15 @@ mod tests {
     use cbx_platform_shared::MACOS_CONFIDENTIAL_PASTEBOARD_TYPES;
 
     use super::*;
+
+    #[test]
+    fn watcher_deadline_is_interrupted_by_shutdown() {
+        let (stop, receiver) = mpsc::channel();
+        assert!(wait_for_poll(&receiver, 0));
+        let worker = std::thread::spawn(move || wait_for_poll(&receiver, 2_000));
+        drop(stop);
+        assert!(!worker.join().expect("watcher exits on disconnect"));
+    }
 
     #[test]
     fn pasteboard_capture_retries_busy_counts_and_preserves_newer_counts() {
