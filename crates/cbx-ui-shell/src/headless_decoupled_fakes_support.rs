@@ -111,6 +111,7 @@ pub(crate) struct FakeTrace {
     pub(crate) shutdown_calls: Cell<usize>,
     pub(crate) trigger_shown: Cell<usize>,
     pub(crate) trigger_hidden: Cell<usize>,
+    pub(crate) sync_summons: Cell<usize>,
     toasts: RefCell<Vec<String>>,
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
@@ -287,11 +288,11 @@ impl PastePort for FakePortsImpl {
             .foreground_restores
             .set(self.trace.foreground_restores.get() + 1);
     }
-    fn emit_paste_sound_cue_if_enabled(&self) {}
     fn restore_foreground_target_now(&self, target: Option<ForegroundWindowToken>) {
         self.trace.restored_paste_targets.borrow_mut().push(target);
         self.restore_foreground_now();
     }
+    fn emit_paste_sound_cue_if_enabled(&self) {}
     fn commit_clip_usage(&self, _id: ClipItemId) {}
     fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
         PasteQueueSnapshot::default()
@@ -394,7 +395,9 @@ impl SyncPort for FakePortsImpl {
     }
     fn notify_sync_config_changed(&self) {}
     fn invalidate_webdav_sync_caches(&self) {}
-    fn notify_panel_summoned_for_sync(&self) {}
+    fn notify_panel_summoned_for_sync(&self) {
+        self.trace.sync_summons.update(|count| count + 1);
+    }
     fn notify_sync_recovery(&self) {}
     fn has_in_flight_sync(&self) -> bool {
         false

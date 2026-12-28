@@ -204,11 +204,11 @@ impl ShellController {
             cfg.effective_slim_width()
         };
 
-        // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
-        self.ports.engine().set_ui_visible(true);
-        self.ports.sync().notify_panel_summoned_for_sync();
         // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
         let res = handle.update(cx, |_, window, cx| {
+            // Publish before mounting history, once this resident window is known to be live.
+            self.ports.engine().set_ui_visible(true);
+            self.ports.sync().notify_panel_summoned_for_sync();
             live_scale = window.scale_factor().max(0.5);
             view.update(cx, |ws, cx| {
                 is_favorite = ws.is_window_pinned();
@@ -222,9 +222,9 @@ impl ShellController {
                 was_capsule_standby = !was_hidden && !reposition_to_cursor && started_in_capsule;
                 if was_capsule_standby && let Some(target) = req.settings_target {
                     ws.prepare_settings_target_for_capsule_expand(target, window, cx);
-                    ws.restore_full_panel(true, false, false, window, cx);
+                    ws.restore_panel_after_summon_notification(true, false, false, window, cx);
                 } else {
-                    ws.restore_full_panel(true, false, false, window, cx);
+                    ws.restore_panel_after_summon_notification(true, false, false, window, cx);
                     if let Some(target) = req.settings_target {
                         ws.open_settings_target(target, window, cx);
                     } else {
@@ -751,6 +751,94 @@ impl ShellController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headless_decoupled_fakes_support::build_fake_bundles;
+    use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn each_resident_panel_show_announces_visibility_and_sync_once(cx: &mut TestAppContext) {
+        let _guard = acquire_headless_ui_test_lock();
+        let (fake, background, ports) = build_fake_bundles(Vec::new());
+        cx.update(gpui_kit::init);
+        let shell = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+        let reset = || {
+            fake.trace.sync_summons.set(0);
+            background.ui_visible.lock().unwrap().clear();
+        };
+        let assert_announced_once = || {
+            assert_eq!(*background.ui_visible.lock().unwrap(), [true]);
+            assert_eq!(fake.trace.sync_summons.get(), 1);
+        };
+
+        cx.update(|cx| shell.borrow_mut().ensure_window(None, None, cx));
+        cx.run_until_parked();
+        assert_announced_once();
+        let (window, workspace) = shell.borrow().active_window.clone().unwrap();
+
+        reset();
+        cx.update(|cx| shell.borrow_mut().ensure_window(None, None, cx));
+        assert_announced_once();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |view, cx| {
+                        view.test_enter_capsule_stage_immediate(window, cx);
+                    });
+                })
+                .unwrap();
+            assert!(workspace.read(cx).history().is_none());
+        });
+        reset();
+        cx.update(|cx| {
+            shell.borrow_mut().ensure_window(None, None, cx);
+            assert!(workspace.read(cx).history().is_some());
+        });
+        assert_announced_once();
+        cx.run_until_parked();
+
+        for from_hover in [true, false] {
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |view, cx| {
+                            view.test_enter_capsule_stage_immediate(window, cx);
+                        });
+                    })
+                    .unwrap();
+            });
+            reset();
+            cx.update(|cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |view, cx| {
+                            view.restore_full_panel(true, from_hover, from_hover, window, cx);
+                        });
+                    })
+                    .unwrap();
+                assert!(workspace.read(cx).history().is_some());
+            });
+            assert_announced_once();
+            cx.run_until_parked();
+        }
+
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        cx.run_until_parked();
+        reset();
+        cx.update(|cx| {
+            assert!(window.update(cx, |_, _, _| ()).is_err());
+            shell.borrow_mut().active_window = Some((window, workspace));
+            shell.borrow_mut().ensure_window(None, None, cx);
+        });
+        assert_announced_once();
+        cx.run_until_parked();
+        assert!(shell.borrow().active_window.is_some());
+    }
 
     #[test]
     fn startup_capsule_uses_docked_dimensions_without_the_history_panel_height_floor() {

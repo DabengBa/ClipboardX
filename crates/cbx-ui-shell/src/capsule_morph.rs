@@ -726,6 +726,18 @@ impl AppWorkspaceView {
     ) {
         self.ports.engine().set_ui_visible(true);
         self.ports.sync().notify_panel_summoned_for_sync();
+        self.restore_panel_after_summon_notification(allow_expand, from_hover, summon, window, cx);
+    }
+
+    /// Restores the view after the caller has published the summon to the engine and sync worker.
+    pub(super) fn restore_panel_after_summon_notification(
+        &mut self,
+        allow_expand: bool,
+        from_hover: bool,
+        summon: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let now = Instant::now();
         if !from_hover {
             self.is_focused = true;
