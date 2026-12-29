@@ -115,15 +115,21 @@ impl AppRuntime {
 
     /// Commit progress only after both clipboard write and (when auto-paste is enabled) target
     /// paste delivery succeed, keeping the queue head intact for retry on any failure.
-    pub fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with(|batch| self.write_clipboard_batch_checked(batch))
+    pub fn advance_sequential_paste_queue(
+        &self,
+        expected: Option<cbx_ipc::host::QueuePasteGuard>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        self.advance_sequential_paste_queue_with(expected, |batch| {
+            self.write_clipboard_batch_checked(batch)
+        })
     }
 
     pub fn advance_sequential_paste_queue_with(
         &self,
+        expected: Option<cbx_ipc::host::QueuePasteGuard>,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with_ops(write, |token, guard, current| {
+        self.advance_sequential_paste_queue_with_ops(expected, write, |token, guard, current| {
             self.dispatch
                 .dispatch_auto_paste_sync(token, guard, current)
         })
@@ -131,6 +137,7 @@ impl AppRuntime {
 
     pub(super) fn advance_sequential_paste_queue_with_ops(
         &self,
+        expected: Option<cbx_ipc::host::QueuePasteGuard>,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
         auto_paste: impl FnOnce(
             Option<cbx_domain::ForegroundWindowToken>,
@@ -148,15 +155,31 @@ impl AppRuntime {
             self.push_toast(cbx_config::t!("queue.unavailable_toast").into_owned());
             self.notify_ui(UiEvent::HistoryUpdated);
         })?;
+        let origin = self.pending_paste_handoff();
+        let cfg = self.snapshot_config();
+        let cancelled = || {
+            self.push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
+            self.notify_ui(UiEvent::HistoryUpdated);
+            ClipboardXError::validation("deferred queue press superseded")
+        };
+        if expected.is_some_and(|guard| {
+            head.map(|(_, generation)| generation) != Some(guard.head_generation)
+                || guard.handoff != origin
+                || cfg.portable.paste_mode != PasteActionMode::AutoPaste
+        }) {
+            return Err(cancelled());
+        }
         let Some((item_id, _)) = head else {
             let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
             self.push_toast(cbx_config::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
             self.notify_ui(UiEvent::HistoryUpdated);
             return Ok(QueueAdvanceOutcome::Empty);
         };
-        let origin = self.pending_paste_handoff();
         let token = if !self.platform.window_focus.is_own_process_foreground() {
             let live_tok = self.platform.window_focus.capture_foreground_window();
+            if expected.is_some_and(|guard| guard.target != live_tok) {
+                return Err(cancelled());
+            }
             if live_tok.is_some()
                 && let Ok(mut guard) = self.last_foreground.lock()
             {
@@ -168,11 +191,31 @@ impl AppRuntime {
             {
                 *guard = Some(app_name);
             }
-            live_tok.or_else(|| self.current_foreground_target())
+            if expected.is_some() {
+                live_tok
+            } else {
+                live_tok.or_else(|| self.current_foreground_target())
+            }
         } else {
             self.current_foreground_target()
         };
-        let cfg = self.snapshot_config();
+        if expected.is_some_and(|guard| guard.target != token) {
+            return Err(cancelled());
+        }
+        let current = || {
+            queue().is_ok_and(|q| q.head() == head)
+                && expected.is_none_or(|guard| {
+                    !self.platform.input.are_any_modifiers_held()
+                        && self.snapshot_config().portable.paste_mode == PasteActionMode::AutoPaste
+                        && match guard.target {
+                            Some(target) => self.platform.window_focus.is_foreground_window(target),
+                            None => !self.capabilities().auto_paste,
+                        }
+                })
+        };
+        if !current() {
+            return Err(cancelled());
+        }
         let effective_plain = self.resolve_effective_paste_plain(&cfg, false, false);
         let handoff = self
             .engine
@@ -188,8 +231,13 @@ impl AppRuntime {
                     effective_plain,
                     &self.paths.data_dir.join("paste_staging"),
                 );
-                self.write_for_paste_handoff(origin, || write(&batch))
-                    .map_err(ClipboardXError::from)
+                self.write_for_paste_handoff(origin, || {
+                    if !current() {
+                        return Err(super::paste_handoff::superseded_paste());
+                    }
+                    write(&batch)
+                })
+                .map_err(ClipboardXError::from)
             })
             .inspect_err(|err| {
                 tracing::warn!(
@@ -203,7 +251,6 @@ impl AppRuntime {
 
         if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
             // Loading and writing can outlive a queue replacement, even with the same first ID.
-            let current = || queue().is_ok_and(|q| q.head() == head);
             if !current() {
                 self.push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
                 self.notify_ui(UiEvent::HistoryUpdated);
@@ -272,6 +319,39 @@ mod tests {
     }
 
     #[test]
+    fn deferred_queue_press_rejects_replaced_batch_and_new_session_before_writing()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::AutoPaste);
+            ingest_text(rt, "first", "Editor", 1_700_000_101_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let mut guard = cbx_ipc::host::QueuePasteGuard {
+                head_generation: rt.paste_queue_snapshot().head_generation,
+                handoff: rt.pending_paste_handoff(),
+                target: None,
+            };
+            rt.enqueue_sequential_paste(vec![id]);
+            let reject = |guard| {
+                let result = rt.advance_sequential_paste_queue_with_ops(
+                    Some(guard),
+                    |_| unreachable!("stale request wrote clipboard"),
+                    |_, _, _| unreachable!("stale request sent input"),
+                );
+                assert!(result.is_err());
+                assert!(rt.paste_queue_snapshot().has_pending_items());
+            };
+            reject(guard);
+            guard.head_generation = rt.paste_queue_snapshot().head_generation;
+            rt.publish_input_session(guard.handoff.session.wrapping_add(1));
+            reject(guard);
+            guard.handoff = rt.pending_paste_handoff();
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
+            reject(guard);
+        })
+    }
+
+    #[test]
     fn filtered_and_deleted_clips_have_distinct_queue_membership() -> Result<(), ClipboardXError> {
         with_queue(|rt| {
             ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
@@ -307,7 +387,7 @@ mod tests {
     fn failed_load_leaves_last_queue_slot_for_retry() -> Result<(), ClipboardXError> {
         with_queue(|rt| {
             rt.enqueue_sequential_paste(vec![ClipItemId(123)]);
-            let result = rt.advance_sequential_paste_queue_with(|_| unreachable!());
+            let result = rt.advance_sequential_paste_queue_with(None, |_| unreachable!());
             assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
             assert!(matches!(
                 result,
@@ -328,6 +408,7 @@ mod tests {
             let first = rt.paste_queue_snapshot().head_generation;
             let mut sends = 0;
             let result = rt.advance_sequential_paste_queue_with_ops(
+                None,
                 |_| {
                     rt.enqueue_sequential_paste(vec![id]);
                     Ok(())
@@ -345,6 +426,7 @@ mod tests {
             assert!(rt.take_pending_toast().is_some());
             assert!(rt.take_pending_toast().is_none());
             let retry = rt.advance_sequential_paste_queue_with_ops(
+                None,
                 |_| Ok(()),
                 |_, _, _| {
                     sends += 1;
@@ -363,7 +445,7 @@ mod tests {
             ingest_text(rt, "replacement", "Editor", 1_700_000_201_000);
             let id = rt.render_snapshot().clips[0].id;
             rt.enqueue_sequential_paste(vec![id]);
-            let result = rt.advance_sequential_paste_queue_with(|_| {
+            let result = rt.advance_sequential_paste_queue_with(None, |_| {
                 rt.enqueue_sequential_paste(vec![id]);
                 Ok(())
             });
@@ -382,8 +464,9 @@ mod tests {
             ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
             let id = rt.render_snapshot().clips[0].id;
             rt.enqueue_sequential_paste(vec![id]);
-            let failure =
-                rt.advance_sequential_paste_queue_with(|_| Err(PlatformError::clipboard("busy")));
+            let failure = rt.advance_sequential_paste_queue_with(None, |_| {
+                Err(PlatformError::clipboard("busy"))
+            });
             assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
             assert!(matches!(
                 failure,
@@ -393,7 +476,7 @@ mod tests {
                 rt.take_pending_toast(),
                 Some(cbx_config::t!("queue.failed_toast").into_owned())
             );
-            let retry = rt.advance_sequential_paste_queue_with(|_| Ok(()));
+            let retry = rt.advance_sequential_paste_queue_with(None, |_| Ok(()));
             assert!(
                 matches!(retry, Ok(QueueAdvanceOutcome::Completed { item_id, completed_total: 1 }) if item_id == id)
             );
@@ -408,9 +491,12 @@ mod tests {
             let cap = cbx_shell_fsm::SequentialPasteQueue::MAX_QUEUE_ITEMS;
             rt.enqueue_sequential_paste(vec![id; cap]);
             rt.toggle_sequential_queue_recording();
-            assert!(rt.advance_sequential_paste_queue_with(|_| Ok(())).is_ok());
+            assert!(
+                rt.advance_sequential_paste_queue_with(None, |_| Ok(()))
+                    .is_ok()
+            );
             let next = ClipItemId(20);
-            let result = rt.advance_sequential_paste_queue_with(|_| {
+            let result = rt.advance_sequential_paste_queue_with(None, |_| {
                 assert!(
                     rt.paste_queue
                         .try_lock()
@@ -435,6 +521,7 @@ mod tests {
     -> Result<(), ClipboardXError> {
         with_queue(|rt| {
             let outcome = rt.advance_sequential_paste_queue_with_ops(
+                None,
                 |_| unreachable!("empty queue must not write clipboard"),
                 |_, _, _| unreachable!("empty queue must not dispatch auto-paste"),
             );
@@ -460,6 +547,7 @@ mod tests {
 
             if rt.capabilities().auto_paste {
                 let err = rt.advance_sequential_paste_queue_with_ops(
+                    None,
                     |_| Ok(()),
                     |_, _, _| Err(PlatformError::input_simulation("pipe closed")),
                 );
@@ -472,7 +560,8 @@ mod tests {
                     cbx_config::t!("queue.completed_toast", total = 1).into_owned()
                 );
 
-                let ok = rt.advance_sequential_paste_queue_with_ops(|_| Ok(()), |_, _, _| Ok(()));
+                let ok =
+                    rt.advance_sequential_paste_queue_with_ops(None, |_| Ok(()), |_, _, _| Ok(()));
                 assert!(matches!(
                     ok,
                     Ok(QueueAdvanceOutcome::Completed {

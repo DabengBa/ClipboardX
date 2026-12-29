@@ -154,7 +154,10 @@ mod tests {
             PasteQueueSnapshot::default()
         }
         fn reconcile_paste_queue(&self) {}
-        fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        fn advance_sequential_paste_queue(
+            &self,
+            _expected: Option<cbx_ipc::host::QueuePasteGuard>,
+        ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
             Ok(QueueAdvanceOutcome::Empty)
         }
         fn toggle_sequential_queue_recording(&self) -> bool {

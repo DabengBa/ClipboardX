@@ -196,8 +196,11 @@ impl PastePort for HostProjection {
         self.0.paste().reconcile_paste_queue();
     }
 
-    fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.0.paste().advance_sequential_paste_queue()
+    fn advance_sequential_paste_queue(
+        &self,
+        expected: Option<super::QueuePasteGuard>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        self.0.paste().advance_sequential_paste_queue(expected)
     }
 
     fn toggle_sequential_queue_recording(&self) -> bool {

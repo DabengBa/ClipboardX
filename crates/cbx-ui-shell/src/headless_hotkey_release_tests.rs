@@ -227,6 +227,136 @@ mod tests {
         }
     }
 
+    struct QueueFocus(AtomicUsize);
+
+    impl cbx_platform::WindowFocusBackend for QueueFocus {
+        fn capture_foreground_window(&self) -> Option<cbx_domain::ForegroundWindowToken> {
+            Some(cbx_domain::ForegroundWindowToken(
+                self.0.load(Ordering::Acquire) as isize,
+            ))
+        }
+
+        fn is_foreground_window(&self, token: cbx_domain::ForegroundWindowToken) -> bool {
+            self.capture_foreground_window() == Some(token)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sequential_chord_waits_for_release_and_preserves_each_press(cx: &mut TestAppContext) {
+        use cbx_domain::ClipItemId;
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let (fake, _, mut ports) =
+            crate::headless_decoupled_fakes_support::build_fake_bundles(Vec::new());
+        let state = MockInputState::new();
+        let focus = Arc::new(QueueFocus(AtomicUsize::new(41)));
+        let platform = Arc::make_mut(&mut ports.platform);
+        platform.input = Arc::new(ControllableInputBackend {
+            state: Arc::clone(&state),
+        });
+        platform.window_focus = focus.clone();
+        let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+        let ids = [
+            ClipItemId(7),
+            ClipItemId(27),
+            ClipItemId(38),
+            ClipItemId(50),
+        ];
+        fake.trace.queue.borrow_mut().load_batch(ids);
+        let press = |cx: &mut TestAppContext| {
+            cx.update(|cx| controller.borrow_mut().trigger_advance_paste_queue(cx));
+            cx.run_until_parked();
+        };
+        let tick = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+        };
+        for _ in 0..3 {
+            press(cx);
+        }
+        assert!(fake.trace.deliveries.borrow().is_empty());
+        state.mod_held.store(false, Ordering::Release);
+        for _ in 0..4 {
+            tick(cx);
+        }
+        assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..3]);
+        assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[3]));
+
+        // After the first receipt, every subsequent press must still belong
+        // to the original target, queue and handoff.
+        for interrupt in ["window", "queue", "handoff", "tail", "failure"] {
+            fake.trace.queue.borrow_mut().load_batch(ids);
+            fake.trace.deliveries.borrow_mut().clear();
+            state.mod_held.store(true, Ordering::Release);
+            for _ in 0..3 {
+                press(cx);
+            }
+            state.mod_held.store(false, Ordering::Release);
+            cx.executor()
+                .advance_clock(cbx_platform::PasteTiming::DEFAULT.modifier_poll_interval);
+            cx.run_until_parked();
+            assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..1]);
+            match interrupt {
+                "window" => {
+                    focus.0.fetch_add(1, Ordering::AcqRel);
+                }
+                "queue" => {
+                    fake.trace
+                        .queue
+                        .borrow_mut()
+                        .load_batch(ids[1..].iter().copied());
+                }
+                "handoff" => fake
+                    .trace
+                    .paste_handoff
+                    .set(fake.trace.paste_handoff.get().next_write()),
+                "tail" => {
+                    fake.trace.queue.borrow_mut().remove_deleted_item(ids[2]);
+                }
+                _ => fake.trace.fail_queue.set(true),
+            }
+            tick(cx);
+            tick(cx);
+            fake.trace.fail_queue.set(false);
+            assert_eq!(
+                fake.trace.deliveries.borrow().as_slice(),
+                &ids[..1],
+                "{interrupt}"
+            );
+            assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[1]));
+            assert!(controller.borrow().queue_release.is_none());
+        }
+
+        state.mod_held.store(true, Ordering::Release);
+        press(cx);
+        cx.update(|cx| {
+            let now = Instant::now() + cbx_platform::PasteTiming::DEFAULT.modifier_max_wait;
+            assert!(
+                controller
+                    .borrow_mut()
+                    .poll_queue_release(now, cx)
+                    .is_none()
+            );
+        });
+        state.mod_held.store(false, Ordering::Release);
+        tick(cx);
+        assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[1]));
+
+        // Extra taps cannot spend items appended after the chord.
+        fake.trace.queue.borrow_mut().load_batch([ids[0]]);
+        fake.trace.queue.borrow_mut().set_capture_recording(true);
+        fake.trace.deliveries.borrow_mut().clear();
+        state.mod_held.store(true, Ordering::Release);
+        press(cx);
+        press(cx);
+        fake.trace.queue.borrow_mut().on_captured_clip(ids[1]);
+        state.mod_held.store(false, Ordering::Release);
+        tick(cx);
+        tick(cx);
+        assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..1]);
+        assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[1]));
+    }
+
     fn build_shell_with_mock_input(
         dir: &IsolatedTestDir,
         state: Arc<MockInputState>,

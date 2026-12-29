@@ -191,6 +191,7 @@ fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
         .expect("A paused before final guard");
     runtime
         .advance_sequential_paste_queue_with_ops(
+            None,
             |batch| runtime.write_clipboard_batch_checked(batch),
             |_, _, _| Ok(()),
         )

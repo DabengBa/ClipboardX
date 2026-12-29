@@ -652,8 +652,11 @@ impl PastePort for AppRuntime {
     fn reconcile_paste_queue(&self) {
         AppRuntime::reconcile_paste_queue(self);
     }
-    fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        AppRuntime::advance_sequential_paste_queue(self)
+    fn advance_sequential_paste_queue(
+        &self,
+        expected: Option<cbx_ipc::host::QueuePasteGuard>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        AppRuntime::advance_sequential_paste_queue(self, expected)
     }
     fn toggle_sequential_queue_recording(&self) -> bool {
         AppRuntime::toggle_sequential_queue_recording(self)

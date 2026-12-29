@@ -979,7 +979,7 @@ fn verify_sequential_queue_banner_and_capsule(
     assert!(vcx.debug_bounds("history-paste-queue-banner").is_some());
     assert!(vcx.debug_bounds("queue-banner-advance-btn").is_some());
 
-    let first_out = runtime.advance_sequential_paste_queue_with(|_| Ok(()));
+    let first_out = runtime.advance_sequential_paste_queue_with(None, |_| Ok(()));
     assert!(matches!(
         first_out,
         Ok(QueueAdvanceOutcome::Advanced { item_id, .. }) if item_id == clip_ids[0]

@@ -107,14 +107,11 @@ impl AppRuntime {
         {
             return Err(superseded_paste());
         }
-        state.watermark = state.watermark.wrapping_add(1);
+        let next = origin.next_write();
+        state.watermark = next.watermark;
         state.pending = None;
         state.clipboard_sequence = None;
-        Ok(PasteHandoff {
-            session: origin.session,
-            watermark: state.watermark,
-            ..PasteHandoff::default()
-        })
+        Ok(next)
     }
 
     pub(super) fn write_for_paste_handoff(

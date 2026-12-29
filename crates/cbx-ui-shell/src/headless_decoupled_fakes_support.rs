@@ -116,6 +116,8 @@ pub(crate) struct FakeTrace {
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
     pub(crate) fail_queue: Cell<bool>,
+    pub(crate) queue: RefCell<cbx_shell_fsm::SequentialPasteQueue>,
+    pub(crate) deliveries: RefCell<Vec<ClipItemId>>,
     raw_copies: RefCell<Vec<String>>,
     pub(crate) queued_ui_events: RefCell<VecDeque<UiEvent>>,
     queued_tray_actions: RefCell<VecDeque<TrayAction>>,
@@ -296,14 +298,17 @@ impl PastePort for FakePortsImpl {
     fn emit_paste_sound_cue_if_enabled(&self) {}
     fn commit_clip_usage(&self, _id: ClipItemId) {}
     fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
-        PasteQueueSnapshot::default()
+        self.trace.queue.borrow().snapshot()
     }
     fn reconcile_paste_queue(&self) {
         self.trace
             .reconcile_queue_calls
             .set(self.trace.reconcile_queue_calls.get() + 1);
     }
-    fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+    fn advance_sequential_paste_queue(
+        &self,
+        _expected: Option<cbx_ipc::host::QueuePasteGuard>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
         if self.trace.fail_queue.get() {
             self.trace
                 .toasts
@@ -311,7 +316,16 @@ impl PastePort for FakePortsImpl {
                 .push("synthetic queue failure".into());
             return Err(ClipboardXError::validation("queue unavailable"));
         }
-        Ok(QueueAdvanceOutcome::Empty)
+        let outcome = self.trace.queue.borrow_mut().advance();
+        if let QueueAdvanceOutcome::Advanced { item_id, .. }
+        | QueueAdvanceOutcome::Completed { item_id, .. } = outcome
+        {
+            self.trace.deliveries.borrow_mut().push(item_id);
+            let mut handoff = self.trace.paste_handoff.get();
+            handoff.watermark = handoff.watermark.wrapping_add(1);
+            self.trace.paste_handoff.set(handoff);
+        }
+        Ok(outcome)
     }
     fn toggle_sequential_queue_recording(&self) -> bool {
         false

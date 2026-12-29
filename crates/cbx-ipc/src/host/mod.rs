@@ -32,7 +32,7 @@ pub use history::{
 pub use hotkey::{HotkeyPort, HotkeySlot};
 pub use modal::ModalDialogGuard;
 pub use ocr::{OcrDownloadStatus, OcrPluginInstaller, OcrPort};
-pub use paste::{PasteHandoff, PastePort, PreviewCopyPort};
+pub use paste::{PasteHandoff, PastePort, PreviewCopyPort, QueuePasteGuard};
 pub use shell::{ShellPort, ToastPort};
 pub use sync::{
     LanDropSession, LoadedSyncCredentials, SyncPort, SyncRunFailure, SyncService,

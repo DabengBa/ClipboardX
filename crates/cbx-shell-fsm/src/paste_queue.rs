@@ -7,7 +7,7 @@ use cbx_domain::ClipItemId;
 /// Snapshot of the current sequential paste queue state for lock-free UI rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PasteQueueSnapshot {
-    /// Changes when a pending slot is replaced, including a batch with the same first clip.
+    /// Changes when pending slots are removed or replaced, even with the same first clip.
     pub head_generation: u64,
     /// Whether continuous copy-capture enqueue mode is currently armed.
     pub capture_recording: bool,
@@ -126,7 +126,7 @@ impl SequentialPasteQueue {
 
     /// Stable filtering keeps consumed and pending slots on their respective sides of the cursor.
     pub fn retain_items(&mut self, keep: impl Fn(ClipItemId) -> bool) -> bool {
-        let old_head = self.peek();
+        let old_pending = self.items.len() - self.cursor;
         let old_len = self.items.len();
         let mut index = 0;
         let old_cursor = self.cursor;
@@ -141,7 +141,7 @@ impl SequentialPasteQueue {
         if self.cursor == self.items.len() && !self.capture_recording {
             self.clear();
         }
-        if self.peek() != old_head {
+        if self.items.len() - self.cursor != old_pending {
             self.head_generation = self.head_generation.wrapping_add(1);
         }
         old_len != self.items.len()
@@ -258,6 +258,21 @@ mod tests {
             }
         );
         assert!(!q.snapshot().is_active());
+    }
+
+    #[test]
+    fn removing_a_future_slot_invalidates_a_burst_but_compaction_and_append_do_not() {
+        let mut q = SequentialPasteQueue::new();
+        q.load_batch([ClipItemId(1), ClipItemId(2), ClipItemId(3), ClipItemId(4)]);
+        q.advance();
+        let head = q.head();
+        q.remove_deleted_item(ClipItemId(1));
+        q.set_capture_recording(true);
+        q.on_captured_clip(ClipItemId(5));
+        assert_eq!(q.head(), head);
+        q.remove_deleted_item(ClipItemId(3));
+        assert_ne!(q.head(), head);
+        assert_eq!(q.peek(), Some(ClipItemId(2)));
     }
 
     #[test]

@@ -16,6 +16,25 @@ pub struct PasteHandoff {
     pub watermark: u64,
 }
 
+impl PasteHandoff {
+    /// The next clipboard write supersedes any pending delivery in this session.
+    pub fn next_write(self) -> Self {
+        Self {
+            session: self.session,
+            watermark: self.watermark.wrapping_add(1),
+            ..Self::default()
+        }
+    }
+}
+
+/// A deferred queue press must still refer to the same slot, input session and destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuePasteGuard {
+    pub head_generation: u64,
+    pub handoff: PasteHandoff,
+    pub target: Option<ForegroundWindowToken>,
+}
+
 /// Narrow clipboard copy surface for preview consumers without secret-clipboard or autofill
 /// authority.
 pub trait PreviewCopyPort {
@@ -95,7 +114,10 @@ pub trait PastePort: PreviewCopyPort {
     /// Drops queued items that no longer exist.
     fn reconcile_paste_queue(&self);
     /// Pastes the next queued item.
-    fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError>;
+    fn advance_sequential_paste_queue(
+        &self,
+        expected: Option<QueuePasteGuard>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError>;
     /// Toggles capture-into-queue recording; returns the new state.
     fn toggle_sequential_queue_recording(&self) -> bool;
     /// Empties the queue.

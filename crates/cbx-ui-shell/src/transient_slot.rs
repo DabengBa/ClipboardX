@@ -12,6 +12,15 @@ use gpui_kit::App;
 use crate::effect_executor::bump_effect_gen;
 
 use super::ShellController;
+use cbx_ipc::host::QueuePasteGuard;
+use cbx_shell_fsm::QueueAdvanceOutcome;
+
+#[derive(Clone, Copy)]
+pub(super) struct QueueRelease {
+    guard: QueuePasteGuard,
+    remaining: usize,
+    deadline: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsOpenTarget {
@@ -165,65 +174,115 @@ impl ShellController {
         self.transition_machine(ShellInput::CapsuleParked);
     }
 
-    pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
-        self.queue_release = None;
-        let snapshot = self.ports.paste().paste_queue_snapshot();
-        let pending = snapshot.has_pending_items();
-        if pending
-            && self.ports.config().snapshot_config().portable.paste_mode
-                == cbx_domain::PasteActionMode::AutoPaste
-            && self.ports.platform.input.are_any_modifiers_held()
-        {
-            // A hotkey fires on key-down. Wait only for this chord, off the UI call stack.
-            let weak = self.weak_self.clone();
-            let input = self.ports.platform.input.clone();
-            let target = self.ports.platform.window_focus.capture_foreground_window();
-            let handoff = self.ports.paste().pending_paste_handoff();
-            let timing = cbx_platform::PasteTiming::DEFAULT;
-            let deadline = Instant::now() + timing.modifier_max_wait;
-            self.queue_release = Some(cx.spawn(async move |cx| {
-                while input.are_any_modifiers_held() && Instant::now() < deadline {
-                    cx.background_executor()
-                        .timer(timing.modifier_poll_interval)
-                        .await;
-                }
-                cx.update(|cx| {
-                    let Some(ctrl) = weak.upgrade() else {
-                        return;
-                    };
-                    let mut shell = ctrl.borrow_mut();
-                    let current = shell.ports.paste().paste_queue_snapshot();
-                    if handoff != shell.ports.paste().pending_paste_handoff()
-                        || current.head_generation != snapshot.head_generation
-                        || !current.has_pending_items()
-                        || target
-                            != shell
-                                .ports
-                                .platform
-                                .window_focus
-                                .capture_foreground_window()
-                        || Instant::now() >= deadline
-                        || input.are_any_modifiers_held()
-                    {
-                        shell
-                            .ports
-                            .shell()
-                            .push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
-                        shell
-                            .ports
-                            .shell()
-                            .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
-                        return;
-                    }
-                    shell.advance_ready_queue(true, cx);
-                });
-            }));
-            return;
+    fn queue_destination(&self) -> Option<cbx_domain::ForegroundWindowToken> {
+        let focus = &self.ports.platform.window_focus;
+        if focus.is_own_process_foreground() {
+            self.ports.capture().current_foreground_target()
+        } else {
+            focus.capture_foreground_window()
         }
-        self.advance_ready_queue(pending, cx);
     }
 
-    fn advance_ready_queue(&mut self, pending: bool, cx: &mut App) {
+    pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
+        let snapshot = self.ports.paste().paste_queue_snapshot();
+        let pending = snapshot.has_pending_items();
+        if !pending
+            || self.ports.config().snapshot_config().portable.paste_mode
+                != cbx_domain::PasteActionMode::AutoPaste
+            || (self.queue_release.is_none() && !self.ports.platform.input.are_any_modifiers_held())
+        {
+            self.queue_release = None;
+            self.advance_ready_queue(pending, None, cx);
+            return;
+        }
+
+        let guard = QueuePasteGuard {
+            target: self.queue_destination(),
+            head_generation: snapshot.head_generation,
+            handoff: self.ports.paste().pending_paste_handoff(),
+        };
+        let timing = cbx_platform::PasteTiming::DEFAULT;
+        let now = Instant::now();
+        let deadline = now + timing.modifier_max_wait;
+        if let Some((burst, _)) = self.queue_release.as_mut()
+            && burst.guard == guard
+            && now < burst.deadline
+        {
+            // Only distinct presses for existing slots can extend the chord.
+            if burst.remaining < snapshot.total.saturating_sub(snapshot.cursor) {
+                burst.remaining += 1;
+                burst.deadline = deadline;
+            }
+            return;
+        }
+        let weak = self.weak_self.clone();
+        let task = cx.spawn(async move |cx| {
+            loop {
+                let delay = cx.update(|cx| {
+                    let ctrl = weak.upgrade()?;
+                    ctrl.borrow_mut().poll_queue_release(Instant::now(), cx)
+                });
+                let Some(delay) = delay else { break };
+                cx.background_executor().timer(delay).await;
+            }
+        });
+        self.queue_release = Some((
+            QueueRelease {
+                guard,
+                remaining: 1,
+                deadline,
+            },
+            task,
+        ));
+    }
+
+    pub(super) fn poll_queue_release(&mut self, now: Instant, cx: &mut App) -> Option<Duration> {
+        let burst = self.queue_release.as_ref()?.0;
+        let timing = cbx_platform::PasteTiming::DEFAULT;
+        if now < burst.deadline && self.ports.platform.input.are_any_modifiers_held() {
+            return Some(timing.modifier_poll_interval);
+        }
+        let current = self.ports.paste().paste_queue_snapshot();
+        if now >= burst.deadline
+            || !current.has_pending_items()
+            || current.head_generation != burst.guard.head_generation
+            || self.ports.paste().pending_paste_handoff() != burst.guard.handoff
+            || self.queue_destination() != burst.guard.target
+            || self.ports.config().snapshot_config().portable.paste_mode
+                != cbx_domain::PasteActionMode::AutoPaste
+        {
+            self.queue_release = None;
+            self.ports
+                .shell()
+                .push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
+            self.ports
+                .shell()
+                .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
+            return None;
+        }
+        let outcome = self.advance_ready_queue(true, Some(burst.guard), cx);
+        if let Some(QueueAdvanceOutcome::Advanced { snapshot_after, .. }) = outcome
+            && burst.remaining > 1
+            && snapshot_after.has_pending_items()
+        {
+            let next = &mut self.queue_release.as_mut()?.0;
+            next.guard.head_generation = snapshot_after.head_generation;
+            next.guard.handoff = burst.guard.handoff.next_write();
+            next.remaining -= 1;
+            next.deadline = Instant::now() + timing.modifier_max_wait;
+            // Yield the event loop between clipboard replacements.
+            return Some(timing.focus_settle_delay);
+        }
+        self.queue_release = None;
+        None
+    }
+
+    fn advance_ready_queue(
+        &mut self,
+        pending: bool,
+        expected: Option<QueuePasteGuard>,
+        cx: &mut App,
+    ) -> Option<QueueAdvanceOutcome> {
         if pending && self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
             self.ports.paste().restore_foreground_now();
@@ -239,15 +298,19 @@ impl ShellController {
             }
         }
         // The host owns all feedback. Only an actual empty receipt should open the panel.
-        match self.ports.paste().advance_sequential_paste_queue() {
-            Ok(cbx_shell_fsm::QueueAdvanceOutcome::Empty) if !self.is_full_panel_visible(cx) => {
-                self.show_panel(cx)
+        match self.ports.paste().advance_sequential_paste_queue(expected) {
+            Ok(outcome) => {
+                if outcome == QueueAdvanceOutcome::Empty && !self.is_full_panel_visible(cx) {
+                    self.show_panel(cx)
+                }
+                Some(outcome)
             }
-            Ok(_) => {}
-            Err(_) => tracing::debug!("sequential paste did not confirm progress"),
+            Err(_) => {
+                tracing::debug!("sequential paste did not confirm progress");
+                None
+            }
         }
     }
-
     /// Permanently tears down the resident main window on application exit.
     pub(super) fn destroy_main_window(&mut self, cx: &mut App) {
         let _ = bump_effect_gen(&self.window_bounds_gen);
