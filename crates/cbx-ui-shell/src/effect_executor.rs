@@ -184,8 +184,7 @@ pub(super) fn resolve_and_sync_panel_placement(
     primary_logical_size: Option<(f32, f32)>,
     cx: &mut App,
 ) -> ResolvedPopupPlacement {
-    let prev_win_work = platform.display.main_window_monitor_work_area();
-    let placement = resolve_panel_placement_with_platform(
+    let (placement, prev_win_work) = resolve_panel_placement_with_platform(
         platform,
         mode,
         follow_cursor_monitor,
@@ -222,26 +221,22 @@ pub(super) fn resolve_panel_placement_with_platform(
     cursor_override: Option<(i32, i32)>,
     fallback_scale: f32,
     primary_logical_size: Option<(f32, f32)>,
-) -> ResolvedPopupPlacement {
+) -> (ResolvedPopupPlacement, Option<cbx_domain::ScreenRect>) {
     let cursor_pos = cursor_override.or_else(|| platform.display.cursor_screen_pos());
-    let cursor_work = cursor_pos
-        .and_then(|(cx_p, cy_p)| platform.display.monitor_work_area_at(cx_p, cy_p))
-        .or_else(|| platform.display.cursor_monitor_work_area());
-    let fallback_work = platform.display.main_window_monitor_work_area();
-    let all_monitors = platform.display.all_monitor_work_areas();
+    let work = platform.display.popup_work_areas(cursor_pos);
     let (caret_rect, caret_work) = capture_caret_context(platform, mode);
 
-    resolve_popup_physical_placement(
+    let placement = resolve_popup_physical_placement(
         TargetMonitorInput {
             mode,
             follow_cursor_monitor: cursor_override.is_some() || follow_cursor_monitor,
             cursor_pos,
-            cursor_work_area: cursor_work,
+            cursor_work_area: work.cursor,
             caret_rect,
             caret_work_area: caret_work,
             remembered_origin,
-            fallback_work_area: fallback_work,
-            all_work_areas: &all_monitors,
+            fallback_work_area: work.main,
+            all_work_areas: &work.all,
         },
         desired_logical_w,
         desired_logical_h,
@@ -266,7 +261,8 @@ pub(super) fn resolve_panel_placement_with_platform(
                 1.0
             }
         },
-    )
+    );
+    (placement, work.main)
 }
 
 /// Pre-computes logical `Bounds<Pixels>` for opening the custom tray context menu directly

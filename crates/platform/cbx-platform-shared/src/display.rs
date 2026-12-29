@@ -7,6 +7,14 @@ use cbx_domain::{
     WindowResizeEdge,
 };
 
+/// Work areas sampled for one popup placement, including its migration source.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PopupWorkAreas {
+    pub cursor: Option<ScreenRect>,
+    pub main: Option<ScreenRect>,
+    pub all: Vec<ScreenRect>,
+}
+
 /// Multi-monitor HiDPI display work areas, global pointer geometry queries, and native screen
 /// pixel-grid sampling for the color picker magnifier.
 pub trait DisplayBackend: Send + Sync {
@@ -16,6 +24,17 @@ pub trait DisplayBackend: Send + Sync {
     /// Returns the current OS cursor vertical coordinate `y` in physical screen pixels.
     fn cursor_screen_y(&self) -> Option<i32> {
         self.cursor_screen_pos().map(|(_, y)| y)
+    }
+
+    /// Use native monitor selection unless the backend can resolve both from one enumeration.
+    fn popup_work_areas(&self, cursor: Option<ScreenPoint>) -> PopupWorkAreas {
+        PopupWorkAreas {
+            cursor: cursor
+                .and_then(|(x, y)| self.monitor_work_area_at(x, y))
+                .or_else(|| self.cursor_monitor_work_area()),
+            main: self.main_window_monitor_work_area(),
+            all: self.all_monitor_work_areas(),
+        }
     }
 
     /// Returns the physical monitor work area hosting the main floating window.

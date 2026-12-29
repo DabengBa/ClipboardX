@@ -197,10 +197,10 @@ mod imp {
             if let Some(win) = conn.resolve_main_window() {
                 conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
                 conn.pre_map_net_wm_state(win, keep_topmost);
-                conn.map_raised(win);
+                // Activation already maps and raises the window before requesting focus.
+                conn.activate_window(win);
                 conn.set_window_skip_taskbar_and_pager(win);
                 conn.set_window_above(win, keep_topmost);
-                conn.activate_window(win);
             }
         });
     }
@@ -263,8 +263,7 @@ mod imp {
     pub(super) fn main_window_visual_rect() -> Option<ScreenRect> {
         let margin = global_window_chrome().main_shadow_margin_phys(BASE_DPI);
         with_x11(|conn| {
-            let win = conn.resolve_main_window()?;
-            let outer = conn.window_rect(win)?;
+            let (_, outer) = conn.resolve_main_geometry()?;
             Some(outer_to_visual_rect(outer, margin))
         })
         .flatten()
@@ -316,8 +315,7 @@ mod imp {
         let margin = global_window_chrome().main_shadow_margin_phys(BASE_DPI);
         with_x11(|conn| {
             let preferred = preferred_visual_origin.or_else(|| {
-                let win = conn.resolve_main_window()?;
-                let outer = conn.window_rect(win)?;
+                let (_, outer) = conn.resolve_main_geometry()?;
                 let (l, t, _, _) = outer_to_visual_rect(outer, margin);
                 Some((l, t))
             })?;

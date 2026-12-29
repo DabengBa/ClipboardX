@@ -389,7 +389,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
 
     // Hotkey summon in `ScreenCenter` with `follow_cursor_monitor = true` opens centered on
     // Monitor B (`screen_b`, 100% DPI), whereas `false` stays centered on Monitor A (`screen_a`, 200% DPI).
-    let on_cursor_mon = resolve_panel_placement_with_platform(
+    let (on_cursor_mon, previous) = resolve_panel_placement_with_platform(
         &platform,
         WindowPopupPosition::ScreenCenter,
         true,
@@ -400,6 +400,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
         2.0,
         None,
     );
+    assert_eq!(previous, Some(screen_a));
     assert_eq!(on_cursor_mon.target_work_area, Some(screen_b));
     assert_eq!(on_cursor_mon.scale, 1.0);
     assert_eq!(
@@ -407,7 +408,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
         Some((3840 + (1920 - 336) / 2, (1040 - 440) / 2))
     );
 
-    let on_current_mon = resolve_panel_placement_with_platform(
+    let (on_current_mon, _) = resolve_panel_placement_with_platform(
         &platform,
         WindowPopupPosition::ScreenCenter,
         false,
@@ -700,7 +701,7 @@ fn characterization_popup_position_modes_are_exhaustively_handled_by_placement_s
     for mode in WindowPopupPosition::ALL {
         for follow in [false, true] {
             for remembered in [None, Some((300, 200))] {
-                let placement = resolve_panel_placement_with_platform(
+                let (placement, _) = resolve_panel_placement_with_platform(
                     platform.as_ref(),
                     *mode,
                     follow,

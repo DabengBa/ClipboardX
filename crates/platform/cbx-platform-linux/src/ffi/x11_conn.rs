@@ -829,14 +829,18 @@ impl X11Conn {
     }
 
     pub(crate) fn resolve_main_window(&mut self) -> Option<c_ulong> {
+        self.resolve_main_geometry().map(|(win, _)| win)
+    }
+
+    pub(crate) fn resolve_main_geometry(&mut self) -> Option<(c_ulong, ScreenRect)> {
         let roles = global_window_roles();
         let raw = roles.main_handle_lock_free();
         if raw == 0 {
             return None;
         }
         let win = usize_to_ulong(raw);
-        if self.window_rect(win).is_some() {
-            Some(win)
+        if let Some(rect) = self.window_rect(win) {
+            Some((win, rect))
         } else {
             let _ = roles.unbind_role(WindowRole::Main, Some(raw));
             None

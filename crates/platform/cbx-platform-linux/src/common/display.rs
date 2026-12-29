@@ -6,7 +6,7 @@
 //! grids via `XGetImage` when an X11 connection is available.
 
 use cbx_domain::{ScreenPixelGrid, ScreenPoint, ScreenRect};
-use cbx_platform_shared::DisplayBackend;
+use cbx_platform_shared::{DisplayBackend, display::PopupWorkAreas};
 
 pub use crate::ffi::resolve_linux_monitor_work_areas;
 
@@ -54,14 +54,8 @@ mod imp {
         select_work_area_for_point(&areas, phys_x, phys_y)
     }
 
-    pub(super) fn main_window_monitor_work_area() -> Option<ScreenRect> {
-        with_own_x11_window(|conn| {
-            let win = conn.resolve_main_window()?;
-            let (l, t, r, b) = conn.window_rect(win)?;
-            let areas = conn.query_all_monitor_work_areas();
-            select_work_area_for_point(&areas, l + (r - l) / 2, t + (b - t) / 2)
-        })
-        .flatten()
+    pub(super) fn main_window_rect() -> Option<ScreenRect> {
+        with_own_x11_window(|conn| conn.resolve_main_geometry().map(|(_, rect)| rect)).flatten()
     }
 
     pub(super) fn supports_screen_color_picker() -> bool {
@@ -81,7 +75,32 @@ mod imp {
     }
 }
 
+fn main_area(rect: ScreenRect, areas: &[ScreenRect]) -> Option<ScreenRect> {
+    let (l, t, r, b) = rect;
+    cbx_domain::select_work_area_for_point(areas, l + (r - l) / 2, t + (b - t) / 2)
+}
+
+fn popup_areas(
+    all: Vec<ScreenRect>,
+    cursor: Option<ScreenPoint>,
+    main: Option<ScreenRect>,
+) -> PopupWorkAreas {
+    PopupWorkAreas {
+        cursor: cursor.and_then(|(x, y)| cbx_domain::select_work_area_for_point(&all, x, y)),
+        main: main.and_then(|rect| main_area(rect, &all)),
+        all,
+    }
+}
+
 impl DisplayBackend for LinuxDisplayBackend {
+    fn popup_work_areas(&self, cursor: Option<ScreenPoint>) -> PopupWorkAreas {
+        #[cfg(target_os = "linux")]
+        let main = imp::main_window_rect();
+        #[cfg(not(target_os = "linux"))]
+        let main = None;
+        popup_areas(self.all_monitor_work_areas(), cursor, main)
+    }
+
     fn cursor_screen_pos(&self) -> Option<ScreenPoint> {
         #[cfg(target_os = "linux")]
         {
@@ -96,7 +115,7 @@ impl DisplayBackend for LinuxDisplayBackend {
     fn main_window_monitor_work_area(&self) -> Option<ScreenRect> {
         #[cfg(target_os = "linux")]
         {
-            imp::main_window_monitor_work_area()
+            main_area(imp::main_window_rect()?, &imp::all_monitor_work_areas())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -161,6 +180,22 @@ mod tests {
     use cbx_domain::select_work_area_for_point;
 
     use super::*;
+
+    #[test]
+    fn popup_uses_one_topology_for_the_cursor_and_migration_source() {
+        let left = (-1920, 0, 0, 1040);
+        let right = (0, 0, 2560, 1400);
+        let rect = Some((-500, 0, 100, 300));
+        let areas = popup_areas(vec![left, right], Some((800, 300)), rect);
+        assert_eq!((areas.cursor, areas.main), (Some(right), Some(left)));
+        let unplugged = popup_areas(vec![right], Some((-300, 300)), rect);
+        assert_eq!(
+            (unplugged.cursor, unplugged.main),
+            (Some(right), Some(right))
+        );
+        let missing = popup_areas(Vec::new(), None, None);
+        assert_eq!((missing.cursor, missing.main), (None, None));
+    }
 
     #[test]
     fn resolves_multi_monitor_work_areas_with_ewmh_panel_insets_and_fallbacks() {

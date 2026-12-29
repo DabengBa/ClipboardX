@@ -140,7 +140,7 @@ impl AppWorkspaceView {
             from_x,
             from_y,
         ) = if !from_hover && cfg.portable.popup_position != WindowPopupPosition::AutoEdge {
-            let placement = resolve_panel_placement_with_platform(
+            let (placement, _) = resolve_panel_placement_with_platform(
                 platform.as_ref(),
                 cfg.portable.popup_position,
                 cfg.portable.follow_cursor_monitor,

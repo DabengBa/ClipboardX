@@ -449,7 +449,7 @@ impl ShellController {
             } else {
                 cfg.effective_slim_width()
             };
-            let placement = resolve_panel_placement_with_platform(
+            let (placement, _) = resolve_panel_placement_with_platform(
                 platform.as_ref(),
                 env.effective_popup_mode,
                 cfg.portable.follow_cursor_monitor,
@@ -682,7 +682,7 @@ impl ShellController {
         } else {
             latest_cfg.portable.popup_position
         };
-        let settled_placement = resolve_panel_placement_with_platform(
+        let (settled_placement, _) = resolve_panel_placement_with_platform(
             platform.as_ref(),
             post_open_mode,
             latest_cfg.portable.follow_cursor_monitor,
