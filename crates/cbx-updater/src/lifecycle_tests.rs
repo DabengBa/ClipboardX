@@ -346,6 +346,15 @@ fn counterexample_linux_tarball_install_selects_tarball_swap_and_replaces_the_bi
         "linux-x86_64"
     );
 
+    assert_eq!(
+        crate::release_asset_platform_key("linux-aarch64", SelfUpdateStrategy::LinuxTarballSwap),
+        "linux-aarch64-tarball"
+    );
+    assert_eq!(
+        crate::release_asset_platform_key("linux-aarch64", SelfUpdateStrategy::LinuxAppImageSwap),
+        "linux-aarch64"
+    );
+
     let stage_dir = root.join("staged-tar-0.9.0");
     assert!(fs::create_dir_all(&stage_dir).is_ok());
     let staged_bin = stage_dir.join("clipboardx");

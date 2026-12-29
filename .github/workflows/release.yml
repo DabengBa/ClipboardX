@@ -22,7 +22,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          REQUIRED=("ubuntu-latest" "windows-latest" "macos-15")
+          REQUIRED=("ubuntu-latest" "ubuntu-24.04-arm" "windows-latest" "macos-15")
           RUN_IDS=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&per_page=10" \
             --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id')
           for run_id in $RUN_IDS; do
@@ -70,6 +70,15 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             bin: clipboardx
+            arch: x86_64
+            tool_sha: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+            runtime_sha: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            bin: clipboardx
+            arch: aarch64
+            tool_sha: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+            runtime_sha: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +88,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri \
+            binutils file xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri \
             libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-6 libx11-xcb1 libwayland-client0 \
             libxtst6 libfontconfig1 libfreetype6
 
@@ -87,7 +96,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v3-linux-glibc235-release
+          prefix-key: v3-linux-glibc235-release-${{ matrix.target }}
           key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
@@ -102,7 +111,9 @@ jobs:
         env:
           CBX_LINUX_BUILD_IMAGE: clipboardx-linux-glibc235:release
         run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
           bash ./tools/linux-build/build-in-container.sh release
+          python3 ./tools/linux-build/verify-linux-assets.py --arch "${{ matrix.arch }}" --binary ./target/release/clipboardx
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
             ./target/release/${{ matrix.bin }}
           image_id="$(docker image inspect --format '{{.Id}}' "$CBX_LINUX_BUILD_IMAGE")"
@@ -246,13 +257,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
-          # Transition: v0.8.24 tarball installs update through an updater that requires a
-          # `clipboardx-daemon` entry, so the first single-binary release also ships a copy of
-          # `clipboardx` under that name. The architecture axiom
-          # `tarball_daemon_compat_copy_ships_in_one_release_only` fails once the version moves
-          # past that release; then delete the copy and this comment.
-          cp target/release/${{ matrix.bin }} target/release/clipboardx-daemon
-          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }} clipboardx-daemon
+          tar -C target/release -czf dist/clipboardx-${{ matrix.target }}.tar.gz ${{ matrix.bin }}
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
           chmod +x AppDir/usr/bin/clipboardx
 
@@ -308,17 +313,14 @@ jobs:
           EOF
           chmod +x AppDir/AppRun
 
-          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
-          APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-          RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
-          RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
-
-          curl -f -L -o appimagetool "$APPIMAGETOOL_URL"
-          echo "${APPIMAGETOOL_SHA256}  appimagetool" | sha256sum -c -
-          curl -f -L -o runtime-x86_64 "$RUNTIME_URL"
-          echo "${RUNTIME_SHA256}  runtime-x86_64" | sha256sum -c -
+          arch="${{ matrix.arch }}"
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage"
+          echo "${{ matrix.tool_sha }}  appimagetool" | sha256sum -c -
+          curl -fsSL -o runtime "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch"
+          echo "${{ matrix.runtime_sha }}  runtime" | sha256sum -c -
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run --runtime-file ./runtime-x86_64 AppDir dist/clipboardx-linux-x86_64.AppImage
+          ARCH="$arch" ./appimagetool --appimage-extract-and-run --runtime-file ./runtime AppDir "dist/clipboardx-${{ matrix.target }}.AppImage"
+          python3 ./tools/linux-build/verify-linux-assets.py --arch "$arch" --binary ./target/release/clipboardx --dist dist
 
       - name: Verify Linux AppImage on GLIBC 2.35
         if: runner.os == 'Linux'
@@ -328,7 +330,7 @@ jobs:
           docker run --rm --network none --user "$(id -u):$(id -g)" \
             -v "$PWD:/workspace:ro" "$CBX_LINUX_BASELINE_IMAGE" \
             bash /workspace/tools/linux-build/appimage-baseline.sh verify \
-            /workspace/dist/clipboardx-linux-x86_64.AppImage /workspace/target/release/${{ matrix.bin }}
+            /workspace/dist/clipboardx-${{ matrix.target }}.AppImage /workspace/target/release/${{ matrix.bin }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -382,8 +384,8 @@ jobs:
           CLIPBOARDX_RELEASE_SIGNING_KEY: ${{ secrets.CLIPBOARDX_RELEASE_SIGNING_KEY }}
         run: |
           if [ -z "${CLIPBOARDX_RELEASE_SIGNING_KEY:-}" ]; then
-            echo "CLIPBOARDX_RELEASE_SIGNING_KEY secret is not configured; skipping signed manifest."
-            exit 0
+            echo "::error::Missing release signing key"
+            exit 1
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
@@ -393,6 +395,9 @@ jobs:
             "artifacts" \
             "$PUBLISHED_AT" \
             "$MANIFEST_NOTES"
+
+      - name: Check both Linux architectures in the signed manifest
+        run: python3 ./tools/linux-build/verify-linux-assets.py --manifest artifacts/clipboardx-manifest.json
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

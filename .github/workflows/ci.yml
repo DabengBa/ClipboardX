@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +39,12 @@ jobs:
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxtst-dev \
             mold xvfb xauth x11-xkb-utils weston mesa-vulkan-drivers dbus-x11
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          case "$(uname -m)" in
+            x86_64) triple=X86_64 ;;
+            aarch64) triple=AARCH64 ;;
+            *) exit 1 ;;
+          esac
+          echo "CARGO_TARGET_${triple}_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -48,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v3-linux-glibc235-ci-profile
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
       - name: Format gate
@@ -73,6 +78,8 @@ jobs:
       - name: Verify Linux GLIBC compatibility ceiling (<= 2.35)
         if: runner.os == 'Linux'
         run: |
+          python3 ./tools/linux-build/verify-linux-assets.py --self-test
+          python3 ./tools/linux-build/verify-linux-assets.py --arch "$(uname -m)" --binary ./target/linux-compat/ci/clipboardx
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
             ./target/linux-compat/ci/clipboardx
 
