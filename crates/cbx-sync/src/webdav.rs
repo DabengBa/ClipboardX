@@ -5,17 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use ureq::Agent;
-use ureq::Proxy;
-use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 use crate::error::SyncError;
 use crate::webdav_body::{
     MAX_WEBDAV_MANIFEST_BYTES, MAX_WEBDAV_OBJECT_BYTES, check_body_size, read_bounded_body,
+};
+use crate::webdav_redirect::{
+    MAX_WEBDAV_GET_REDIRECTS, WebDavOrigin, build_webdav_agent, build_webdav_redirect_agent,
+    is_private_or_loopback_endpoint, is_redirect_status, resolve_webdav_agent_policy,
+    validate_redirect_hop,
 };
 pub use crate::webdav_xml::{extract_webdav_propfind_entries, extract_webdav_propfind_filenames};
 
@@ -23,10 +25,6 @@ pub use crate::webdav_xml::{extract_webdav_propfind_entries, extract_webdav_prop
 mod registry;
 pub(crate) use registry::strong_etag;
 pub use registry::{RegistryCondition, RegistryWrite};
-
-const WEBDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WEBDAV_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
-const WEBDAV_USER_AGENT: &str = "ClipboardX-Sync/1.0";
 
 const PROPFIND_NODE_META_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
 const DEFAULT_RATE_LIMIT_RETRY_SECS: u64 = 60;
@@ -653,12 +651,15 @@ impl SyncTransport for InMemorySyncTransport {
 /// and self-hosted Nginx/Apache WebDAV servers.
 pub struct WebDavTransport {
     base_endpoint: String,
+    initial_origin: WebDavOrigin,
+    initial_https_only: bool,
     remote_root: String,
     watermark_scope: String,
     auth_header: Zeroizing<String>,
     registry_preconditions: Mutex<Option<bool>>,
     shutdown: Option<Arc<AtomicBool>>,
     agent: Agent,
+    redirect_agent: Agent,
 }
 
 impl WebDavTransport {
@@ -708,19 +709,25 @@ impl WebDavTransport {
 
         // Loopback endpoints connect directly; all other endpoints strictly honor configured proxy
         // policy without silent direct-connection fallback that could leak Basic credentials.
-        // Redirects are disabled globally and HTTPS endpoints enforce `https_only(true)` so a
-        // server cannot downgrade `https://` to plaintext `http://` or pivot into SSRF targets.
+        // Automatic redirects stay disabled on the primary agent so non-GET methods never follow
+        // redirects; `GET` downloads follow only explicitly validated hops, stripping credentials
+        // and enforcing HTTPS + public-IP SSRF checks on cross-origin targets.
+        let initial_origin = WebDavOrigin::parse(trimmed_url)?;
         let policy = resolve_webdav_agent_policy(&lower_url);
         let agent = build_webdav_agent(policy);
+        let redirect_agent = build_webdav_redirect_agent();
 
         Ok(Self {
             base_endpoint: trimmed_url.to_owned(),
+            initial_origin,
+            initial_https_only: policy.https_only,
             remote_root,
             watermark_scope,
             auth_header,
             registry_preconditions: Mutex::new(None),
             shutdown: None,
             agent,
+            redirect_agent,
         })
     }
 
@@ -730,14 +737,19 @@ impl WebDavTransport {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_redirect_agent_for_test(&mut self, agent: Agent) {
+        self.redirect_agent = agent;
+    }
+
     /// Verifies WebDAV reachability, authentication credentials, and collection creation permission.
     pub fn test_connection(&self) -> Result<(), SyncError> {
         self.ensure_dir("")?;
         let _ = self.exists("repo_meta.json")?;
         // A real write probe (not just MKCOL/HEAD) catches read-only credentials that return
         // 405/501 on MKCOL but 401/403 on the first upload.
-        // A collection can allow HEAD and PUT while redirecting downloads elsewhere.
-        // Exercise the same bounded read as sync without following redirects.
+        // Exercise the exact same bounded GET read path as sync (including controlled GET
+        // redirects for object-storage/CDN WebDAV providers) and verify payload round-trip.
         let probe_name = format!(".clipboardx-write-probe-{:032x}", rand::random::<u128>());
         let payload = b"clipboardx-write-probe";
         self.put_bytes(&probe_name, payload)?;
@@ -822,6 +834,33 @@ impl WebDavTransport {
             _ if method == "PUT" => SyncError::RemoteWriteUnknown,
             ureq::Error::Timeout(_) => SyncError::RemoteTimeout,
             _ => SyncError::Transport(format!("WebDAV {op} request failed")),
+        })
+    }
+
+    fn execute_redirect_get_request(
+        &self,
+        url: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>, SyncError> {
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(SyncError::Transport(
+                "WebDAV synchronization is shutting down".to_owned(),
+            ));
+        }
+        let req = ureq::http::Request::builder()
+            .method("GET")
+            .uri(url)
+            .body(&[][..])
+            .map_err(|_| SyncError::Transport("cannot build WebDAV GET redirect request".into()))?;
+        self.redirect_agent.run(req).map_err(|error| match error {
+            ureq::Error::Timeout(_) => SyncError::RemoteTimeout,
+            ureq::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
+                SyncError::Transport("WebDAV GET redirect target blocked by SSRF policy".to_owned())
+            }
+            _ => SyncError::Transport("WebDAV GET redirect request failed".to_owned()),
         })
     }
 
@@ -982,47 +1021,105 @@ impl SyncTransport for WebDavTransport {
     ) -> Result<ConditionalGetResult, SyncError> {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
-        let url = self.build_url(&segments, false);
+        let mut current_url = self.build_url(&segments, false);
         let mut extra = Vec::with_capacity(1);
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
             extra.push(("If-None-Match", etag));
         }
-        let resp = self.execute_webdav_request("GET", "GET", &url, &extra, &[])?;
+        // Monotonic ratchet: once any hop leaves the WebDAV origin, credentials and conditional
+        // validators remain stripped for the rest of the redirect chain.
+        let mut send_auth = true;
+        let mut origin_etag: Option<String> = None;
+        let mut origin_last_modified: Option<String> = None;
 
-        let status = resp.status().as_u16();
-        let etag = resp
-            .headers()
-            .get("ETag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let last_modified = resp
-            .headers()
-            .get("Last-Modified")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        for hop in 0..=MAX_WEBDAV_GET_REDIRECTS {
+            let resp = if send_auth {
+                self.execute_webdav_request("GET", "GET", &current_url, &extra, &[])?
+            } else {
+                self.execute_redirect_get_request(&current_url)?
+            };
 
-        match status {
-            200..=299 => {
-                let declared_length = response_content_length(resp.headers());
-                let bytes = read_bounded_body(
-                    resp.into_body().into_reader(),
-                    declared_length,
-                    max_bytes.min(MAX_WEBDAV_OBJECT_BYTES),
-                )?;
-                let content_length = Some(bytes.len() as u64);
-                Ok(ConditionalGetResult::Found {
-                    bytes,
-                    etag,
-                    last_modified,
-                    content_length,
-                })
+            let status = resp.status().as_u16();
+            let etag = resp
+                .headers()
+                .get("ETag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let last_modified = resp
+                .headers()
+                .get("Last-Modified")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
+            match status {
+                200..=299 => {
+                    let declared_length = response_content_length(resp.headers());
+                    let bytes = read_bounded_body(
+                        resp.into_body().into_reader(),
+                        declared_length,
+                        max_bytes.min(MAX_WEBDAV_OBJECT_BYTES),
+                    )?;
+                    let content_length = Some(bytes.len() as u64);
+                    return Ok(ConditionalGetResult::Found {
+                        bytes,
+                        etag: etag.or(origin_etag),
+                        last_modified: last_modified.or(origin_last_modified),
+                        content_length,
+                    });
+                }
+                304 => return Ok(ConditionalGetResult::NotModified),
+                404 => return Ok(ConditionalGetResult::NotFound),
+                code if is_redirect_status(code) => {
+                    if hop >= MAX_WEBDAV_GET_REDIRECTS {
+                        return Err(SyncError::Transport(
+                            "WebDAV GET exceeded maximum redirect hops".to_owned(),
+                        ));
+                    }
+                    if hop == 0 {
+                        origin_etag = etag;
+                        origin_last_modified = last_modified;
+                    }
+                    let location = resp
+                        .headers()
+                        .get("Location")
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            SyncError::Transport(format!(
+                                "GET redirect HTTP {code} missing Location header"
+                            ))
+                        })?;
+                    let step = match validate_redirect_hop(
+                        &self.initial_origin,
+                        &current_url,
+                        location,
+                        self.initial_https_only,
+                    ) {
+                        Ok(step) => step,
+                        Err(err) => {
+                            tracing::warn!(
+                                status = code,
+                                hop = hop + 1,
+                                "WebDAV GET redirect rejected by security policy"
+                            );
+                            return Err(err);
+                        }
+                    };
+                    drop(resp);
+                    send_auth &= step.same_origin;
+                    if !send_auth {
+                        extra.clear();
+                    }
+                    current_url = step.next_url;
+                }
+                other => return Err(Self::map_webdav_error_status("GET", other, resp.headers())),
             }
-            304 => Ok(ConditionalGetResult::NotModified),
-            404 => Ok(ConditionalGetResult::NotFound),
-            other => Err(Self::map_webdav_error_status("GET", other, resp.headers())),
         }
+
+        Err(SyncError::Transport(
+            "WebDAV GET exceeded maximum redirect hops".to_owned(),
+        ))
     }
 
     fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError> {
@@ -1144,98 +1241,6 @@ impl SyncTransport for WebDavTransport {
 
 fn response_content_length(headers: &ureq::http::HeaderMap) -> Option<u64> {
     headers.get("Content-Length")?.to_str().ok()?.parse().ok()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WebDavAgentPolicy {
-    use_env_proxy: bool,
-    https_only: bool,
-    max_redirects: u32,
-}
-
-fn resolve_webdav_agent_policy(lower_url: &str) -> WebDavAgentPolicy {
-    WebDavAgentPolicy {
-        use_env_proxy: !is_loopback_endpoint(lower_url),
-        https_only: lower_url.starts_with("https://"),
-        max_redirects: 0,
-    }
-}
-
-fn build_webdav_agent(policy: WebDavAgentPolicy) -> Agent {
-    let tls_config = TlsConfig::builder()
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    let proxy = if policy.use_env_proxy {
-        Proxy::try_from_env()
-    } else {
-        None
-    };
-
-    Agent::config_builder()
-        .https_only(policy.https_only)
-        .max_redirects(policy.max_redirects)
-        .http_status_as_error(false)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(WEBDAV_CONNECT_TIMEOUT))
-        .timeout_global(Some(WEBDAV_GLOBAL_TIMEOUT))
-        .user_agent(WEBDAV_USER_AGENT)
-        .tls_config(tls_config)
-        .proxy(proxy)
-        .build()
-        .into()
-}
-
-fn extract_endpoint_host(lower_url: &str) -> &str {
-    let after_scheme = lower_url
-        .strip_prefix("http://")
-        .or_else(|| lower_url.strip_prefix("https://"))
-        .unwrap_or(lower_url);
-    let authority = after_scheme.split('/').next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, right)| right);
-    if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    }
-}
-
-fn is_loopback_endpoint(lower_url: &str) -> bool {
-    let host = extract_endpoint_host(lower_url);
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
-fn is_private_or_loopback_endpoint(lower_url: &str) -> bool {
-    let host = extract_endpoint_host(lower_url);
-    if host.is_empty() {
-        return false;
-    }
-    if matches!(host, "localhost")
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".lan")
-        || host.ends_with(".internal")
-        || (!host.contains('.') && !host.contains(':'))
-    {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                let oct = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || (oct[0] == 100 && (64..=127).contains(&oct[1]))
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
-            }
-        };
-    }
-    false
 }
 
 fn percent_encode_path_segment(segment: &str) -> String {

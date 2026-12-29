@@ -478,7 +478,10 @@ fn connection_probe_rejects_redirected_reads_and_removes_probe() -> TestResult {
         "redirect-reads",
     )?;
     let result = client.test_connection();
-    assert!(matches!(result, Err(SyncError::Transport(ref msg)) if msg.contains("302")));
+    assert!(
+        matches!(result, Err(SyncError::Transport(ref msg)) if msg.contains("redirect")),
+        "expected blocked redirect error, got {result:?}"
+    );
     assert!(server.all_files()?.is_empty());
     Ok(())
 }

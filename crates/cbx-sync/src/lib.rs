@@ -18,6 +18,7 @@ pub mod qr;
 pub mod status;
 pub mod webdav;
 mod webdav_body;
+mod webdav_redirect;
 mod webdav_xml;
 
 pub use cache::{

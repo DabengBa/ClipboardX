@@ -294,7 +294,7 @@ fn handle_webdav_request(
         }
         "GET" if clean_path.contains("/redirect-reads/") => {
             let _ = stream.write_all(
-                b"HTTP/1.1 302 Found\r\nLocation: /storage/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/storage/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         }
         "GET" => {
