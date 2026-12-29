@@ -133,6 +133,27 @@ pub(crate) struct CapturedClipIntent {
     pub(crate) precondition: cbx_domain::ActivationPrecondition,
 }
 
+#[derive(Clone, Copy)]
+enum FirstScreenTarget {
+    Selection,
+    Slot(usize),
+}
+
+impl FirstScreenTarget {
+    fn index(self, selected: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Selection => selected,
+            Self::Slot(index) => Some(index),
+        }
+    }
+}
+
+struct PendingActivation {
+    intent: CapturedClipIntent,
+    target: FirstScreenTarget,
+    started: std::time::Instant,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RowIconDragState {
     pub(crate) item_id: ClipItemId,
@@ -339,7 +360,7 @@ pub struct HistoryPanel {
     pub(crate) active_index: Option<usize>,
     pub(crate) pointer_hovered_index: Option<usize>,
     pub(crate) hover_deadzone: PointerDeadzoneGuard,
-    pending_enter: Option<(CapturedClipIntent, std::time::Instant)>,
+    pending_activation: Option<PendingActivation>,
     pub(crate) pressed_clip_intent: Option<CapturedClipIntent>,
     pub(crate) multi_selection: MultiSelection,
     pub(crate) undo_stack: HistoryUndo,
@@ -625,7 +646,7 @@ impl HistoryPanel {
             active_index: None,
             pointer_hovered_index: None,
             hover_deadzone: PointerDeadzoneGuard::new(),
-            pending_enter: None,
+            pending_activation: None,
             pressed_clip_intent: None,
             multi_selection: MultiSelection::new(),
             undo_stack: HistoryUndo::new(),
@@ -828,7 +849,7 @@ impl HistoryPanel {
     /// Closes transient overlay popovers, clears multi-selection when the panel is unpinned, and
     /// zeroizes any revealed vault secret when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        self.pending_enter = None;
+        self.pending_activation = None;
         let clear_batch = !self.window_pinned;
         let stopped_lan_drop = self.stop_lan_drop_server();
         let had = stopped_lan_drop

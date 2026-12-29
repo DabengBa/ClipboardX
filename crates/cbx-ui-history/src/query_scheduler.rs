@@ -5,6 +5,8 @@
 //! and surfaces enqueue rejections separately from storage/compute failures without any
 //! `sync_barrier()` or `Result::or` error coalescing.
 
+mod activation;
+
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -348,51 +350,6 @@ impl Drop for SingleFlightQueryCoordinator {
 }
 
 impl HistoryPanel {
-    /// Bind a plain Enter to the exact row and query already being confirmed.
-    /// Never execute against a provisional projection or transfer the key to a newer query.
-    pub(super) fn defer_first_screen_enter(&mut self) -> bool {
-        let q = &self.query_coordinator;
-        let Some(dispatch) = &q.in_flight else {
-            return false;
-        };
-        let filter = self.current_view_filter();
-        if !q.is_provisional()
-            || !matches!(self.active_overlay(), crate::ActiveOverlay::None)
-            || q.latest_pending.is_some()
-            || !self.first_screen_confirmed
-            || self.pending_search_query.is_some()
-            || self.list_query_error.is_some()
-            || self.is_dual_batch_mode()
-            || filter.active_tab != FilterTab::All
-            || filter.active_group_id.is_some()
-            || !filter.search_query.is_empty()
-            || dispatch.request.filter != filter
-            || self.pressed_clip_intent.is_some()
-        {
-            return false;
-        }
-        let Some(RowEntry::Clip(row)) = self.active_index.and_then(|i| self.rows.get(i)) else {
-            return false;
-        };
-        let Some(target) = self.ports.capture().current_foreground_target() else {
-            return false;
-        };
-        let (dataset_epoch, vault_epoch, privacy_epoch) = q.applied_epochs();
-        let intent = crate::CapturedClipIntent {
-            view_id: q.view_id(),
-            query_gen: dispatch.request.query_gen,
-            version: cbx_domain::ClipVersionFingerprint::from_summary(row),
-            precondition: cbx_domain::ActivationPrecondition {
-                dataset_epoch,
-                vault_epoch,
-                privacy_epoch,
-                expected_foreground: Some(target),
-            },
-        };
-        self.pending_enter = Some((intent, std::time::Instant::now()));
-        true
-    }
-
     /// Builds the full normalized [`ViewFilterState`] representing this panel's current query.
     pub(crate) fn current_view_filter(&self) -> ViewFilterState {
         ViewFilterState {
@@ -471,7 +428,7 @@ impl HistoryPanel {
         // Preserve the bound generation when a passive refresh repeats the same request.
         // A new filter, epoch, anchor or explicit scroll reset still supersedes it.
         let q = &self.query_coordinator;
-        if let Some((intent, _)) = &self.pending_enter
+        if let Some(crate::PendingActivation { intent, .. }) = &self.pending_activation
             && let Some(active) = &q.in_flight
             && intent.query_gen == active.request.query_gen
             && q.latest_pending.is_none()
@@ -486,7 +443,7 @@ impl HistoryPanel {
         {
             return;
         }
-        self.pending_enter = None;
+        self.pending_activation = None;
         if let Some(dispatch) = self.query_coordinator.submit(
             filter,
             live_epochs,
@@ -619,8 +576,9 @@ impl HistoryPanel {
         center_on_anchor: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let pending = self.pending_enter.take().filter(|(intent, _)| {
-            intent.query_gen == query_gen && self.active_index.is_some_and(|i| {
+        let pending = self.pending_activation.take().filter(|pending| {
+            let intent = &pending.intent;
+            intent.query_gen == query_gen && pending.target.index(self.active_index).is_some_and(|i| {
                 matches!(self.rows.get(i), Some(RowEntry::Clip(row)) if intent.version.matches_summary(row))
             })
         });
@@ -652,16 +610,9 @@ impl HistoryPanel {
         self.apply_query_decision(decision, reset_scroll, anchor, center_on_anchor, cx);
         if confirmed
             && next_dispatch.is_none()
-            && let Some((intent, started)) = pending
-            && started.elapsed() < std::time::Duration::from_millis(500)
-            && matches!(self.active_overlay(), crate::ActiveOverlay::None)
-            && self.pressed_clip_intent.is_none()
-            && !self.has_active_ime_composition(cx)
-            && !self.is_dual_batch_mode()
-            && let Some(RowEntry::Clip(row)) = self.active_index.and_then(|i| self.rows.get(i))
-            && self.capture_clip_intent_for_id(row.id).as_ref() == Some(&intent)
+            && let Some(pending) = pending
         {
-            let _ = self.activate_captured_clip_intent(intent, false, None, false, cx);
+            self.confirm_first_screen_activation(pending, cx);
         }
 
         if let Some(next) = next_dispatch {

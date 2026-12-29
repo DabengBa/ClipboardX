@@ -147,7 +147,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.pending_enter = None;
+        self.pending_activation = None;
         let input = self.search_input.read(cx);
         let text = input.value().to_string();
         // A key packet can precede the committed edit (for example, WM_CHAR on Windows).
@@ -512,13 +512,16 @@ impl HistoryPanel {
     }
 
     pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
-        self.flush_pending_search(cx);
-        if !self.is_query_settled_for_activation() {
-            return;
-        }
         let Some(idx) = one_based_slot.checked_sub(1) else {
             return;
         };
+        self.flush_pending_search(cx);
+        if !self.is_query_settled_for_activation() {
+            if !self.has_active_ime_composition(cx) {
+                self.defer_first_screen_activation(crate::FirstScreenTarget::Slot(idx));
+            }
+            return;
+        }
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
@@ -847,11 +850,21 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.focused_search_first_key = None;
-        if self.pending_enter.is_some() && ev.is_held && ev.keystroke.key == "enter" {
+        if ev.is_held
+            && self
+                .pending_activation
+                .as_ref()
+                .is_some_and(|pending| match pending.target {
+                    crate::FirstScreenTarget::Selection => ev.keystroke.key == "enter",
+                    crate::FirstScreenTarget::Slot(index) => {
+                        ev.keystroke.key.parse::<usize>().ok() == index.checked_add(1)
+                    }
+                })
+        {
             cx.stop_propagation();
             return;
         }
-        self.pending_enter = None;
+        self.pending_activation = None;
         if self.has_active_ime_composition(cx) {
             return;
         }
@@ -958,7 +971,7 @@ impl HistoryPanel {
             && !secondary
             && !mods.shift
             && !mods.alt
-            && self.defer_first_screen_enter()
+            && self.defer_first_screen_activation(crate::FirstScreenTarget::Selection)
         {
             cx.stop_propagation();
             return;

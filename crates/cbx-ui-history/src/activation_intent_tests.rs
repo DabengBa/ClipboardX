@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn first_screen_enter_revalidates_target_selection_deadline_and_visibility(
+    fn first_screen_enter_and_slot_revalidate_target_selection_deadline_and_visibility(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let _lock = acquire_headless_ui_test_lock();
@@ -531,6 +531,11 @@ mod tests {
         );
         vcx.run_until_parked();
         for case in [
+            "slot",
+            "slot-changed",
+            "slot-reordered",
+            "slot-timeout",
+            "slot-hidden",
             "hidden",
             "changed",
             "timeout",
@@ -558,17 +563,27 @@ mod tests {
                         .expect("single flight")
                         .request;
                     checked_calls.lock().expect("trace").clear();
-                    assert!(p.defer_first_screen_enter());
+                    let slot = case.starts_with("slot");
+                    let expected = match &p.rows[usize::from(slot)] {
+                        crate::RowEntry::Clip(row) => row.id,
+                        _ => unreachable!(),
+                    };
+                    if slot {
+                        p.activate_slot(2, cx);
+                    } else {
+                        assert!(p.defer_first_screen_activation(crate::FirstScreenTarget::Selection));
+                    }
                     assert!(checked_calls.lock().expect("trace").is_empty());
                     match case {
-                        "hidden" => {
+                        "hidden" | "slot-hidden" => {
                             p.dismiss_transient_popovers(cx);
                         }
-                        "changed" => {
+                        "slot-reordered" => Rc::make_mut(&mut p.rows).swap(0, 1),
+                        "changed" | "slot-changed" => {
                             *target.lock().expect("target") = Some(ForegroundWindowToken(1002))
                         }
-                        "timeout" => {
-                            p.pending_enter.as_mut().expect("enter").1 -= Duration::from_secs(1)
+                        "timeout" | "slot-timeout" => {
+                            p.pending_activation.as_mut().expect("activation").started -= Duration::from_secs(1)
                         }
                         "moved" => p.select_index(1, cx),
                         "overlay" => p.confirm_clear_open = true,
@@ -578,7 +593,7 @@ mod tests {
                                 refresh.search_query = "older".into();
                             }
                             p.enqueue_single_flight_query(cx, refresh, epochs, false, None, false);
-                            assert_eq!(p.pending_enter.is_some(), case == "valid");
+                            assert_eq!(p.pending_activation.is_some(), case == "valid");
                         }
                         _ => {}
                     }
@@ -586,12 +601,13 @@ mod tests {
                     let response = p.ports.query().execute_query(query);
                     p.finish_query_dispatch(gen_id, response, true, None, false, cx);
                     p.confirm_clear_open = false;
-                    assert!(p.pending_enter.is_none());
-                    assert_eq!(
-                        checked_calls.lock().expect("trace").len(),
-                        usize::from(case == "valid"),
-                        "{case}"
-                    );
+                    assert!(p.pending_activation.is_none());
+                    let calls = checked_calls.lock().expect("trace");
+                    if matches!(case, "valid" | "slot") {
+                        assert!(matches!(&calls[..], [(CheckedActivationKind::Clip { version, .. }, _)] if version.id == expected), "{case}");
+                    } else {
+                        assert!(calls.is_empty(), "{case}");
+                    }
                 });
             });
         }

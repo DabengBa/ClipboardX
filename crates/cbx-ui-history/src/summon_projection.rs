@@ -41,7 +41,7 @@ impl HistoryPanel {
         allow_provisional_first_screen: bool,
     ) {
         let prev_scroll = self.list_state.logical_scroll_top();
-        self.pending_enter = None;
+        self.pending_activation = None;
         let cfg = self.ports.config().snapshot_config();
         let full_filter = self.current_view_filter();
         let tab = full_filter.active_tab;
