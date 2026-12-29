@@ -59,6 +59,7 @@
 | Linux X11 像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` + `crates/platform/cbx-platform-linux/src/ffi/x11_pixel_sampler.rs` |
 | Linux X11 错误隔离、剪贴板读写与 `INCR` 增量传输 | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `crates/platform/cbx-platform-linux/src/ffi/{x11,x11_conn,x11_clipboard,x11_incr}.rs` |
 | Linux X11 粘贴注入、XDND 拖拽、焦点与窗口 | `crates/platform/cbx-platform-linux/src/x11/{input,drag,focus,window}.rs` |
+| Linux X11 全局快捷键、按键重复与订阅销毁 | `crates/platform/cbx-platform-linux/src/x11/input/hotkeys.rs` 独占 X11 连接，按可读事件唤醒。按下前为配对松开保留队列容量，退出时通过控制套接字停止并回收线程。 |
 | Linux Wayland 原生 Data-Control、GNOME 伴生桥与 Portal Clipboard | `crates/platform/cbx-platform-linux/src/wayland/{clipboard,window}.rs` + `crates/platform/cbx-platform-linux/src/ffi/{wayland_wire,wayland_data_control,wayland_data_control_pipe_io,unix_ancillary,gnome_extension,gnome_bridge,portal_clipboard,wl_cli}.rs` |
 | Linux Wayland Portal `GlobalShortcuts`、`RemoteDesktop`、`EIS` 直贴与拖拽降级 | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` + `crates/platform/cbx-platform-linux/src/ffi/{eis,eis_wire,eis_keymap,unix_ancillary,portal,portal_remote_desktop}.rs` |
 | Linux 系统整合（Portal 注册、GNOME 扩展、密钥策略、GPU 亲和） | `crates/platform/cbx-platform-linux/src/common/system.rs` |

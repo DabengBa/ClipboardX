@@ -1,4 +1,4 @@
-//! Linux X11 [`InputBackend`] implementation (`XTestFakeKeyEvent`, `XQueryKeymap`, `XQueryPointer`, `global-hotkey`).
+//! Linux X11 [`InputBackend`] implementation (`XTestFakeKeyEvent`, `XQueryKeymap`, `XQueryPointer`, passive key grabs).
 
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -153,85 +153,21 @@ impl LinuxX11InputBackend {
 }
 
 #[cfg(target_os = "linux")]
-mod imp {
-    use cbx_platform_shared::input::TimedHotkey;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::thread;
+mod hotkeys;
 
-    use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{
+        X11PasteKeycodes, execute_x11_paste_sequence_with, resolve_v_keycode,
+        x11_pointer_mask_matches_trigger,
+    };
+    use crate::ffi::x11::{BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK, u64_to_ulong, with_x11};
+    use cbx_domain::{MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
-        CanonicalKey, GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HotkeyRegistrationIssueCallback,
-        HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R,
-        XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R, parse_hotkey_spec,
-        plan_and_register_global_hotkeys, resolve_hotkey_event,
+        CanonicalKey, PasteShortcut, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L,
+        XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R, parse_hotkey_spec,
         should_use_linux_wayland_backends_from_process, x11_keysym_for_key,
     };
-    use crossbeam_channel::{Receiver, Sender};
-    use global_hotkey::hotkey::HotKey;
-    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-
-    use super::{
-        HotkeyDispatchGenerationGuard, X11PasteKeycodes, execute_x11_paste_sequence_with,
-        resolve_v_keycode, x11_pointer_mask_matches_trigger,
-    };
-    use crate::ffi::x11::{
-        BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK, init_x11_threads_if_available, u64_to_ulong,
-        with_x11,
-    };
-
-    type X11HotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
-
-    struct ActiveX11HotkeySink {
-        generation: u64,
-        bindings: Vec<(u32, HotkeyEventKind)>,
-        tx: Sender<TimedHotkey>,
-        wakeup: X11HotkeyWakeupSlot,
-    }
-
-    static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
-    static ACTIVE_HOTKEY_GEN: AtomicU64 = AtomicU64::new(0);
-    static NEXT_HOTKEY_GEN: AtomicU64 = AtomicU64::new(1);
-    static ACTIVE_X11_HOTKEY_SINK: Mutex<Option<ActiveX11HotkeySink>> = Mutex::new(None);
-    static X11_HOTKEY_RELAY_INIT: OnceLock<()> = OnceLock::new();
-    static X11_HOTKEY_RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-    fn ensure_x11_hotkey_relay_thread() -> bool {
-        X11_HOTKEY_RELAY_INIT.get_or_init(|| {
-            if thread::Builder::new()
-                .name("cbx-x11-hotkey-relay".to_owned())
-                .spawn(|| {
-                    let receiver = GlobalHotKeyEvent::receiver();
-                    while let Ok(ev) = receiver.recv() {
-                        let wakeup_cb = ACTIVE_X11_HOTKEY_SINK.lock().ok().and_then(|slot| {
-                            let sink = slot.as_ref()?;
-                            if ACTIVE_HOTKEY_GEN.load(Ordering::Acquire) != sink.generation {
-                                return None;
-                            }
-                            let mapped =
-                                match (ev.state, resolve_hotkey_event(&sink.bindings, ev.id)?) {
-                                    (HotKeyState::Pressed, kind) => kind,
-                                    (
-                                        HotKeyState::Released,
-                                        HotkeyEventKind::TogglePanelPressed,
-                                    ) => HotkeyEventKind::TogglePanelReleased,
-                                    (HotKeyState::Released, _) => return None,
-                                };
-                            let _ = sink.tx.try_send(TimedHotkey::observed(mapped));
-                            sink.wakeup.lock().ok().and_then(|w| w.clone())
-                        });
-                        if let Some(cb) = wakeup_cb {
-                            cb();
-                        }
-                    }
-                })
-                .is_ok()
-            {
-                X11_HOTKEY_RELAY_ACTIVE.store(true, Ordering::Release);
-            }
-        });
-        X11_HOTKEY_RELAY_ACTIVE.load(Ordering::Acquire)
-    }
 
     pub(super) fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
         let Some(parsed) = parse_hotkey_spec(hotkey_spec) else {
@@ -480,118 +416,6 @@ mod imp {
             ))
         }))
     }
-
-    struct X11HotkeySubscription {
-        manager: GlobalHotKeyManager,
-        rx: Receiver<TimedHotkey>,
-        wakeup: X11HotkeyWakeupSlot,
-        relay_active: bool,
-        bindings: Vec<(u32, HotkeyEventKind)>,
-        registered: Vec<HotKey>,
-        guard: HotkeyDispatchGenerationGuard<'static>,
-    }
-
-    impl HotkeySubscription for X11HotkeySubscription {
-        fn poll_event(&self) -> Option<TimedHotkey> {
-            if !self.guard.is_current() {
-                return None;
-            }
-            if let Ok(ev) = self.rx.try_recv() {
-                return Some(ev);
-            }
-            if self.relay_active {
-                return None;
-            }
-            while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
-                    match (ev.state, kind) {
-                        (HotKeyState::Pressed, k) => return Some(TimedHotkey::observed(k)),
-                        (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
-                            return Some(TimedHotkey::observed(
-                                HotkeyEventKind::TogglePanelReleased,
-                            ));
-                        }
-                        (HotKeyState::Released, _) => {}
-                    }
-                }
-            }
-            None
-        }
-
-        fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
-            if !self.relay_active {
-                return false;
-            }
-            if let Ok(mut slot) = self.wakeup.lock() {
-                *slot = Some(callback);
-                true
-            } else {
-                false
-            }
-        }
-    }
-
-    impl Drop for X11HotkeySubscription {
-        fn drop(&mut self) {
-            if self.guard.is_current()
-                && let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock()
-            {
-                *slot = None;
-            }
-            let _ = self.manager.unregister_all(&self.registered);
-        }
-    }
-
-    pub(super) fn register_global_hotkeys(
-        slots: &GlobalHotkeySlots,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        init_x11_threads_if_available();
-        let manager = GlobalHotKeyManager::new().map_err(|err| {
-            PlatformError::hotkey(format!("init X11 hotkey manager failed: {err}"))
-        })?;
-
-        let plan = plan_and_register_global_hotkeys(
-            slots,
-            required_slot,
-            false,
-            &on_issue,
-            |hk| manager.register(hk).map_err(|err| err.to_string()),
-            |regs| {
-                let _ = manager.unregister_all(regs);
-            },
-        )?;
-
-        let guard = HotkeyDispatchGenerationGuard::claim(
-            &HOTKEY_DISPATCH_SLOT,
-            &ACTIVE_HOTKEY_GEN,
-            &NEXT_HOTKEY_GEN,
-        );
-        while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
-        let (tx, rx) = crossbeam_channel::bounded::<TimedHotkey>(32);
-        let wakeup: X11HotkeyWakeupSlot = Arc::new(Mutex::new(None));
-        let generation = ACTIVE_HOTKEY_GEN.load(Ordering::Acquire);
-        if let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock() {
-            *slot = Some(ActiveX11HotkeySink {
-                generation,
-                bindings: plan.bindings.clone(),
-                tx,
-                wakeup: Arc::clone(&wakeup),
-            });
-        }
-        let relay_active = ensure_x11_hotkey_relay_thread();
-
-        Ok(Box::new(X11HotkeySubscription {
-            manager,
-            rx,
-            wakeup,
-            relay_active,
-            bindings: plan.bindings,
-            registered: plan.registered,
-            guard,
-        }))
-    }
 }
 
 impl InputBackend for LinuxX11InputBackend {
@@ -802,7 +626,7 @@ impl InputBackend for LinuxX11InputBackend {
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            imp::register_global_hotkeys(slots, required_slot, on_issue)
+            hotkeys::register_global_hotkeys(slots, required_slot, on_issue)
         }
         #[cfg(not(target_os = "linux"))]
         {
