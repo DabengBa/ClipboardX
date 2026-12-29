@@ -17,9 +17,11 @@ use image::{Frame, RgbaImage};
 
 use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 
-/// Maximum longest-edge pixel bound for shared thumbnail cache textures (`256px` matches the
-/// stored `thumb_ref` thumbnail size 1:1 with zero CPU downscaling and `<= 256 KiB` RGBA).
+/// Maximum longest-edge pixel bound for shared thumbnail cache textures (`256px` keeps the
+/// list at <= 256 KiB per RGBA texture).
 pub const THUMB_GPU_MAX_EDGE: u32 = 256;
+/// Single-slot fit preview after the pointer or selection settles.
+pub const PREVIEW_FIT_MAX_EDGE: u32 = 768;
 /// Maximum longest-edge pixel bound for on-demand full-resolution inspection (`1:1` / zoomed
 /// view in dual-pane mode) and floating desktop stickers.
 pub const FULL_GPU_MAX_EDGE: u32 = 2048;
@@ -30,21 +32,24 @@ pub const FULL_GPU_MAX_EDGE: u32 = 2048;
 pub enum ImagePreviewLoadTier {
     /// Reuse the shared thumbnail cache (`thumb_ref`) without decoding the full blob.
     ThumbnailCacheOnly,
+    /// Show the list thumbnail immediately, then refine the active preview off-thread.
+    PreviewFit,
     /// Decode the full-resolution image (`primary_blob_ref`) into the single-slot full cache.
     FullResolutionOnDemand,
 }
 
 /// Resolves the image loading tier for panel previews.
 ///
-/// A dense dual-pane preview uses the bounded original rather than stretching a thumbnail.
+/// Only an explicit inspection request can load the bounded original.
 /// List icons and the slim panel keep their thumbnail-only budget.
 pub const fn resolve_image_preview_load_tier(
     is_slim: bool,
-    viewing_actual_size: bool,
-    dense_preview: bool,
+    original_requested: bool,
 ) -> ImagePreviewLoadTier {
-    if !is_slim && (viewing_actual_size || dense_preview) {
+    if !is_slim && original_requested {
         ImagePreviewLoadTier::FullResolutionOnDemand
+    } else if !is_slim {
+        ImagePreviewLoadTier::PreviewFit
     } else {
         ImagePreviewLoadTier::ThumbnailCacheOnly
     }
@@ -336,25 +341,17 @@ pub(crate) fn resolve_full_image_bytes(
     thumb_ref: Option<&str>,
     mut load_blob: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Option<ResolvedFullImageBytes> {
-    if let Some(primary) = blob_ref {
-        if let Some(bytes) = load_blob(primary) {
-            return Some(ResolvedFullImageBytes {
-                bytes,
-                is_full_res: true,
-            });
-        }
-        return thumb_ref
-            .and_then(load_blob)
-            .map(|bytes| ResolvedFullImageBytes {
-                bytes,
-                is_full_res: false,
-            });
+    if let Some(bytes) = blob_ref.and_then(&mut load_blob) {
+        return Some(ResolvedFullImageBytes {
+            bytes,
+            is_full_res: true,
+        });
     }
     thumb_ref
         .and_then(load_blob)
         .map(|bytes| ResolvedFullImageBytes {
             bytes,
-            is_full_res: true,
+            is_full_res: false,
         })
 }
 
@@ -444,7 +441,18 @@ impl ImageRegistry {
 
     /// Returns an already loaded full-resolution preview image from the dedicated preview LRU.
     pub fn cached_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.state.full_image_cache.borrow_mut().get(id)
+        self.state
+            .full_image_cache
+            .borrow_mut()
+            .get(id)
+            .filter(|entry| entry.is_full_res)
+    }
+
+    /// Fit and inspection share a slot, but a fit texture can never satisfy an original request.
+    pub fn bind_fit_preview(&self, id: ClipItemId, entry: CachedImageThumb) -> CachedGpuImage {
+        let image = entry.image.clone();
+        self.insert_full_image_cache(id, entry);
+        image
     }
 
     /// Binds an already off-thread decoded thumbnail into the bounded UI-thread LRU cache.
@@ -502,7 +510,22 @@ impl ImageRegistry {
     /// Enqueues a detached [`CachedGpuImage`] (such as a replaced Data URI or switched preview
     /// bitmap) for explicit GPU sprite atlas eviction on the next UI render frame.
     pub fn enqueue_evicted_gpu_image(&self, image: CachedGpuImage) {
-        self.state.evicted_gpu_images.borrow_mut().push(image);
+        let mut pending = self.state.evicted_gpu_images.borrow_mut();
+        if !pending.iter().any(|old| old.ptr_eq(&image)) {
+            pending.push(image);
+        }
+    }
+
+    /// Retire only the outgoing slot, never a newer result bound before the view swap.
+    pub fn retire_preview(&self, id: ClipItemId, image: CachedGpuImage) {
+        let mut cache = self.state.full_image_cache.borrow_mut();
+        if cache
+            .get(id)
+            .is_some_and(|entry| entry.image.ptr_eq(&image))
+        {
+            drop(cache.drain());
+        }
+        self.enqueue_evicted_gpu_image(image);
     }
 
     /// Requests a coalesced post-render allocator trim once GPUI finishes background PNG decoding.
@@ -596,22 +619,15 @@ impl ImageRegistry {
         let bytes = summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
-            .or_else(|| {
-                self.history
-                    .load_cold_clip(summary.id)
-                    .ok()
-                    .and_then(|it| it.primary_blob_ref().map(str::to_owned))
-                    .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
-            })?;
+            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(summary.id, entry.clone());
         Some(entry)
     }
 
     /// Loads and caches an image clip's thumbnail handle from an already-loaded [`ClipItem`]
-    /// without re-querying SQLite, strictly reading `thumb_ref` first and falling back to
-    /// `primary_blob_ref` only for legacy records without a stored thumbnail.
+    /// without re-querying SQLite, strictly reading `thumb_ref` and never loading
+    /// `primary_blob_ref` for legacy records without a stored thumbnail.
     pub fn warm_image_thumb_from_item(&self, item: &ClipItem) -> Option<CachedImageThumb> {
         if item.summary.kind != ClipKind::Image {
             return None;
@@ -629,11 +645,7 @@ impl ImageRegistry {
             .summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
-            .or_else(|| {
-                item.primary_blob_ref()
-                    .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
-            })?;
+            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(id, entry.clone());
         Some(entry)
@@ -718,7 +730,7 @@ impl ImageRegistry {
         tier: ImagePreviewLoadTier,
     ) -> Option<CachedImageThumb> {
         match tier {
-            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+            ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => {
                 if let Some(hit) = self.cached_image_thumb(id) {
                     return Some(hit);
                 }
@@ -737,7 +749,7 @@ impl ImageRegistry {
             self.desktop.as_ref(),
         )?;
         match tier {
-            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+            ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => {
                 Some(self.insert_decoded_image_thumb(id, ready))
             }
             ImagePreviewLoadTier::FullResolutionOnDemand => {
@@ -769,44 +781,34 @@ mod tests {
     fn property_standard_density_only_loads_full_in_dual_actual_size_mode() {
         for is_slim in [false, true] {
             for viewing_actual_size in [false, true] {
-                let tier = resolve_image_preview_load_tier(is_slim, viewing_actual_size, false);
+                let tier = resolve_image_preview_load_tier(is_slim, viewing_actual_size);
                 if !is_slim && viewing_actual_size {
                     assert_eq!(tier, ImagePreviewLoadTier::FullResolutionOnDemand);
-                } else {
+                } else if is_slim {
                     assert_eq!(tier, ImagePreviewLoadTier::ThumbnailCacheOnly);
+                } else {
+                    assert_eq!(tier, ImagePreviewLoadTier::PreviewFit);
                 }
             }
         }
     }
 
     #[test]
-    fn dense_fit_preview_uses_original_only_for_the_dual_pane() {
-        assert_eq!(
-            resolve_image_preview_load_tier(false, false, true),
-            ImagePreviewLoadTier::FullResolutionOnDemand
-        );
-        assert_eq!(
-            resolve_image_preview_load_tier(true, false, true),
-            ImagePreviewLoadTier::ThumbnailCacheOnly
-        );
-    }
-
-    #[test]
     fn counterexample_slim_mode_never_promotes_to_full_resolution() {
         assert_eq!(
-            resolve_image_preview_load_tier(true, false, false),
+            resolve_image_preview_load_tier(true, false),
             ImagePreviewLoadTier::ThumbnailCacheOnly
         );
         assert_eq!(
-            resolve_image_preview_load_tier(true, true, false),
+            resolve_image_preview_load_tier(true, true),
             ImagePreviewLoadTier::ThumbnailCacheOnly
         );
         assert_eq!(
-            resolve_image_preview_load_tier(false, false, false),
-            ImagePreviewLoadTier::ThumbnailCacheOnly
+            resolve_image_preview_load_tier(false, false),
+            ImagePreviewLoadTier::PreviewFit
         );
         assert_eq!(
-            resolve_image_preview_load_tier(false, true, false),
+            resolve_image_preview_load_tier(false, true),
             ImagePreviewLoadTier::FullResolutionOnDemand
         );
     }
@@ -917,7 +919,7 @@ mod tests {
             thumb_only,
             Some(ResolvedFullImageBytes {
                 bytes: b"THUMB-ONLY".to_vec(),
-                is_full_res: true,
+                is_full_res: false,
             })
         );
     }
@@ -950,7 +952,10 @@ mod tests {
     fn counterexample_gpu_texture_tiers_are_strictly_ordered_and_bounded() {
         const {
             assert!(THUMB_GPU_MAX_EDGE == 256);
-            assert!(THUMB_GPU_MAX_EDGE < FULL_GPU_MAX_EDGE);
+            assert!(PREVIEW_FIT_MAX_EDGE == 768);
+            assert!(THUMB_GPU_MAX_EDGE < PREVIEW_FIT_MAX_EDGE);
+            assert!(PREVIEW_FIT_MAX_EDGE < FULL_GPU_MAX_EDGE);
+            assert!(FULL_GPU_MAX_EDGE == 2048);
             assert!(MAX_FULL_IMAGE_CACHE == 1);
             assert!(THUMB_GPU_MAX_EDGE * THUMB_GPU_MAX_EDGE * 4 <= 256 * 1024);
             assert!(

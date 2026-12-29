@@ -876,6 +876,13 @@ impl HistoryQueryPort for FakeBackgroundHistory {
             formats: Vec::new(),
         })
     }
+    fn load_preview_source(
+        &self,
+        _id: cbx_domain::ClipItemId,
+        _hash: String,
+    ) -> Result<Option<Vec<u8>>, cbx_domain::ClipboardXError> {
+        Ok(None)
+    }
     fn load_blob_png(&self, _blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
         Err(ClipboardXError::validation("no blob in fake"))
     }

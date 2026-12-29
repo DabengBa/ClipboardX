@@ -237,6 +237,7 @@ impl ShellController {
             opened_on_left: initial_on_left,
             anchor_row_center_y: ctx.row_center_y,
         };
+        let image_query = self.ports.query();
         let vault_access = ctx.vault_access;
         let pending_vault_access = vault_access.clone();
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
@@ -268,6 +269,7 @@ impl ShellController {
                                 ptr_tx.send(crate::ShellAction::HoverPreviewPointerChanged(inside));
                             wake_ptr();
                         }));
+                view.image_query = Some(image_query);
                 view.vault_access = vault_access;
                 view
             });

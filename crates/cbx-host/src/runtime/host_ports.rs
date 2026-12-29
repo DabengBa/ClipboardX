@@ -267,6 +267,13 @@ impl HistoryQueryPort for EngineHistory {
     fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
         self.engine.load_cold_clip(id)
     }
+    fn load_preview_source(
+        &self,
+        id: ClipItemId,
+        content_hash: String,
+    ) -> Result<Option<Vec<u8>>, ClipboardXError> {
+        self.engine.load_preview_source(id, content_hash)
+    }
     fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
         self.engine.load_blob_png(blob_ref)
     }

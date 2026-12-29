@@ -449,6 +449,13 @@ mod tests {
         fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
             self.inner.load_cold_clip(id)
         }
+        fn load_preview_source(
+            &self,
+            id: cbx_domain::ClipItemId,
+            hash: String,
+        ) -> Result<Option<Vec<u8>>, cbx_domain::ClipboardXError> {
+            self.inner.load_preview_source(id, hash)
+        }
         fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
             self.inner.load_blob_png(blob_ref)
         }

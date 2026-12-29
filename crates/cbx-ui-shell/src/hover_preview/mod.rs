@@ -1,6 +1,7 @@
 //! Non-activating pooled hover preview popup view supporting click-to-select silent copying
 //! and smooth mouse-wheel zoom scaling across every clipboard and vault card subtype.
 
+mod refinement;
 mod smart_cards;
 pub mod spec;
 mod view;
@@ -104,6 +105,9 @@ pub(crate) struct VaultHoverAccess {
 ///   and `Ctrl`/`Cmd+C` copies selected snippets silently without polluting clipboard history;
 /// - Supports smooth mouse-wheel zoom in/out across all card types with middle-click / pill reset.
 pub struct HoverPreviewPopupView {
+    pub(crate) image_query: Option<std::sync::Arc<dyn cbx_ipc::host::HistoryQueryPort>>,
+    refinement: Option<cbx_ui_core::image_decode::FitPreview>,
+    pending_thumbnail: Option<CachedGpuImage>,
     pub(crate) vault_access: Option<VaultHoverAccess>,
     pub(super) port: Rc<dyn HoverPreviewPort>,
     pub(super) spec: HoverPreviewSpec,
@@ -156,6 +160,9 @@ impl HoverPreviewPopupView {
         focus_raw_handle(&text_focus, window, cx);
         cx.notify();
         Self {
+            image_query: None,
+            refinement: None,
+            pending_thumbnail: None,
             vault_access: None,
             port,
             spec,
@@ -259,6 +266,8 @@ impl HoverPreviewPopupView {
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
+        self.refinement = None;
+        self.pending_thumbnail = None;
         let previous = std::mem::replace(&mut self.spec, spec);
         if let HoverPreviewContent::Clip {
             image: Some(previous),
@@ -319,6 +328,8 @@ impl HoverPreviewPopupView {
         self.feedback_clear_task = None;
         self.vault_access = None;
         sync_readonly_textarea(&self.selectable_text, "", window, cx);
+        self.refinement = None;
+        self.pending_thumbnail = None;
         let placeholder = empty_hover_preview_content();
         let previous = std::mem::replace(&mut self.spec.content, placeholder);
         cx.notify();
@@ -458,6 +469,7 @@ impl Render for HoverPreviewPopupView {
         {
             let _ = self.clear_for_standby_or_lock(window, cx);
         }
+        self.refine_visible_image(window, cx);
         let palette = self.cached_palette.clone();
         let geom = self.spec.geometry;
         let copied_key = self.active_copied_key();

@@ -76,7 +76,7 @@ preview:
   edit: "编辑"
   delete: "删除"
   fit_scale: "自适应"
-  actual_scale: "1:1 原图"
+  actual_scale: "查看原图"
   missing_file: "缺失"
   missing_file_hint: "文件已移动或删除"
   missing_files_summary: "有 %{count} 个文件已移动或删除（点击行仍可复制原路径）"

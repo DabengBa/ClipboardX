@@ -109,6 +109,7 @@ ed25519-dalek = "3.0.0"
 zeroize = { version = "1.9.2", features = ["derive"] }
 rand = "0.10.4"
 hex = "0.4.3"
+png = "0.18.1"
 image = { version = "0.25.10", default-features = false, features = [
     "png",
     "jpeg",

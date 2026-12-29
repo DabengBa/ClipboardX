@@ -10,6 +10,7 @@ use cbx_domain::{
     UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand, ViewFilterState,
     WriteOutcome, WriteRejectReason,
 };
+mod preview;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};

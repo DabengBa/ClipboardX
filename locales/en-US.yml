@@ -76,7 +76,7 @@ preview:
   edit: "Edit"
   delete: "Delete"
   fit_scale: "Fit"
-  actual_scale: "1:1"
+  actual_scale: "View original"
   missing_file: "Missing"
   missing_file_hint: "Moved or deleted"
   missing_files_summary: "%{count} file(s) moved or deleted (click any row to copy path)"

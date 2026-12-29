@@ -6,6 +6,88 @@ use cbx_domain::{ClipItem, ClipKind, ClipSummary};
 use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 use cbx_platform_shared::{PreviewableImageFile, read_bounded_image_file_bytes};
 use gpui_kit::ImageFormat;
+use std::sync::Arc;
+
+/// One deferred refinement per active selection. Dropping the ticket also stops row decoding.
+pub struct FitPreview {
+    id: cbx_domain::ClipItemId,
+    reference: String,
+    _lifetime: Arc<()>,
+    _task: gpui_kit::Task<()>,
+}
+
+impl FitPreview {
+    pub fn matches(&self, summary: &ClipSummary) -> bool {
+        self.id == summary.id && summary.content_hash == self.reference
+    }
+
+    pub fn schedule<V: 'static>(
+        summary: &ClipSummary,
+        query: Arc<dyn HistoryQueryPort>,
+        cx: &mut gpui_kit::Context<'_, V>,
+        apply: impl FnOnce(&mut V, CachedImageThumb) + 'static,
+    ) -> Option<Self> {
+        if summary.kind != ClipKind::Image {
+            return None;
+        }
+        let reference = summary.content_hash.clone();
+        let hash = reference.clone();
+        let lifetime = Arc::new(());
+        let active = Arc::downgrade(&lifetime);
+        let id = summary.id;
+        let (ds, _, privacy) = query.live_epochs();
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(90))
+                .await;
+            let worker = query.clone();
+            let ticket = active.clone();
+            let ready = cx
+                .background_executor()
+                .spawn(async move {
+                    if ticket.strong_count() == 0 || !worker.authorize_clip_access(id, ds, privacy)
+                    {
+                        return None;
+                    }
+                    let bytes = worker.load_preview_source(id, hash).ok()??;
+                    let pixels = cbx_content::image_codec::decode_preview_image(
+                        &bytes,
+                        crate::image_registry::PREVIEW_FIT_MAX_EDGE,
+                        || ticket.strong_count() == 0,
+                    )?;
+                    Some(CachedImageThumb {
+                        estimated_bytes: pixels.bgra.len(),
+                        orig_w: pixels.orig_w,
+                        orig_h: pixels.orig_h,
+                        is_full_res: false,
+                        image: CachedGpuImage::from_bgra_image(
+                            pixels.out_w,
+                            pixels.out_h,
+                            pixels.bgra,
+                        )?,
+                    })
+                })
+                .await;
+            let Some(image) = ready else { return };
+            let _ = weak.update(cx, |view, cx| {
+                let (live, _, policy) = query.live_epochs();
+                if active.strong_count() > 0
+                    && (live, policy) == (ds, privacy)
+                    && query.authorize_clip_access(id, ds, privacy)
+                {
+                    apply(view, image);
+                    cx.notify();
+                }
+            });
+        });
+        Some(Self {
+            _lifetime: lifetime,
+            id,
+            reference,
+            _task: task,
+        })
+    }
+}
 
 use crate::image_registry::{
     CachedGpuImage, CachedImageThumb, DEFERRED_RENDER_TRIM_THRESHOLD_BYTES, FULL_GPU_MAX_EDGE,
@@ -30,7 +112,13 @@ pub fn decode_gpu_bounded_png_off_thread(
     desktop: &dyn DesktopPort,
 ) -> DecodedImageReady {
     let raw_len = raw_bytes.len();
-    if let Some(bounded) = decode_image_to_bgra_for_gpu(&raw_bytes, max_edge) {
+    let streamed =
+        is_full_res && png_dimensions(&raw_bytes).is_some_and(|(w, h)| w.max(h) > max_edge);
+    let bounded = streamed
+        .then(|| cbx_content::image_codec::decode_preview_image(&raw_bytes, max_edge, || false))
+        .flatten()
+        .or_else(|| decode_image_to_bgra_for_gpu(&raw_bytes, max_edge));
+    if let Some(bounded) = bounded {
         drop(raw_bytes);
         let orig_w = if fallback_w > 0 {
             fallback_w
@@ -131,14 +219,7 @@ pub fn load_image_thumb_from_summary_off_thread(
     let bytes = summary
         .thumb_ref
         .as_deref()
-        .and_then(|r| history.load_blob_png(r.to_owned()).ok())
-        .or_else(|| {
-            history
-                .load_cold_clip(summary.id)
-                .ok()
-                .and_then(|it| it.primary_blob_ref().map(str::to_owned))
-                .and_then(|r| history.load_blob_png(r).ok())
-        })?;
+        .and_then(|r| history.load_blob_png(r.to_owned()).ok())?;
     Some(decode_gpu_bounded_png_off_thread(
         bytes,
         orig_w,
@@ -164,16 +245,12 @@ pub fn load_image_for_tier_from_item_off_thread(
     let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
 
     match tier {
-        ImagePreviewLoadTier::ThumbnailCacheOnly => {
+        ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => {
             let bytes = item
                 .summary
                 .thumb_ref
                 .as_deref()
-                .and_then(|r| history.load_blob_png(r.to_owned()).ok())
-                .or_else(|| {
-                    item.primary_blob_ref()
-                        .and_then(|r| history.load_blob_png(r.to_owned()).ok())
-                })?;
+                .and_then(|r| history.load_blob_png(r.to_owned()).ok())?;
             Some(decode_gpu_bounded_png_off_thread(
                 bytes,
                 orig_w,
@@ -213,7 +290,9 @@ pub fn load_file_image_for_tier_off_thread(
     desktop: &dyn DesktopPort,
 ) -> Option<DecodedImageReady> {
     let (max_edge, is_full_res) = match tier {
-        ImagePreviewLoadTier::ThumbnailCacheOnly => (THUMB_GPU_MAX_EDGE, false),
+        ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => {
+            (THUMB_GPU_MAX_EDGE, false)
+        }
         ImagePreviewLoadTier::FullResolutionOnDemand => (FULL_GPU_MAX_EDGE, true),
     };
     let bytes = read_bounded_image_file_bytes(&file.path)?;

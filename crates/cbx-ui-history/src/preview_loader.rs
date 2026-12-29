@@ -209,10 +209,10 @@ impl HistoryPanel {
             (Some((_, old_img)), Some((_, new_img))) => old_img.ptr_eq(new_img),
             _ => false,
         };
-        if let Some((_, old_img)) = self.cached_image.take()
+        if let Some((old_id, old_img)) = self.cached_image.take()
             && !same_ptr
         {
-            self.images.enqueue_evicted_gpu_image(old_img);
+            self.images.retire_preview(old_id, old_img);
         }
         self.cached_image = next;
         self.cached_image_full_res = full_res && self.cached_image.is_some();
@@ -246,6 +246,7 @@ impl HistoryPanel {
     /// when hiding the panel or collapsing to the mini-capsule.
     pub fn release_full_preview_image(&mut self) -> Option<CachedGpuImage> {
         self.cancel_all_async_cold_loads();
+        self.image_viewport.reset();
         let _ = self.stop_lan_drop_server();
         self.batch_manage_mode = false;
         self.batch_group_modal_open = false;
@@ -521,11 +522,8 @@ impl HistoryPanel {
                 {
                     self.preview_load_error = None;
                 }
-                let tier = resolve_image_preview_load_tier(
-                    self.is_slim,
-                    self.image_viewport.actual_size,
-                    self.dense_preview,
-                );
+                let tier =
+                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
                 let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
                 let image_ready = !self.clip_shows_image_canvas(id, summary.kind)
                     || (self
@@ -577,7 +575,6 @@ impl HistoryPanel {
                     let tier = resolve_image_preview_load_tier(
                         self.is_slim,
                         self.image_viewport.actual_size,
-                        self.dense_preview,
                     );
                     let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
                     let shows_canvas =
@@ -652,11 +649,8 @@ impl HistoryPanel {
                 };
                 let prep = PreparedPreview::from_item(&lightweight);
                 let _ = self.image_viewport.sync_for_clip(id, &summary.content_hash);
-                let tier = resolve_image_preview_load_tier(
-                    self.is_slim,
-                    self.image_viewport.actual_size,
-                    self.dense_preview,
-                );
+                let tier =
+                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
                 if summary.kind == ClipKind::Image
                     && let Some((img, is_full, _)) =
                         self.lookup_cached_image_only(id, tier).or_else(|| {
@@ -741,6 +735,13 @@ impl HistoryPanel {
     /// dual-pane mode), binding hot cache hits immediately and scheduling off-thread decoding on
     /// cache miss without blocking the UI thread.
     pub fn sync_active_image_resolution(&mut self, cx: &mut Context<'_, Self>) {
+        if self
+            .image_load_attempted
+            .is_some_and(|(_, tier)| tier == ImagePreviewLoadTier::FullResolutionOnDemand)
+            && !self.image_viewport.actual_size
+        {
+            self.cancel_active_preview_load();
+        }
         self.image_load_attempted = None;
         let Some(item) = self.selected_item.clone() else {
             return;
@@ -754,11 +755,7 @@ impl HistoryPanel {
         if !is_image_canvas {
             return;
         }
-        let tier = resolve_image_preview_load_tier(
-            self.is_slim,
-            self.image_viewport.actual_size,
-            self.dense_preview,
-        );
+        let tier = resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
         match tier {
             ImagePreviewLoadTier::FullResolutionOnDemand => {
                 if !self.cached_image_full_res {
@@ -769,7 +766,7 @@ impl HistoryPanel {
                     }
                 }
             }
-            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+            ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => {
                 if self.cached_image_full_res {
                     for img in self.images.drain_full_image_cache() {
                         self.images.enqueue_evicted_gpu_image(img);
@@ -1053,7 +1050,7 @@ impl HistoryPanel {
         zoom_factor: f32,
         pan: (f32, f32),
     ) {
-        self.image_viewport.actual_size = actual_size;
+        self.image_viewport.set_actual_size(actual_size);
         self.image_viewport.zoom_factor = zoom_factor;
         self.image_viewport.pan = pan;
     }
@@ -1076,6 +1073,14 @@ impl HistoryPanel {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_cached_image_full_res(&self) -> bool {
         self.cached_image_full_res
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_active_preview_width(&self) -> Option<i32> {
+        match &self.cached_image {
+            Some((_, CachedGpuImage::Render(image))) => Some(image.size(0).width.0),
+            _ => None,
+        }
     }
 
     pub(super) fn current_copied_label(&mut self) -> Option<String> {

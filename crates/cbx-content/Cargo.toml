@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 cbx-domain.workspace = true
 image.workspace = true
+png.workspace = true
 pinyin.workspace = true
 rand.workspace = true
 regex.workspace = true

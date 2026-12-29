@@ -890,6 +890,13 @@ mod tests {
             })
         }
 
+        fn load_preview_source(
+            &self,
+            _id: cbx_domain::ClipItemId,
+            _hash: String,
+        ) -> Result<Option<Vec<u8>>, cbx_domain::ClipboardXError> {
+            Ok(None)
+        }
         fn load_blob_png(&self, _blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
             Ok(vec![0x89, b'P', b'N', b'G'])
         }

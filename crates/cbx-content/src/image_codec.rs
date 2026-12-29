@@ -1,6 +1,8 @@
 //! Bounded image decoding, downscaling and fast PNG encoding shared by blob storage thumbnails
 //! and UI previews. Decode limits cap width, height and allocation for untrusted payloads.
 use std::io::Cursor;
+mod fit;
+pub use fit::decode_preview_image;
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;

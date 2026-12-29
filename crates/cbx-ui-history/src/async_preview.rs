@@ -108,6 +108,7 @@ impl HistoryPanel {
     /// Cancels all in-flight off-thread cold-read, warm-up, inline-edit, drag-preparation, and
     /// LAN-drop sync tasks and bumps their generations so late callbacks are dropped cleanly.
     pub(crate) fn cancel_all_async_cold_loads(&mut self) {
+        self.fit_preview = None;
         self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
         self.preview_load_task = None;
         self.warm_gen = self.warm_gen.wrapping_add(1);
@@ -125,8 +126,51 @@ impl HistoryPanel {
 
     /// Cancels only the active preview/image resolution task (leaving viewport warm-up intact).
     pub(crate) fn cancel_active_preview_load(&mut self) {
+        self.fit_preview = None;
         self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
         self.preview_load_task = None;
+    }
+
+    pub(super) fn sync_fit_preview(&mut self, show_right: bool, cx: &mut Context<'_, Self>) {
+        let Some(item) = self.selected_item.as_ref().filter(|item| {
+            show_right
+                && !self.is_slim
+                && !self.image_viewport.actual_size
+                && self.selected_item_hydrated
+                && self.preview_load_task.is_none()
+                && item.summary.kind == ClipKind::Image
+        }) else {
+            self.fit_preview = None;
+            return;
+        };
+        if self
+            .fit_preview
+            .as_ref()
+            .is_some_and(|detail| detail.matches(&item.summary))
+        {
+            return;
+        }
+        let id = item.summary.id;
+        self.fit_preview = cbx_ui_core::image_decode::FitPreview::schedule(
+            &item.summary,
+            self.ports.query(),
+            cx,
+            move |panel, image| {
+                if !panel.is_slim
+                    && !panel.image_viewport.actual_size
+                    && panel.selected_item.as_ref().is_some_and(|item| {
+                        item.summary.id == id
+                            && panel
+                                .fit_preview
+                                .as_ref()
+                                .is_some_and(|d| d.matches(&item.summary))
+                    })
+                {
+                    let image = panel.images.bind_fit_preview(id, image);
+                    panel.replace_cached_image(Some((id, image)), false);
+                }
+            },
+        );
     }
 
     /// Schedules a single bounded, cancellable off-thread warm-up pass for visible thumbnails and
@@ -390,12 +434,12 @@ impl HistoryPanel {
                         let live_tier = resolve_image_preview_load_tier(
                             panel.is_slim,
                             panel.image_viewport.actual_size,
-                            panel.dense_preview,
                         );
                         let (next_img, next_full) = match payload.image {
                             DecodedPreviewImage::BlobOrFile(ready) => {
                                 let entry = match payload.tier {
-                                    ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                                    ImagePreviewLoadTier::ThumbnailCacheOnly
+                                    | ImagePreviewLoadTier::PreviewFit => {
                                         panel.images.insert_decoded_image_thumb(id, ready)
                                     }
                                     ImagePreviewLoadTier::FullResolutionOnDemand => {
@@ -544,7 +588,7 @@ impl HistoryPanel {
         tier: ImagePreviewLoadTier,
     ) -> Option<(CachedGpuImage, bool, (u32, u32))> {
         match tier {
-            ImagePreviewLoadTier::ThumbnailCacheOnly => self
+            ImagePreviewLoadTier::ThumbnailCacheOnly | ImagePreviewLoadTier::PreviewFit => self
                 .images
                 .cached_image_thumb(id)
                 .map(|entry| (entry.image, entry.is_full_res, (entry.orig_w, entry.orig_h))),

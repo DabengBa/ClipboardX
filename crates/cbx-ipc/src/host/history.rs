@@ -130,6 +130,12 @@ pub trait HistoryQueryPort: Send + Sync {
     fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError>;
     /// PNG bytes of a stored image blob.
     fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError>;
+    /// Read the current image in its stored encoding, without a PNG transcode.
+    fn load_preview_source(
+        &self,
+        id: ClipItemId,
+        content_hash: String,
+    ) -> Result<Option<Vec<u8>>, ClipboardXError>;
     /// Position of `id` in the full timeline of `tab`, for jump-to-item.
     fn locate_clip_timeline_index(
         &self,
