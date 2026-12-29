@@ -151,6 +151,7 @@ impl LinuxX11InputBackend {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use cbx_platform_shared::input::TimedHotkey;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
@@ -181,7 +182,7 @@ mod imp {
     struct ActiveX11HotkeySink {
         generation: u64,
         bindings: Vec<(u32, HotkeyEventKind)>,
-        tx: Sender<HotkeyEventKind>,
+        tx: Sender<TimedHotkey>,
         wakeup: X11HotkeyWakeupSlot,
     }
 
@@ -213,7 +214,7 @@ mod imp {
                                     ) => HotkeyEventKind::TogglePanelReleased,
                                     (HotKeyState::Released, _) => return None,
                                 };
-                            let _ = sink.tx.try_send(mapped);
+                            let _ = sink.tx.try_send(TimedHotkey::observed(mapped));
                             sink.wakeup.lock().ok().and_then(|w| w.clone())
                         });
                         if let Some(cb) = wakeup_cb {
@@ -467,7 +468,7 @@ mod imp {
 
     struct X11HotkeySubscription {
         manager: GlobalHotKeyManager,
-        rx: Receiver<HotkeyEventKind>,
+        rx: Receiver<TimedHotkey>,
         wakeup: X11HotkeyWakeupSlot,
         relay_active: bool,
         bindings: Vec<(u32, HotkeyEventKind)>,
@@ -476,7 +477,7 @@ mod imp {
     }
 
     impl HotkeySubscription for X11HotkeySubscription {
-        fn poll_event(&self) -> Option<HotkeyEventKind> {
+        fn poll_event(&self) -> Option<TimedHotkey> {
             if !self.guard.is_current() {
                 return None;
             }
@@ -489,9 +490,11 @@ mod imp {
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                 if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
                     match (ev.state, kind) {
-                        (HotKeyState::Pressed, k) => return Some(k),
+                        (HotKeyState::Pressed, k) => return Some(TimedHotkey::observed(k)),
                         (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
-                            return Some(HotkeyEventKind::TogglePanelReleased);
+                            return Some(TimedHotkey::observed(
+                                HotkeyEventKind::TogglePanelReleased,
+                            ));
                         }
                         (HotKeyState::Released, _) => {}
                     }
@@ -551,7 +554,7 @@ mod imp {
             &NEXT_HOTKEY_GEN,
         );
         while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
-        let (tx, rx) = crossbeam_channel::bounded::<HotkeyEventKind>(32);
+        let (tx, rx) = crossbeam_channel::bounded::<TimedHotkey>(32);
         let wakeup: X11HotkeyWakeupSlot = Arc::new(Mutex::new(None));
         let generation = ACTIVE_HOTKEY_GEN.load(Ordering::Acquire);
         if let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock() {

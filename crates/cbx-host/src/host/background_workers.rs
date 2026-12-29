@@ -13,7 +13,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use cbx_domain::{
     AppConfig, CapturedClipboardEvent, CapturedNativeFormat, ClipItemId, ClipKind,
-    ClipboardPayload, HotkeyEventKind, OcrProvider, SoundCue,
+    ClipboardPayload, OcrProvider, SoundCue,
 };
 use cbx_engine::{
     ClipboardCoalescer, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
@@ -65,7 +65,7 @@ pub fn should_trim_allocator_after_capture(
 type HotkeyWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
 
 enum WorkerHotkeyCommand {
-    Poll(mpsc::SyncSender<Option<HotkeyEventKind>>),
+    Poll(mpsc::SyncSender<Option<cbx_platform_shared::input::TimedHotkey>>),
     Shutdown,
 }
 
@@ -186,7 +186,7 @@ impl WorkerOwnedHotkeySubscription {
 }
 
 impl HotkeySubscription for WorkerOwnedHotkeySubscription {
-    fn poll_event(&self) -> Option<HotkeyEventKind> {
+    fn poll_event(&self) -> Option<cbx_platform_shared::input::TimedHotkey> {
         if !self.ready.load(Ordering::Acquire) {
             return None;
         }

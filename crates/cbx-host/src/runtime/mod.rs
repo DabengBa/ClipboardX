@@ -830,16 +830,19 @@ impl AppRuntime {
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|sub| sub.poll_event()));
 
-        let toggle_outcome = match ev {
-            Some(HotkeyEventKind::TogglePanelPressed) => self
+        let Some(event) = ev else {
+            return (None, TriggerOutcome::None);
+        };
+        let toggle_outcome = match event.kind {
+            HotkeyEventKind::TogglePanelPressed => self
                 .trigger_sm
                 .lock()
                 .map(|mut sm| {
                     sync_trigger_visibility(&mut sm, panel_actually_visible);
-                    sm.on_hotkey_pressed(cfg.portable.hotkey_trigger_mode, Instant::now())
+                    sm.on_hotkey_pressed(cfg.portable.hotkey_trigger_mode, event.occurred_at)
                 })
                 .unwrap_or(TriggerOutcome::None),
-            Some(HotkeyEventKind::TogglePanelReleased) => self
+            HotkeyEventKind::TogglePanelReleased => self
                 .trigger_sm
                 .lock()
                 .map(|mut sm| {
@@ -852,14 +855,14 @@ impl AppRuntime {
                         false,
                         false,
                         cfg.portable.hold_threshold_ms,
-                        Instant::now(),
+                        event.occurred_at,
                     )
                 })
                 .unwrap_or(TriggerOutcome::None),
             _ => TriggerOutcome::None,
         };
 
-        (ev, toggle_outcome)
+        (Some(event.kind), toggle_outcome)
     }
 
     /// Replaces the runtime hotkey subscription directly for headless shell integration tests.

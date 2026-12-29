@@ -224,6 +224,7 @@ pub(crate) use linux_imp::{
 
 #[cfg(target_os = "linux")]
 mod linux_imp {
+    use cbx_platform_shared::input::TimedHotkey;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -497,7 +498,7 @@ mod linux_imp {
     }
 
     struct PortalHotkeySubscription {
-        rx: Receiver<HotkeyEventKind>,
+        rx: Receiver<TimedHotkey>,
         active_conn: Arc<Mutex<Connection>>,
         stop_flag: Arc<AtomicBool>,
         toggle_held: Arc<AtomicBool>,
@@ -508,7 +509,7 @@ mod linux_imp {
     }
 
     impl HotkeySubscription for PortalHotkeySubscription {
-        fn poll_event(&self) -> Option<HotkeyEventKind> {
+        fn poll_event(&self) -> Option<TimedHotkey> {
             self.rx.try_recv().ok()
         }
 
@@ -613,7 +614,7 @@ mod linux_imp {
             ));
         }
 
-        let (tx, rx) = crossbeam_channel::bounded::<HotkeyEventKind>(32);
+        let (tx, rx) = crossbeam_channel::bounded::<TimedHotkey>(32);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let active_request_path = Arc::new(Mutex::new(None));
         let active_session_path = Arc::new(Mutex::new(None));
@@ -677,7 +678,7 @@ mod linux_imp {
         specs: (String, String, String, String, String, String),
         queue: Option<(String, String)>,
         required_slot: Option<HotkeyEventKind>,
-        tx: Sender<HotkeyEventKind>,
+        tx: Sender<TimedHotkey>,
         stop_flag: Arc<AtomicBool>,
         toggle_held: Arc<AtomicBool>,
         active_request_path: Arc<Mutex<Option<String>>>,
@@ -1071,7 +1072,7 @@ mod linux_imp {
                     toggle_held.store(is_activated, Ordering::Release);
                 }
                 if let Some(ev) = map_portal_shortcut_signal(&shortcut_id, is_activated) {
-                    let _ = tx.try_send(ev);
+                    let _ = tx.try_send(TimedHotkey::observed(ev));
                     let cb = wakeup.lock().ok().and_then(|g| g.clone());
                     if let Some(cb) = cb {
                         cb();

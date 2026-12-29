@@ -14,6 +14,8 @@ use cbx_domain::{
 };
 use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
+use cbx_platform_shared::input::TimedHotkey;
+#[cfg(target_os = "macos")]
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, macos_virtual_keycode,
     parse_hotkey_spec, resolve_hotkey_event,
@@ -166,7 +168,7 @@ type MacosHotkeyWakeupSlot =
 struct ActiveMacosHotkeySink {
     generation: u64,
     bindings: Vec<(u32, HotkeyEventKind)>,
-    tx: std::sync::mpsc::SyncSender<HotkeyEventKind>,
+    tx: std::sync::mpsc::SyncSender<TimedHotkey>,
     wakeup: MacosHotkeyWakeupSlot,
 }
 
@@ -202,7 +204,7 @@ fn ensure_macos_hotkey_relay_thread() -> bool {
                             }
                             (HotKeyState::Released, _) => return None,
                         };
-                        let _ = sink.tx.try_send(mapped);
+                        let _ = sink.tx.try_send(TimedHotkey::observed(mapped));
                         sink.wakeup.lock().ok().and_then(|w| w.clone())
                     });
                     if let Some(cb) = wakeup_cb {
@@ -221,7 +223,7 @@ fn ensure_macos_hotkey_relay_thread() -> bool {
 #[cfg(target_os = "macos")]
 struct MacosHotkeySubscription {
     manager: GlobalHotKeyManager,
-    rx: std::sync::Mutex<std::sync::mpsc::Receiver<HotkeyEventKind>>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<TimedHotkey>>,
     wakeup: MacosHotkeyWakeupSlot,
     relay_active: bool,
     bindings: Vec<(u32, HotkeyEventKind)>,
@@ -231,7 +233,7 @@ struct MacosHotkeySubscription {
 
 #[cfg(target_os = "macos")]
 impl HotkeySubscription for MacosHotkeySubscription {
-    fn poll_event(&self) -> Option<HotkeyEventKind> {
+    fn poll_event(&self) -> Option<TimedHotkey> {
         if !self.guard.is_current() {
             return None;
         }
@@ -246,9 +248,9 @@ impl HotkeySubscription for MacosHotkeySubscription {
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
             if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
                 match (ev.state, kind) {
-                    (HotKeyState::Pressed, k) => return Some(k),
+                    (HotKeyState::Pressed, k) => return Some(TimedHotkey::observed(k)),
                     (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
-                        return Some(HotkeyEventKind::TogglePanelReleased);
+                        return Some(TimedHotkey::observed(HotkeyEventKind::TogglePanelReleased));
                     }
                     (HotKeyState::Released, _) => {}
                 }
@@ -310,7 +312,7 @@ fn register_hotkey_slots(
         &NEXT_HOTKEY_GEN,
     );
     while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
-    let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEventKind>(32);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TimedHotkey>(32);
     let wakeup: MacosHotkeyWakeupSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let generation = ACTIVE_HOTKEY_GEN.load(std::sync::atomic::Ordering::Acquire);
     if let Ok(mut slot) = ACTIVE_MACOS_HOTKEY_SINK.lock() {

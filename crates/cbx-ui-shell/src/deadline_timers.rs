@@ -479,7 +479,7 @@ mod tests {
         struct EmptyHotkeySubscription;
 
         impl HotkeySubscription for EmptyHotkeySubscription {
-            fn poll_event(&self) -> Option<cbx_domain::HotkeyEventKind> {
+            fn poll_event(&self) -> Option<cbx_platform_shared::input::TimedHotkey> {
                 None
             }
         }

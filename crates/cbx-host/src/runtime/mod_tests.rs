@@ -97,3 +97,39 @@ fn counterexample_and_property_foreground_metadata_refresh_invariants() {
         }
     }
 }
+
+#[test]
+fn queued_hotkeys_use_observed_duration_even_when_polled_together()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cbx_platform_shared::input::TimedHotkey;
+    use std::time::Duration;
+    struct Queued(std::cell::RefCell<std::collections::VecDeque<TimedHotkey>>);
+    impl cbx_platform::HotkeySubscription for Queued {
+        fn poll_event(&self) -> Option<TimedHotkey> {
+            self.0.borrow_mut().pop_front()
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("cbx_hotkey_duration_{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let rt = AppRuntime::new_for_headless_ui_test(dir.clone())?;
+    let press = Instant::now() - Duration::from_secs(3);
+    let events = [
+        (HotkeyEventKind::TogglePanelPressed, 0),
+        (HotkeyEventKind::TogglePanelReleased, 650),
+        (HotkeyEventKind::TogglePanelPressed, 1000),
+        (HotkeyEventKind::TogglePanelReleased, 990),
+        (HotkeyEventKind::TogglePanelReleased, 1020),
+    ]
+    .map(|(kind, ms)| TimedHotkey {
+        kind,
+        occurred_at: press + Duration::from_millis(ms),
+    });
+    rt.test_install_hotkey_subscription(Box::new(Queued(std::cell::RefCell::new(events.into()))));
+    let actual = [false, true, false, true, true].map(|visible| rt.handle_hotkey_tick(visible).1);
+    rt.engine.shutdown();
+    drop(rt);
+    std::fs::remove_dir_all(dir)?;
+    use TriggerOutcome::{Hide, None, Show};
+    assert_eq!(actual, [Show, Hide, Show, None, None]);
+    Ok(())
+}

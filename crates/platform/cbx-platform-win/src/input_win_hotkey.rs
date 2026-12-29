@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use cbx_domain::{CapturedHotkeyEvent, HotkeyCaptureSubscription};
 use cbx_domain::{HotkeyEventKind, PassivePanelKeyEvent, PlatformError};
+use cbx_platform_shared::input::TimedHotkey;
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HeldKey, HotkeyModifiers,
     HotkeyRegistrationIssueCallback, HotkeySubscription, NativeWindowHandle, PassiveOverlayEpoch,
@@ -124,7 +125,7 @@ impl PowerResumePumpState for HotkeyPumpThreadState {
 
 struct RuntimeHookHandler {
     engine: HookDecisionEngine,
-    tx: SyncSender<HotkeyEventKind>,
+    tx: SyncSender<TimedHotkey>,
 }
 
 impl LowLevelKeyHandler for RuntimeHookHandler {
@@ -156,7 +157,7 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
                     !main_visible,
                 );
             }
-            let _ = self.tx.try_send(ev);
+            let _ = self.tx.try_send(TimedHotkey::observed(ev));
             signal_passive_wake_lock_free();
         }
         if let Some(pev) = dec.passive_key {
@@ -265,12 +266,12 @@ impl RuntimeHookHandler {
 
 struct WinHotkeyHook {
     hook: LowLevelKeyboardHook,
-    rx: Receiver<HotkeyEventKind>,
+    rx: Receiver<TimedHotkey>,
 }
 
 impl WinHotkeyHook {
     fn start(bindings: Vec<PlannedHookBinding>) -> Result<Self, PlatformError> {
-        let (tx, rx) = mpsc::sync_channel::<HotkeyEventKind>(32);
+        let (tx, rx) = mpsc::sync_channel::<TimedHotkey>(32);
         let handler = Box::new(RuntimeHookHandler {
             engine: HookDecisionEngine::new(bindings),
             tx,
@@ -283,7 +284,7 @@ impl WinHotkeyHook {
         self.hook.is_installed()
     }
 
-    fn try_recv(&self) -> Option<HotkeyEventKind> {
+    fn try_recv(&self) -> Option<TimedHotkey> {
         self.rx.try_recv().ok()
     }
 }
@@ -376,11 +377,11 @@ impl WinHotkeySubscription {
 }
 
 impl HotkeySubscription for WinHotkeySubscription {
-    fn poll_event(&self) -> Option<HotkeyEventKind> {
+    fn poll_event(&self) -> Option<TimedHotkey> {
         if let Some(hook) = self.hook.as_ref() {
-            while let Some(kind) = hook.try_recv() {
-                if self.accept_event(kind, true) {
-                    return Some(kind);
+            while let Some(event) = hook.try_recv() {
+                if self.accept_event(event.kind, true) {
+                    return Some(event);
                 }
             }
         }
@@ -392,7 +393,7 @@ impl HotkeySubscription for WinHotkeySubscription {
                 if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id)
                     && self.accept_event(kind, false)
                 {
-                    return Some(kind);
+                    return Some(TimedHotkey::observed(kind));
                 }
             }
         }

@@ -1,3 +1,4 @@
+use cbx_domain::HotkeyEventKind;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,11 @@ fn worker_owned_hotkey_subscription_bridges_non_send_handle_without_blocking_cal
     }
 
     impl HotkeySubscription for NonSendStubSub {
-        fn poll_event(&self) -> Option<HotkeyEventKind> {
+        fn poll_event(&self) -> Option<cbx_platform_shared::input::TimedHotkey> {
             if !self.fired.swap(true, Ordering::AcqRel) {
-                Some(HotkeyEventKind::TogglePanelPressed)
+                Some(cbx_platform_shared::input::TimedHotkey::observed(
+                    HotkeyEventKind::TogglePanelPressed,
+                ))
             } else {
                 None
             }
@@ -58,7 +61,7 @@ fn worker_owned_hotkey_subscription_bridges_non_send_handle_without_blocking_cal
 
     assert!(proxy.is_system_hook_active());
     assert_eq!(
-        proxy.poll_event(),
+        proxy.poll_event().map(|e| e.kind),
         Some(HotkeyEventKind::TogglePanelPressed)
     );
     assert_eq!(proxy.poll_event(), None);
@@ -287,9 +290,13 @@ fn counterexample_worker_hotkey_subscription_push_callback_wakes_and_drains_queu
     }
 
     impl HotkeySubscription for PushStubSub {
-        fn poll_event(&self) -> Option<HotkeyEventKind> {
+        fn poll_event(&self) -> Option<cbx_platform_shared::input::TimedHotkey> {
             self.poll_calls.fetch_add(1, Ordering::AcqRel);
-            self.queue.lock().ok()?.pop_front()
+            self.queue
+                .lock()
+                .ok()?
+                .pop_front()
+                .map(cbx_platform_shared::input::TimedHotkey::observed)
         }
 
         fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
@@ -351,11 +358,11 @@ fn counterexample_worker_hotkey_subscription_push_callback_wakes_and_drains_queu
     }
     assert!(wake_hits.load(Ordering::Acquire) >= 1);
     assert_eq!(
-        proxy.poll_event(),
+        proxy.poll_event().map(|e| e.kind),
         Some(HotkeyEventKind::TogglePanelPressed)
     );
     assert_eq!(
-        proxy.poll_event(),
+        proxy.poll_event().map(|e| e.kind),
         Some(HotkeyEventKind::TogglePausePressed)
     );
     assert_eq!(proxy.poll_event(), None);

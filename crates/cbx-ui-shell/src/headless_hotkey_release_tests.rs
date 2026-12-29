@@ -99,12 +99,13 @@ mod tests {
     }
 
     impl HotkeySubscription for MockHotkeySub {
-        fn poll_event(&self) -> Option<HotkeyEventKind> {
+        fn poll_event(&self) -> Option<cbx_platform_shared::input::TimedHotkey> {
             self.state
                 .queued_hotkeys
                 .lock()
                 .ok()
                 .and_then(|mut q| q.pop_front())
+                .map(cbx_platform_shared::input::TimedHotkey::observed)
         }
     }
 

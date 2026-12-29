@@ -127,10 +127,26 @@ pub struct HotkeyReleaseEvent {
 /// Receives [`HotkeyReleaseEvent`]s from an on-demand OS key-up observer; must not block.
 pub type HotkeyReleaseSink = Arc<dyn Fn(HotkeyReleaseEvent) + Send + Sync + 'static>;
 
+/// Timestamp the transition before queueing it for the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimedHotkey {
+    pub kind: HotkeyEventKind,
+    pub occurred_at: Instant,
+}
+
+impl TimedHotkey {
+    pub fn observed(kind: HotkeyEventKind) -> Self {
+        Self {
+            kind,
+            occurred_at: Instant::now(),
+        }
+    }
+}
+
 /// Active global hotkey subscription handle (unregisters OS shortcuts when dropped).
 pub trait HotkeySubscription {
     /// Non-blocking poll for global hotkey events.
-    fn poll_event(&self) -> Option<HotkeyEventKind>;
+    fn poll_event(&self) -> Option<TimedHotkey>;
 
     /// Returns `true` when an OS low-level hook fallback is active (e.g. Windows `Win+V`).
     fn is_system_hook_active(&self) -> bool {
