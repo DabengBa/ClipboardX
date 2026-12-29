@@ -40,3 +40,7 @@ proptest.workspace = true
 [[example]]
 name = "capsule_host"
 required-features = ["perf-probe"]
+
+[[example]]
+name = "windows_setup"
+test = true

@@ -2,9 +2,10 @@
 
 //! The setup program runs this worker before changing Windows registration.
 
+use cbx_updater::installer::compute_stream_sha256;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -203,15 +204,58 @@ impl Setup {
     }
 
     fn install(&self, payload: &Path, digest: &str, uninstaller: &Path) -> Result<()> {
+        self.recover_transaction()?;
+        let result = self.place_images(payload, digest, uninstaller);
+        if let Err(recovery) = self.recover_transaction() {
+            if let Err(cause) = result {
+                return Err(format!("setup failed: {cause}; recovery pending: {recovery}").into());
+            }
+            return Err(recovery);
+        }
+        result
+    }
+
+    fn recover_transaction(&self) -> Result<()> {
+        let image = self.root.join(IMAGE);
+        let prepared = self.state.join("prepared.exe");
+        let previous = self.state.join("previous.exe");
+        // Only a fully synchronized snapshot can reach the prepared name. A crash
+        // can leave it on either side of the live image replacement.
+        if existing(&prepared, false)? {
+            if !existing(&image, false)? {
+                replace_windows_install_image(&image, &prepared, None)?;
+            } else if compute_stream_sha256(File::open(&image)?)?
+                == compute_stream_sha256(File::open(&prepared)?)?
+            {
+                remove_owned_file(&prepared)?;
+            } else {
+                existing(&previous, false)?;
+                fs::rename(&prepared, &previous)?;
+            }
+        }
+        let old_uninstaller = self.state.join("displaced-uninstaller.exe");
+        let uninstaller = self.root.join(UNINSTALLER);
+        if existing(&old_uninstaller, false)? && !existing(&uninstaller, false)? {
+            replace_windows_install_image(&uninstaller, &old_uninstaller, None)?;
+        }
+        for name in [
+            "incoming.exe",
+            "incoming-backup.exe",
+            "incoming-uninstaller.exe",
+            "displaced.exe",
+            "displaced-uninstaller.exe",
+        ] {
+            remove_owned_file(&self.state.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn place_images(&self, payload: &Path, digest: &str, uninstaller: &Path) -> Result<()> {
         let image = self.root.join(IMAGE);
         let previous = self.state.join("previous.exe");
-        let moved = self.state.join("displaced.exe");
         let staged = self.state.join("incoming.exe");
         let staged_uninstaller = self.state.join("incoming-uninstaller.exe");
-        let old_uninstaller = self.state.join("displaced-uninstaller.exe");
-
-        // Recover before discarding abandoned scratch names. Keep the immutable snapshot until
-        // the next known live image has been written to a new snapshot.
+        let prepared = self.state.join("prepared.exe");
         if !existing(&image, false)? && existing(&previous, false)? {
             copy_new_synced(&previous, &staged, None)?;
             replace_windows_install_image(&image, &staged, None)?;
@@ -221,41 +265,29 @@ impl Setup {
         } else {
             None
         };
-
         let same_payload = image_guard.is_some() && verify_image(&image, digest).is_ok();
-        if same_payload {
-            remove_owned_file(&staged)?;
-        } else {
+        if !same_payload {
             copy_new_synced(payload, &staged, Some(digest))?;
         }
-        let pending_backup = self.state.join("incoming-backup.exe");
-        if image_guard.is_some() && !same_payload {
-            copy_new_synced(&image, &pending_backup, None)?;
-            existing(&previous, false)?;
-            fs::rename(&pending_backup, &previous)?;
-        }
-
-        // Install the safer uninstaller first. Either executable remains usable if setup stops
-        // between the two operations.
         copy_new_synced(uninstaller, &staged_uninstaller, None)?;
-        let uninstaller_path = self.root.join(UNINSTALLER);
-        replace_existing_or_place(&uninstaller_path, &staged_uninstaller, &old_uninstaller)?;
-        remove_owned_file(&old_uninstaller)?;
-
-        let replaced = if same_payload {
-            Ok(())
-        } else {
-            replace_existing_or_place(&image, &staged, &moved)
-        };
-        drop(image_guard);
-        if let Err(error) = replaced {
-            if !existing(&image, false)? && existing(&previous, false)? {
-                copy_new_synced(&previous, &staged, None)?;
-                replace_windows_install_image(&image, &staged, None)?;
-            }
-            return Err(error);
+        replace_existing_or_place(
+            &self.root.join(UNINSTALLER),
+            &staged_uninstaller,
+            &self.state.join("displaced-uninstaller.exe"),
+        )?;
+        if same_payload {
+            return Ok(());
         }
-        remove_owned_file(&moved)?;
+        if image_guard.is_some() {
+            existing(&previous, false)?;
+            let pending = self.state.join("incoming-backup.exe");
+            copy_new_synced(&image, &pending, None)?;
+            replace_windows_install_image(&prepared, &pending, None)?;
+        }
+        replace_existing_or_place(&image, &staged, &self.state.join("displaced.exe"))?;
+        if image_guard.is_some() {
+            fs::rename(&prepared, &previous)?;
+        }
         Ok(())
     }
 
@@ -280,6 +312,7 @@ impl Setup {
             "displaced.exe",
             "displaced-uninstaller.exe",
             "retired.exe",
+            "prepared.exe",
         ] {
             remove_owned_file(&self.state.join(name))?;
         }
@@ -303,9 +336,11 @@ fn verify_image(path: &Path, digest: &str) -> Result<()> {
     if !existing(path, false)? {
         return Err("installer payload is missing".into());
     }
-    let payload = fs::read(path)?;
-    if !payload.starts_with(b"MZ")
-        || !cbx_storage::sha256_hex(&payload).eq_ignore_ascii_case(digest)
+    let mut file = File::open(path)?;
+    let mut magic = [0; 2];
+    file.read_exact(&mut magic)?;
+    if &magic != b"MZ"
+        || !compute_stream_sha256(magic.as_slice().chain(file))?.eq_ignore_ascii_case(digest)
     {
         return Err("installer payload digest mismatch".into());
     }
@@ -326,4 +361,101 @@ fn copy_new_synced(source: &Path, staged: &Path, digest: Option<&str>) -> Result
         verify_image(staged, digest)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new() -> io::Result<Self> {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("cbx-setup-test-{}-{id}", std::process::id()));
+            fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).expect("remove isolated setup fixture");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "requires native Windows file replacement")]
+    fn failed_upgrade_preserves_previous_generation_and_discards_scratch() -> Result<()> {
+        let sandbox = Sandbox::new()?;
+        let root = sandbox.0.join("install");
+        let setup = Setup::open(&root, Some(false))?;
+        let previous = setup.state.join("previous.exe");
+        let image = root.join(IMAGE);
+        let source = sandbox.0.join("candidate");
+        fs::write(&previous, b"MZfallback")?;
+        fs::write(&image, b"MZcurrent")?;
+        fs::write(&source, b"MZcandidate")?;
+        let digest = cbx_storage::sha256_hex(b"MZcandidate");
+        assert!(
+            setup
+                .install(&source, &digest, &sandbox.0.join("missing"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&image)?, b"MZcurrent");
+        assert_eq!(fs::read(&previous)?, b"MZfallback");
+        assert!(!setup.state.join("incoming.exe").exists());
+        assert!(!setup.state.join("incoming-backup.exe").exists());
+        let uninstall = sandbox.0.join("uninstaller");
+        fs::write(&uninstall, b"MZuninstaller")?;
+        setup.install(&source, &digest, &uninstall)?;
+        setup.install(&source, &digest, &uninstall)?;
+        assert_eq!(fs::read(&image)?, b"MZcandidate");
+        assert_eq!(fs::read(&previous)?, b"MZcurrent");
+        fs::rename(&image, setup.state.join("prepared.exe"))?;
+        fs::rename(
+            root.join(UNINSTALLER),
+            setup.state.join("displaced-uninstaller.exe"),
+        )?;
+        setup.recover_transaction()?;
+        assert_eq!(fs::read(&image)?, b"MZcandidate");
+        assert_eq!(fs::read(root.join(UNINSTALLER))?, b"MZuninstaller");
+        assert_eq!(fs::read(&previous)?, b"MZcurrent");
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_snapshot_is_only_promoted_after_the_live_image_changes() -> Result<()> {
+        let sandbox = Sandbox::new()?;
+        let root = sandbox.0.clone();
+        let state = root.join(SETUP_STATE_DIR);
+        fs::create_dir(&state)?;
+        let setup = Setup {
+            _lock: File::create(state.join("lock"))?,
+            root: root.clone(),
+            state: state.clone(),
+        };
+        let prepared = state.join("prepared.exe");
+        let previous = state.join("previous.exe");
+        let image = root.join(IMAGE);
+        fs::write(&previous, b"MZfallback")?;
+        fs::write(&image, b"MZcurrent")?;
+        fs::write(state.join("incoming-backup.exe"), b"torn")?;
+        setup.recover_transaction()?;
+        assert_eq!(fs::read(&previous)?, b"MZfallback");
+        fs::write(&prepared, b"MZcurrent")?;
+        setup.recover_transaction()?;
+        assert_eq!(fs::read(&previous)?, b"MZfallback");
+        assert!(!prepared.exists());
+        fs::write(&prepared, b"MZcurrent")?;
+        fs::write(&image, b"MZcandidate")?;
+        setup.recover_transaction()?;
+        setup.recover_transaction()?;
+        assert_eq!(fs::read(&previous)?, b"MZcurrent");
+        assert_eq!(fs::read(&image)?, b"MZcandidate");
+        assert!(!prepared.exists());
+        Ok(())
+    }
 }

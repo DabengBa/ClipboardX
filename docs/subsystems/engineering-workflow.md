@@ -60,7 +60,7 @@ Linux 在 x86_64 和 aarch64 原生运行器中分别构建并验证 AppImage �
 3. **过程文档零入库**：临时规划、草稿、报告严禁写入仓库目录（`.trae/`、`docs/superpowers/`、`docs/architecture/`、`docs/arch-v2/` 已由 `.gitignore` 与公理双重拦截）。
 4. **评审准则**：必须拉到最新 `main` 真跑全量门禁，不能只看 diff；合并社区 PR 前用 `gh pr merge --match-head-commit <sha>` 锁定审查 SHA。
 5. **发版准则（Tag ≠ Release）**：
-   - Windows Setup 通过 [专用安装工作器](../../crates/cbx-host/examples/windows_setup.rs) 持有安装目录和更新会话锁，在同卷校验暂存文件、快照旧版并调用 Win32 原子替换。遇到运行中的目标可执行文件时安装退出，用户可关闭应用后重试。卸载仅清理由当前安装拥有的程序、注册项和快捷方式，保留用户配置及其他路径的安装。
+   - Windows Setup 通过 [专用安装工作器](../../crates/cbx-host/examples/windows_setup.rs) 持有安装目录和更新会话锁，在同卷流式校验暂存文件、快照旧版并调用 Win32 原子替换。主程序成功替换后才轮换回退版本。重试先核对已完成的快照与现有程序，未替换时保留上一代备份，主程序缺失时优先恢复完整快照。遇到运行中的目标可执行文件时安装退出，用户可关闭应用后重试。卸载仅清理由当前安装拥有的程序、注册项和快捷方式，保留用户配置及其他路径的安装。
    - Linux AppImage 的 XKB/XCB 备用库从 Ubuntu 22.04 构建镜像导出。上传前在同一镜像核对完整包的应用 ELF 和备用库，并运行解包模式的 `--version` 与裸候选输出比对。
    - 严禁未经用户明确指令擅自 `git push` 或打 Tag；
    - 正式发版须同时满足：① 目标 SHA 的三端 GitHub Actions CI 全部 `success`（`cancelled` 不算）；② 打 Tag 前先 `git fetch --tags` 确认版本号无冲突；③ GitHub Releases 页面确认 Windows / macOS (`aarch64` & `x86_64`) / Linux 全部构建产物、`SHA256SUMS.txt` 与签名清单 `clipboardx-manifest.json` 均已上传且标记为 `Latest`。

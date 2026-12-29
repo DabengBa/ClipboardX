@@ -961,7 +961,12 @@ pub(crate) fn existing_unix_mode(path: &Path) -> Option<u32> {
 }
 
 pub(crate) fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
-    let mut file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
+    let file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
+    compute_stream_sha256(file)
+}
+
+/// Hashes a release payload without retaining its contents in memory.
+pub fn compute_stream_sha256(mut file: impl Read) -> Result<String, UpdaterError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
