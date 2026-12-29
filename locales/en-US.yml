@@ -598,6 +598,8 @@ settings:
     clear_unpinned_msg: "Cleared %{count} unfavorited items and reclaimed disk space"
     clear_unpinned_err: "Failed to clear unfavorited history: %{error}"
     keep_days_label: "Keep Days"
+    non_image_days: "Non-image Days"
+    non_image_items: "Non-image Limit"
     keep_days_val: "%{days} d ▾"
     keep_days_never: "Never ▾"
     max_items_label: "Max Items"

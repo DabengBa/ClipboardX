@@ -598,6 +598,8 @@ settings:
     clear_unpinned_msg: "已清空 %{count} 条未收藏历史并回收磁盘空间"
     clear_unpinned_err: "清空未收藏历史失败：%{error}"
     keep_days_label: "普通保留天数"
+    non_image_days: "非图片保留天数"
+    non_image_items: "非图片最大条数"
     keep_days_val: "%{days} 天 ▾"
     keep_days_never: "永不清理 ▾"
     max_items_label: "最大历史条数"

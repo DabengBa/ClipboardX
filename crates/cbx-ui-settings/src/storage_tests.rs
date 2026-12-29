@@ -31,6 +31,8 @@ fn storage_bar_ratios_sum_to_one_even_when_empty() {
 
 #[test]
 fn retention_options_include_never_cleanup_zero() {
+    assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 90), 180);
+    assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 180), 365);
     assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 365), 0);
     assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 0), 7);
     assert_eq!(next_cycle(MAX_ITEMS_OPTIONS, 10000), 0);

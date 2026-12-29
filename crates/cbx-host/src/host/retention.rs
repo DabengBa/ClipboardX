@@ -118,6 +118,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_only_count_limit_wakes_and_prunes_after_burst() {
+        let start = Instant::now();
+        let ready = start + STARTUP_RETENTION_DELAY;
+        let now = ready + RETENTION_WRITE_MIN_INTERVAL;
+        let mut tracker = RetentionPruneTracker::new(start);
+        tracker.mark_completed(ready, RetentionPruneReason::StartupSweep);
+        tracker.record_writes(RETENTION_WRITE_BATCH_THRESHOLD);
+        for (ordinary, images, enabled) in [
+            (0, Some(500), true),
+            (0, Some(0), false),
+            (0, None, false),
+            (500, Some(0), true),
+            (500, None, true),
+        ] {
+            let policy = cbx_domain::RetentionPolicy {
+                max_items: ordinary,
+                image_max_items: images,
+                ..Default::default()
+            };
+            assert_eq!(
+                tracker.next_due_in(now, policy.has_item_limit()).is_zero(),
+                enabled
+            );
+            assert_eq!(
+                tracker.due_reason(now, policy.has_item_limit()),
+                enabled.then_some(RetentionPruneReason::WriteBurst)
+            );
+        }
+    }
+
+    #[test]
     fn counterexample_retention_tracker_prunes_at_startup_and_burst_writes_without_waiting_60s() {
         let t0 = Instant::now();
         let mut tracker = RetentionPruneTracker::new(t0);

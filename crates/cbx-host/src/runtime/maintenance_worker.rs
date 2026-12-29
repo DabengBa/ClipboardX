@@ -300,7 +300,7 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
     loop {
         let now_wait = Instant::now();
         let cfg_snap = config.load();
-        let max_items_enabled = cfg_snap.portable.retention.max_items > 0;
+        let max_items_enabled = cfg_snap.portable.retention.has_item_limit();
         let vault_unlocked = engine.snapshot_handle().load().vault_unlocked;
         let otp_enabled = cfg_snap.portable.auto_expire_otp_seconds > 0;
 
@@ -388,7 +388,7 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
             state.otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
         }
 
-        let max_items_now = cfg_now.portable.retention.max_items > 0;
+        let max_items_now = cfg_now.portable.retention.has_item_limit();
         if let Some(reason) = state.retention_tracker.due_reason(now, max_items_now) {
             match engine.prune_retention() {
                 Ok(pruned) => {

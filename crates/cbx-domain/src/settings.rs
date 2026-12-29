@@ -410,6 +410,11 @@ impl RetentionPolicy {
         self.image_max_days.is_some() || self.image_max_items.is_some()
     }
 
+    /// Any bounded count requires burst pruning, even when ordinary history is unlimited.
+    pub const fn has_item_limit(&self) -> bool {
+        self.max_items > 0 || self.effective_image_max_items() > 0
+    }
+
     /// Effective day limit for image items, falling back to the global `max_days`.
     pub const fn effective_image_max_days(&self) -> u32 {
         match self.image_max_days {

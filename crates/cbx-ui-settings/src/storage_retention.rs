@@ -14,7 +14,7 @@ use super::SettingsView;
 use super::shared::{SettingsTypography, bento_subcard, bento_switch_card, next_cycle, spx};
 use super::storage::format_thousands;
 
-pub(super) const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
+pub(super) const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 180, 365, 0];
 pub(super) const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 pub(super) const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 
@@ -118,6 +118,17 @@ impl SettingsView {
 
         let days_value = format_keep_days_value(cfg.portable.retention.max_days);
         let items_value = format_max_items_value(cfg.portable.retention.max_items);
+        let (days_label, items_label) = if cfg.portable.retention.has_separate_image_policy() {
+            (
+                t!("settings.storage.non_image_days"),
+                t!("settings.storage.non_image_items"),
+            )
+        } else {
+            (
+                t!("settings.storage.keep_days_label"),
+                t!("settings.storage.max_items_label"),
+            )
+        };
 
         div()
             .w_full()
@@ -126,7 +137,7 @@ impl SettingsView {
             .gap(px(spx(s, 8.0)))
             .child(retention_selector_cell(
                 "ret-days",
-                &t!("settings.storage.keep_days_label"),
+                &days_label,
                 &days_value,
                 cfg.portable.retention.max_days == 0,
                 s,
@@ -143,7 +154,7 @@ impl SettingsView {
             ))
             .child(retention_selector_cell(
                 "ret-items",
-                &t!("settings.storage.max_items_label"),
+                &items_label,
                 &items_value,
                 cfg.portable.retention.max_items == 0,
                 s,
