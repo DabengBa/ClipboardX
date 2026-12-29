@@ -66,6 +66,50 @@ struct SyncFormValues {
     e2ee_passphrase: Zeroizing<String>,
 }
 
+// Only a run using the saved target and saved secrets can update its durable status.
+struct SavedSyncTarget {
+    endpoint: String,
+    username: String,
+    directory: String,
+}
+
+impl SavedSyncTarget {
+    fn matches(&self, cfg: &AppConfig) -> bool {
+        let local = &cfg.local;
+        let directory = local.webdav_remote_dir.trim();
+        self.endpoint == local.webdav_endpoint_url.trim()
+            && self.username == local.webdav_username.trim()
+            && self.directory
+                == if directory.is_empty() {
+                    DEFAULT_WEBDAV_REMOTE_DIR
+                } else {
+                    directory
+                }
+    }
+}
+
+impl SyncFormValues {
+    fn saved_target(&self, cfg: &AppConfig) -> Option<SavedSyncTarget> {
+        if !self.webdav_password.is_empty() || !self.e2ee_passphrase.is_empty() {
+            return None;
+        }
+        let target = SavedSyncTarget {
+            endpoint: self.endpoint_url.clone(),
+            username: self.username.clone(),
+            directory: self.remote_dir.clone(),
+        };
+        target.matches(cfg).then_some(target)
+    }
+}
+
+fn sync_result_message(message: String, temporary: bool) -> String {
+    if temporary {
+        format!("{} {message}", cbx_config::t!("sync.temporary_notice"))
+    } else {
+        message
+    }
+}
+
 fn new_prefilled_input(
     placeholder: String,
     initial: Option<&str>,
@@ -338,6 +382,9 @@ impl SettingsView {
             return;
         }
 
+        let temporary = vals
+            .saved_target(&self.ports.config().snapshot_config())
+            .is_none();
         self.begin_sync_action(SyncBusyAction::TestingConnection, cx);
         let creds_store = self.ports.sync().sync_service();
         cx.spawn(async move |this, cx| {
@@ -354,7 +401,7 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(()) => view.finish_sync_action(
-                    cbx_config::t!("sync.test_ok").into_owned(),
+                    sync_result_message(cbx_config::t!("sync.test_ok").into_owned(), temporary),
                     false,
                     true,
                     cx,
@@ -391,6 +438,7 @@ impl SettingsView {
             return;
         }
 
+        let target = vals.saved_target(&self.ports.config().snapshot_config());
         self.begin_sync_action(SyncBusyAction::SyncingBidirectional, cx);
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
         cx.spawn(async move |this, cx| {
@@ -407,12 +455,16 @@ impl SettingsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let record = view
-                    .ports
-                    .sync()
-                    .record_manual_webdav_sync_outcome(result.as_ref().copied());
-                view.sync.cached_last_status = Some(record);
-                view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
+                let saved = target
+                    .is_some_and(|target| target.matches(&view.ports.config().snapshot_config()));
+                if saved {
+                    let record = view
+                        .ports
+                        .sync()
+                        .record_manual_webdav_sync_outcome(result.as_ref().copied());
+                    view.sync.cached_last_status = Some(record);
+                    view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
+                }
                 match result {
                     Ok(report) => {
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
@@ -430,7 +482,12 @@ impl SettingsView {
                                 pulled = report.pulled_events
                             )
                         };
-                        view.finish_sync_action(message.into_owned(), false, false, cx);
+                        view.finish_sync_action(
+                            sync_result_message(message.into_owned(), !saved),
+                            false,
+                            false,
+                            cx,
+                        );
                     }
                     Err(error) => view.finish_sync_action(error.to_string(), true, false, cx),
                 }
@@ -802,7 +859,7 @@ impl SettingsView {
             })
         };
         let banner = banner_data.map(|(msg, bg, fg)| {
-            status_banner(msg, bg, fg, s, true)
+            status_banner(msg, bg, fg, s, false)
                 .id("sync-status-banner")
                 .debug_selector(|| "sync-status-banner".to_owned())
                 .font_weight(FontWeight::MEDIUM)
@@ -897,6 +954,38 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_secrets_and_target_changes_cannot_publish_saved_sync_status() {
+        let mut cfg = AppConfig::default();
+        cfg.local.webdav_endpoint_url = "https://dav.example.test/".into();
+        cfg.local.webdav_username = "alice".into();
+        cfg.local.webdav_remote_dir.clear();
+        let mut form = SyncFormValues {
+            endpoint_url: cfg.local.webdav_endpoint_url.clone(),
+            username: cfg.local.webdav_username.clone(),
+            remote_dir: DEFAULT_WEBDAV_REMOTE_DIR.into(),
+            webdav_password: Zeroizing::new(String::new()),
+            e2ee_passphrase: Zeroizing::new(String::new()),
+        };
+        let target = form.saved_target(&cfg).expect("saved defaults");
+        form.webdav_password.push('x');
+        assert!(form.saved_target(&cfg).is_none());
+        form.webdav_password.clear();
+        form.e2ee_passphrase.push('x');
+        assert!(form.saved_target(&cfg).is_none());
+        form.e2ee_passphrase.clear();
+        for field in 0..3 {
+            let mut changed = cfg.clone();
+            match field {
+                0 => changed.local.webdav_endpoint_url.push('x'),
+                1 => changed.local.webdav_username.push('x'),
+                _ => changed.local.webdav_remote_dir.push('x'),
+            }
+            assert!(form.saved_target(&changed).is_none());
+            assert!(!target.matches(&changed));
+        }
+    }
 
     #[test]
     fn e2ee_passphrase_validator_enforces_minimum_six_chars_and_bytes() {

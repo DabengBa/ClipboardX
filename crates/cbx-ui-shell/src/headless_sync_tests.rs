@@ -725,6 +725,12 @@ fn verify_e2ee_credentials_save_test_and_push(
         test_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected WebDAV connection test to succeed, got {test_status:?}"
     );
+    let temporary_notice = cbx_config::t!("sync.temporary_notice");
+    assert!(
+        test_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains(temporary_notice.as_ref()))
+    );
     let loaded_after_test = runtime_a.sync().load_sync_credentials().ok().flatten();
     assert!(
         loaded_after_test
@@ -759,6 +765,15 @@ fn verify_e2ee_credentials_save_test_and_push(
     assert!(
         sync_a_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected E2EE WebDAV push sync on Device A to succeed, got {sync_a_status:?}"
+    );
+    assert!(
+        sync_a_status
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains(temporary_notice.as_ref()))
+    );
+    assert!(
+        runtime_a.sync().load_last_webdav_sync_status().is_none(),
+        "temporary credentials must not publish success for the saved account"
     );
     let loaded_after_sync = runtime_a.sync().load_sync_credentials().ok().flatten();
     assert!(
@@ -848,6 +863,9 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
         "expected E2EE WebDAV pull sync on Device B to succeed, got {sync_b_status:?}"
     );
 
+    assert!(sync_b_status.as_ref().is_some_and(|(message, _)| {
+        !message.contains(cbx_config::t!("sync.temporary_notice").as_ref())
+    }));
     let snap_b = runtime_b.history().render_snapshot();
     assert_eq!(snap_b.total_clip_count, 1);
     let pulled_clip = runtime_b.history().load_cold_clip(snap_b.clips[0].id);
