@@ -17,6 +17,7 @@ pub(crate) struct WaylandDisplay {
     pub name: Option<String>,
     pub bounds: Bounds<Pixels>,
     pub refresh_interval: Option<Duration>,
+    pub scale: f32,
 }
 
 impl Hash for WaylandDisplay {
@@ -44,6 +45,10 @@ impl PlatformDisplay for WaylandDisplay {
 
     fn refresh_interval(&self) -> Option<Duration> {
         self.refresh_interval
+    }
+
+    fn scale_factor(&self) -> Option<f32> {
+        Some(self.scale)
     }
 }
 

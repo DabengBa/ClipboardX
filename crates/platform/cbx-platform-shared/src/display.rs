@@ -36,6 +36,16 @@ pub trait DisplayBackend: Send + Sync {
         None
     }
 
+    /// Returns the maximum valid OS DPI scale factor across all active desktop monitors,
+    /// falling back to the cursor monitor when per-monitor enumeration is unavailable.
+    fn max_monitor_scale_factor(&self) -> Option<f32> {
+        let work_areas = self.all_monitor_work_areas();
+        let cursor_pos = self.cursor_screen_pos();
+        max_scale_factor_across_monitors(&work_areas, cursor_pos, |x, y| {
+            self.monitor_scale_factor_at(x, y)
+        })
+    }
+
     /// Returns the physical work areas of all active desktop monitors.
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect>;
 
@@ -90,6 +100,42 @@ impl DisplayBackend for NoopDisplayBackend {
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         Vec::new()
     }
+}
+
+/// Resolves the maximum valid finite monitor scale factor (`>= 0.5`) across all connected
+/// monitor work areas and an optional cursor fallback coordinate.
+pub fn max_scale_factor_across_monitors<F>(
+    work_areas: &[ScreenRect],
+    cursor_pos: Option<ScreenPoint>,
+    mut query_scale_at: F,
+) -> Option<f32>
+where
+    F: FnMut(i32, i32) -> Option<f32>,
+{
+    let mut max_scale: Option<f32> = None;
+    let mut consider = |candidate: Option<f32>| {
+        if let Some(scale) = candidate
+            && scale.is_finite()
+            && scale >= 0.5
+        {
+            max_scale = Some(max_scale.map_or(scale, |prev| prev.max(scale)));
+        }
+    };
+
+    for &(left, top, right, bottom) in work_areas {
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let center_x = ((i64::from(left) + i64::from(right)) / 2) as i32;
+        let center_y = ((i64::from(top) + i64::from(bottom)) / 2) as i32;
+        consider(query_scale_at(center_x, center_y));
+    }
+
+    if let Some((cursor_x, cursor_y)) = cursor_pos {
+        consider(query_scale_at(cursor_x, cursor_y));
+    }
+
+    max_scale
 }
 
 /// Clamps a requested screen color picker radius into `0..=MAX_COLOR_PICKER_GRID_RADIUS`.
@@ -734,5 +780,67 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn prop_max_scale_across_monitors_is_order_independent_and_picks_highest_valid_scale(
+            scales in proptest::collection::vec(1u8..=8, 1..=6),
+        ) {
+            let areas: Vec<ScreenRect> = scales
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let left = (i as i32) * 1000;
+                    (left, 0, left + 800, 600)
+                })
+                .collect();
+            let f_scales: Vec<f32> = scales.iter().map(|&s| f32::from(s) * 0.5).collect();
+            let expected = f_scales.iter().copied().reduce(f32::max);
+
+            let query = |x: i32, _y: i32| -> Option<f32> {
+                let idx = usize::try_from(x / 1000).ok()?;
+                f_scales.get(idx).copied()
+            };
+
+            let forward = max_scale_factor_across_monitors(&areas, Some((100, 100)), query);
+            let mut reversed = areas.clone();
+            reversed.reverse();
+            let backward = max_scale_factor_across_monitors(&reversed, Some((100, 100)), query);
+
+            prop_assert_eq!(forward, expected);
+            prop_assert_eq!(backward, expected);
+        }
+    }
+
+    #[test]
+    fn counterexample_mixed_dpi_monitors_report_hidpi_scale_even_when_cursor_is_on_1x_display() {
+        let retina = (0, 0, 2880, 1800);
+        let external_1080p = (2880, 0, 4800, 1080);
+        let query =
+            |x: i32, _y: i32| -> Option<f32> { if x < 2880 { Some(2.0) } else { Some(1.0) } };
+
+        // Cursor starts on the 1x external display: max scale must still observe the 2x Retina panel.
+        assert_eq!(
+            max_scale_factor_across_monitors(&[retina, external_1080p], Some((3400, 500)), query),
+            Some(2.0)
+        );
+        // All-1x setup stays at 1.0.
+        assert_eq!(
+            max_scale_factor_across_monitors(&[external_1080p], Some((3400, 500)), query),
+            Some(1.0)
+        );
+        // Degenerate rects and non-finite/non-positive scales are ignored safely.
+        assert_eq!(
+            max_scale_factor_across_monitors(
+                &[(0, 0, 0, 0), (10, 10, 5, 5), (0, 0, 1920, 1080)],
+                Some((500, 500)),
+                |x, _| if x == 500 { Some(f32::NAN) } else { Some(0.0) },
+            ),
+            None
+        );
+        // Falls back to cursor scale when monitor enumeration is empty.
+        assert_eq!(
+            max_scale_factor_across_monitors(&[], Some((200, 200)), query),
+            Some(2.0)
+        );
     }
 }

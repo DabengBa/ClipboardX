@@ -97,9 +97,10 @@ pub use display::{
     DisplayBackend, NoopDisplayBackend, RootClippedGridRegion, clamp_color_picker_grid_radius,
     compute_root_clipped_grid_region, compute_virtual_desktop_clipped_grid_region,
     decode_bgra32_grid_to_rgb, decode_rgba32_grid_to_rgb, extract_masked_pixel_rgb, is_wayland_env,
-    is_wayland_env_from_process, parse_net_workarea_quads, parse_wm_class_bytes,
-    should_use_linux_wayland_backends, should_use_linux_wayland_backends_from_process,
-    should_use_x11_own_window_bridge, x11_moveresize_direction,
+    is_wayland_env_from_process, max_scale_factor_across_monitors, parse_net_workarea_quads,
+    parse_wm_class_bytes, should_use_linux_wayland_backends,
+    should_use_linux_wayland_backends_from_process, should_use_x11_own_window_bridge,
+    x11_moveresize_direction,
 };
 pub use drag::{
     ActiveNativeDragGuard, DRAG_BADGE_BITMAP_DIM, DROPFILES_HEADER_BYTES, DragBackend,

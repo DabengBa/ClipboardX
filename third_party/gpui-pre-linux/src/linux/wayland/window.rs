@@ -1875,6 +1875,7 @@ impl PlatformWindow for WaylandWindow {
             name: display.name.clone(),
             bounds: display.bounds.to_pixels(state.scale),
             refresh_interval: display.refresh_interval,
+            scale: state.scale,
         }))
     }
 

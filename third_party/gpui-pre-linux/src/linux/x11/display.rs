@@ -7,6 +7,7 @@ use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, Size, px};
 #[derive(Debug)]
 pub(crate) struct X11Display {
     x_screen_index: usize,
+    scale_factor: f32,
     bounds: Bounds<Pixels>,
     uuid: Uuid,
 }
@@ -24,6 +25,7 @@ impl X11Display {
             .with_context(|| format!("No screen found with index {x_screen_index}"))?;
         Ok(Self {
             x_screen_index,
+            scale_factor,
             bounds: Bounds {
                 origin: Default::default(),
                 size: Size {
@@ -40,6 +42,10 @@ impl PlatformDisplay for X11Display {
     // An X screen spans every monitor, so it has no single refresh rate.
     fn refresh_interval(&self) -> Option<std::time::Duration> {
         None
+    }
+
+    fn scale_factor(&self) -> Option<f32> {
+        Some(self.scale_factor)
     }
 
     fn id(&self) -> DisplayId {

@@ -157,6 +157,10 @@ impl PlatformDisplay for WindowsDisplay {
             .log_err()
             .and_then(|info| refresh_interval_for_device(&info.szDevice))
     }
+
+    fn scale_factor(&self) -> Option<f32> {
+        Some(self.scale_factor)
+    }
 }
 
 /// The refresh rate of the monitor's current mode. With variable refresh

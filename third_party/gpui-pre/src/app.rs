@@ -261,6 +261,22 @@ pub fn reject_gpu() {
     RENDER_GPU.set(Some(false));
 }
 
+/// Resolve the highest valid display scale factor from the launch-time probe and all currently
+/// attached platform displays.
+fn effective_auto_scale(base_scale: f32, display_scales: impl IntoIterator<Item = f32>) -> f32 {
+    let mut max_scale = if base_scale.is_finite() && base_scale >= 0.5 {
+        base_scale
+    } else {
+        1.0
+    };
+    for scale in display_scales {
+        if scale.is_finite() && scale >= 0.5 && scale > max_scale {
+            max_scale = scale;
+        }
+    }
+    max_scale
+}
+
 /// Resolve the application preference once per launch without changing the process environment.
 fn select_gpu(scale: f32, fast_display: bool) -> bool {
     fast_display || (scale.is_finite() && scale >= 1.75)
@@ -1823,17 +1839,24 @@ impl App {
     }
 
     fn refresh_auto_renderer(&self) {
-        let Some(scale) = AUTO_SCALE.get() else {
+        let Some(base_scale) = AUTO_SCALE.get() else {
             return;
         };
-        let fast_display = self.displays().iter().any(|display| {
+        let displays = self.displays();
+        let fast_display = displays.iter().any(|display| {
             display.refresh_interval().is_some_and(|interval| {
                 !interval.is_zero() && interval <= std::time::Duration::from_micros(11_112)
             })
         });
+        let scale = effective_auto_scale(
+            base_scale,
+            displays.iter().filter_map(|display| display.scale_factor()),
+        );
         let gpu = select_gpu(scale, fast_display);
         RENDER_GPU.set(Some(gpu));
-        log::debug!("automatic GPU request={gpu} scale={scale} fast_display={fast_display}");
+        log::debug!(
+            "automatic GPU request={gpu} scale={scale} base_scale={base_scale} fast_display={fast_display}"
+        );
     }
 
     pub(crate) fn open_window_sync<V: 'static + Render>(
@@ -4442,5 +4465,28 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[test]
+    fn counterexample_auto_renderer_selects_gpu_when_any_attached_display_is_hidpi() {
+        // Mixed 2x 60Hz Retina + 1x 60Hz external monitor where startup cursor was on the 1x panel.
+        let scale = super::effective_auto_scale(1.0, [1.0, 2.0]);
+        assert_eq!(scale, 2.0);
+        assert!(super::select_gpu(scale, false));
+
+        // All 1x 60Hz monitors stay on CPU.
+        let low_dpi_scale = super::effective_auto_scale(1.0, [1.0, 1.0]);
+        assert_eq!(low_dpi_scale, 1.0);
+        assert!(!super::select_gpu(low_dpi_scale, false));
+
+        // Invalid scales never override a valid base scale or falsely trigger GPU.
+        assert_eq!(
+            super::effective_auto_scale(f32::NAN, [f32::INFINITY, 0.0, -2.0]),
+            1.0
+        );
+        assert!(!super::select_gpu(
+            super::effective_auto_scale(f32::NAN, [f32::INFINITY, 0.0]),
+            false
+        ));
     }
 }

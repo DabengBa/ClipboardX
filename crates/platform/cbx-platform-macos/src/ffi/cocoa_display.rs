@@ -347,6 +347,14 @@ impl CocoaMultiDisplaySpace {
             .unwrap_or(1.0)
     }
 
+    pub fn max_scale_factor(&self) -> Option<f64> {
+        self.screens
+            .iter()
+            .map(|s| s.scale)
+            .filter(|scale| scale.is_finite() && *scale >= 0.5)
+            .reduce(f64::max)
+    }
+
     pub fn point_pts_to_phys(&self, pt_x: f64, pt_y: f64) -> Option<ScreenPoint> {
         let scr = self.screen_for_point_pts(pt_x, pt_y)?;
         Some(scr.map_point_pts_to_phys(pt_x, pt_y))

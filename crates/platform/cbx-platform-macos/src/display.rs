@@ -48,6 +48,12 @@ pub fn resolve_scale_factor_in_space(
     (scale.is_finite() && scale >= 0.5).then_some(scale)
 }
 
+/// Resolves the maximum backing scale factor across all active displays in `space`.
+pub fn resolve_max_scale_factor_in_space(space: &CocoaMultiDisplaySpace) -> Option<f32> {
+    let scale = space.max_scale_factor()? as f32;
+    (scale.is_finite() && scale >= 0.5).then_some(scale)
+}
+
 /// Maps a `(2 * radius + 1)^2` stitched physical pixel sampling square centered at
 /// `(center_x, center_y)` into CoreGraphics global top-left logical point bounds.
 pub fn phys_grid_capture_rect_pts(
@@ -464,6 +470,11 @@ impl DisplayBackend for MacosDisplayBackend {
         resolve_scale_factor_in_space(&space, phys_x, phys_y)
     }
 
+    fn max_monitor_scale_factor(&self) -> Option<f32> {
+        let (_, space) = appkit::snapshot_display_space();
+        resolve_max_scale_factor_in_space(&space)
+    }
+
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         appkit::snapshot_display_space().1.all_work_areas_phys()
     }
@@ -560,8 +571,13 @@ mod tests {
         );
         assert_eq!(resolve_scale_factor_in_space(&space, 200, 100), Some(2.0));
         assert_eq!(resolve_scale_factor_in_space(&space, 3080, 20), Some(1.0));
+        assert_eq!(resolve_max_scale_factor_in_space(&space), Some(2.0));
         assert_eq!(
             resolve_scale_factor_in_space(&CocoaMultiDisplaySpace::new(&[]), 0, 0),
+            None
+        );
+        assert_eq!(
+            resolve_max_scale_factor_in_space(&CocoaMultiDisplaySpace::new(&[])),
             None
         );
 
