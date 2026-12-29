@@ -782,6 +782,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.pending_enter = None;
         if self.rows.is_empty() {
             return;
         }

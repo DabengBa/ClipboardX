@@ -147,6 +147,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.pending_enter = None;
         let input = self.search_input.read(cx);
         let text = input.value().to_string();
         // A key packet can precede the committed edit (for example, WM_CHAR on Windows).
@@ -846,6 +847,11 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.focused_search_first_key = None;
+        if self.pending_enter.is_some() && ev.is_held && ev.keystroke.key == "enter" {
+            cx.stop_propagation();
+            return;
+        }
+        self.pending_enter = None;
         if self.has_active_ime_composition(cx) {
             return;
         }
@@ -947,6 +953,16 @@ impl HistoryPanel {
             return;
         }
 
+        if key == "enter"
+            && !ev.is_held
+            && !secondary
+            && !mods.shift
+            && !mods.alt
+            && self.defer_first_screen_enter()
+        {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(action) = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt)
             && self.dispatch_shortcut_action(action, search_focused, search_empty, window, cx)
         {

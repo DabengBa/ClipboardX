@@ -501,6 +501,104 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn first_screen_enter_revalidates_target_selection_deadline_and_visibility(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("deferred-enter");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "older-filtered-row", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "new-first-row", "Notes", 1_700_000_002_000);
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+        for case in [
+            "hidden",
+            "changed",
+            "timeout",
+            "moved",
+            "overlay",
+            "valid",
+            "superseded",
+        ] {
+            *target.lock().expect("target") = Some(ForegroundWindowToken(1001));
+            vcx.update(|_, cx| {
+                panel.update(cx, |p, cx| {
+                    p.test_set_search_query("", cx);
+                    let epochs = p.ports.query().live_epochs();
+                    let filter = p.current_view_filter();
+                    p.active_index = Some(0);
+                    p.query_coordinator.note_provisional_projection(
+                        epochs.0,
+                        epochs.1,
+                        epochs.2,
+                        cbx_domain::ProjectionRevision(0),
+                    );
+                    let query = p
+                        .query_coordinator
+                        .submit(filter, epochs, true, None, false)
+                        .expect("single flight")
+                        .request;
+                    checked_calls.lock().expect("trace").clear();
+                    assert!(p.defer_first_screen_enter());
+                    assert!(checked_calls.lock().expect("trace").is_empty());
+                    match case {
+                        "hidden" => {
+                            p.dismiss_transient_popovers(cx);
+                        }
+                        "changed" => {
+                            *target.lock().expect("target") = Some(ForegroundWindowToken(1002))
+                        }
+                        "timeout" => {
+                            p.pending_enter.as_mut().expect("enter").1 -= Duration::from_secs(1)
+                        }
+                        "moved" => p.select_index(1, cx),
+                        "overlay" => p.confirm_clear_open = true,
+                        "valid" | "superseded" => {
+                            let mut refresh = p.current_view_filter();
+                            if case == "superseded" {
+                                refresh.search_query = "older".into();
+                            }
+                            p.enqueue_single_flight_query(cx, refresh, epochs, false, None, false);
+                            assert_eq!(p.pending_enter.is_some(), case == "valid");
+                        }
+                        _ => {}
+                    }
+                    let gen_id = query.query_gen;
+                    let response = p.ports.query().execute_query(query);
+                    p.finish_query_dispatch(gen_id, response, true, None, false, cx);
+                    p.confirm_clear_open = false;
+                    assert!(p.pending_enter.is_none());
+                    assert_eq!(
+                        checked_calls.lock().expect("trace").len(),
+                        usize::from(case == "valid"),
+                        "{case}"
+                    );
+                });
+            });
+        }
+        assert!(legacy_pastes.lock().expect("legacy").is_empty());
+    }
+
+    #[gpui_kit::test]
     fn clearing_search_waits_for_an_activatable_first_row(cx: &mut gpui_kit::TestAppContext) {
         let _lock = acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);
