@@ -434,12 +434,12 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
     };
 
     let prefer_cursor_display = mode == WindowPopupPosition::FollowCursor || follow_cursor_monitor;
-    let resolved_cursor_work = cursor_work_area.filter(&is_valid_candidate).or_else(|| {
+    let resolved_cursor_work = cursor_work_area.filter(is_valid_candidate).or_else(|| {
         cursor_pos
             .and_then(|(cx, cy)| select_work_area_for_point(all_work_areas, cx, cy))
-            .filter(&is_valid_candidate)
+            .filter(is_valid_candidate)
     });
-    let resolved_fallback_work = fallback_work_area.filter(&is_valid_candidate);
+    let resolved_fallback_work = fallback_work_area.filter(is_valid_candidate);
     let (primary_work, secondary_work) = if prefer_cursor_display {
         (resolved_cursor_work, resolved_fallback_work)
     } else {
@@ -490,7 +490,7 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
         WindowPopupPosition::FollowCursor => Some(follow_cursor_or_center()),
         WindowPopupPosition::FollowCaret => {
             if let Some((cl, ct, _cr, cb)) = caret_rect {
-                let cwork = caret_work_area.filter(&is_valid_candidate).unwrap_or(work);
+                let cwork = caret_work_area.filter(is_valid_candidate).unwrap_or(work);
                 let (cwl, cwt, cwr, cwb) = cwork;
                 let (cmin_x, cmax_x) = work_span_bounds(cwl, cwr, phys_w, margin);
                 let (cmin_y, cmax_y) = work_span_bounds(cwt, cwb, phys_h, margin);
