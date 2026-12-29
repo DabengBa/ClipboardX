@@ -143,6 +143,10 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert_eq!(report.scanned_shard_entries, count);
     assert_eq!(report.cas_report.removed_orphan_blobs, count);
     assert_eq!(report.max_orphan_candidates, 1);
+    assert!(
+        actual_slice_count > count,
+        "each orphan and the forced retry need separate slices"
+    );
     assert_eq!(report.orphan_candidates_retry_exhausted, 0);
     println!(
         "[DIR-AUDIT-TIME] files_per_stage={count} slices={actual_slice_count} max_actual_slice_ms={}",
@@ -346,6 +350,58 @@ fn write_aged_orphan_blob(
         .open(&path)?
         .set_modified(target)?;
     Ok((hash, path))
+}
+
+#[test]
+fn reference_byte_limit_resumes_the_unread_row_and_aborts_before_gc_if_it_cannot_fit() -> TestResult
+{
+    let dir = TempDirGuard::new("audit_byte_limit")?;
+    let db_path = dir.path().join("history.db");
+    let blobs_dir = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let store = HistoryStore::open(&db_path, Arc::new(BlobStore::new(blobs_dir.clone())?))?;
+    let expected = seed_direct_references(&db_path, 37, 30, 3, 3)?;
+    let (_, orphan) = write_aged_orphan_blob(&blobs_dir, "aa", 17, 900)?;
+    // Row 26 cannot fit after 25 rows of 80 bytes. Losing it would delete a live blob.
+    let (_, live) = write_aged_orphan_blob(&blobs_dir, "00", 26, 900)?;
+    for limit in [79, 2047] {
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store.clone(),
+            blobs_dir.clone(),
+            canon.clone(),
+            Duration::ZERO,
+            CasAuditBudget {
+                max_bytes_per_slice: limit,
+                max_entries_per_slice: 100,
+                ..tight_budget()
+            },
+            CasAuditCancelHandle::new(canon.clone()),
+        );
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps < 200);
+            match job.step_slice() {
+                CasAuditStepOutcome::Continue { slice_bytes, .. } => assert!(slice_bytes <= limit),
+                CasAuditStepOutcome::Failed(report) if limit == 79 => {
+                    assert!(!report.references_complete);
+                    assert!(report.cas_report.skipped_unprotected_orphan_scan);
+                    assert!(orphan.exists());
+                    break;
+                }
+                CasAuditStepOutcome::Completed(report) if limit == 2047 => {
+                    assert_eq!(report.scanned_ref_rows, expected);
+                    assert_eq!(report.cas_report.referenced_blobs, expected - 6);
+                    assert!(report.max_slice_bytes <= limit);
+                    assert!(!orphan.exists());
+                    break;
+                }
+                outcome => panic!("unexpected audit result: {outcome:?}"),
+            }
+        }
+        assert!(live.exists());
+    }
+    Ok(())
 }
 
 /// Verifies tight 16-entry / 128 KiB / 50 ms / 20 ms lock budgets from the very first slice

@@ -16,6 +16,7 @@
 ## 2. 存储并发安全、保险箱与 WebDAV 同步
 
 - **CAS Blob 并发删除安全**：[history_maintenance.rs](../../crates/cbx-storage/src/history_maintenance.rs) 的 GC 与孤立清理在连接锁内执行，并通过 [BlobStore::lock_blob_lifecycle](../../crates/cbx-storage/src/crypto.rs) 获取 `<blob_root>/.gc.lock` 跨进程独占锁（同线程嵌套可重入，外层有界等待默认 `10s`，超时返回 `StorageError::BlobIo`）。[BlobStore::put_bytes](../../crates/cbx-storage/src/crypto.rs) 先写 `.pending/<hash>.pending` 标记（600s 宽限）再原子落盘，入库提交后调用 `mark_blobs_committed` 清除标记再触发 GC，避免并发窗口误删。
+- **分段审计计时**：[切片指标](../../crates/cbx-storage/src/cas_audit_metrics.rs) 分开记录锁获取耗时和实际持锁耗时。锁文件准备、失败尝试计入获取耗时，成功后从取得守卫计至释放完成。重叠的数据库锁和分片锁取最长单次持有时间。切片仍按完整墙钟计时，原有取消、重试和删除前复验预算不扣除等待。引用每批最多读取 16 行，释放连接后写入布隆过滤器。超出剩余字节预算的行留到下一片，单行无法容纳时停止回收。每片最多处理一个孤儿候选，复验为最终查询、删除和解锁预留三分之一持锁预算。重试必须重新取得租约并完成全部复验。
 - **保险箱免密策略**：[授权宿主](../../crates/cbx-host/src/runtime/vault_auth.rs) 在单写者校验显式授权票据、核对可信凭据后保存策略。配置写入或授权检查失败时尝试恢复此前的系统凭据，恢复失败时报告需要核对。配置与系统凭据分开保存，异常重启后缺少有效可信凭据时维持锁定，需通过口令或可用的显式授权恢复。
 - **OTP 与远端同步事务**：`purge_expired_otp` 在同一 `IMMEDIATE` 事务内完成查询、保护列复验与 tombstone；`apply_remote_sync_event` 仅在 LWW 守卫通过后物化远端 inline 图像 CAS；组名统一经 `validate_group_name` 校验。
 - **保险箱会话与界面撤销**：存储独占 DEK。显式读取和写入可续期，列表、状态、TOTP 倒计时和维护检查仅读取到期状态。锁定、到期和会话切换使原 `VaultEpoch` 失效，查询、预览、凭据复制与自动填充都要核对接受动作时的代次。历史界面按代次清除保险箱搜索、编辑、选择及 TOTP 缓存，外壳关闭并清除保险箱辅助弹窗。桌面贴纸只读取普通历史项。
