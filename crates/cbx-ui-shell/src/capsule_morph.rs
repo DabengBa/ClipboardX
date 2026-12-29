@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab};
+use cbx_shell_fsm::SummonKind;
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, HoverExpandLockState, ScreenRect, SearchFocusTrigger,
     compute_capsule_collapse_plan, compute_resting_capsule_bounds, compute_slim_collapse_target,
     migrate_capsule_placement_to_monitor, should_promote_hover_expanded_to_focused,
 };
-use cbx_shell_fsm::{InputEvent, SummonKind};
 use cbx_ui_primitives::{
     MotionSpec, SpringConfig, SpringState, is_blind_dragging, request_active_input_promotion,
 };
@@ -190,7 +190,7 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
-        (self.on_action)(ShellAction::Input(InputEvent::Hide));
+        (self.on_action)(ShellAction::HideInput(self.view_session.get()));
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
@@ -307,7 +307,7 @@ impl AppWorkspaceView {
         self.capsule_hover_pop_start = None;
         self.capsule_scale_spring = None;
         self.page_transition = None;
-        (self.on_action)(ShellAction::Input(InputEvent::Hide));
+        (self.on_action)(ShellAction::HideInput(self.view_session.get()));
         self.platform
             .window_frame
             .set_main_window_no_activate_click(true);
@@ -392,7 +392,7 @@ impl AppWorkspaceView {
         self.is_focused = false;
         self.pending_stage_transition = true;
         self.capsule_hover_pop_start = None;
-        (self.on_action)(ShellAction::Input(InputEvent::Hide));
+        (self.on_action)(ShellAction::HideInput(self.view_session.get()));
         self.platform
             .window_frame
             .set_main_window_no_activate_click(true);

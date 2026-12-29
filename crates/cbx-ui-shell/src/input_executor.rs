@@ -58,7 +58,9 @@ impl ShellController {
     pub(crate) fn run_input(&mut self, event: InputEvent, cx: &mut App) {
         let mut pending = VecDeque::from([event]);
         while let Some(next) = pending.pop_front() {
-            for effect in self.input.step(next) {
+            let effects = self.input.step(next);
+            self.view_session.set(self.input.current_session());
+            for effect in effects {
                 if let Some(fact) = self.run_input_effect(effect, cx) {
                     pending.push_back(fact);
                 }
@@ -163,15 +165,22 @@ impl ShellController {
 
     /// The main window was activated or deactivated. Activation counts as focus only once the
     /// OS also puts this process in front on strict foreground platforms.
-    pub(crate) fn on_own_focus_changed(&mut self, activated: bool, cx: &mut App) {
+    pub(crate) fn on_own_focus_changed(
+        &mut self,
+        session: SessionId,
+        activated: bool,
+        cx: &mut App,
+    ) {
         // Keys the hook captured before focus arrived must reach the session before focus
         // disarms capture, or the platform drops them with its queue.
         self.drain_passive_overlay_keys(cx);
+        if !self.input.admits(session) || !self.input.is_visible() {
+            return;
+        }
         let gained = self.is_panel_foreground_eligible(activated);
         if gained {
             self.awaiting_initial_focus = false;
         }
-        let session = self.input.current_session();
         self.run_input(InputEvent::OwnFocus { session, gained }, cx);
     }
 

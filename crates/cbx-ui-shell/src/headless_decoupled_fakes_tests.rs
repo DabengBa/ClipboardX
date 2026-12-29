@@ -603,3 +603,156 @@ fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
         "ShellController shutdown event must invoke ShellPort::shutdown_gracefully"
     );
 }
+
+#[gpui_kit::test]
+fn queued_input_from_previous_summon_cannot_mutate_reused_panel(cx: &mut TestAppContext) {
+    use crate::ShellAction;
+    use cbx_shell_fsm::{InputEvent, InputPhase, SummonKind};
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (_, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    let lifetime = Arc::new(());
+    cx.update(|cx| {
+        let mut shell = controller.borrow_mut();
+        let show = |shell: &mut ShellController, cx: &mut gpui_kit::App| {
+            shell.run_input(
+                InputEvent::Summon {
+                    kind: SummonKind::Active,
+                    anchor: None,
+                },
+                cx,
+            );
+            let session = shell.input.current_session();
+            shell.run_input(InputEvent::Shown { session }, cx);
+            shell.run_input(
+                InputEvent::OwnFocus {
+                    session,
+                    gained: true,
+                },
+                cx,
+            );
+            session
+        };
+        let a = show(&mut shell, cx);
+        assert_eq!(shell.view_session.get(), a);
+        let delayed = [
+            ShellAction::WindowShown(a),
+            ShellAction::ActivationSettled(a),
+            ShellAction::FocusWake(std::time::Instant::now()),
+            ShellAction::CapsuleExpandShown(7),
+            ShellAction::Panel(
+                Arc::downgrade(&lifetime),
+                shell.view_session.get(),
+                PanelRequest::ImeComposition(true),
+            ),
+            ShellAction::OwnFocusChanged(shell.view_session.get(), false),
+            ShellAction::HideInput(shell.view_session.get()),
+        ];
+        shell.run_input(InputEvent::Hide, cx);
+        let session = show(&mut shell, cx);
+        assert_ne!(a, session);
+        shell.pending_capsule_expand = Some((8, session));
+        for action in delayed.into_iter().rev() {
+            assert!(shell.action_tx.send(action).is_ok());
+            shell.drain_pending_actions(cx);
+            assert_eq!(shell.input.phase(), InputPhase::Editing { session });
+            assert_eq!(shell.pending_capsule_expand, Some((8, session)));
+        }
+        for (composing, expected) in [
+            (true, InputPhase::Composing { session }),
+            (false, InputPhase::Editing { session }),
+        ] {
+            let current = ShellAction::Panel(
+                Arc::downgrade(&lifetime),
+                shell.view_session.get(),
+                PanelRequest::ImeComposition(composing),
+            );
+            assert!(shell.action_tx.send(current).is_ok());
+            shell.drain_pending_actions(cx);
+            assert_eq!(shell.input.phase(), expected);
+        }
+    });
+}
+
+#[test]
+fn partial_native_delivery_is_not_retried_after_session_replacement() {
+    use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent};
+    use cbx_platform_shared::{DrainProgress, HeldKey, HeldVerdict, KeystrokeHandoffGate};
+    use cbx_shell_fsm::{InputEffect, InputEvent, InputSession, SessionPolicy, SummonKind};
+    let mut input = InputSession::new(SessionPolicy {
+        passive_capture: true,
+        foreground_window_capture: true,
+    });
+    let mut gate = KeystrokeHandoffGate::new();
+    let key = |vk| HeldKey {
+        vk,
+        scan: 0,
+        extended: false,
+        key_up: false,
+    };
+    let summon = |id| InputEvent::Summon {
+        kind: SummonKind::Passive,
+        anchor: Some(ForegroundWindowToken(id)),
+    };
+    input.step(summon(1));
+    let a = input.current_session();
+    gate.begin(key(65));
+    assert_eq!(gate.on_real_key(key(66)), HeldVerdict::Hold);
+    input.step(InputEvent::PassiveKey {
+        session: a,
+        key: PassivePanelKeyEvent::TextInputHandoff,
+    });
+    input.step(InputEvent::OwnFocus {
+        session: a,
+        gained: true,
+    });
+    let effects = input.step(InputEvent::Shown { session: a });
+    assert!(effects.contains(&InputEffect::FocusSearch { session: a }));
+    let batch = gate.take_batch().unwrap();
+    assert_eq!(batch, [key(65), key(66)]);
+    let mut received = vec![(a, batch[0])];
+    assert_eq!(
+        gate.on_batch_injected(batch.len(), 1),
+        DrainProgress::InFlight
+    );
+    assert_eq!(gate.on_real_key(key(67)), HeldVerdict::Hold);
+    let hidden = input.step(InputEvent::Hide);
+    assert!(matches!(
+        hidden.first(),
+        Some(InputEffect::DisarmPassiveCapture)
+    ));
+    gate.reset();
+    assert_eq!(gate.on_replayed_key(), DrainProgress::Ignored);
+    assert!(gate.take_batch().is_none());
+    input.step(summon(2));
+    let b = input.current_session();
+    input.step(InputEvent::Shown { session: b });
+    let snapshot = input.clone();
+    for event in [
+        InputEvent::PassiveKey {
+            session: a,
+            key: PassivePanelKeyEvent::TextInputSettled,
+        },
+        InputEvent::PassiveKey {
+            session: a,
+            key: PassivePanelKeyEvent::TypeToSearch('b'),
+        },
+        InputEvent::ImeStarted { session: a },
+        InputEvent::OwnFocus {
+            session: a,
+            gained: true,
+        },
+        InputEvent::ActivationFailed { session: a },
+        InputEvent::Shown { session: a },
+    ] {
+        assert!(input.step(event).is_empty());
+        assert_eq!(input, snapshot);
+    }
+    gate.begin(key(68));
+    let next = gate.take_batch().unwrap();
+    received.extend(next.into_iter().map(|key| (input.current_session(), key)));
+    assert_eq!(gate.on_replayed_key(), DrainProgress::Settled);
+    assert!(!gate.is_engaged());
+    assert_eq!(received, [(a, key(65)), (b, key(68))]);
+}

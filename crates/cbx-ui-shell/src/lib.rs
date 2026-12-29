@@ -135,7 +135,7 @@ pub(crate) struct HotkeyReleaseWatchBinding {
 }
 
 pub(crate) enum ShellAction {
-    Panel(std::sync::Weak<()>, PanelRequest),
+    Panel(std::sync::Weak<()>, cbx_shell_fsm::SessionId, PanelRequest),
     AfterPaste(std::sync::Weak<()>, PasteHandoff),
     CapsuleExpandFull,
     WakeStandby,
@@ -154,11 +154,11 @@ pub(crate) enum ShellAction {
     /// The asynchronous capsule expand for `geom_token` finished presenting.
     CapsuleExpandShown(u64),
     /// A session event raised by the view.
-    Input(cbx_shell_fsm::InputEvent),
+    HideInput(cbx_shell_fsm::SessionId),
     /// The main window finished showing for the captured summon session.
     WindowShown(cbx_shell_fsm::SessionId),
     /// The main window gained or lost OS keyboard focus.
-    OwnFocusChanged(bool),
+    OwnFocusChanged(cbx_shell_fsm::SessionId, bool),
     /// The activation requested for this session has run.
     ActivationSettled(cbx_shell_fsm::SessionId),
     /// View or history state read by the focus policy may have changed.
@@ -268,6 +268,8 @@ pub struct ShellController {
     pub(crate) awaiting_initial_focus: bool,
     pub(crate) deferred_editor_probe: Option<cbx_shell_fsm::SessionId>,
     pub(crate) input: InputSession,
+    /// The current generation for callbacks that must enqueue before the controller drains.
+    view_session: Rc<Cell<cbx_shell_fsm::SessionId>>,
     /// Maps an in-flight asynchronous capsule expand `geom_token` to the session it belongs to.
     pub(crate) pending_capsule_expand: Option<(u64, cbx_shell_fsm::SessionId)>,
     /// Platform passive-capture epoch of the session currently armed (`0` = none).
@@ -458,13 +460,26 @@ impl ShellController {
         }
 
         while let Ok(act) = self.action_rx.try_recv() {
-            self.focus_dirty = true;
-            if matches!(&act, ShellAction::Panel(lifetime, _) | ShellAction::AfterPaste(lifetime, _) if lifetime.strong_count() == 0)
-            {
-                continue;
+            match &act {
+                ShellAction::Panel(lifetime, _, _) | ShellAction::AfterPaste(lifetime, _)
+                    if lifetime.strong_count() == 0 =>
+                {
+                    continue;
+                }
+                ShellAction::Panel(_, session, _)
+                | ShellAction::HideInput(session)
+                | ShellAction::OwnFocusChanged(session, _)
+                | ShellAction::ActivationSettled(session)
+                | ShellAction::WindowShown(session)
+                    if *session != self.input.current_session() =>
+                {
+                    continue;
+                }
+                _ => {}
             }
+            self.focus_dirty = true;
             match act {
-                ShellAction::Panel(_, PanelRequest::HideWindow) => {
+                ShellAction::Panel(_, _, PanelRequest::HideWindow) => {
                     self.close_hover_preview(cx);
                     // Restore foreground focus to the target external window BEFORE hiding the
                     // resident panel while ClipboardX still owns foreground focus rights.
@@ -472,15 +487,17 @@ impl ShellController {
                     self.dismiss_panel_explicitly(520, cx);
                 }
                 ShellAction::AfterPaste(_, handoff) => self.handle_after_paste(handoff, cx),
-                ShellAction::Panel(_, PanelRequest::AfterPaste) => {}
-                ShellAction::Panel(_, PanelRequest::OpenSettings) => self.show_settings_inline(cx),
-                ShellAction::Panel(_, PanelRequest::OpenSettingsAbout) => {
+                ShellAction::Panel(_, _, PanelRequest::AfterPaste) => {}
+                ShellAction::Panel(_, _, PanelRequest::OpenSettings) => {
+                    self.show_settings_inline(cx)
+                }
+                ShellAction::Panel(_, _, PanelRequest::OpenSettingsAbout) => {
                     self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)
                 }
-                ShellAction::Panel(_, PanelRequest::OpenSettingsReleaseNotes) => {
+                ShellAction::Panel(_, _, PanelRequest::OpenSettingsReleaseNotes) => {
                     self.show_settings_release_notes_inline(cx)
                 }
-                ShellAction::Panel(_, PanelRequest::ToggleCompact) => {
+                ShellAction::Panel(_, _, PanelRequest::ToggleCompact) => {
                     self.close_hover_preview(cx);
                     if let Some((handle, view)) = &self.active_window {
                         let view = view.clone();
@@ -489,7 +506,7 @@ impl ShellController {
                         });
                     }
                 }
-                ShellAction::Panel(_, PanelRequest::ToggleWindowPin) => {
+                ShellAction::Panel(_, _, PanelRequest::ToggleWindowPin) => {
                     if let Some((handle, view)) = &self.active_window {
                         let view = view.clone();
                         let mut pinned = false;
@@ -520,16 +537,17 @@ impl ShellController {
                         );
                     }
                 }
-                ShellAction::Panel(_, PanelRequest::HoverPreview(req)) => {
+                ShellAction::Panel(_, _, PanelRequest::HoverPreview(req)) => {
                     self.request_hover_preview(req, cx);
                 }
-                ShellAction::Panel(_, PanelRequest::PinToScreen(item_id)) => {
+                ShellAction::Panel(_, _, PanelRequest::PinToScreen(item_id)) => {
                     self.open_pin_sticker(item_id, cx);
                 }
-                ShellAction::Panel(_, PanelRequest::AdvancePasteQueue) => {
+                ShellAction::Panel(_, _, PanelRequest::AdvancePasteQueue) => {
                     self.trigger_advance_paste_queue(cx);
                 }
                 ShellAction::Panel(
+                    _,
                     _,
                     PanelRequest::OpenExternalContextMenu {
                         row_index,
@@ -538,14 +556,16 @@ impl ShellController {
                 ) => {
                     self.open_external_context_menu(row_index, row_top_logical_y, cx);
                 }
-                ShellAction::Panel(_, PanelRequest::CloseExternalContextMenu) => {
+                ShellAction::Panel(_, _, PanelRequest::CloseExternalContextMenu) => {
                     self.close_external_context_menu(cx);
                 }
-                ShellAction::Panel(_, PanelRequest::StartScreenColorPick) => {
+                ShellAction::Panel(_, _, PanelRequest::StartScreenColorPick) => {
                     self.start_color_loupe_picker(cx);
                 }
-                ShellAction::Panel(_, PanelRequest::ImeComposition(composing)) => {
-                    let session = self.input.current_session();
+                ShellAction::Panel(_, session, PanelRequest::ImeComposition(composing)) => {
+                    if !self.input.is_visible() {
+                        continue;
+                    }
                     let event = if composing {
                         InputEvent::ImeStarted { session }
                     } else {
@@ -616,9 +636,11 @@ impl ShellController {
                         self.on_main_window_shown(session, cx);
                     }
                 }
-                ShellAction::Input(event) => self.run_input(event, cx),
+                ShellAction::HideInput(_) => self.run_input(InputEvent::Hide, cx),
                 ShellAction::WindowShown(session) => self.on_main_window_shown(session, cx),
-                ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
+                ShellAction::OwnFocusChanged(session, gained) => {
+                    self.on_own_focus_changed(session, gained, cx)
+                }
                 ShellAction::ActivationSettled(session) => self.on_activation_settled(session, cx),
                 ShellAction::FocusFactsChanged => {
                     if self.hover_preview_visible {

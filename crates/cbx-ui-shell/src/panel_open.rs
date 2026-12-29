@@ -476,6 +476,7 @@ impl ShellController {
         ));
 
         let workspace_ports = self.ports.workspace.clone();
+        let view_session = Rc::clone(&self.view_session);
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
         let plat_open = Arc::clone(&platform);
@@ -500,6 +501,7 @@ impl ShellController {
                 let mut ws = AppWorkspaceView::new_capsule(
                     workspace_ports,
                     plat_ws,
+                    view_session,
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);
                         wake();

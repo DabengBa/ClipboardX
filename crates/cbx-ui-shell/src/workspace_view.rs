@@ -1,6 +1,7 @@
 //! Unified floating workspace view hosting the history panel, inline settings center,
 //! floating liquid-glass mini-capsule chrome, borderless 8-edge resize handles, and blind-drag handling.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -55,6 +56,7 @@ use crate::{
 pub struct AppWorkspaceView {
     pub(super) ports: WorkspacePorts,
     pub(super) platform: Arc<PlatformBundle>,
+    pub(super) view_session: Rc<Cell<cbx_shell_fsm::SessionId>>,
     pub(super) on_action: Rc<dyn Fn(ShellAction)>,
     pub(super) page: ActivePage,
     pub(super) stage: FloatingStage,
@@ -133,7 +135,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let mut shell = Self::new_capsule(ports, platform, on_action, window, cx);
+        let mut shell = Self::new_capsule(ports, platform, Rc::default(), on_action, window, cx);
         shell.stage = FloatingStage::FullPanel;
         shell.is_focused = true;
         shell.mount_workspace_with_registry(images, window, cx);
@@ -143,6 +145,7 @@ impl AppWorkspaceView {
     pub(super) fn new_capsule(
         ports: WorkspacePorts,
         platform: Arc<PlatformBundle>,
+        view_session: Rc<Cell<cbx_shell_fsm::SessionId>>,
         on_action: Rc<dyn Fn(ShellAction)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -152,6 +155,7 @@ impl AppWorkspaceView {
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
 
+        let focus_session = Rc::clone(&view_session);
         let focus_sink = Rc::clone(&on_action);
         let activation_observer =
             cx.observe_window_activation(window, move |workspace, window, cx| {
@@ -159,7 +163,7 @@ impl AppWorkspaceView {
                 if active {
                     workspace.refresh_visible_settings_capabilities(cx);
                 }
-                focus_sink(ShellAction::OwnFocusChanged(active));
+                focus_sink(ShellAction::OwnFocusChanged(focus_session.get(), active));
             });
         let entity = cx.weak_entity();
         let display_observer = cx.observe_displays(move |_, cx| {
@@ -176,6 +180,7 @@ impl AppWorkspaceView {
             ports,
             platform,
             on_action,
+            view_session,
             page: ActivePage::History,
             stage: FloatingStage::MiniCapsuleIdle,
             capsule_expand_trigger: cfg.portable.capsule_expand_trigger,
@@ -287,6 +292,7 @@ impl AppWorkspaceView {
         let ports = (self.ports.history)();
         let lifetime = Arc::new(());
         let weak_lifetime = Arc::downgrade(&lifetime);
+        let view_session = Rc::clone(&self.view_session);
         let dispatch = Rc::clone(&self.on_action);
         let paste = Rc::clone(&self.ports.paste);
         let undo = cx
@@ -309,7 +315,7 @@ impl AppWorkspaceView {
                             paste.pending_paste_handoff(),
                         )
                     } else {
-                        ShellAction::Panel(weak_lifetime.clone(), request)
+                        ShellAction::Panel(weak_lifetime.clone(), view_session.get(), request)
                     };
                     dispatch(action);
                 }),

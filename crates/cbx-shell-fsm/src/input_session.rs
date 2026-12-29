@@ -222,7 +222,7 @@ pub struct InputSession {
     pre_show: Vec<KeyStroke>,
     /// A text-input hand-off is in progress: the platform still holds typed keys.
     handoff_pending: bool,
-    /// The window reported OS focus while the hand-off was still delivering keys.
+    /// OS focus arrived before presentation or before the held keys finished draining.
     focus_confirmed: bool,
     /// Tracks whether an IME composition is active even if it started before `TextInputSettled`.
     ime_composing: bool,
@@ -326,18 +326,20 @@ impl InputSession {
 
     /// Whether the panel holds (or has requested) OS keyboard focus.
     const fn holds_os_focus(&self) -> bool {
-        matches!(
-            self.phase,
-            InputPhase::Activating { .. }
-                | InputPhase::Editing { .. }
-                | InputPhase::Composing { .. }
-        ) || matches!(
-            self.phase,
-            InputPhase::Summoning {
-                kind: SummonKind::Active,
-                ..
-            }
-        )
+        self.focus_confirmed
+            || matches!(
+                self.phase,
+                InputPhase::Activating { .. }
+                    | InputPhase::Editing { .. }
+                    | InputPhase::Composing { .. }
+            )
+            || matches!(
+                self.phase,
+                InputPhase::Summoning {
+                    kind: SummonKind::Active,
+                    ..
+                }
+            )
     }
 
     /// Advances the session and returns the effects to run, in order.
@@ -531,6 +533,9 @@ impl InputSession {
         let InputPhase::Summoning { session, kind } = self.phase else {
             return;
         };
+        // Focus can precede presentation. Replay captured keys before deciding whether
+        // ownership has transferred, since a buffered key may open a native hand-off.
+        let focused = std::mem::take(&mut self.focus_confirmed);
         match kind {
             SummonKind::Active => self.phase = InputPhase::Activating { session },
             SummonKind::Passive | SummonKind::Hover => {
@@ -541,11 +546,15 @@ impl InputSession {
                 }
             }
         }
+        if focused {
+            self.on_own_focus(true, fx);
+        }
     }
 
     fn on_own_focus(&mut self, gained: bool, fx: &mut Vec<InputEffect>) {
         let session = self.session;
         match (self.phase, gained) {
+            (InputPhase::Summoning { .. }, _) => self.focus_confirmed = gained,
             // Capture stays armed until the platform has delivered every held key: disarming
             // earlier would drop keys the user typed while the window was switching.
             (InputPhase::Activating { .. }, true) if self.handoff_pending => {
@@ -557,17 +566,9 @@ impl InputSession {
                 self.ime_composing = false;
                 self.enter_bystander(fx);
             }
-            (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true)
-                if self.capture_armed =>
-            {
-                self.disarm(fx);
-                self.pre_show.clear();
+            (InputPhase::Passive { .. }, true) if self.capture_armed => {
+                self.enter_editing(fx);
                 fx.push(InputEffect::ClickActivation { activates: true });
-                self.phase = if self.ime_composing {
-                    InputPhase::Composing { session }
-                } else {
-                    InputPhase::Editing { session }
-                };
             }
             (InputPhase::Bystander { .. }, true) => {
                 self.phase = if self.ime_composing {

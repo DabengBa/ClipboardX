@@ -715,3 +715,73 @@ fn only_an_unconfirmed_live_handoff_can_delay_activation_failure() {
     let _ = s.step(InputEvent::ActivationFailed { session });
     assert_eq!(s.phase(), InputPhase::Passive { session });
 }
+
+#[test]
+fn focus_before_presentation_preserves_buffered_keys_and_waits_for_handoff() {
+    for kind in [SummonKind::Passive, SummonKind::Hover] {
+        let mut s = InputSession::new(POLICY);
+        s.step(InputEvent::Summon {
+            kind,
+            anchor: Some(ANCHOR),
+        });
+        let session = s.current_session();
+        let literal = PassivePanelKeyEvent::TypeToSearch('q');
+        assert!(key(&mut s, literal).is_empty());
+        assert!(key(&mut s, PassivePanelKeyEvent::TextInputHandoff).is_empty());
+        assert!(focus(&mut s).is_empty());
+        assert!(s.is_capture_armed());
+        let effects = s.step(InputEvent::Shown { session });
+        let received: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                InputEffect::RouteToPanel { stroke, .. } => Some(stroke.key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(received, [literal]);
+        assert!(effects.contains(&InputEffect::FocusSearch { session }));
+        assert!(s.is_capture_armed());
+        assert!(s.step(InputEvent::Shown { session }).is_empty());
+        assert_eq!(
+            key(&mut s, PassivePanelKeyEvent::TextInputSettled),
+            [InputEffect::DisarmPassiveCapture]
+        );
+        assert_eq!(s.phase(), InputPhase::Editing { session });
+    }
+}
+
+#[test]
+fn early_focus_loss_or_show_failure_never_confirms_a_later_summon() {
+    let mut s = InputSession::new(POLICY);
+    let summon = InputEvent::Summon {
+        kind: SummonKind::Passive,
+        anchor: Some(ANCHOR),
+    };
+    for failed in [true, false] {
+        s.step(summon);
+        let session = s.current_session();
+        focus(&mut s);
+        if failed {
+            let fx = s.step(InputEvent::ShowFailed { session });
+            assert_eq!(
+                fx,
+                [
+                    InputEffect::DisarmPassiveCapture,
+                    InputEffect::ReleaseFocus {
+                        session,
+                        target: None
+                    }
+                ]
+            );
+            assert_eq!(s.phase(), InputPhase::Dormant);
+        } else {
+            s.step(InputEvent::OwnFocus {
+                session,
+                gained: false,
+            });
+            s.step(InputEvent::Shown { session });
+            assert_eq!(s.phase(), InputPhase::Passive { session });
+            assert!(s.is_capture_armed());
+        }
+    }
+}

@@ -275,6 +275,7 @@ impl ShellController {
             deadlines: crate::deadline_timers::DeadlineTimers::default(),
             awaiting_initial_focus: false,
             deferred_editor_probe: None,
+            view_session: Rc::new(Cell::new(0)),
             input: InputSession::new(SessionPolicy {
                 passive_capture: cbx_ui_core::platform_bridge::static_capabilities()
                     .supports_passive_overlay_key_hook(),
