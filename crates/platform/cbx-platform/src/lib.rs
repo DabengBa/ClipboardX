@@ -453,9 +453,7 @@ impl PlatformBundle {
             dispatch(&mut || {
                 // The host may wait for ownership or recheck the queue before invoking us.
                 if self.clipboard.has_confidential_marker() {
-                    return Err(PlatformError::input_simulation(
-                        "simulated paste cannot dispatch confidential clipboard contents; paste manually",
-                    ));
+                    return Err(PlatformError::PasteConfidential);
                 }
                 if self.system.is_secure_event_input_enabled() {
                     return Err(PlatformError::SecureInputBlocked);
@@ -473,7 +471,9 @@ impl PlatformBundle {
                         return Err(PlatformError::ElevatedTargetBlocked);
                     }
                     if !self.window_focus.is_foreground_window(target) {
-                        return Err(PlatformError::window("target foreground window changed before paste"));
+                        return Err(PlatformError::window(
+                            "target foreground window changed before paste",
+                        ));
                     }
                 }
                 send()

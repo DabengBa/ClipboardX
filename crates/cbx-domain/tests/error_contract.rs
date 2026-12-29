@@ -48,6 +48,11 @@ fn error_codes_have_unique_non_empty_dotted_names() {
         ErrorCode::SecureInputBlocked,
         ErrorCode::AccessibilityPermissionDenied,
         ErrorCode::ModifiersHeld,
+        ErrorCode::PasteKeyNotSent,
+        ErrorCode::PasteClipboardChanged,
+        ErrorCode::PasteConfidential,
+        ErrorCode::PasteTransferBusy,
+        ErrorCode::PasteSuperseded,
         ErrorCode::ArchiveBadPassphrase,
     ];
     let mut names = std::collections::BTreeSet::new();

@@ -554,7 +554,7 @@ fn queue_dispatch_rechecks_confidential_marker_after_ownership_wait() {
         send()
     });
     assert!(state.confidential_clipboard.load(Ordering::Acquire));
-    assert!(matches!(result, Err(PlatformError::InputSimulation(_))));
+    assert!(matches!(result, Err(PlatformError::PasteConfidential)));
     assert!(state.pastes.lock().expect("test pastes").is_empty());
 }
 

@@ -264,9 +264,10 @@ impl AppRuntime {
                     item_id = item_id.0,
                     "sequential queue auto-paste failed; keeping current slot"
                 );
+                let reason = super::config_persister::toast_message_for_platform_error(err)
+                    .unwrap_or_else(|| cbx_config::t!("queue.cancelled_toast").into_owned());
                 self.push_toast(
-                    cbx_config::t!("queue.auto_paste_failed_toast", error = err.to_string())
-                        .into_owned(),
+                    cbx_config::t!("queue.auto_paste_failed_toast", error = reason).into_owned(),
                 );
                 self.notify_ui(UiEvent::HistoryUpdated);
             })?;
@@ -554,7 +555,11 @@ mod tests {
                 assert!(err.is_err());
                 assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
                 let toast = rt.take_pending_toast().unwrap_or_default();
-                assert!(toast.contains("pipe closed"), "{toast}");
+                assert!(!toast.contains("pipe closed"), "{toast}");
+                assert!(
+                    toast.contains(cbx_config::t!("toast.paste_not_confirmed").as_ref()),
+                    "{toast}"
+                );
                 assert_ne!(
                     toast,
                     cbx_config::t!("queue.completed_toast", total = 1).into_owned()

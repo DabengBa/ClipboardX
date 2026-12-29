@@ -88,16 +88,22 @@ impl PasteSessionGuard {
         send: &mut dyn FnMut() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         let state = &self.owner;
-        let _transfer = state.transfer.try_lock().map_err(|_| superseded_paste())?;
+        let _transfer = state
+            .transfer
+            .try_lock()
+            .map_err(|_| PlatformError::PasteTransferBusy)?;
         let sequence = state
             .current
             .lock()
             .map_err(|_| superseded_paste())?
             .clipboard_sequence;
-        if sequence.is_some_and(|expected| platform.clipboard.sequence_number() != Some(expected))
-            || !self.still_current(label)
-        {
+        let changed =
+            sequence.is_some_and(|expected| platform.clipboard.sequence_number() != Some(expected));
+        if !self.still_current(label) {
             return Err(superseded_paste());
+        }
+        if changed {
+            return Err(PlatformError::PasteClipboardChanged);
         }
         send()
     }

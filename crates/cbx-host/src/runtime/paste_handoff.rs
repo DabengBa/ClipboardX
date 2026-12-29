@@ -121,9 +121,12 @@ impl AppRuntime {
     ) -> Result<PasteHandoff, PlatformError> {
         let handoff = self.reserve_paste(origin)?;
         let watermark = handoff.watermark;
-        let _transfer = self.ui.auto_paste.transfer.try_lock().map_err(|_| {
-            PlatformError::input_simulation("a clipboard transfer is already in progress")
-        })?;
+        let _transfer = self
+            .ui
+            .auto_paste
+            .transfer
+            .try_lock()
+            .map_err(|_| PlatformError::PasteTransferBusy)?;
         if self.ui.input_session.load(Ordering::Acquire) != origin.session
             || self
                 .ui
@@ -178,5 +181,5 @@ impl AppRuntime {
 }
 
 pub(super) fn superseded_paste() -> PlatformError {
-    PlatformError::input_simulation("paste superseded by a newer input action")
+    PlatformError::PasteSuperseded
 }

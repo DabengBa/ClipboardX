@@ -355,6 +355,19 @@ impl ConfigPersister {
 /// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
 pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
     match err {
+        PlatformError::PasteKeyNotSent => {
+            Some(cbx_config::t!("toast.paste_key_not_sent").into_owned())
+        }
+        PlatformError::PasteClipboardChanged => {
+            Some(cbx_config::t!("toast.paste_clipboard_changed").into_owned())
+        }
+        PlatformError::PasteConfidential => {
+            Some(cbx_config::t!("toast.paste_confidential").into_owned())
+        }
+        PlatformError::PasteTransferBusy => {
+            Some(cbx_config::t!("toast.paste_transfer_busy").into_owned())
+        }
+        PlatformError::PasteSuperseded => None,
         PlatformError::ModifiersHeld => {
             Some(cbx_config::t!("toast.paste_modifiers_held").into_owned())
         }
@@ -596,6 +609,34 @@ mod tests {
 
     #[test]
     fn platform_paste_errors_map_to_localized_toast_messages() {
+        for locale in ["zh-CN", "en-US"] {
+            cbx_config::i18n::set_locale(locale);
+            let messages = [
+                PlatformError::PasteKeyNotSent,
+                PlatformError::PasteClipboardChanged,
+                PlatformError::PasteConfidential,
+                PlatformError::PasteTransferBusy,
+                PlatformError::ModifiersHeld,
+                PlatformError::input_simulation("internal fixture"),
+            ]
+            .map(|error| {
+                toast_message_for_platform_error(&error).expect("localized paste outcome")
+            });
+            assert_eq!(
+                messages
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                messages.len()
+            );
+            assert!(messages.iter().all(|s| !s.is_empty()
+                && !s.contains("internal fixture")
+                && !s.starts_with("toast.")));
+            assert_eq!(
+                toast_message_for_platform_error(&PlatformError::PasteSuperseded),
+                None
+            );
+        }
         cbx_config::i18n::set_locale("zh-CN");
         let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
         assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));

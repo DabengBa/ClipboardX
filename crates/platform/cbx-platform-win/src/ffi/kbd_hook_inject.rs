@@ -1,5 +1,5 @@
 //! Synthesized keyboard input: the Start/Alt menu-bar mask tap, modifier-aware paste chords,
-//! single key taps, and partial-`SendInput` recovery that never leaves a key stuck.
+//! single key taps, and best-effort recovery after a partial `SendInput`.
 
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
@@ -110,13 +110,25 @@ fn final_key_states(inputs: &[INPUT]) -> [Option<bool>; 256] {
 /// instead of leaving modifiers stuck or permanently released.
 pub(crate) fn recovery_inputs_after_partial_send(inputs: &[INPUT], sent: usize) -> Vec<INPUT> {
     let intended = final_key_states(inputs);
-    let actual = final_key_states(&inputs[..sent.min(inputs.len())]);
-    (1usize..=0xFF)
-        .filter_map(|vk| match (actual[vk], intended[vk]) {
-            (Some(actual), Some(intended)) if actual != intended => {
-                Some(make_keyboard_input(VIRTUAL_KEY(vk as u16), !intended))
+    let (accepted, remaining) = inputs.split_at(sent.min(inputs.len()));
+    let mut actual = final_key_states(accepted);
+    // Preserve the planned release order, extended flags and injection tag.
+    remaining
+        .iter()
+        .copied()
+        .filter(|input| {
+            if input.r#type != INPUT_KEYBOARD {
+                return false;
             }
-            _ => None,
+            // SAFETY: The type tag selects a keyboard record.
+            let key = unsafe { input.Anonymous.ki };
+            let vk = usize::from(key.wVk.0);
+            let down = !key.dwFlags.contains(KEYEVENTF_KEYUP);
+            if intended.get(vk) != Some(&Some(down)) || actual[vk] != Some(!down) {
+                return false;
+            }
+            actual[vk] = Some(down);
+            true
         })
         .collect()
 }
@@ -133,8 +145,13 @@ pub(super) fn send_batch_recovering_on_partial(inputs: &[INPUT]) -> Result<(), u
     if !recovery.is_empty() {
         // SAFETY: The recovery slice holds initialized `INPUT_KEYBOARD` structs for keys our own
         // truncated prefix changed.
-        unsafe {
-            let _ = SendInput(&recovery, size_of::<INPUT>() as i32);
+        let restored = unsafe { SendInput(&recovery, size_of::<INPUT>() as i32) };
+        if restored as usize != recovery.len() {
+            tracing::warn!(
+                restored,
+                expected = recovery.len(),
+                "partial keyboard state recovery"
+            );
         }
     }
     Err(sent)
@@ -217,16 +234,32 @@ pub(super) fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
     ]
 }
 
+fn paste_failure(inputs: &[INPUT], sent: usize) -> PlatformError {
+    let delivered = inputs.iter().take(sent).any(|input| {
+        if input.r#type != INPUT_KEYBOARD {
+            return false;
+        }
+        // SAFETY: The type tag selects a keyboard record.
+        let key = unsafe { input.Anonymous.ki };
+        key.wVk == VK_V && !key.dwFlags.contains(KEYEVENTF_KEYUP)
+    });
+    if delivered {
+        PlatformError::input_simulation(format!(
+            "paste key accepted before partial injection ({sent}/{})",
+            inputs.len()
+        ))
+    } else {
+        PlatformError::PasteKeyNotSent
+    }
+}
+
 /// Synthesizes an atomic modifier-preserving Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via
 /// `SendInput`, temporarily releasing conflicting held modifiers and restoring them afterward so
 /// physically held hotkey chords (such as `Ctrl+Shift+G`) stay armed across consecutive taps.
 pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
     let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
     if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        return Err(PlatformError::input_simulation(format!(
-            "SendInput({shortcut:?}) injected {sent}/{} events",
-            inputs.len()
-        )));
+        return Err(paste_failure(&inputs, sent as usize));
     }
     Ok(())
 }
@@ -241,4 +274,57 @@ pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_partial_paste_restores_extended_modifiers_without_repeating_v() {
+        for shortcut in [PasteShortcut::PrimaryV, PasteShortcut::CtrlShiftV] {
+            for bits in 0u16..256 {
+                let held = HeldModifierKeys {
+                    left_ctrl: bits & 1 != 0,
+                    right_ctrl: bits & 2 != 0,
+                    left_shift: bits & 4 != 0,
+                    right_shift: bits & 8 != 0,
+                    left_alt: bits & 16 != 0,
+                    right_alt: bits & 32 != 0,
+                    left_meta: bits & 64 != 0,
+                    right_meta: bits & 128 != 0,
+                };
+                let inputs = build_paste_inputs_for_state(shortcut, held);
+                let press = plan_modifier_aware_paste_steps(shortcut, held)
+                    .iter()
+                    .position(|step| step.key == ChordKey::KeyV && step.press)
+                    .expect("paste press");
+                for sent in 0..inputs.len() {
+                    assert_eq!(
+                        matches!(paste_failure(&inputs, sent), PlatformError::PasteKeyNotSent),
+                        sent <= press
+                    );
+                    let recovery = recovery_inputs_after_partial_send(&inputs, sent);
+                    for input in &recovery {
+                        // SAFETY: Recovery emits keyboard inputs only.
+                        let key = unsafe { input.Anonymous.ki };
+                        assert!(key.wVk != VK_V || key.dwFlags.contains(KEYEVENTF_KEYUP));
+                        assert_eq!(
+                            key.dwFlags.contains(KEYEVENTF_EXTENDEDKEY),
+                            [VK_RCONTROL, VK_RMENU, VK_LWIN, VK_RWIN].contains(&key.wVk)
+                        );
+                    }
+                    let mut replay = inputs[..sent].to_vec();
+                    replay.extend(recovery);
+                    let final_state = final_key_states(&replay);
+                    let expected = final_key_states(&inputs);
+                    for (vk, state) in final_state.iter().enumerate() {
+                        if state.is_some() {
+                            assert_eq!(*state, expected[vk]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

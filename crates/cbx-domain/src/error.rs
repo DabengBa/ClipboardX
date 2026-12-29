@@ -44,6 +44,11 @@ pub enum ErrorCode {
     SecureInputBlocked,
     AccessibilityPermissionDenied,
     ModifiersHeld,
+    PasteKeyNotSent,
+    PasteClipboardChanged,
+    PasteConfidential,
+    PasteTransferBusy,
+    PasteSuperseded,
     ArchiveBadPassphrase,
 }
 
@@ -83,6 +88,11 @@ impl ErrorCode {
             Self::SecureInputBlocked => "platform.secure_input_blocked",
             Self::AccessibilityPermissionDenied => "platform.accessibility_permission_denied",
             Self::ModifiersHeld => "platform.modifiers_held",
+            Self::PasteKeyNotSent => "platform.paste_key_not_sent",
+            Self::PasteClipboardChanged => "platform.paste_clipboard_changed",
+            Self::PasteConfidential => "platform.paste_confidential",
+            Self::PasteTransferBusy => "platform.paste_transfer_busy",
+            Self::PasteSuperseded => "platform.paste_superseded",
             Self::ArchiveBadPassphrase => "archive.bad_passphrase",
         }
     }
@@ -299,6 +309,21 @@ pub enum PlatformError {
     #[error("paste cancelled while modifier keys are still held; copied to clipboard")]
     ModifiersHeld,
 
+    #[error("the system did not accept the paste key")]
+    PasteKeyNotSent,
+
+    #[error("clipboard ownership changed before paste")]
+    PasteClipboardChanged,
+
+    #[error("ordinary paste blocked for confidential clipboard contents")]
+    PasteConfidential,
+
+    #[error("another clipboard transfer is in progress")]
+    PasteTransferBusy,
+
+    #[error("paste superseded by a newer input action")]
+    PasteSuperseded,
+
     #[error("operation unsupported in current desktop session: {0}")]
     Unsupported(ErrorDetail),
 }
@@ -345,6 +370,11 @@ impl PlatformError {
             Self::SecureInputBlocked => ErrorCode::SecureInputBlocked,
             Self::AccessibilityPermissionDenied => ErrorCode::AccessibilityPermissionDenied,
             Self::ModifiersHeld => ErrorCode::ModifiersHeld,
+            Self::PasteKeyNotSent => ErrorCode::PasteKeyNotSent,
+            Self::PasteClipboardChanged => ErrorCode::PasteClipboardChanged,
+            Self::PasteConfidential => ErrorCode::PasteConfidential,
+            Self::PasteTransferBusy => ErrorCode::PasteTransferBusy,
+            Self::PasteSuperseded => ErrorCode::PasteSuperseded,
             Self::Unsupported(_) => ErrorCode::Unsupported,
         }
     }
