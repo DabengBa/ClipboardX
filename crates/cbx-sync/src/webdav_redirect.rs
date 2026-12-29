@@ -18,6 +18,13 @@ pub(crate) const WEBDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const WEBDAV_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const WEBDAV_USER_AGENT: &str = "ClipboardX-Sync/1.0";
 
+pub(crate) fn remaining_download_time(elapsed: Duration) -> Result<Duration, SyncError> {
+    WEBDAV_GLOBAL_TIMEOUT
+        .checked_sub(elapsed)
+        .filter(|d| !d.is_zero())
+        .ok_or(SyncError::RemoteTimeout)
+}
+
 /// Maximum number of controlled `GET` redirects followed for a single WebDAV download.
 pub(crate) const MAX_WEBDAV_GET_REDIRECTS: usize = 5;
 
@@ -503,23 +510,21 @@ fn parse_port(port_str: &str) -> Result<u16, SyncError> {
 }
 
 fn normalize_url_path(raw: &str) -> String {
-    let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..");
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
+    // Empty segments are significant in signed object keys. Remove only literal dot segments.
+    let mut segments = Vec::new();
+    for part in raw.strip_prefix('/').unwrap_or(raw).split('/') {
+        match part {
+            "." => {}
             ".." => {
-                stack.pop();
+                segments.pop();
             }
-            other => stack.push(other),
+            value => segments.push(value),
         }
     }
-    let mut out = String::from("/");
-    out.push_str(&stack.join("/"));
-    if trailing_slash && !out.ends_with('/') {
-        out.push('/');
+    if raw.ends_with("/.") || raw.ends_with("/..") {
+        segments.push("");
     }
-    out
+    format!("/{}", segments.join("/"))
 }
 
 pub(crate) fn extract_endpoint_host(lower_url: &str) -> &str {

@@ -188,7 +188,7 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
                         "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_owned()
                     }
-                    "GET" => "HTTP/1.1 302 Found\r\nLocation: https://m1-cdn.123pan.example/dl/object?auth_key=signed-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "GET" => "HTTP/1.1 302 Found\r\nETag: \"redirect-only\"\r\nLocation: https://m1-cdn.123pan.example/dl/object?auth_key=signed-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_owned(),
                     "DELETE" => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_owned(),
@@ -216,8 +216,7 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
     // 1. Full test_connection round-trip (MKCOL -> HEAD -> PUT -> GET 302 -> CDN 200 -> DELETE).
     transport.test_connection()?;
 
-    // 2. Conditional GET with If-None-Match also strips both Authorization and If-None-Match
-    //    when crossing to the signed CDN origin.
+    // Neither the redirect nor the CDN representation can authorize a registry write.
     if let Ok(mut guard) = stored_payload.lock() {
         *guard = b"sealed-sync-batch-bytes".to_vec();
     }
@@ -227,7 +226,7 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
         result,
         ConditionalGetResult::Found {
             bytes: b"sealed-sync-batch-bytes".to_vec(),
-            etag: Some("\"cdn-etag-1\"".to_owned()),
+            etag: None,
             last_modified: None,
             content_length: Some(23),
         }
@@ -610,5 +609,98 @@ fn counterexample_non_get_methods_still_reject_302_and_cross_origin_bounce_back_
             .contains("\r\nauthorization:"),
         "subsequent redirect hops must keep Authorization stripped"
     );
+    Ok(())
+}
+
+#[test]
+fn redirected_download_status_cannot_claim_origin_absence_or_freshness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/dav", listener.local_addr()?);
+    let transport = WebDavTransport::new(
+        endpoint,
+        "tester",
+        Zeroizing::new("fixture".to_owned()),
+        "sync",
+    )?;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let accept = || -> std::io::Result<_> {
+            let start = std::time::Instant::now();
+            loop {
+                match listener.accept() {
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(4) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    result => {
+                        let (stream, _) = result?;
+                        stream.set_nonblocking(false)?;
+                        return Ok(stream);
+                    }
+                }
+            }
+        };
+        for (redirect, status) in [(301, 304), (302, 404), (303, 206), (307, 404), (308, 304)] {
+            let mut first = accept()?;
+            assert!(
+                read_http_request(&mut first)
+                    .to_ascii_lowercase()
+                    .contains("if-none-match:")
+            );
+            write!(
+                first,
+                "HTTP/1.1 {redirect} Redirect\r\nLocation: /objects//signed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            drop(first);
+            let mut next = accept()?;
+            let request = read_http_request(&mut next).to_ascii_lowercase();
+            assert!(request.starts_with("get /objects//signed "));
+            assert!(!request.contains("if-none-match:"));
+            write!(
+                next,
+                "HTTP/1.1 {status} Invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+        }
+        Ok(())
+    });
+    for _ in 0..5 {
+        assert!(
+            transport
+                .get_conditional_bounded("manifest.cxs", Some("\"original\""), 1024)
+                .is_err()
+        );
+    }
+    server.join().map_err(|_| "fixture failed")??;
+    Ok(())
+}
+
+#[test]
+fn signed_paths_preserve_empty_segments_and_all_redirects_share_one_budget() -> Result<(), SyncError>
+{
+    let initial = "https://dav.example/a/b";
+    let origin = WebDavOrigin::parse(initial)?;
+    for status in [301, 302, 303, 307, 308] {
+        assert!(is_redirect_status(status));
+    }
+    let signed = "https://cdn.example/files//a/%2F//?k=a%2Bb";
+    assert_eq!(
+        validate_redirect_hop(&origin, initial, signed, true)?.next_url,
+        signed
+    );
+    assert_eq!(
+        validate_redirect_hop(&origin, initial, "../b//c/..", true)?.next_url,
+        "https://dav.example/b//"
+    );
+    assert_eq!(
+        remaining_download_time(WEBDAV_GLOBAL_TIMEOUT - Duration::from_millis(1))?,
+        Duration::from_millis(1)
+    );
+    assert!(matches!(
+        remaining_download_time(WEBDAV_GLOBAL_TIMEOUT),
+        Err(SyncError::RemoteTimeout)
+    ));
     Ok(())
 }

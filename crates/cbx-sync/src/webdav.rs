@@ -837,9 +837,12 @@ impl WebDavTransport {
         })
     }
 
-    fn execute_redirect_get_request(
+    fn execute_get_hop(
         &self,
         url: &str,
+        send_auth: bool,
+        validator: Option<&str>,
+        started: std::time::Instant,
     ) -> Result<ureq::http::Response<ureq::Body>, SyncError> {
         if self
             .shutdown
@@ -850,12 +853,35 @@ impl WebDavTransport {
                 "WebDAV synchronization is shutting down".to_owned(),
             ));
         }
-        let req = ureq::http::Request::builder()
-            .method("GET")
-            .uri(url)
+        let mut builder = ureq::http::Request::builder().method("GET").uri(url);
+        let agent = if send_auth {
+            builder = builder.header("Authorization", self.auth_header.as_str());
+            if let Some(tag) = validator {
+                builder = builder.header("If-None-Match", tag);
+            }
+            &self.agent
+        } else {
+            &self.redirect_agent
+        };
+        let req = builder
             .body(&[][..])
-            .map_err(|_| SyncError::Transport("cannot build WebDAV GET redirect request".into()))?;
-        self.redirect_agent.run(req).map_err(|error| match error {
+            .map_err(|_| SyncError::Transport("cannot build WebDAV GET request".into()))?;
+        if !send_auth
+            && agent
+                .config()
+                .proxy()
+                .is_some_and(|proxy| !proxy.is_no_proxy(req.uri()) && !proxy.resolve_target())
+        {
+            return Err(SyncError::Transport(
+                "WebDAV download requires local DNS validation for cross-origin redirects".into(),
+            ));
+        }
+        let remaining = crate::webdav_redirect::remaining_download_time(started.elapsed())?;
+        let req = agent
+            .configure_request(req)
+            .timeout_global(Some(remaining))
+            .build();
+        agent.run(req).map_err(|error| match error {
             ureq::Error::Timeout(_) => SyncError::RemoteTimeout,
             ureq::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
                 SyncError::Transport("WebDAV GET redirect target blocked by SSRF policy".to_owned())
@@ -1022,39 +1048,34 @@ impl SyncTransport for WebDavTransport {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let mut current_url = self.build_url(&segments, false);
-        let mut extra = Vec::with_capacity(1);
-        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-            extra.push(("If-None-Match", etag));
-        }
-        // Monotonic ratchet: once any hop leaves the WebDAV origin, credentials and conditional
-        // validators remain stripped for the rest of the redirect chain.
+        let validator = if_none_match.map(str::trim).filter(|s| !s.is_empty());
+        let started = std::time::Instant::now();
+        // Authorization cannot be restored after a cross-origin hop. A validator belongs
+        // only to its original resource, including on redirects within the same origin.
         let mut send_auth = true;
-        let mut origin_etag: Option<String> = None;
-        let mut origin_last_modified: Option<String> = None;
-
         for hop in 0..=MAX_WEBDAV_GET_REDIRECTS {
-            let resp = if send_auth {
-                self.execute_webdav_request("GET", "GET", &current_url, &extra, &[])?
-            } else {
-                self.execute_redirect_get_request(&current_url)?
-            };
-
+            let resp = self.execute_get_hop(
+                &current_url,
+                send_auth,
+                validator.filter(|_| hop == 0),
+                started,
+            )?;
             let status = resp.status().as_u16();
-            let etag = resp
-                .headers()
-                .get("ETag")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let last_modified = resp
-                .headers()
-                .get("Last-Modified")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-
             match status {
-                200..=299 => {
+                200 => {
+                    let etag = resp
+                        .headers()
+                        .get("ETag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let last_modified = resp
+                        .headers()
+                        .get("Last-Modified")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+
                     let declared_length = response_content_length(resp.headers());
                     let bytes = read_bounded_body(
                         resp.into_body().into_reader(),
@@ -1064,22 +1085,20 @@ impl SyncTransport for WebDavTransport {
                     let content_length = Some(bytes.len() as u64);
                     return Ok(ConditionalGetResult::Found {
                         bytes,
-                        etag: etag.or(origin_etag),
-                        last_modified: last_modified.or(origin_last_modified),
+                        etag: etag.filter(|_| hop == 0),
+                        last_modified: last_modified.filter(|_| hop == 0),
                         content_length,
                     });
                 }
-                304 => return Ok(ConditionalGetResult::NotModified),
-                404 => return Ok(ConditionalGetResult::NotFound),
+                304 if hop == 0 && validator.is_some() => {
+                    return Ok(ConditionalGetResult::NotModified);
+                }
+                404 if hop == 0 => return Ok(ConditionalGetResult::NotFound),
                 code if is_redirect_status(code) => {
                     if hop >= MAX_WEBDAV_GET_REDIRECTS {
                         return Err(SyncError::Transport(
                             "WebDAV GET exceeded maximum redirect hops".to_owned(),
                         ));
-                    }
-                    if hop == 0 {
-                        origin_etag = etag;
-                        origin_last_modified = last_modified;
                     }
                     let location = resp
                         .headers()
@@ -1108,9 +1127,6 @@ impl SyncTransport for WebDavTransport {
                     };
                     drop(resp);
                     send_auth &= step.same_origin;
-                    if !send_auth {
-                        extra.clear();
-                    }
                     current_url = step.next_url;
                 }
                 other => return Err(Self::map_webdav_error_status("GET", other, resp.headers())),
