@@ -406,6 +406,36 @@ impl AppRuntime {
         let (ui_tx, ui_rx) = mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
+        let pending_toast: PendingToastSlot = Arc::new(Mutex::new(None));
+        let last_hotkey_issue = Arc::new(Mutex::new(None));
+        // X11 grabs can queue events before the UI loop drains its first batch.
+        let early_hotkeys = if start_background_workers && caps.supports_early_hotkey_registration()
+        {
+            let issues = Self::hotkey_issue_callback(
+                Arc::clone(&last_hotkey_issue),
+                Arc::clone(&pending_toast),
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
+            match platform.input.register_global_hotkeys(
+                &GlobalHotkeySlots::from_config(&config),
+                None,
+                issues,
+            ) {
+                Ok(sub) => {
+                    Self::attach_hotkey_wakeup(sub.as_ref(), Arc::clone(&ui_wakeup));
+                    crate::perf_trace::mark("early_hotkeys_attached");
+                    Some(sub)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "early hotkey registration failed; retrying on desktop initialization");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let auto_sync_worker = start_background_workers.then(AutoSyncWorkerHandle::new_unattached);
         let maintenance_worker = (start_background_workers || isolated_local_secret)
             .then(MaintenanceWorkerHandle::new_unattached);
@@ -440,7 +470,6 @@ impl AppRuntime {
             },
             before_opening_data,
         )?;
-        let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let snapshot = engine.snapshot_handle();
 
         let gate = CaptureGate::from_config(&config);
@@ -489,7 +518,7 @@ impl AppRuntime {
             writes_since_prune: Arc::clone(&ocr_bundle.writes_since_prune),
             sync_in_flight_depth: &sync_in_flight_depth,
             last_webdav_sync_status: &last_webdav_sync_status,
-            pending_toast: &ocr_bundle.pending_toast,
+            pending_toast: &pending_toast,
             ui_tx: &ui_tx,
             ui_wakeup: &ui_wakeup,
             start_background_workers,
@@ -501,7 +530,7 @@ impl AppRuntime {
             paste_executor: ocr_bundle.paste_executor.clone(),
             confidential_scrubber: confidential_scrubber.clone(),
             maintenance_worker: maintenance_worker.clone(),
-            pending_toast: Arc::clone(&ocr_bundle.pending_toast),
+            pending_toast: Arc::clone(&pending_toast),
             ui_tx: ui_tx.clone(),
             ui_wakeup: Arc::clone(&ui_wakeup),
         };
@@ -553,7 +582,7 @@ impl AppRuntime {
             capture_gate: gate,
             suppressor,
             paused,
-            hotkey_sub: Mutex::new(None),
+            hotkey_sub: Mutex::new(early_hotkeys),
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
             tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
@@ -568,7 +597,7 @@ impl AppRuntime {
                 ui_rx: Mutex::new(ui_rx),
                 ui_tx,
                 ui_wakeup,
-                pending_toast: ocr_bundle.pending_toast,
+                pending_toast,
                 auto_paste: Arc::default(),
                 input_session: Arc::new(AtomicU64::new(0)),
             },
@@ -1062,7 +1091,6 @@ struct BootstrapOcrBundle {
     ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     writes_since_prune: Arc<AtomicUsize>,
-    pending_toast: PendingToastSlot,
     paste_executor: PasteExecutor,
     paste_queue: Arc<Mutex<SequentialPasteQueue>>,
     watcher: Option<Box<dyn ClipboardWatchSubscription>>,
@@ -1085,7 +1113,6 @@ fn build_ocr_and_watcher_bundle(ctx: &BootstrapOcrCtx<'_>) -> BootstrapOcrBundle
     ));
     let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
     let writes_since_prune = Arc::new(AtomicUsize::new(0));
-    let pending_toast: PendingToastSlot = Arc::new(Mutex::new(None));
     let paste_executor = PasteExecutor::new();
     let history_updated_hook: crate::host::HistoryUpdatedHook = {
         let tx = ctx.ui_tx.clone();
@@ -1131,7 +1158,6 @@ fn build_ocr_and_watcher_bundle(ctx: &BootstrapOcrCtx<'_>) -> BootstrapOcrBundle
         ocr_worker,
         ocr_in_flight,
         writes_since_prune,
-        pending_toast,
         paste_executor,
         paste_queue,
         watcher,

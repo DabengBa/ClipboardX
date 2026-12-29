@@ -112,6 +112,11 @@ pub(super) enum ActiveOverlay {
 }
 
 impl ActiveOverlay {
+    /// The history search editor must not receive text meant for a modal or vault field.
+    pub(super) const fn allows_root_search_input(self, accounts: bool) -> bool {
+        !accounts && matches!(self, Self::None)
+    }
+
     pub(super) const fn focus_target(self) -> Option<FocusTarget> {
         match self {
             Self::None => None,
@@ -260,6 +265,30 @@ pub(super) fn modal_action_btn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_search_input_excludes_vault_and_every_transient_surface() {
+        use ActiveOverlay as Overlay;
+        assert!(Overlay::None.allows_root_search_input(false));
+        assert!(!Overlay::None.allows_root_search_input(true));
+        for overlay in [
+            Overlay::LanDrop,
+            Overlay::ColorPicker,
+            Overlay::BatchGroup,
+            Overlay::ConfirmClear,
+            Overlay::ToolboxPopover,
+            Overlay::TextCleanPopover,
+            Overlay::GroupPopover,
+            Overlay::ExternalContextMenu,
+            Overlay::VaultEditor,
+            Overlay::ContentEditor,
+            Overlay::OrganizeEditor,
+        ] {
+            for accounts in [true, false] {
+                assert!(!overlay.allows_root_search_input(accounts));
+            }
+        }
+    }
 
     #[test]
     fn counterexample_classic_badge_mode_places_tile_on_left_without_duplicating_inline_tag() {

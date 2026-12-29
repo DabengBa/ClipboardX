@@ -131,6 +131,32 @@ impl HistoryPanel {
         };
         let search_box = div()
             .id("topbar-search-box")
+            .when(
+                cbx_ui_core::platform_bridge::static_capabilities().needs_panel_root_text_input()
+                    && self
+                        .active_overlay()
+                        .allows_root_search_input(ctx.is_accounts),
+                |el| {
+                    // Keep list navigation on the root while XIM routes composition to the
+                    // existing search editor. A focused child installs its own handler.
+                    let root = self.focus_handle.clone();
+                    let search = self.search_input.clone();
+                    el.relative().child(
+                        gpui_kit::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &root,
+                                    gpui_kit::ElementInputHandler::new(bounds, search),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                },
+            )
             .debug_selector(|| "topbar-search-box".to_owned())
             .flex_1()
             .min_w_0()

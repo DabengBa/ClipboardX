@@ -785,6 +785,16 @@ impl PlatformCapabilities {
         self.passive_overlay_key_hook
     }
 
+    /// XIM may deliver preedit before a printable key reaches the panel.
+    pub const fn needs_panel_root_text_input(&self) -> bool {
+        self.session.is_x11() && !self.passive_overlay_key_hook
+    }
+
+    /// Native grabs can queue input before storage and the window loop are ready.
+    pub const fn supports_early_hotkey_registration(&self) -> bool {
+        self.global_hotkey_supported && !self.portal_global_shortcuts && self.session.is_x11()
+    }
+
     /// Whether the desktop can keep running after releasing its windowing graphics session.
     pub const fn supports_windowless_graphics_session(&self) -> bool {
         matches!(self.session, DisplaySession::WindowsWin32)

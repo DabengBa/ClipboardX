@@ -421,3 +421,38 @@ fn counterexample_gnome_bridge_and_portal_clipboard_states_are_honest() {
     assert!(!PlatformCapabilities::macos_cocoa(true).shows_companion_bridge_card());
     assert!(!PlatformCapabilities::linux_x11().shows_companion_bridge_card());
 }
+
+#[test]
+fn early_hotkeys_require_native_pre_loop_delivery() {
+    let mut native = PlatformCapabilities::linux_x11();
+    assert!(native.supports_early_hotkey_registration());
+    native.portal_global_shortcuts = true;
+    assert!(!native.supports_early_hotkey_registration());
+    native.portal_global_shortcuts = false;
+    native.global_hotkey_supported = false;
+    assert!(!native.supports_early_hotkey_registration());
+    for caps in [
+        PlatformCapabilities::windows_desktop(),
+        PlatformCapabilities::macos_cocoa(true),
+        PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandDataControlPolling),
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::WaylandCompositorRestricted),
+    ] {
+        assert!(!caps.supports_early_hotkey_registration());
+    }
+}
+
+#[test]
+fn root_text_input_only_bridges_native_x11_without_a_capture_hook() {
+    let mut x11 = PlatformCapabilities::linux_x11();
+    assert!(x11.needs_panel_root_text_input());
+    x11.passive_overlay_key_hook = true;
+    for caps in [
+        x11,
+        PlatformCapabilities::windows_desktop(),
+        PlatformCapabilities::macos_cocoa(true),
+        PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandDataControlPolling),
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::WaylandCompositorRestricted),
+    ] {
+        assert!(!caps.needs_panel_root_text_input());
+    }
+}

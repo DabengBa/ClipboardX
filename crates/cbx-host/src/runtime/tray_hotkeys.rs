@@ -1,7 +1,4 @@
 //! OS tray and global-hotkey registration methods of [`AppRuntime`].
-//!
-//! Moved verbatim from `runtime/mod.rs` to keep the composition root focused on bootstrap and
-//! lifecycle orchestration; behavior is unchanged.
 
 use std::sync::Arc;
 
@@ -14,10 +11,20 @@ use super::{AppRuntime, UiEvent, WorkerOwnedHotkeySubscription, trigger_ui_wakeu
 
 impl AppRuntime {
     fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
-        let sink = Arc::clone(&self.last_hotkey_issue);
-        let toast_slot = Arc::clone(&self.ui.pending_toast);
-        let ui_tx = self.ui.ui_tx.clone();
-        let wakeup = Arc::clone(&self.ui.ui_wakeup);
+        Self::hotkey_issue_callback(
+            Arc::clone(&self.last_hotkey_issue),
+            Arc::clone(&self.ui.pending_toast),
+            self.ui.ui_tx.clone(),
+            Arc::clone(&self.ui.ui_wakeup),
+        )
+    }
+
+    pub(super) fn hotkey_issue_callback(
+        sink: Arc<std::sync::Mutex<Option<String>>>,
+        toast_slot: super::PendingToastSlot,
+        ui_tx: std::sync::mpsc::Sender<UiEvent>,
+        wakeup: super::UiWakeupSlot,
+    ) -> HotkeyRegistrationIssueCallback {
         Arc::new(move |issue| {
             tracing::warn!(
                 slot = ?issue.slot,
@@ -67,15 +74,18 @@ impl AppRuntime {
             required_slot,
             self.build_hotkey_issue_callback(),
         )?;
-        let wakeup = Arc::clone(&self.ui.ui_wakeup);
+        Self::attach_hotkey_wakeup(sub.as_ref(), Arc::clone(&self.ui.ui_wakeup));
+        Ok(sub)
+    }
+
+    pub(super) fn attach_hotkey_wakeup(sub: &dyn HotkeySubscription, wakeup: super::UiWakeupSlot) {
         let _ = sub.set_wakeup_callback(Arc::new(move || {
             crate::perf_trace::mark("hotkey_wakeup");
             trigger_ui_wakeup(&wakeup);
         }));
-        Ok(sub)
     }
 
-    /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
+    /// Initializes the tray and any deferred hotkeys **after** GPUI has started its native
     /// application loop (`Application::run`).
     ///
     /// On Wayland sessions backed by `xdg-desktop-portal` (`portal_global_shortcuts == true`),
@@ -83,41 +93,43 @@ impl AppRuntime {
     /// portal permission prompts never block cold-start window rendering.
     pub fn init_desktop_integrations(&self) {
         let cfg = self.snapshot_config();
-        let slots = GlobalHotkeySlots::from_config(&cfg);
-        let sub: Option<Box<dyn HotkeySubscription>> = if self.async_portal_hotkey_init {
-            if let Ok(mut guard) = self.last_hotkey_issue.lock() {
-                *guard = None;
-            }
-            let input = Arc::clone(&self.platform.input);
-            let issue_cb = self.build_hotkey_issue_callback();
-            let ui_tx = self.ui.ui_tx.clone();
-            let wakeup = Arc::clone(&self.ui.ui_wakeup);
-            let wakeup_on_event = Arc::clone(&self.ui.ui_wakeup);
-            let proxy = WorkerOwnedHotkeySubscription::spawn(
-                move || input.register_global_hotkeys(&slots, None, issue_cb),
-                move || {
-                    let _ = ui_tx.send(UiEvent::ConfigUpdated);
-                    trigger_ui_wakeup(&wakeup);
-                },
-            );
-            let _ = proxy.set_wakeup_callback(Arc::new(move || {
-                trigger_ui_wakeup(&wakeup_on_event);
-            }));
-            Some(Box::new(proxy))
-        } else {
-            match self.register_hotkeys_with_slot(&slots, None) {
-                Ok(sub) => Some(sub),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "global hotkey registration partially unavailable"
-                    );
-                    None
+        if !self.hotkey_sub.lock().is_ok_and(|slot| slot.is_some()) {
+            let slots = GlobalHotkeySlots::from_config(&cfg);
+            let sub: Option<Box<dyn HotkeySubscription>> = if self.async_portal_hotkey_init {
+                if let Ok(mut guard) = self.last_hotkey_issue.lock() {
+                    *guard = None;
                 }
+                let input = Arc::clone(&self.platform.input);
+                let issue_cb = self.build_hotkey_issue_callback();
+                let ui_tx = self.ui.ui_tx.clone();
+                let wakeup = Arc::clone(&self.ui.ui_wakeup);
+                let wakeup_on_event = Arc::clone(&self.ui.ui_wakeup);
+                let proxy = WorkerOwnedHotkeySubscription::spawn(
+                    move || input.register_global_hotkeys(&slots, None, issue_cb),
+                    move || {
+                        let _ = ui_tx.send(UiEvent::ConfigUpdated);
+                        trigger_ui_wakeup(&wakeup);
+                    },
+                );
+                let _ = proxy.set_wakeup_callback(Arc::new(move || {
+                    trigger_ui_wakeup(&wakeup_on_event);
+                }));
+                Some(Box::new(proxy))
+            } else {
+                match self.register_hotkeys_with_slot(&slots, None) {
+                    Ok(sub) => Some(sub),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "global hotkey registration partially unavailable"
+                        );
+                        None
+                    }
+                }
+            };
+            if let Ok(mut guard) = self.hotkey_sub.lock() {
+                *guard = sub;
             }
-        };
-        if let Ok(mut guard) = self.hotkey_sub.lock() {
-            *guard = sub;
         }
 
         if cfg.portable.show_tray_icon {
