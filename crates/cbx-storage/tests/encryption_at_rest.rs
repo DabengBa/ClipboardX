@@ -177,6 +177,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         max_days: 30,
         max_items: 2000,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     let pruned = store
         .retention()
@@ -228,6 +229,7 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_days: 0,
         max_items: 0,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     assert_eq!(
         store
@@ -241,6 +243,7 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_days: 0,
         max_items: 2,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     assert_eq!(
         store
@@ -254,6 +257,7 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_days: 30,
         max_items: 0,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     assert_eq!(
         store

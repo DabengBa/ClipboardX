@@ -443,6 +443,7 @@ fn characterization_two_stage_prune_moves_overflow_to_pending_then_tombstones_af
         max_days: 0,
         max_items: 2,
         max_item_bytes: 0,
+        ..RetentionPolicy::default()
     };
     let now_ms = 10_000_000_000i64;
     let outcome = store

@@ -298,6 +298,7 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
         max_days: 1,
         max_items: 0,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     assert_eq!(
         store

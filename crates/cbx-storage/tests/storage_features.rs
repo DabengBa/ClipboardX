@@ -152,6 +152,7 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
         max_days: 1,
         max_items: 1,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     let pruned = store
         .retention()

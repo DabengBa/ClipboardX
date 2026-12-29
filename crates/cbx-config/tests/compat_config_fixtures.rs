@@ -147,6 +147,8 @@ fn baseline_v0_8_23_config_preserves_every_explicit_value_and_migrates_legacy_fo
     assert_eq!(loaded.portable.retention.max_days, 90);
     assert_eq!(loaded.portable.retention.max_items, 4321);
     assert_eq!(loaded.portable.retention.max_item_bytes, 10_485_760);
+    assert_eq!(loaded.portable.retention.image_max_days, None);
+    assert_eq!(loaded.portable.retention.image_max_items, None);
     assert_eq!(loaded.portable.app_paste_rules.len(), 1);
     assert_eq!(loaded.portable.app_paste_rules[0].app_pattern, "Terminal");
     assert_eq!(loaded.portable.app_paste_rules[0].extra_delay_ms, 80);
@@ -412,5 +414,41 @@ fn corrupt_counterexample_is_backed_up_and_reset_by_load_or_default() -> TestRes
 
     let reloaded = store.load_or_default_for_os(OsKind::MacOs)?;
     assert_eq!(reloaded, recovered);
+    Ok(())
+}
+
+#[test]
+fn separate_image_retention_config_persists_and_stays_compatible_with_legacy_files() -> TestResult {
+    let dir = TempDirGuard::new("separate_image_retention")?;
+    let store = dir.store_from_fixture("config_v0_8_23_baseline.toml")?;
+    let mut cfg = store.load_or_default_for_os(OsKind::Windows)?;
+    assert!(!cfg.portable.retention.has_separate_image_policy());
+
+    cfg.portable.retention.max_days = 0;
+    cfg.portable.retention.max_items = 0;
+    cfg.portable.retention.image_max_days = Some(30);
+    cfg.portable.retention.image_max_items = Some(500);
+    store.save(&cfg)?;
+
+    let reloaded = store.load_or_default_for_os(OsKind::Windows)?;
+    assert_eq!(reloaded.portable.retention.max_days, 0);
+    assert_eq!(reloaded.portable.retention.max_items, 0);
+    assert_eq!(reloaded.portable.retention.image_max_days, Some(30));
+    assert_eq!(reloaded.portable.retention.image_max_items, Some(500));
+
+    // Disabling separate image retention removes the optional override keys on disk.
+    let mut disabled = reloaded;
+    disabled.portable.retention.disable_separate_image_policy();
+    store.save(&disabled)?;
+    let raw = fs::read_to_string(store.path())?;
+    assert!(!raw.contains("image_max_days"));
+    assert!(!raw.contains("image_max_items"));
+    let reloaded_disabled = store.load_or_default_for_os(OsKind::Windows)?;
+    assert!(
+        !reloaded_disabled
+            .portable
+            .retention
+            .has_separate_image_policy()
+    );
     Ok(())
 }

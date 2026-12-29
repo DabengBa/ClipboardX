@@ -389,6 +389,59 @@ pub struct RetentionPolicy {
     pub max_days: u32,
     pub max_items: u32,
     pub max_item_bytes: u64,
+    /// Optional per-kind day limit applied exclusively to image items (`None` follows `max_days`;
+    /// `Some(0)` keeps images indefinitely by age).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_max_days: Option<u32>,
+    /// Optional per-kind item-count cap applied exclusively to image items (`None` follows
+    /// `max_items`; `Some(0)` keeps unlimited image items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_max_items: Option<u32>,
+}
+
+impl RetentionPolicy {
+    /// Recommended default day limit when separate image retention is enabled.
+    pub const DEFAULT_IMAGE_MAX_DAYS: u32 = 30;
+    /// Recommended default item-count cap when separate image retention is enabled.
+    pub const DEFAULT_IMAGE_MAX_ITEMS: u32 = 500;
+
+    /// Returns `true` when at least one image-specific retention override is configured.
+    pub const fn has_separate_image_policy(&self) -> bool {
+        self.image_max_days.is_some() || self.image_max_items.is_some()
+    }
+
+    /// Effective day limit for image items, falling back to the global `max_days`.
+    pub const fn effective_image_max_days(&self) -> u32 {
+        match self.image_max_days {
+            Some(days) => days,
+            None => self.max_days,
+        }
+    }
+
+    /// Effective item-count cap for image items, falling back to the global `max_items`.
+    pub const fn effective_image_max_items(&self) -> u32 {
+        match self.image_max_items {
+            Some(items) => items,
+            None => self.max_items,
+        }
+    }
+
+    /// Enables separate image retention with default bounds for any unset override field.
+    pub fn enable_separate_image_policy(&mut self) {
+        if self.image_max_days.is_none() {
+            self.image_max_days = Some(Self::DEFAULT_IMAGE_MAX_DAYS);
+        }
+        if self.image_max_items.is_none() {
+            self.image_max_items = Some(Self::DEFAULT_IMAGE_MAX_ITEMS);
+        }
+    }
+
+    /// Disables separate image retention so all content kinds share global `max_days` and
+    /// `max_items`.
+    pub fn disable_separate_image_policy(&mut self) {
+        self.image_max_days = None;
+        self.image_max_items = None;
+    }
 }
 
 impl Default for RetentionPolicy {
@@ -397,6 +450,8 @@ impl Default for RetentionPolicy {
             max_days: 30,
             max_items: 2000,
             max_item_bytes: 20 * 1024 * 1024,
+            image_max_days: None,
+            image_max_items: None,
         }
     }
 }

@@ -335,6 +335,7 @@ mod tests {
             max_days: 0,
             max_items: 1,
             max_item_bytes: 1024 * 1024,
+            ..RetentionPolicy::default()
         };
 
         let engine = CoreEngine::with_options(store, vault, cfg, 4, None)?;

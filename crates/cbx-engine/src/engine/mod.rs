@@ -1120,16 +1120,21 @@ pub(super) fn seed_borrow_tracker_from_hot_index(
     }
 }
 
-/// Returns `true` when updating configuration tightened or newly enabled `retention.max_items`
-/// or `retention.max_days`, requiring an immediate retention prune pass.
+/// Returns `true` when updating configuration tightened or newly enabled global or per-kind
+/// image retention bounds, or merged separate image limits back into a bounded shared item cap,
+/// requiring an immediate retention prune pass.
 pub fn should_prune_retention_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
-    let items_tightened = next.portable.retention.max_items > 0
-        && (prev.portable.retention.max_items == 0
-            || next.portable.retention.max_items < prev.portable.retention.max_items);
-    let days_tightened = next.portable.retention.max_days > 0
-        && (prev.portable.retention.max_days == 0
-            || next.portable.retention.max_days < prev.portable.retention.max_days);
-    items_tightened || days_tightened
+    let p = &prev.portable.retention;
+    let n = &next.portable.retention;
+    let limit_tightened = |old_v: u32, new_v: u32| new_v > 0 && (old_v == 0 || new_v < old_v);
+    let global_tightened =
+        limit_tightened(p.max_items, n.max_items) || limit_tightened(p.max_days, n.max_days);
+    let image_tightened =
+        limit_tightened(p.effective_image_max_items(), n.effective_image_max_items())
+            || limit_tightened(p.effective_image_max_days(), n.effective_image_max_days());
+    let merged_back_into_shared_cap =
+        p.has_separate_image_policy() && !n.has_separate_image_policy() && n.max_items > 0;
+    global_tightened || image_tightened || merged_back_into_shared_cap
 }
 
 /// Returns `true` when updating configuration tightened or newly enabled `auto_expire_otp_seconds`,

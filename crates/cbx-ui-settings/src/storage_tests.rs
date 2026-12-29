@@ -1,3 +1,5 @@
+use super::super::shared::next_cycle;
+use super::super::storage_retention::{KEEP_DAYS_OPTIONS, MAX_ITEMS_OPTIONS};
 use super::*;
 
 #[test]
@@ -33,6 +35,20 @@ fn retention_options_include_never_cleanup_zero() {
     assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 0), 7);
     assert_eq!(next_cycle(MAX_ITEMS_OPTIONS, 10000), 0);
     assert_eq!(next_cycle(MAX_ITEMS_OPTIONS, 0), 500);
+}
+
+#[test]
+fn separate_image_retention_defaults_align_with_ui_cycle_presets() {
+    let mut policy = cbx_domain::RetentionPolicy::default();
+    assert!(!policy.has_separate_image_policy());
+    policy.enable_separate_image_policy();
+    assert!(policy.has_separate_image_policy());
+    assert!(KEEP_DAYS_OPTIONS.contains(&policy.effective_image_max_days()));
+    assert!(MAX_ITEMS_OPTIONS.contains(&policy.effective_image_max_items()));
+    policy.disable_separate_image_policy();
+    assert!(!policy.has_separate_image_policy());
+    assert_eq!(policy.image_max_days, None);
+    assert_eq!(policy.image_max_items, None);
 }
 
 #[test]

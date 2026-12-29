@@ -160,6 +160,7 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
         max_days: 0,
         max_items: 1,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     let evicted = store.retention().prune_retention(&strict_policy, 30_000)?;
     assert_eq!(evicted, 1);
@@ -305,6 +306,7 @@ fn two_stage_pending_eviction_preserves_multiformat_blobs_allows_lossless_restor
         max_days: 0,
         max_items: 1,
         max_item_bytes: 10 * 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     let t0 = 10_000;
     assert_eq!(store.retention().prune_retention(&policy, t0)?, 2);
@@ -434,6 +436,7 @@ fn counterexample_multibatch_prune_retention_converges_and_deduplicates_affected
         max_days: 0,
         max_items: keep as u32,
         max_item_bytes: 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     let outcome = store
         .retention()
@@ -505,6 +508,7 @@ proptest! {
             max_days: 0,
             max_items,
             max_item_bytes: 1024 * 1024,
+            ..RetentionPolicy::default()
         };
         let Ok(evicted) = store.retention().prune_retention(&policy, 50_000) else {
             return Err(TestCaseError::fail("prune_retention failed"));
@@ -581,4 +585,232 @@ fn counterexample_batch_add_item_tags_rolls_back_all_tags_when_second_tag_fails(
     );
 
     Ok(())
+}
+
+fn make_image_record(
+    blobs: &dyn BlobStorePort,
+    label: &str,
+    ts: i64,
+) -> Result<(NewClipRecord, String), Box<dyn std::error::Error>> {
+    let payload = format!("synthetic-png-bytes-{label}-{ts}").into_bytes();
+    let hash = blobs.put_bytes(&payload)?;
+    let rec = NewClipRecord {
+        content_hash: hash.clone(),
+        kind: ClipKind::Image,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: format!("Image {label}"),
+        search_text: String::new(),
+        pinyin_index: String::new(),
+        thumb_ref: Some(hash.clone()),
+        meta_json: "{}".to_owned(),
+        source_app_name: Some("ScreenshotApp".to_owned()),
+        source_app_id: None,
+        byte_size: payload.len() as u64,
+        timestamp_ms: ts,
+        formats: vec![NewFormatRecord::canonical_blob(
+            CANONICAL_MIME_IMAGE_PNG,
+            hash.clone(),
+            payload.len() as u64,
+        )],
+    };
+    Ok((rec, hash))
+}
+
+#[test]
+fn counterexample_separate_image_retention_prunes_images_without_crowding_out_text_and_respects_exemptions()
+-> TestResult {
+    let dir = TempDirGuard::new("separate_image_retention")?;
+    let db_path = dir.path().join("history.db");
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, Arc::clone(&blobs))?;
+
+    let day_ms = 86_400_000_i64;
+    let base_ts = 1_700_000_000_000_i64;
+    let now_ms = base_ts + 40 * day_ms;
+
+    // Seed old unprotected text items (40 days old) and a newer text item (1 day old).
+    let old_text_1 = store.clips().upsert_item(&make_plain_record(
+        "long-lived text alpha",
+        "Notes",
+        base_ts,
+    ))?;
+    let old_text_2 = store.clips().upsert_item(&make_plain_record(
+        "long-lived text beta",
+        "Notes",
+        base_ts + 1_000,
+    ))?;
+    let new_text = store.clips().upsert_item(&make_plain_record(
+        "recent text gamma",
+        "Notes",
+        now_ms - day_ms,
+    ))?;
+
+    // Seed an expired unprotected image (40 days old) with OCR text, a protected favorite image
+    // (40 days old), a protected pinned image (40 days old), and 4 recent unprotected screenshots.
+    let (old_img_rec, old_img_hash) =
+        make_image_record(blobs.as_ref(), "old-unprotected", base_ts)?;
+    let old_img_id = store.clips().upsert_item(&old_img_rec)?;
+    store
+        .clips()
+        .update_ocr_text(old_img_id, "screenshot ocr payload")?;
+
+    let (fav_img_rec, _) = make_image_record(blobs.as_ref(), "old-favorite", base_ts + 100)?;
+    let fav_img_id = store.clips().upsert_item(&fav_img_rec)?;
+    store.clips().toggle_favorite(fav_img_id)?;
+
+    let (pin_img_rec, _) = make_image_record(blobs.as_ref(), "old-pinned", base_ts + 200)?;
+    let pin_img_id = store.clips().upsert_item(&pin_img_rec)?;
+    store.clips().pin_item(pin_img_id)?;
+
+    let mut recent_imgs = Vec::new();
+    for idx in 0..4_i64 {
+        let (rec, hash) = make_image_record(
+            blobs.as_ref(),
+            &format!("recent-{idx}"),
+            now_ms - (4 - idx) * 60_000,
+        )?;
+        let id = store.clips().upsert_item(&rec)?;
+        recent_imgs.push((id, hash));
+    }
+
+    // Separate image retention: text kept forever (max_days=0, max_items=0); images capped at
+    // 30 days and 2 unprotected items.
+    let split_policy = RetentionPolicy {
+        max_days: 0,
+        max_items: 0,
+        max_item_bytes: 20 * 1024 * 1024,
+        image_max_days: Some(30),
+        image_max_items: Some(2),
+    };
+    let evicted = store.retention().prune_retention(&split_policy, now_ms)?;
+    assert_eq!(evicted, 3);
+
+    // All text items (including 40-day-old ones) remain active and untouched.
+    assert!(store.clips().get_item(old_text_1).is_ok());
+    assert!(store.clips().get_item(old_text_2).is_ok());
+    assert!(store.clips().get_item(new_text).is_ok());
+    // Protected old images remain active.
+    assert!(store.clips().get_item(fav_img_id).is_ok());
+    assert!(store.clips().get_item(pin_img_id).is_ok());
+    // Newest 2 unprotected images survive; oldest 3 unprotected images moved to pending_eviction.
+    assert!(store.clips().get_item(old_img_id).is_err());
+    assert!(store.clips().get_item(recent_imgs[0].0).is_err());
+    assert!(store.clips().get_item(recent_imgs[1].0).is_err());
+    assert!(store.clips().get_item(recent_imgs[2].0).is_ok());
+    assert!(store.clips().get_item(recent_imgs[3].0).is_ok());
+
+    // After 72-hour grace period, tombstoning physically deletes expired image CAS blob and clears
+    // row OCR text while preserving all text items.
+    let after_grace = now_ms + PENDING_EVICTION_GRACE_MS + 1_000;
+    let _ = store
+        .retention()
+        .prune_retention(&split_policy, after_grace)?;
+    assert!(!blobs.exists(&old_img_hash));
+    let conn = Connection::open(&db_path)?;
+    let cleared_ocr: String = conn.query_row(
+        "SELECT ocr_text FROM clip_items WHERE id = ?1",
+        params![old_img_id.0],
+        |r| r.get(0),
+    )?;
+    assert!(cleared_ocr.is_empty());
+    assert!(store.clips().get_item(old_text_1).is_ok());
+    assert!(store.clips().get_item(old_text_2).is_ok());
+
+    // Disabling separate image retention falls back to shared global caps (images and text share
+    // the same `max_items = 2` pool, so the two newer screenshots crowd out old text).
+    let shared_policy = RetentionPolicy {
+        max_days: 0,
+        max_items: 2,
+        max_item_bytes: 20 * 1024 * 1024,
+        image_max_days: None,
+        image_max_items: None,
+    };
+    let shared_evicted = store
+        .retention()
+        .prune_retention(&shared_policy, after_grace)?;
+    assert_eq!(shared_evicted, 3);
+    assert!(store.clips().get_item(old_text_1).is_err());
+    assert!(store.clips().get_item(old_text_2).is_err());
+    assert!(store.clips().get_item(new_text).is_err());
+    assert!(store.clips().get_item(recent_imgs[2].0).is_ok());
+    assert!(store.clips().get_item(recent_imgs[3].0).is_ok());
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn proptest_separate_image_retention_isolates_image_and_text_quotas(
+        text_count in 2usize..8,
+        image_count in 4usize..12,
+        text_cap in 0u32..5,
+        image_cap in 1u32..5,
+    ) {
+        let Ok(dir) = TempDirGuard::new("prop_split_ret") else {
+            return Err(TestCaseError::fail("temp dir creation failed"));
+        };
+        let Ok(blob_store) = BlobStore::new(dir.path().join("blobs")) else {
+            return Err(TestCaseError::fail("blob store creation failed"));
+        };
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(blob_store);
+        let Ok(store) = HistoryStore::open(&dir.path().join("history.db"), Arc::clone(&blobs)) else {
+            return Err(TestCaseError::fail("history store open failed"));
+        };
+
+        let mut text_ids = Vec::new();
+        for idx in 0..text_count {
+            let ts = 1_000 + (idx as i64) * 10;
+            let Ok(id) = store.clips().upsert_item(&make_plain_record(
+                &format!("prop-text-{idx}"),
+                "Editor",
+                ts,
+            )) else {
+                return Err(TestCaseError::fail("insert text failed"));
+            };
+            text_ids.push(id);
+        }
+
+        // Insert all images strictly newer than all texts to verify screenshots never crowd out text.
+        let mut img_ids = Vec::new();
+        for idx in 0..image_count {
+            let ts = 100_000 + (idx as i64) * 10;
+            let Ok((rec, _)) = make_image_record(blobs.as_ref(), &format!("prop-img-{idx}"), ts) else {
+                return Err(TestCaseError::fail("build image failed"));
+            };
+            let Ok(id) = store.clips().upsert_item(&rec) else {
+                return Err(TestCaseError::fail("insert image failed"));
+            };
+            img_ids.push(id);
+        }
+
+        let policy = RetentionPolicy {
+            max_days: 0,
+            max_items: text_cap,
+            max_item_bytes: 20 * 1024 * 1024,
+            image_max_days: Some(0),
+            image_max_items: Some(image_cap),
+        };
+        let Ok(_) = store.retention().prune_retention(&policy, 200_000) else {
+            return Err(TestCaseError::fail("prune failed"));
+        };
+
+        let surviving_texts = text_ids
+            .iter()
+            .filter(|&&id| store.clips().get_item(id).is_ok())
+            .count();
+        let surviving_imgs = img_ids
+            .iter()
+            .filter(|&&id| store.clips().get_item(id).is_ok())
+            .count();
+
+        let expected_texts = if text_cap == 0 {
+            text_count
+        } else {
+            text_count.min(text_cap as usize)
+        };
+        let expected_imgs = image_count.min(image_cap as usize);
+        prop_assert_eq!(surviving_texts, expected_texts);
+        prop_assert_eq!(surviving_imgs, expected_imgs);
+    }
 }

@@ -526,3 +526,44 @@ fn old_configs_default_to_auto_and_backend_is_machine_local() {
         assert_eq!(loaded.portable, old.portable);
     }
 }
+
+#[test]
+fn retention_policy_separate_image_overrides_default_none_and_roundtrip() {
+    let legacy_raw = "[retention]\nmax_days = 0\nmax_items = 0\nmax_item_bytes = 20971520\n";
+    let legacy: AppConfig = toml::from_str(legacy_raw).expect("parse legacy retention");
+    assert_eq!(legacy.portable.retention.image_max_days, None);
+    assert_eq!(legacy.portable.retention.image_max_items, None);
+    assert!(!legacy.portable.retention.has_separate_image_policy());
+    assert_eq!(legacy.portable.retention.effective_image_max_days(), 0);
+    assert_eq!(legacy.portable.retention.effective_image_max_items(), 0);
+    let legacy_encoded = toml::to_string(&legacy).expect("serialize legacy retention");
+    assert!(!legacy_encoded.contains("image_max_days"));
+    assert!(!legacy_encoded.contains("image_max_items"));
+
+    let mut split = legacy.clone();
+    split.portable.retention.enable_separate_image_policy();
+    assert_eq!(
+        split.portable.retention.image_max_days,
+        Some(RetentionPolicy::DEFAULT_IMAGE_MAX_DAYS)
+    );
+    assert_eq!(
+        split.portable.retention.image_max_items,
+        Some(RetentionPolicy::DEFAULT_IMAGE_MAX_ITEMS)
+    );
+    let encoded = toml::to_string(&split).expect("serialize split retention");
+    let reloaded: AppConfig = toml::from_str(&encoded).expect("reload split retention");
+    assert_eq!(reloaded.portable.retention, split.portable.retention);
+
+    // Explicit Some(0) preserves unlimited image retention while keeping separate mode active.
+    let zero_override =
+        "[retention]\nmax_days = 30\nmax_items = 500\nimage_max_days = 0\nimage_max_items = 0\n";
+    let parsed_zero: AppConfig = toml::from_str(zero_override).expect("parse zero override");
+    assert!(parsed_zero.portable.retention.has_separate_image_policy());
+    assert_eq!(parsed_zero.portable.retention.image_max_days, Some(0));
+    assert_eq!(parsed_zero.portable.retention.image_max_items, Some(0));
+    assert_eq!(parsed_zero.portable.retention.effective_image_max_days(), 0);
+    assert_eq!(
+        parsed_zero.portable.retention.effective_image_max_items(),
+        0
+    );
+}

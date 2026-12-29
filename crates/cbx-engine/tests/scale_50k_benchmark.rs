@@ -522,6 +522,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
         max_days: 0,
         max_items: 4_000,
         max_item_bytes: 20 * 1024 * 1024,
+        ..RetentionPolicy::default()
     };
     engine.update_config(next_cfg)?;
 

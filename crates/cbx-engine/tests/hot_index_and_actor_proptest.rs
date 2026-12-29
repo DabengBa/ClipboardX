@@ -1103,4 +1103,48 @@ fn property_config_change_prune_predicates_fire_iff_limit_is_enabled_or_tightene
             assert_eq!(should_purge_otp_on_config_change(&prev, &next), expected);
         }
     }
+
+    // Enabling separate image retention when global policy is unlimited triggers an immediate prune.
+    let mut prev_unlimited = AppConfig::default();
+    prev_unlimited.portable.retention.max_days = 0;
+    prev_unlimited.portable.retention.max_items = 0;
+    let mut next_split = prev_unlimited.clone();
+    next_split.portable.retention.enable_separate_image_policy();
+    assert!(should_prune_retention_on_config_change(
+        &prev_unlimited,
+        &next_split
+    ));
+
+    // Tightening image_max_days or image_max_items triggers prune; loosening does not.
+    let mut tighter_img = next_split.clone();
+    tighter_img.portable.retention.image_max_days = Some(7);
+    assert!(should_prune_retention_on_config_change(
+        &next_split,
+        &tighter_img
+    ));
+    let mut looser_img = next_split.clone();
+    looser_img.portable.retention.image_max_days = Some(90);
+    looser_img.portable.retention.image_max_items = Some(2000);
+    assert!(!should_prune_retention_on_config_change(
+        &next_split,
+        &looser_img
+    ));
+
+    // Disabling separate image retention back into a bounded shared item cap triggers prune.
+    let mut prev_bounded_split = AppConfig::default();
+    prev_bounded_split.portable.retention.max_days = 0;
+    prev_bounded_split.portable.retention.max_items = 2000;
+    prev_bounded_split
+        .portable
+        .retention
+        .enable_separate_image_policy();
+    let mut next_shared = prev_bounded_split.clone();
+    next_shared
+        .portable
+        .retention
+        .disable_separate_image_policy();
+    assert!(should_prune_retention_on_config_change(
+        &prev_bounded_split,
+        &next_shared
+    ));
 }

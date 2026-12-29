@@ -3,12 +3,9 @@
 //! inspection, Argon2id `.cbx` encrypted archive export/import, and streaming `Ditto.db` migration.
 
 use cbx_domain::{AppConfig, LayoutSpec, Locale, SettingsTab};
-use cbx_ui_primitives::{
-    KitIcon, ThemePalette, kit_icon, mono_font_family, reset_blind_drag_click_guard,
-    was_blind_drag_consumed,
-};
+use cbx_ui_primitives::{ThemePalette, mono_font_family};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, Hsla, div, px};
 
 use cbx_config::t;
 use cbx_ipc::host::StorageBreakdown;
@@ -17,13 +14,9 @@ use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SettingsTitleStyle, SettingsTypography, bento_subcard, card_action_btn, next_cycle,
-    recessed_input_slot, sec_head, spx, status_banner, title_subtitle_stack, tone_badge,
+    SettingsTitleStyle, SettingsTypography, bento_subcard, card_action_btn, recessed_input_slot,
+    sec_head, spx, status_banner, title_subtitle_stack, tone_badge,
 };
-
-const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
-const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
-const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 
 impl SettingsView {
     pub(super) fn set_storage_feedback(
@@ -243,179 +236,8 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_retention_card(
-        &self,
-        cfg: &AppConfig,
-        ui_scale: f32,
-        bold_weight: FontWeight,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let s = ui_scale;
-        let selectors = self.render_retention_selector_row(cfg, s, bold_weight, palette, cx);
-        let action_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(spx(s, 6.0)))
-            .child(self.render_prune_now_button(cfg.portable.locale, s, palette, cx))
-            .child(self.render_reclaim_space_button(cfg.portable.locale, s, palette, cx))
-            .child(div().flex_1())
-            .child(self.render_clear_unpinned_button(bold_weight, s, palette, cx));
-
-        bento_subcard(
-            10.0,
-            12.0,
-            9.0,
-            LayoutSpec::SETTINGS_CARD_RADIUS,
-            s,
-            palette,
-        )
-        .child(selectors)
-        .child(action_row)
-        .when_some(
-            self.storage.retention_action_status.clone(),
-            |el, (msg, is_err)| {
-                let (bg, fg, icon) = if is_err {
-                    (
-                        palette.accent_red_soft,
-                        palette.accent_red,
-                        kit_icon(KitIcon::CircleAlert, spx(s, 11.5), palette.accent_red),
-                    )
-                } else {
-                    (
-                        palette.accent_green_soft,
-                        palette.accent_green_ink,
-                        kit_icon(KitIcon::Check, spx(s, 11.5), palette.accent_green),
-                    )
-                };
-                el.child(
-                    div()
-                        .id("settings-retention-status-banner")
-                        .debug_selector(|| "settings-retention-status-banner".to_owned())
-                        .w_full()
-                        .rounded(px(spx(s, 7.0)))
-                        .bg(bg)
-                        .py(px(spx(s, 5.5)))
-                        .px(px(spx(s, 9.0)))
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(s, 6.0)))
-                        .child(div().flex_shrink_0().child(icon))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
-                                .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .truncate()
-                                .child(msg),
-                        ),
-                )
-            },
-        )
-        .into_any_element()
-    }
-
-    /// Renders the three retention policy selector cells (days, item count, max item size).
-    fn render_retention_selector_row(
-        &self,
-        cfg: &AppConfig,
-        s: f32,
-        bold_weight: FontWeight,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let rt_days = self.ports.clone();
-        let rt_items = self.ports.clone();
-        let rt_mb = self.ports.clone();
-        let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
-
-        let days_value = if cfg.portable.retention.max_days == 0 {
-            t!("settings.storage.keep_days_never").into_owned()
-        } else {
-            t!(
-                "settings.storage.keep_days_val",
-                days = cfg.portable.retention.max_days
-            )
-            .into_owned()
-        };
-        let items_value = if cfg.portable.retention.max_items == 0 {
-            t!("settings.storage.max_items_unlimited").into_owned()
-        } else {
-            t!(
-                "settings.storage.max_items_val",
-                items = format_thousands(cfg.portable.retention.max_items)
-            )
-            .into_owned()
-        };
-
-        div()
-            .w_full()
-            .flex()
-            .items_stretch()
-            .gap(px(spx(s, 8.0)))
-            .child(retention_selector_cell(
-                "ret-days",
-                &t!("settings.storage.keep_days_label"),
-                &days_value,
-                cfg.portable.retention.max_days == 0,
-                s,
-                bold_weight,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.storage.retention_action_status = None;
-                    rt_days.config().update_config(|c| {
-                        c.portable.retention.max_days =
-                            next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
-                    });
-                    cx.notify();
-                }),
-            ))
-            .child(retention_selector_cell(
-                "ret-items",
-                &t!("settings.storage.max_items_label"),
-                &items_value,
-                cfg.portable.retention.max_items == 0,
-                s,
-                bold_weight,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.storage.retention_action_status = None;
-                    rt_items.config().update_config(|c| {
-                        c.portable.retention.max_items =
-                            next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
-                    });
-                    cx.notify();
-                }),
-            ))
-            .child(retention_selector_cell(
-                "ret-mb",
-                &t!("settings.storage.max_size_label"),
-                &t!("settings.storage.max_size_val", mb = current_mb),
-                false,
-                s,
-                bold_weight,
-                palette,
-                cx.listener(move |this, _, _, cx| {
-                    this.storage.retention_action_status = None;
-                    rt_mb.config().update_config(|c| {
-                        let mb = next_cycle(
-                            MAX_MB_OPTIONS,
-                            (c.portable.retention.max_item_bytes / (1024 * 1024)).max(1),
-                        );
-                        c.portable.retention.max_item_bytes = mb * 1024 * 1024;
-                    });
-                    cx.notify();
-                }),
-            ))
-            .into_any_element()
-    }
-
     /// Renders the prune-now retention button with its background job callback.
-    fn render_prune_now_button(
+    pub(super) fn render_prune_now_button(
         &self,
         locale: Locale,
         s: f32,
@@ -482,7 +304,7 @@ impl SettingsView {
     }
 
     /// Renders the reclaim-disk-space button with its background job callback.
-    fn render_reclaim_space_button(
+    pub(super) fn render_reclaim_space_button(
         &self,
         locale: Locale,
         s: f32,
@@ -547,7 +369,7 @@ impl SettingsView {
     }
 
     /// Renders the clear-unpinned button with its async background clear callback.
-    fn render_clear_unpinned_button(
+    pub(super) fn render_clear_unpinned_button(
         &self,
         bold_weight: FontWeight,
         s: f32,
@@ -1092,65 +914,6 @@ fn storage_legend_dot(
         .into_any_element()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "retention cell binds id, label, value, highlight state, scale, weight, palette, and click handler"
-)]
-fn retention_selector_cell(
-    id: &'static str,
-    label: &str,
-    value: &str,
-    highlight_green: bool,
-    ui_scale: f32,
-    bold_weight: FontWeight,
-    palette: &ThemePalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_1()
-        .min_w_0()
-        .rounded(px(spx(ui_scale, 8.0)))
-        .bg(palette.bg_surface)
-        .hover(|s| s.bg(palette.bg_hover))
-        .py(px(spx(ui_scale, 8.0)))
-        .px(px(spx(ui_scale, 10.5)))
-        .flex()
-        .flex_col()
-        .gap(px(spx(ui_scale, SettingsTypography::TITLE_SUBTITLE_GAP)))
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(
-            div()
-                .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
-                .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
-                .text_color(palette.text_tertiary)
-                .truncate()
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(spx(ui_scale, SettingsTypography::FEATURE_TITLE_PX)))
-                .line_height(px(spx(ui_scale, SettingsTypography::FEATURE_TITLE_LH)))
-                .font_weight(bold_weight)
-                .text_color(if highlight_green {
-                    palette.accent_green
-                } else {
-                    palette.text_primary
-                })
-                .truncate()
-                .child(value.to_owned()),
-        )
-        .into_any_element()
-}
-
 pub(crate) fn format_prune_feedback_message(
     locale: Locale,
     removed_count: usize,
@@ -1230,7 +993,7 @@ pub(super) fn format_storage_bytes(bytes: u64) -> String {
     }
 }
 
-fn format_thousands(n: u32) -> String {
+pub(super) fn format_thousands(n: u32) -> String {
     format_thousands_u64(u64::from(n))
 }
 
