@@ -85,6 +85,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 ./tools/linux-build/verify-linux-assets.py --self-test
+          python3 ./tools/linux-build/verify-glibc-ceiling.py --self-test
+          fixture="$RUNNER_TEMP/packed-relocations"
+          printf '%s\n' 'int main(void) { return 0; }' |
+            cc -x c -fPIE -pie -Wl,-z,pack-relative-relocs -o "$fixture" -
+          if python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 "$fixture" >"$fixture.log" 2>&1; then
+            echo "GLIBC 2.35 check accepted packed relative relocations" >&2
+            exit 1
+          fi
+          grep -F 'exceeds ceiling GLIBC_2.35' "$fixture.log"
           python3 ./tools/linux-build/verify-linux-assets.py --arch "$(uname -m)" --binary ./target/linux-compat/ci/clipboardx
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
             ./target/linux-compat/ci/clipboardx

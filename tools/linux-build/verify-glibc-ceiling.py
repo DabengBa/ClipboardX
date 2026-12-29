@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 
-GLIBC_SYMBOL_RE = re.compile(r"GLIBC_([0-9]+(?:\.[0-9]+)+)")
+GLIBC_SYMBOL_RE = re.compile(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b")
+VERSION_REF_RE = re.compile(r"^\s*0x[\da-f]+\s+0x[\da-f]+\s+[\da-f]+\s+(GLIBC_\S+)", re.M | re.I)
+RELR_TAG_RE = re.compile(r"^\s*(?:RELR|RELRSZ|RELRENT)\s+0x", re.M)
 NEEDED_RE = re.compile(r"NEEDED\s+(\S+)")
 
 DEFAULT_FORBIDDEN_NEEDED_PREFIXES = (
@@ -32,6 +34,21 @@ def extract_glibc_versions(objdump_output: str) -> list[tuple[int, ...]]:
 
 def extract_needed_libs(objdump_p_output: str) -> list[str]:
     return NEEDED_RE.findall(objdump_p_output)
+
+
+def loader_requirements(dynamic: str) -> list[tuple[int, ...]]:
+    # Loader-only requirements have no imported symbol in the dynamic symbol table.
+    versions = set()
+    for name in VERSION_REF_RE.findall(dynamic):
+        if name == "GLIBC_ABI_DT_RELR":
+            versions.add((2, 36))
+        elif match := GLIBC_SYMBOL_RE.fullmatch(name):
+            versions.add(parse_version(match[1]))
+        else:
+            raise ValueError(f"unrecognized GLIBC loader requirement: {name}")
+    if RELR_TAG_RE.search(dynamic):
+        versions.add((2, 36))
+    return sorted(versions)
 
 
 def find_forbidden_needed(
@@ -60,8 +77,11 @@ def check_binary(
     if not versions:
         raise SystemExit(f"ERROR: no GLIBC version symbols found in {bin_path}")
 
-    highest = versions[-1]
     dyn_out = subprocess.check_output(["objdump", "-p", bin_path], text=True)
+    try:
+        highest = max(versions + loader_requirements(dyn_out))
+    except ValueError as error:
+        raise SystemExit(f"ERROR: {bin_path}: {error}") from error
     needed = extract_needed_libs(dyn_out)
     print(
         f"{bin_path}: max GLIBC_{format_version(highest)} "
@@ -83,6 +103,17 @@ def check_binary(
 
 
 def run_self_test() -> int:
+    references = "    0x069691b4 0x00 02 GLIBC_2.34\n    0x00fd0e42 0x00 04 GLIBC_ABI_DT_RELR\n"
+    assert loader_requirements(references) == [(2, 34), (2, 36)]
+    assert loader_requirements("  RELR                  0x00000000000005f0\n") == [(2, 36)]
+    assert loader_requirements("    0x00000001 0x00 0a GLIBC_2.43\n") == [(2, 43)]
+    assert not loader_requirements("    0x00000001 0x00 03 GLIBCXX_3.4.30\n")
+    try:
+        loader_requirements("    0x00000001 0x00 02 GLIBC_PRIVATE\n")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted an unversioned internal GLIBC requirement")
     versions = extract_glibc_versions("00000000 DF *UND* 00000000 GLIBC_2.34 pthread\nGLIBC_2.2.5\n")
     assert versions == [(2, 2, 5), (2, 34)], f"unexpected versions: {versions}"
     needed = extract_needed_libs(
