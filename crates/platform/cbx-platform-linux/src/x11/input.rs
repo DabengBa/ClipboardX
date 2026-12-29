@@ -96,12 +96,15 @@ pub fn plan_x11_paste_sequence(
     shortcut: PasteShortcut,
     keycodes: X11PasteKeycodes,
     held: HeldModifierKeys,
-) -> Vec<(u8, bool)> {
-    plan_modifier_aware_paste_steps(shortcut, held)
+) -> Result<Vec<(u8, bool)>, PlatformError> {
+    plan_modifier_aware_paste_steps(shortcut, held)?
         .into_iter()
-        .filter_map(|step| {
+        .map(|step| {
             let kc = keycodes.keycode_for(step.key);
-            (kc != 0).then_some((kc, step.press))
+            if kc == 0 {
+                return Err(PlatformError::PasteKeyNotSent);
+            }
+            Ok((kc, step.press))
         })
         .collect()
 }
@@ -117,7 +120,7 @@ pub fn execute_x11_paste_sequence_with<F>(
 where
     F: FnMut(u8, bool) -> bool,
 {
-    let sequence = plan_x11_paste_sequence(shortcut, keycodes, held);
+    let sequence = plan_x11_paste_sequence(shortcut, keycodes, held)?;
     let mut applied: Vec<(u8, bool)> = Vec::with_capacity(sequence.len());
 
     for (kc, is_press) in sequence {
@@ -853,11 +856,11 @@ mod tests {
         let idle = HeldModifierKeys::default();
 
         assert_eq!(
-            plan_x11_paste_sequence(PasteShortcut::PrimaryV, keycodes, idle),
+            plan_x11_paste_sequence(PasteShortcut::PrimaryV, keycodes, idle).expect("idle chord"),
             vec![(37, true), (55, true), (55, false), (37, false)]
         );
         assert_eq!(
-            plan_x11_paste_sequence(PasteShortcut::CtrlShiftV, keycodes, idle),
+            plan_x11_paste_sequence(PasteShortcut::CtrlShiftV, keycodes, idle).expect("idle chord"),
             vec![
                 (37, true),
                 (50, true),
@@ -873,12 +876,32 @@ mod tests {
             left_shift: true,
             ..HeldModifierKeys::default()
         };
-        assert_eq!(
-            plan_x11_paste_sequence(PasteShortcut::PrimaryV, keycodes, held_ctrl_shift),
-            vec![(50, false), (55, true), (55, false), (50, true)]
-        );
-
         let mut events = Vec::new();
+        for (keys, held, expected) in [
+            (keycodes, held_ctrl_shift, PlatformError::ModifiersHeld),
+            (
+                X11PasteKeycodes {
+                    key_v: 0,
+                    ..keycodes
+                },
+                idle,
+                PlatformError::PasteKeyNotSent,
+            ),
+        ] {
+            assert_eq!(
+                execute_x11_paste_sequence_with(
+                    PasteShortcut::PrimaryV,
+                    keys,
+                    held,
+                    |kc, press| {
+                        events.push((kc, press));
+                        true
+                    }
+                ),
+                Err(expected)
+            );
+            assert!(events.is_empty());
+        }
         let res = execute_x11_paste_sequence_with(
             PasteShortcut::CtrlShiftV,
             keycodes,

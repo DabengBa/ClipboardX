@@ -213,14 +213,14 @@ fn chord_key_to_win32_vk(key: ChordKey) -> (VIRTUAL_KEY, bool) {
 pub(super) fn build_paste_inputs_for_state(
     shortcut: PasteShortcut,
     held: HeldModifierKeys,
-) -> Vec<INPUT> {
-    plan_modifier_aware_paste_steps(shortcut, held)
+) -> Result<Vec<INPUT>, PlatformError> {
+    Ok(plan_modifier_aware_paste_steps(shortcut, held)?
         .into_iter()
         .map(|step| {
             let (vk, extended) = chord_key_to_win32_vk(step.key);
             make_keyboard_input_with_flags(vk, !step.press, extended)
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
@@ -253,11 +253,9 @@ fn paste_failure(inputs: &[INPUT], sent: usize) -> PlatformError {
     }
 }
 
-/// Synthesizes an atomic modifier-preserving Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via
-/// `SendInput`, temporarily releasing conflicting held modifiers and restoring them afterward so
-/// physically held hotkey chords (such as `Ctrl+Shift+G`) stay armed across consecutive taps.
+/// Reject conflicts sampled immediately before SendInput.
 pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
-    let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
+    let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys())?;
     if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
         return Err(paste_failure(&inputs, sent as usize));
     }
@@ -294,8 +292,14 @@ mod tests {
                     left_meta: bits & 64 != 0,
                     right_meta: bits & 128 != 0,
                 };
-                let inputs = build_paste_inputs_for_state(shortcut, held);
+                let Ok(inputs) = build_paste_inputs_for_state(shortcut, held) else {
+                    assert!(cbx_platform_shared::has_conflicting_paste_modifiers(
+                        shortcut, held
+                    ));
+                    continue;
+                };
                 let press = plan_modifier_aware_paste_steps(shortcut, held)
+                    .expect("accepted chord")
                     .iter()
                     .position(|step| step.key == ChordKey::KeyV && step.press)
                     .expect("paste press");

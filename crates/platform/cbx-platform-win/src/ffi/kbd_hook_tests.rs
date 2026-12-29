@@ -4,15 +4,14 @@
 fn counterexample_partial_send_input_recovers_modifiers_the_truncated_prefix_changed() {
     use cbx_platform_shared::HeldModifierKeys;
 
-    // Chord for a user holding Ctrl+Shift: [LShift up, V down, V up, LShift down].
     let inputs = build_paste_inputs_for_state(
-        PasteShortcut::PrimaryV,
+        PasteShortcut::CtrlShiftV,
         HeldModifierKeys {
             left_ctrl: true,
-            left_shift: true,
             ..HeldModifierKeys::default()
         },
-    );
+    )
+    .expect("compatible held Ctrl");
     let vk_of = |input: &INPUT| {
         // SAFETY: Every built input is `INPUT_KEYBOARD`.
         unsafe {
@@ -27,23 +26,16 @@ fn counterexample_partial_send_input_recovers_modifiers_the_truncated_prefix_cha
     assert!(recovery_inputs_after_partial_send(&inputs, inputs.len()).is_empty());
     assert!(recovery_inputs_after_partial_send(&inputs, inputs.len() + 3).is_empty());
 
-    // Stopped after releasing the user's Shift: it must be pressed again, never left released.
-    let after_shift_release = recovery_inputs_after_partial_send(&inputs, 1);
-    assert_eq!(after_shift_release.len(), 1);
-    assert_eq!(vk_of(&after_shift_release[0]), (VK_LSHIFT, false));
-
-    // Stopped after pressing V: V must be released and Shift pressed again.
-    let after_v_down = recovery_inputs_after_partial_send(&inputs, 2);
-    let mut released: Vec<_> = after_v_down.iter().map(vk_of).collect();
-    released.sort_by_key(|(vk, _)| vk.0);
-    assert_eq!(released, vec![(VK_V, true), (VK_LSHIFT, false)]);
-
-    // Stopped after V was released: only the held Shift needs restoring.
-    let after_v_up = recovery_inputs_after_partial_send(&inputs, 3);
-    assert_eq!(
-        after_v_up.iter().map(vk_of).collect::<Vec<_>>(),
-        vec![(VK_LSHIFT, false)]
-    );
+    for (sent, expected) in [
+        (1, vec![(VK_LSHIFT, true)]),
+        (2, vec![(VK_V, true), (VK_LSHIFT, true)]),
+        (3, vec![(VK_LSHIFT, true)]),
+    ] {
+        let recovery = recovery_inputs_after_partial_send(&inputs, sent);
+        let mut released: Vec<_> = recovery.iter().map(vk_of).collect();
+        released.sort_by_key(|(vk, _)| vk.0);
+        assert_eq!(released, expected);
+    }
 
     // Key tap [Tab down, Tab up] stopped halfway must release Tab.
     let tap = build_key_tap_inputs(SimulatedKey::Tab);
@@ -98,7 +90,8 @@ fn text_candidate_keys_cover_layout_text_keys_but_not_controls() {
 
 #[test]
 fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
-    let inputs = build_paste_inputs_for_state(PasteShortcut::PrimaryV, HeldModifierKeys::default());
+    let inputs = build_paste_inputs_for_state(PasteShortcut::PrimaryV, HeldModifierKeys::default())
+        .expect("idle chord");
     assert_eq!(inputs.len(), 4);
     // SAFETY: `build_paste_inputs_for_state` initializes all entries as `INPUT_KEYBOARD` (`ki`).
     unsafe {
@@ -119,7 +112,8 @@ fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
 #[test]
 fn native_ctrl_shift_v_input_batch_releases_modifiers_in_reverse_order() {
     let inputs =
-        build_paste_inputs_for_state(PasteShortcut::CtrlShiftV, HeldModifierKeys::default());
+        build_paste_inputs_for_state(PasteShortcut::CtrlShiftV, HeldModifierKeys::default())
+            .expect("idle chord");
     assert_eq!(inputs.len(), 6);
     // SAFETY: `build_paste_inputs_for_state` initializes all entries as `INPUT_KEYBOARD` (`ki`).
     unsafe {
@@ -267,29 +261,23 @@ fn counterexample_raw_input_filter_ignores_mouse_injected_and_overrun_packets() 
 }
 
 #[test]
-fn counterexample_issue69_win32_send_input_preserves_held_ctrl_shift_for_repeated_queue_taps() {
+fn conflicting_shift_is_never_released_to_force_a_primary_paste() {
     let held = HeldModifierKeys {
         left_ctrl: true,
         left_shift: true,
         ..HeldModifierKeys::default()
     };
-    let inputs = build_paste_inputs_for_state(PasteShortcut::PrimaryV, held);
-    assert_eq!(inputs.len(), 4);
-    // SAFETY: `build_paste_inputs_for_state` initializes every `INPUT` entry as `INPUT_KEYBOARD`.
-    unsafe {
-        assert_eq!(inputs[0].Anonymous.ki.wVk, VK_LSHIFT);
-        assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-        assert_eq!(inputs[1].Anonymous.ki.wVk, VK_V);
-        assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
-        assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
-        assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-        assert_eq!(inputs[3].Anonymous.ki.wVk, VK_LSHIFT);
-        assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
-        for inp in &inputs {
-            assert_ne!(
-                inp.Anonymous.ki.wVk, VK_LCONTROL,
-                "held LCONTROL must never be released by SendInput while user keeps Ctrl+Shift held"
-            );
-        }
+    assert!(matches!(
+        build_paste_inputs_for_state(PasteShortcut::PrimaryV, held),
+        Err(cbx_domain::PlatformError::ModifiersHeld)
+    ));
+    let inputs =
+        build_paste_inputs_for_state(PasteShortcut::CtrlShiftV, held).expect("compatible chord");
+    assert_eq!(inputs.len(), 2);
+    for (index, input) in inputs.iter().enumerate() {
+        // SAFETY: The batch builder only emits keyboard inputs.
+        let key = unsafe { input.Anonymous.ki };
+        assert_eq!(key.wVk, VK_V);
+        assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), index == 1);
     }
 }

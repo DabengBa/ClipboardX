@@ -806,13 +806,27 @@ fn counterexample_modifier_aware_backend_pastes_immediately_with_ctrl_held_and_h
     );
     assert_eq!(state.paste_calls.load(Ordering::Acquire), 1);
 
-    // 2. Holding a conflicting modifier (e.g. Alt) past the short wait: still dispatches so the
-    //    backend's atomic chord planner can temporarily release and restore it cleanly.
     state.conflicting_modifiers.store(true, Ordering::Release);
-    bundle
-        .verify_and_paste_with_timing(target, fast_timing(), || {
-            state.modifiers.load(Ordering::Acquire)
-        })
-        .expect("conflicting held modifier falls through to modifier-aware chord planner");
-    assert_eq!(state.paste_calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        bundle.verify_and_paste_with_timing(target, fast_timing(), || true),
+        Err(PlatformError::ModifiersHeld)
+    );
+    assert_eq!(
+        bundle.simulate_paste_with_shortcut(PasteShortcut::PrimaryV),
+        Err(PlatformError::ModifiersHeld)
+    );
+    for targeted in [false, true] {
+        state.conflicting_modifiers.store(false, Ordering::Release);
+        let inject = |send: &mut dyn FnMut() -> Result<(), PlatformError>| {
+            state.conflicting_modifiers.store(true, Ordering::Release);
+            send()
+        };
+        let result = if targeted {
+            bundle.verify_and_paste_rapid(target, &inject)
+        } else {
+            bundle.simulate_paste_with_shortcut_guarded(PasteShortcut::PrimaryV, &inject)
+        };
+        assert_eq!(result, Err(PlatformError::ModifiersHeld));
+    }
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 1);
 }
