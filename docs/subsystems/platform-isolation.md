@@ -14,7 +14,7 @@
    - `CapabilitySet` 记录凭据注入能力的运行时状态与来源。独立的 `ShellPolicy` 只允许具有当前支持证据与目标令牌的凭据填充，并按用户设置安排剪贴板恢复。其他状态停止填充。手动复制由单独的保险箱操作发起。
 2. **跨端共享层（`crates/platform/cbx-platform-shared`）**
    - 承载 8 大正交能力 Trait 与跨端共享算法：`window_frame`、`window_identity`、`window_focus`、`display`、`clipboard`、`input`、`drag`、`desktop`、`system` & `audio_cue`。
-   - 可选单平台扩展 Trait（`WinVTakeover`、`AtomicCurtainOps`）提供诚实默认实现，避免 Wayland 等受限后端堆砌空壳样板。
+   - 窗口过渡统一通过 `WindowFrameBackend` 的开始与结束方法调用。不支持时默认返回 false，守卫只对已开启的过渡结束一次。Win+V 接管仍由 `WinVTakeover` 扩展提供。
    - 托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（模板）统一提供：macOS 菜单栏用模板图标，Windows/Linux 托盘与 macOS 小胶囊用彩色图标。
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - 全仓唯一允许 `unsafe_code` 的区域，每块 `unsafe` 必附 `// SAFETY:`；三端互不依赖。

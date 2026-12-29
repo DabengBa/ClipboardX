@@ -521,8 +521,11 @@ impl HistoryPanel {
                 {
                     self.preview_load_error = None;
                 }
-                let tier =
-                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+                let tier = resolve_image_preview_load_tier(
+                    self.is_slim,
+                    self.image_viewport.actual_size,
+                    self.dense_preview,
+                );
                 let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
                 let image_ready = !self.clip_shows_image_canvas(id, summary.kind)
                     || (self
@@ -574,6 +577,7 @@ impl HistoryPanel {
                     let tier = resolve_image_preview_load_tier(
                         self.is_slim,
                         self.image_viewport.actual_size,
+                        self.dense_preview,
                     );
                     let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
                     let shows_canvas =
@@ -648,8 +652,11 @@ impl HistoryPanel {
                 };
                 let prep = PreparedPreview::from_item(&lightweight);
                 let _ = self.image_viewport.sync_for_clip(id, &summary.content_hash);
-                let tier =
-                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+                let tier = resolve_image_preview_load_tier(
+                    self.is_slim,
+                    self.image_viewport.actual_size,
+                    self.dense_preview,
+                );
                 if summary.kind == ClipKind::Image
                     && let Some((img, is_full, _)) =
                         self.lookup_cached_image_only(id, tier).or_else(|| {
@@ -747,7 +754,11 @@ impl HistoryPanel {
         if !is_image_canvas {
             return;
         }
-        let tier = resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+        let tier = resolve_image_preview_load_tier(
+            self.is_slim,
+            self.image_viewport.actual_size,
+            self.dense_preview,
+        );
         match tier {
             ImagePreviewLoadTier::FullResolutionOnDemand => {
                 if !self.cached_image_full_res {

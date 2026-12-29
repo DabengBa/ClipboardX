@@ -247,6 +247,35 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
     });
     assert_eq!(drops.load(Ordering::Acquire), 2);
 
+    // A live but silent hook must not swallow the focused window's key event.
+    alive.store(true, Ordering::Release);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.hotkeys.error = None;
+            v.hotkeys.recording_hotkey = Some(HotkeySlot::Toggle);
+            v.hotkeys.capture_guard = Some(Box::new(StubCapture {
+                alive: Arc::clone(&alive),
+                drops: Arc::clone(&drops),
+            }));
+            v.handle_capture_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke::parse("a").expect("plain letter"),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                v.hotkeys.error.as_deref(),
+                Some(cbx_config::t!("settings.general.hotkey_err_missing_modifier").as_ref())
+            );
+            assert_eq!(v.hotkeys.recording_hotkey, Some(HotkeySlot::Toggle));
+            v.stop_hotkey_recording();
+        });
+    });
+    assert_eq!(drops.load(Ordering::Acquire), 3);
+
     // Marked text in another field cannot prevent Escape from releasing the recorder.
     alive.store(true, Ordering::Release);
     vcx.update(|window, cx| {
@@ -279,7 +308,7 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
         assert!(v.hotkeys.capture_guard.is_none());
         assert_eq!(v.hotkeys.error, None);
     });
-    assert_eq!(drops.load(Ordering::Acquire), 3);
+    assert_eq!(drops.load(Ordering::Acquire), 4);
     let previous_closes = closes.get();
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {

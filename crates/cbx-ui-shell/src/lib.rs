@@ -60,6 +60,7 @@ mod popup_hover_open;
 pub(crate) mod shell_ports;
 pub mod smoke;
 pub mod startup;
+mod sticker_coordinator;
 mod sticker_view;
 mod transient_slot;
 pub mod tray_menu;
@@ -261,6 +262,7 @@ pub struct ShellController {
     /// Monotonic token generator invalidating every prior hotkey-release subscription on disarm,
     /// hide, rebind, or session transition.
     pub(crate) hotkey_release_watch_seq: u64,
+    queue_release: Option<gpui_kit::Task<()>>,
     /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
     pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,

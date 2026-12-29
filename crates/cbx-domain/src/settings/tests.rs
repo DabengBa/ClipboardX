@@ -508,3 +508,21 @@ fn screen_center_popup_position_and_follow_cursor_monitor_roundtrip_and_preserve
     assert!(serialized.contains("popup_position = \"screen_center\""));
     assert!(serialized.contains("follow_cursor_monitor = false"));
 }
+
+#[test]
+fn old_configs_default_to_auto_and_backend_is_machine_local() {
+    let old: AppConfig = toml::from_str("").expect("empty config");
+    assert_eq!(old.local.render_preference, RenderPreference::Auto);
+    for mode in [
+        RenderPreference::Auto,
+        RenderPreference::Cpu,
+        RenderPreference::Gpu,
+    ] {
+        let mut cfg = old.clone();
+        cfg.local.render_preference = mode;
+        let encoded = toml::to_string(&cfg).expect("serialize");
+        let loaded: AppConfig = toml::from_str(&encoded).expect("deserialize");
+        assert_eq!(loaded.local.render_preference, mode);
+        assert_eq!(loaded.portable, old.portable);
+    }
+}

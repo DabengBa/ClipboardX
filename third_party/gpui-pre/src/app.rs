@@ -240,9 +240,43 @@ impl ApplicationHandle {
     }
 }
 
+thread_local! {
+    static RENDER_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static AUTO_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The UI thread owns all platform renderer creation. Unconfigured clients retain their defaults.
+pub fn requested_gpu() -> Option<bool> {
+    RENDER_GPU.get()
+}
+
+/// Automatic mode may skip expensive software-emulated GPU devices.
+pub fn automatic_renderer() -> bool {
+    AUTO_SCALE.get().is_some()
+}
+
+/// Stop retrying a failed device during the current application session.
+pub fn reject_gpu() {
+    AUTO_SCALE.set(None);
+    RENDER_GPU.set(Some(false));
+}
+
+/// Resolve the application preference once per launch without changing the process environment.
+fn select_gpu(scale: f32, fast_display: bool) -> bool {
+    fast_display || (scale.is_finite() && scale >= 1.75)
+}
+
 /// Represents an application before it is fully launched. Once your app is
 /// configured, you'll start the app with `App::run`.
 impl Application {
+    /// Select before the platform attaches its first graphics device.
+    pub fn with_renderer_preference(self, preference: Option<bool>, scale: f32) -> Self {
+        AUTO_SCALE.set(preference.is_none().then_some(scale));
+        RENDER_GPU.set(preference);
+        self.0.borrow().refresh_auto_renderer();
+        self
+    }
+
     /// Builds an app with a caller-provided platform implementation.
     pub fn with_platform(platform: Rc<dyn Platform>) -> Self {
         Self(App::new_app(
@@ -1478,6 +1512,9 @@ impl App {
                 "cannot switch windowing modes while windows are open"
             )));
         }
+        if matches!(request, WindowingRequest::Windowed(_)) {
+            self.refresh_auto_renderer();
+        }
         self.platform.request_windowing(request)
     }
 
@@ -1785,12 +1822,30 @@ impl App {
         })
     }
 
+    fn refresh_auto_renderer(&self) {
+        let Some(scale) = AUTO_SCALE.get() else {
+            return;
+        };
+        let fast_display = self.displays().iter().any(|display| {
+            display.refresh_interval().is_some_and(|interval| {
+                !interval.is_zero() && interval <= std::time::Duration::from_micros(11_112)
+            })
+        });
+        let gpu = select_gpu(scale, fast_display);
+        RENDER_GPU.set(Some(gpu));
+        log::debug!("automatic GPU request={gpu} scale={scale} fast_display={fast_display}");
+    }
+
     pub(crate) fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
         self.update(|cx| {
+            // Linux connects its display server after application construction.
+            if cx.windows.is_empty() {
+                cx.refresh_auto_renderer();
+            }
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
             match Window::new(handle.into(), options, cx) {
@@ -2471,7 +2526,8 @@ impl App {
                             arena.release_idle_storage();
                         }
                         self.layout_id_buffer.shrink_to_fit();
-                        self.window_invalidators_by_entity.retain(|_, windows| !windows.is_empty());
+                        self.window_invalidators_by_entity
+                            .retain(|_, windows| !windows.is_empty());
                         self.window_invalidators_by_entity.shrink_to_fit();
                         self.current_window_by_entity.shrink_to_fit();
                     }

@@ -65,11 +65,16 @@ impl PinStickerLoads {
         if self
             .pending
             .get(&item)
-            .is_some_and(|load| self.is_current(*load))
-            || self.queued.iter().any(|load| load.item == item)
+            .is_some_and(|load| load.epochs == epochs && self.is_current(*load))
+            || self
+                .queued
+                .iter()
+                .any(|load| load.item == item && load.epochs == epochs)
         {
             return PinStickerAdmission::Duplicate;
         }
+        // A fresh click supersedes queued work authorized against an older snapshot.
+        self.queued.retain(|load| load.item != item);
         if self.queued.len() >= MAX_QUEUED_STICKERS {
             return PinStickerAdmission::Full;
         }
@@ -89,20 +94,20 @@ impl PinStickerLoads {
         if self.pending.len() >= MAX_PENDING_STICKERS {
             return None;
         }
-        if self
+        // A retiring job owns its slot until acknowledged, but must not block unrelated clips.
+        let ready = self
             .queued
-            .front()
-            .is_some_and(|next| self.pending.contains_key(&next.item))
-        {
-            return None;
-        }
-        let load = self.queued.pop_front()?;
+            .iter()
+            .position(|next| !self.pending.contains_key(&next.item))?;
+        let load = self.queued.remove(ready)?;
         self.pending.insert(load.item, load);
         Some(load)
     }
 
     pub(super) fn is_current(&self, load: PinStickerLoad) -> bool {
-        load.generation == self.generation && self.pending.get(&load.item) == Some(&load)
+        load.generation == self.generation
+            && self.pending.get(&load.item) == Some(&load)
+            && !self.queued.iter().any(|next| next.item == load.item)
     }
 
     pub(super) fn finish(&mut self, load: PinStickerLoad) -> bool {
@@ -969,6 +974,41 @@ mod tests {
     use cbx_domain::{ClipItemId, ClipSummary};
 
     use super::*;
+
+    #[test]
+    fn refreshed_sticker_request_replaces_stale_work_without_blocking_other_items() {
+        let mut loads = PinStickerLoads::default();
+        let item = ClipItemId(1);
+        let old = (DatasetEpoch(1), PrivacyEpoch(1));
+        let fresh = (DatasetEpoch(2), PrivacyEpoch(1));
+        let latest = (DatasetEpoch(2), PrivacyEpoch(2));
+        let PinStickerAdmission::Start(first) = loads.enqueue(item, old) else {
+            panic!("first job");
+        };
+        assert!(matches!(
+            loads.enqueue(item, fresh),
+            PinStickerAdmission::Queued
+        ));
+        assert!(matches!(
+            loads.enqueue(item, latest),
+            PinStickerAdmission::Queued
+        ));
+        assert!(matches!(
+            loads.enqueue(item, latest),
+            PinStickerAdmission::Duplicate
+        ));
+        assert_eq!(loads.queued.len(), 1);
+        assert!(!loads.is_current(first));
+        let PinStickerAdmission::Start(other) = loads.enqueue(ClipItemId(2), latest) else {
+            panic!("independent sticker must use the free slot");
+        };
+        assert_eq!(other.item, ClipItemId(2));
+        assert!(!loads.finish(first));
+        let replacement = loads.start_next().expect("latest click");
+        assert_eq!(replacement.epochs, latest);
+        assert!(loads.finish(replacement));
+        assert!(loads.finish(other));
+    }
 
     #[test]
     fn retiring_sticker_loads_keep_their_slots_until_completion() {

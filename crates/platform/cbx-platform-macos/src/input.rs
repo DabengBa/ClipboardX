@@ -721,6 +721,7 @@ mod tests {
                     issues.push(issue);
                 }
             });
+            let mut rolled_back = false;
             let optional = plan_macos_hotkey_registration(
                 &slots,
                 None,
@@ -729,8 +730,12 @@ mod tests {
                     attempts.push(hotkey);
                     Ok(())
                 },
-                |_| panic!("an optional reserved slot must not roll back a valid toggle"),
+                |_| rolled_back = true,
             )?;
+            assert!(
+                !rolled_back,
+                "an optional reserved slot must not roll back a valid toggle"
+            );
             assert_eq!(attempts, [toggle, compact]);
             assert_eq!(optional.registered, [toggle, compact]);
             assert!(issues.lock().is_ok_and(|entries| {

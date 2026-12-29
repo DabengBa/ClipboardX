@@ -469,6 +469,21 @@ fn in_memory_multi_device_e2ee_sync_preserves_rich_media_lww_tombstones_and_os_i
 }
 
 #[test]
+fn connection_probe_rejects_redirected_reads_and_removes_probe() -> TestResult {
+    let server = LoopbackWebDavServer::start("cbx_user", "test-only")?;
+    let client = WebDavTransport::new(
+        &server.endpoint_url,
+        "cbx_user",
+        Zeroizing::new("test-only".to_owned()),
+        "redirect-reads",
+    )?;
+    let result = client.test_connection();
+    assert!(matches!(result, Err(SyncError::Transport(ref msg)) if msg.contains("302")));
+    assert!(server.all_files()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn real_loopback_http_webdav_multi_device_e2ee_sync_and_auth_verification() -> TestResult {
     let server = LoopbackWebDavServer::start("cbx_user", "s3cr3t-dav-token")?;
 

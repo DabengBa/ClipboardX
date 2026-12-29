@@ -91,8 +91,8 @@ pub const fn is_own_pid(pid: i32, self_pid: i32) -> bool {
 /// synthetic `Cmd+V` keystrokes.
 ///
 /// Rejects false-positive readiness whenever ClipboardX's own `NonactivatingPanel` still holds
-/// `[NSApp keyWindow]` (`own_holds_key == true`) or when Accessibility reports ClipboardX itself
-/// (`ax_focused_pid == Some(self_pid)`) as the focused keyboard receiver.
+/// `[NSApp keyWindow]` (`own_holds_key == true`) or when Accessibility cannot confirm
+/// the target application as the focused keyboard receiver.
 pub const fn is_macos_target_ready_for_paste(
     own_holds_key: bool,
     frontmost_pid: Option<i32>,
@@ -106,10 +106,7 @@ pub const fn is_macos_target_ready_for_paste(
     if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
         return false;
     }
-    if matches!(ax_focused_pid, Some(ap) if is_own_pid(ap, self_pid)) {
-        return false;
-    }
-    true
+    matches!(ax_focused_pid, Some(ap) if ap == target_pid)
 }
 
 /// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
@@ -153,6 +150,55 @@ impl MacosWindowFocusBackend {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct WindowTargets<T> {
+    next: isize,
+    entries: std::collections::VecDeque<(ForegroundWindowToken, i32, T)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T: PartialEq> WindowTargets<T> {
+    const fn new() -> Self {
+        Self {
+            next: i32::MAX as isize,
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, pid: i32, window: T) -> Option<ForegroundWindowToken> {
+        if pid <= 0 {
+            return None;
+        }
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|(_, owner, w)| *owner == pid && w == &window)
+        {
+            let entry = self.entries.remove(i)?;
+            let token = entry.0;
+            self.entries.push_back(entry);
+            return Some(token);
+        }
+        self.next = self.next.checked_add(1)?;
+        let token = ForegroundWindowToken(self.next);
+        if self.entries.len() == 8 {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((token, pid, window));
+        Some(token)
+    }
+
+    fn owner(&self, token: ForegroundWindowToken) -> Option<i32> {
+        self.entries.iter().find(|e| e.0 == token).map(|e| e.1)
+    }
+
+    fn matches(&self, token: ForegroundWindowToken, pid: i32, window: &T) -> bool {
+        self.entries
+            .iter()
+            .any(|(t, owner, w)| *t == token && *owner == pid && w == window)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use std::collections::BTreeSet;
@@ -191,9 +237,10 @@ mod macos_impl {
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
         AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
-        CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFDictionaryGetValue,
-        CFGetTypeID, CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT,
-        K_AX_VALUE_TYPE_CGRECT, K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        AXUIElementGetTypeID, AXUIElementSetMessagingTimeout, CFArrayGetCount,
+        CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFDictionaryGetValue, CFEqual, CFGetTypeID,
+        CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGRECT,
+        K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
         K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_value_get_value, cf_boolean_get_value, cf_str,
         cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict, is_accessibility_trusted,
     };
@@ -202,6 +249,54 @@ mod macos_impl {
         msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0, msg_void0,
         msg_void1_isize, msg_void1_ptr, msg_void1_usize, nsstring_to_rust_trimmed, sel,
     };
+
+    // Retain only recent AX windows on the AppKit thread. No foreign pointer crosses threads.
+    struct AxWindow(CfGuard);
+
+    impl PartialEq for AxWindow {
+        fn eq(&self, other: &Self) -> bool {
+            // SAFETY: Both guards own live, non-null AXUIElement references for this comparison.
+            unsafe { CFEqual(self.0.as_ptr(), other.0.as_ptr()) != 0 }
+        }
+    }
+
+    thread_local! {
+        static TARGETS: std::cell::RefCell<super::WindowTargets<AxWindow>> =
+            const { std::cell::RefCell::new(super::WindowTargets::new()) };
+    }
+
+    fn captured_owner(token: ForegroundWindowToken) -> Option<i32> {
+        TARGETS.with(|table| table.try_borrow().ok()?.owner(token))
+    }
+
+    fn capture_target(pid: i32) -> Option<ForegroundWindowToken> {
+        let window = AxWindow(copy_focused_ax_window(pid)?);
+        if frontmost_application_pid() != Some(pid) {
+            return None;
+        }
+        TARGETS.with(|table| table.try_borrow_mut().ok()?.remember(pid, window))
+    }
+
+    fn verify_target(token: ForegroundWindowToken) -> bool {
+        let Some(pid) = captured_owner(token) else {
+            return false;
+        };
+        let Some(window) = copy_focused_ax_window(pid) else {
+            return false;
+        };
+        let same = TARGETS.with(|table| {
+            table
+                .try_borrow()
+                .is_ok_and(|t| t.matches(token, pid, &AxWindow(window)))
+        });
+        same && is_macos_target_ready_for_paste(
+            own_panel_holds_key(),
+            frontmost_application_pid(),
+            query_ax_focused_application_pid(),
+            std::process::id() as i32,
+            pid,
+        )
+    }
 
     fn frontmost_application_pid() -> Option<i32> {
         let _pool = AutoreleasePool::new();
@@ -255,6 +350,10 @@ mod macos_impl {
         unsafe {
             let app_ax = AXUIElementCreateApplication(pid);
             let app_guard = CfGuard::from_owned(app_ax.cast())?;
+            // Bound this application proxy only. A system-wide timeout would affect unrelated calls.
+            if AXUIElementSetMessagingTimeout(app_ax, 0.08) != 0 {
+                return None;
+            }
             let mut win_raw: *mut c_void = null_mut();
             if AXUIElementCopyAttributeValue(
                 app_guard.as_ptr().cast_mut(),
@@ -264,7 +363,12 @@ mod macos_impl {
             {
                 return None;
             }
-            CfGuard::from_owned(win_raw.cast())
+            let window = CfGuard::from_owned(win_raw.cast())?;
+            let mut owner = 0;
+            (CFGetTypeID(window.as_ptr()) == AXUIElementGetTypeID()
+                && AXUIElementGetPid(window.as_ptr(), &mut owner) == 0
+                && owner == pid)
+                .then_some(window)
         }
     }
 
@@ -509,7 +613,14 @@ mod macos_impl {
             if is_own_pid(pid, self_pid) {
                 None
             } else {
-                Some(ForegroundWindowToken(pid as isize))
+                // Keep an unverified app hint for manual copy. It can never authorize a paste.
+                Some(
+                    run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, move || {
+                        capture_target(pid)
+                    })
+                    .flatten()
+                    .unwrap_or(ForegroundWindowToken(pid as isize)),
+                )
             }
         }
 
@@ -517,13 +628,17 @@ mod macos_impl {
             &self,
             token: ForegroundWindowToken,
         ) -> Result<(), PlatformError> {
-            self.relinquish_own_window_focus();
-            let Ok(pid) = i32::try_from(token.0) else {
-                return validate_macos_restore_outcome(token, false, false);
+            let Some(pid) =
+                run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, move || {
+                    captured_owner(token)
+                })
+                .flatten()
+            else {
+                return Err(PlatformError::window(
+                    "unverified or expired macOS window".to_owned(),
+                ));
             };
-            if pid <= 0 {
-                return validate_macos_restore_outcome(token, false, false);
-            }
+            self.relinquish_own_window_focus();
             let Some((app_found, activated)) =
                 run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, move || {
                     // SAFETY: Executes on the AppKit main thread inside an autorelease pool; yields
@@ -560,7 +675,11 @@ mod macos_impl {
                         .to_owned(),
                 ));
             };
-            validate_macos_restore_outcome(token, app_found, activated)
+            validate_macos_restore_outcome(
+                ForegroundWindowToken(pid as isize),
+                app_found,
+                activated,
+            )
         }
 
         fn relinquish_own_window_focus(&self) {
@@ -568,17 +687,10 @@ mod macos_impl {
         }
 
         fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool {
-            let Ok(target_pid) = i32::try_from(token.0) else {
-                return false;
-            };
-            let self_pid = std::process::id() as i32;
-            is_macos_target_ready_for_paste(
-                own_panel_holds_key(),
-                frontmost_application_pid(),
-                query_ax_focused_application_pid(),
-                self_pid,
-                target_pid,
-            )
+            run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, move || {
+                verify_target(token)
+            })
+            .unwrap_or(false)
         }
 
         fn is_own_process_foreground(&self) -> bool {

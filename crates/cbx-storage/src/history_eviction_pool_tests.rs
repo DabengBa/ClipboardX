@@ -76,6 +76,7 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
         &make_plain_record(plain, "Editor", 1_000),
         Some(plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert!(first_out.was_newly_created);
     let item_id = first_out.id;
@@ -111,7 +112,7 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
     let merged_out =
         store
             .clips()
-            .ingest_record(&rich_rec, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+            .ingest_record(&rich_rec, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS, true)?;
     assert_eq!(merged_out.id, item_id);
     assert!(!merged_out.was_newly_created);
     assert_eq!(
@@ -125,7 +126,7 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
     let dup_out =
         store
             .clips()
-            .ingest_record(&dup_rich, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+            .ingest_record(&dup_rich, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS, true)?;
     assert_eq!(dup_out.id, item_id);
     assert_eq!(
         store.clips().get_item(item_id)?.summary.tags,
@@ -136,6 +137,7 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
         &make_plain_record(plain, "Editor", 5_200),
         Some(plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert_eq!(plain_followup.id, item_id);
     assert_eq!(
@@ -347,6 +349,10 @@ fn two_stage_pending_eviction_preserves_multiformat_blobs_allows_lossless_restor
         }]
     );
     let restored_img_batch = store.clips().load_write_batch(img_id, false, None)?;
+    let plain_requested = store
+        .clips()
+        .load_write_batch(img_id, true, Some(OsKind::Linux))?;
+    assert_eq!(plain_requested.primary, restored_img_batch.primary);
     assert_eq!(
         restored_img_batch.primary,
         ClipboardPayload::Image {

@@ -720,21 +720,31 @@ impl SettingsView {
 
         if let Some(slot) = self.hotkeys.recording_hotkey {
             if let Some(guard) = self.hotkeys.capture_guard.as_ref() {
-                if guard.is_alive() {
+                // A running native hook may miss a chord delivered to the focused window.
+                // Drain its decision first so reserved keys cannot bypass platform policy.
+                if let Some(event) = hotkeys::poll_capture_event(guard.as_ref()) {
+                    self.apply_captured_hotkey_event(slot, event);
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                self.stop_hotkey_recording();
-                self.hotkeys.error = Some(
-                    cbx_config::t!(
-                        "settings.general.hotkey_err_conflict",
-                        reason = "hotkey capture listener disconnected"
-                    )
-                    .into_owned(),
-                );
-                cx.notify();
-                cx.stop_propagation();
-                return;
+                if !guard.is_alive() {
+                    self.stop_hotkey_recording();
+                    self.hotkeys.error = Some(
+                        cbx_config::t!(
+                            "settings.general.hotkey_err_conflict",
+                            reason = "hotkey capture listener disconnected"
+                        )
+                        .into_owned(),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.is_held {
+                    cx.stop_propagation();
+                    return;
+                }
             }
             let runtime = self.ports.clone();
             let outcome = format_recorded_hotkey(&ev.keystroke, &|spec| {

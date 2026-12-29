@@ -641,7 +641,7 @@ impl ClipRepo<'_> {
     }
 
     /// Reconstructs an atomic [`ClipboardWriteBatch`] for clipboard write-back:
-    /// - When `force_plain` is `true` or the item has `derived_text: Some(dt)`, returns
+    /// - For explicit derived text or a plain request on a non-image item, returns
     ///   `ClipboardWriteBatch::primary_only(ClipboardPayload::Text { plain })`.
     /// - Otherwise reconstructs the full canonical `primary` payload solely from `item_formats`
     ///   and attaches all stored `FormatTier::NativeRaw` streams matching `target_os`.
@@ -691,7 +691,8 @@ impl ClipRepo<'_> {
             }));
         }
 
-        if force_plain {
+        // Image search labels describe the payload and must never replace its pixels.
+        if force_plain && kind != ClipKind::Image {
             let plain = self.resolve_plain_text_from_stored(kind, &search_text, &formats)?;
             return Ok(ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
                 plain,
@@ -787,7 +788,9 @@ impl ClipRepo<'_> {
                 }
                 Ok(search_text.to_owned())
             }
-            ClipKind::Image => Ok(search_text.to_owned()),
+            ClipKind::Image => Err(StorageError::database(
+                "image has no plain text format".to_owned(),
+            )),
         }
     }
 

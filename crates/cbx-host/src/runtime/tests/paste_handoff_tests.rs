@@ -181,6 +181,94 @@ fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
         request
     };
 
+    crate::test_support::ingest_text(&runtime, "synthetic queue B", "Editor", 1_700_000_101_000);
+    let id = runtime.render_snapshot().clips[0].id;
+    runtime.enqueue_sequential_paste(vec![id]);
+    let (entered, release) = arm(&desktop.blocked_injection);
+    runtime.dispatch_pending_auto_paste(prepare(), Some(alpha));
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("A paused before final guard");
+    runtime
+        .advance_sequential_paste_queue_with_ops(
+            |batch| runtime.write_clipboard_batch_checked(batch),
+            |_, _, _| Ok(()),
+        )
+        .expect("queue write B");
+    release.send(()).expect("resume A");
+    flush(&runtime);
+    assert!(
+        desktop
+            .deliveries
+            .lock()
+            .expect("delivery trace")
+            .is_empty(),
+        "old A must not inject after B"
+    );
+
+    // An out-of-process change can invalidate the clipboard without a new UI session.
+    let (entered, release) = arm(&desktop.blocked_injection);
+    runtime.dispatch_pending_auto_paste(prepare(), Some(alpha));
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("pause before external change");
+    runtime
+        .platform
+        .write_clipboard(&cbx_domain::ClipboardPayload::Text {
+            plain: "synthetic external".into(),
+        })
+        .expect("external clipboard fixture");
+    release.send(()).expect("resume stale paste");
+    flush(&runtime);
+    assert!(
+        desktop
+            .deliveries
+            .lock()
+            .expect("delivery trace")
+            .is_empty()
+    );
+
+    let (entered, release) = arm(&desktop.blocked_injection);
+    runtime.execute_quick_paste_slot(1, None);
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("pause quick paste");
+    runtime
+        .execute_raw_text_copy_only("replacement for quick paste".into())
+        .expect("manual copy");
+    release.send(()).expect("resume stale quick paste");
+    flush(&runtime);
+    assert!(
+        desktop
+            .deliveries
+            .lock()
+            .expect("delivery trace")
+            .is_empty()
+    );
+
+    let (entered, release) = arm(&desktop.blocked_injection);
+    runtime.dispatch_pending_auto_paste(prepare(), Some(alpha));
+    entered
+        .recv_timeout(Duration::from_secs(3))
+        .expect("pause before vault reservation");
+    let reservation = runtime
+        .reserve_paste(runtime.pending_paste_handoff())
+        .expect("reserve");
+    release.send(()).expect("resume replaced request");
+    flush(&runtime);
+    assert!(
+        desktop
+            .deliveries
+            .lock()
+            .expect("delivery trace")
+            .is_empty()
+    );
+    let vault_guard = runtime.paste_guard(reservation);
+    runtime
+        .execute_raw_text_copy_only("new copy".into())
+        .expect("replace reservation");
+    assert!(!vault_guard.still_current("vault fixture"));
+
     let first_request = prepare();
     *runtime.last_foreground.lock().expect("target snapshot") = Some(beta);
     desktop.target.store(beta.0, Ordering::Release);

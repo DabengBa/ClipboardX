@@ -22,6 +22,41 @@ fn make_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn libarchive_round_trips_a_plugin_in_a_localized_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    // GNU tar cannot author the 7z fixture.
+    let Ok(version) = Command::new("tar").arg("--version").output() else {
+        return Ok(());
+    };
+    if !String::from_utf8_lossy(&version.stdout).contains("bsdtar") {
+        return Ok(());
+    }
+    let root = make_test_dir("cbx_安装 测试");
+    let dest = root.join("staging");
+    let archive = root.join("plugin.7z");
+    fs::create_dir(&dest)?;
+    fs::write(root.join("model file.bin"), b"fixture")?;
+    let created = Command::new("tar")
+        .current_dir(&root)
+        .args(["--format", "7zip", "-cf", "plugin.7z", "model file.bin"])
+        .status()?;
+    assert!(created.success());
+    crate::archive_gate::verify_and_extract_7z_archive(
+        &archive,
+        &dest,
+        1,
+        7,
+        None,
+        &crate::OcrCancellation::default(),
+    )?;
+    assert_eq!(fs::read(dest.join("model file.bin"))?, b"fixture");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn build_custom_plugin_zip(
     path: &Path,
     id: &str,

@@ -450,7 +450,7 @@ mod tests {
         assert!(wait_for_poll(&receiver, 0));
         let worker = std::thread::spawn(move || wait_for_poll(&receiver, 2_000));
         drop(stop);
-        assert!(!worker.join().expect("watcher exits on disconnect"));
+        assert!(matches!(worker.join(), Ok(false)));
     }
 
     #[test]

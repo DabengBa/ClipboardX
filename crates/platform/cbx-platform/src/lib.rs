@@ -68,9 +68,7 @@ impl PasteTiming {
         modifier_poll_interval: MODIFIER_RELEASE_POLL_INTERVAL,
     };
 
-    /// Timing profile for rapid repeated hotkey chords (such as holding `Ctrl+Shift` and tapping
-    /// `G` across a sequential paste queue). Skips waiting for modifier release because the native
-    /// paste backends now preserve and restore held modifiers via delta chord planning.
+    /// Check modifiers immediately for queue taps instead of waiting on the UI thread.
     pub const RAPID_CHORD: Self = Self {
         focus_max_wait: FOCUS_VERIFY_MAX_WAIT,
         focus_poll_interval: FOCUS_VERIFY_POLL_INTERVAL,
@@ -86,13 +84,27 @@ fn wait_for_modifiers_release(
     mut modifiers_held: impl FnMut() -> bool,
     max_wait: Duration,
     poll_interval: Duration,
-) {
+) -> Result<(), PlatformError> {
     let deadline = Instant::now() + max_wait;
-    while modifiers_held() && Instant::now() < deadline {
+    if !modifiers_held() {
+        return Ok(());
+    }
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(modifier_conflict());
+        }
         if !poll_interval.is_zero() {
-            thread::sleep(poll_interval);
+            thread::sleep(poll_interval.min(remaining));
+        }
+        if !modifiers_held() && Instant::now() < deadline {
+            return Ok(());
         }
     }
+}
+
+fn modifier_conflict() -> PlatformError {
+    PlatformError::input_simulation("paste cancelled while modifiers are held")
 }
 
 fn wait_until_own_focus_released(
@@ -431,17 +443,24 @@ impl PlatformBundle {
                     "simulated paste cannot dispatch confidential clipboard contents; paste manually",
                 ));
             }
-            if let Some(target) = verified_target
-                && !self.window_focus.is_foreground_window(target)
-            {
-                return Err(PlatformError::window("target foreground window changed before paste"));
-            }
-            if self.system.is_secure_event_input_enabled() {
-                return Err(PlatformError::SecureInputBlocked);
-            }
             dispatch(&mut || {
+                // The host may wait for ownership or recheck the queue before invoking us.
+                if self.system.is_secure_event_input_enabled() {
+                    return Err(PlatformError::SecureInputBlocked);
+                }
                 if !self.input.is_accessibility_trusted() {
                     return Err(PlatformError::AccessibilityPermissionDenied);
+                }
+                if self.input.are_any_modifiers_held() {
+                    return Err(modifier_conflict());
+                }
+                if let Some(target) = verified_target {
+                    if self.window_focus.is_foreground_target_elevated(target) {
+                        return Err(PlatformError::ElevatedTargetBlocked);
+                    }
+                    if !self.window_focus.is_foreground_window(target) {
+                        return Err(PlatformError::window("target foreground window changed before paste"));
+                    }
                 }
                 send()
             })
@@ -653,7 +672,7 @@ impl PlatformBundle {
             || self.input.are_any_modifiers_held(),
             MODIFIER_RELEASE_MAX_WAIT,
             MODIFIER_RELEASE_POLL_INTERVAL,
-        );
+        )?;
 
         if plan.extra_modifier_wait_ms > 0 {
             let extra_wait =
@@ -688,6 +707,9 @@ impl PlatformBundle {
             return self.send_ordinary_paste(shortcut, None, dispatch);
         }
         authorize()?;
+        if self.input.are_any_modifiers_held() {
+            return Err(modifier_conflict());
+        }
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(
@@ -722,14 +744,19 @@ impl PlatformBundle {
         )
     }
 
-    /// Verifies an already-restored target window and dispatches a modifier-preserving paste
-    /// shortcut without waiting for held hotkey modifiers to be released (for rapid repeated
-    /// sequential-queue taps like holding `Ctrl+Shift` and tapping `G`).
+    /// Queue taps never block the UI waiting for a held chord. The caller retains
+    /// the queue slot when the user has not released the modifiers yet.
     pub fn verify_and_paste_rapid(
         &self,
         target: ForegroundWindowToken,
+        dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
-        self.verify_and_paste_with_timing(target, PasteTiming::RAPID_CHORD, || false)
+        self.verify_and_paste_with_timing_guarded(
+            target,
+            PasteTiming::RAPID_CHORD,
+            || self.input.are_any_modifiers_held(),
+            dispatch,
+        )
     }
 
     pub fn restore_and_paste_with_timing(
@@ -767,7 +794,7 @@ impl PlatformBundle {
         &self,
         target: ForegroundWindowToken,
         timing: PasteTiming,
-        modifiers_held: impl FnMut() -> bool,
+        mut modifiers_held: impl FnMut() -> bool,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
@@ -821,10 +848,10 @@ impl PlatformBundle {
         }
 
         wait_for_modifiers_release(
-            modifiers_held,
+            &mut modifiers_held,
             timing.modifier_max_wait,
             timing.modifier_poll_interval,
-        );
+        )?;
 
         if plan.extra_modifier_wait_ms > 0 {
             let extra_wait =
@@ -843,6 +870,9 @@ impl PlatformBundle {
         }
 
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
+        if modifiers_held() {
+            return Err(modifier_conflict());
+        }
         self.send_ordinary_paste(
             shortcut,
             caps.foreground_window_capture.then_some(target),
@@ -1055,7 +1085,7 @@ impl AutofillTargetDriver for PlatformBundle {
             || self.input.are_any_modifiers_held(),
             MODIFIER_RELEASE_MAX_WAIT,
             MODIFIER_RELEASE_POLL_INTERVAL,
-        );
+        )?;
         if caps.foreground_window_capture && self.window_focus.is_own_process_foreground() {
             return Err(PlatformError::window(
                 "ClipboardX panel regained foreground focus; aborting key tap".to_owned(),
@@ -1071,6 +1101,9 @@ impl AutofillTargetDriver for PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
         authorize()?;
+        if self.input.are_any_modifiers_held() {
+            return Err(modifier_conflict());
+        }
         match self.input.send_native_key_tap(key) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(

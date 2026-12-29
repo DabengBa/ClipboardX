@@ -44,6 +44,7 @@ struct PlainMergeInput<'a> {
     effective_formats: &'a [NewFormatRecord],
     exact_plain: Option<&'a str>,
     merge_window_ms: i64,
+    promote_duplicate: bool,
     hlc: &'a str,
     prefetched_plain: Option<&'a (i64, String, String)>,
 }
@@ -107,7 +108,9 @@ impl ClipRepo<'_> {
         alias: Option<&str>,
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, StorageError> {
-        Ok(self.ingest_record_inner(rec, None, 0, alias, group_id)?.id)
+        Ok(self
+            .ingest_record_inner(rec, None, 0, true, alias, group_id)?
+            .id)
     }
 
     /// Persists an ingested clipboard record inside a single `IMMEDIATE` SQLite transaction,
@@ -118,8 +121,16 @@ impl ClipRepo<'_> {
         rec: &NewClipRecord,
         exact_plain: Option<&str>,
         merge_window_ms: i64,
+        promote_duplicate: bool,
     ) -> Result<IngestWriteOutcome, StorageError> {
-        self.ingest_record_inner(rec, exact_plain, merge_window_ms, None, None)
+        self.ingest_record_inner(
+            rec,
+            exact_plain,
+            merge_window_ms,
+            promote_duplicate,
+            None,
+            None,
+        )
     }
 
     fn ingest_record_inner(
@@ -127,6 +138,7 @@ impl ClipRepo<'_> {
         rec: &NewClipRecord,
         exact_plain: Option<&str>,
         merge_window_ms: i64,
+        promote_duplicate: bool,
         alias: Option<&str>,
         group_id: Option<GroupId>,
     ) -> Result<IngestWriteOutcome, StorageError> {
@@ -160,12 +172,17 @@ impl ClipRepo<'_> {
 
             let mut stale = BTreeSet::new();
 
-            // 1. Exact active `content_hash` hit: bump `updated_at` and `use_count`, merge missing
+            // 1. Exact active `content_hash` hit: apply the promotion policy and increment `use_count`, merge missing
             //    `1:N` formats, refresh lightweight source window title metadata when present, and
             //    keep every user attribute untouched.
-            let outcome = if let Some(active) =
-                self.try_bump_active_exact_tx(&tx, rec, &effective_formats, &hlc, &mut stale)?
-            {
+            let outcome = if let Some(active) = self.try_bump_active_exact_tx(
+                &tx,
+                rec,
+                &effective_formats,
+                &hlc,
+                &mut stale,
+                promote_duplicate,
+            )? {
                 active
             } else if let Some(merged_id) = self.try_merge_recent_same_plain_tx(
                 &tx,
@@ -174,6 +191,7 @@ impl ClipRepo<'_> {
                     effective_formats: &effective_formats,
                     exact_plain,
                     merge_window_ms,
+                    promote_duplicate,
                     hlc: &hlc,
                     prefetched_plain: prefetched_plain.as_ref(),
                 },
@@ -246,6 +264,7 @@ impl ClipRepo<'_> {
         effective_formats: &[NewFormatRecord],
         hlc: &str,
         stale: &mut BTreeSet<String>,
+        promote_duplicate: bool,
     ) -> Result<Option<IngestWriteOutcome>, StorageError> {
         let active_exact: Option<(i64, String, String)> = tx
             .query_row(
@@ -262,6 +281,9 @@ impl ClipRepo<'_> {
             return Ok(None);
         };
         let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+        let promoted_at = promote_duplicate
+            .then(|| Self::promotion_time(tx, id, rec.timestamp_ms))
+            .transpose()?;
         let next_meta_json = merge_source_window_title_meta_json(&cur_meta_json, &rec.meta_json)
             .unwrap_or(cur_meta_json);
         tx.execute(
@@ -269,7 +291,7 @@ impl ClipRepo<'_> {
              SET sync_uuid = ?1,
                  lifecycle_state = 'active',
                  deleted_at = NULL,
-                 updated_at = ?2,
+                 updated_at = CASE WHEN pin_order IS NULL THEN COALESCE(?2, updated_at) ELSE updated_at END,
                  use_count = use_count + 1,
                  source_app_name = COALESCE(?3, source_app_name),
                  source_app_id = COALESCE(?4, source_app_id),
@@ -278,7 +300,7 @@ impl ClipRepo<'_> {
              WHERE id = ?7",
             params![
                 sync_uuid,
-                rec.timestamp_ms,
+                promoted_at,
                 rec.source_app_name,
                 rec.source_app_id,
                 next_meta_json,
@@ -566,6 +588,7 @@ impl ClipRepo<'_> {
         target_id: ClipItemId,
         exact_plain: &str,
         rec: &NewClipRecord,
+        promote_duplicate: bool,
     ) -> Result<bool, StorageError> {
         if !matches!(rec.kind, ClipKind::Text | ClipKind::RichText) {
             return Ok(false);
@@ -629,7 +652,10 @@ impl ClipRepo<'_> {
                 &effective_formats,
                 &hlc,
                 &mut stale,
-                true,
+                MergePolicy {
+                    count_reuse: true,
+                    promote_duplicate,
+                },
             )?;
 
             tx.commit().map_err(|err| {
@@ -789,6 +815,7 @@ impl ClipRepo<'_> {
             effective_formats,
             exact_plain,
             merge_window_ms,
+            promote_duplicate,
             hlc,
             prefetched_plain,
         } = input;
@@ -838,7 +865,18 @@ impl ClipRepo<'_> {
             return Ok(None);
         }
 
-        apply_progressive_plain_merge_tx(tx, &prev, rec, effective_formats, hlc, stale, false)?;
+        apply_progressive_plain_merge_tx(
+            tx,
+            &prev,
+            rec,
+            effective_formats,
+            hlc,
+            stale,
+            MergePolicy {
+                count_reuse: false,
+                promote_duplicate,
+            },
+        )?;
         Ok(Some(prev.id))
     }
 
@@ -933,6 +971,11 @@ fn append_upsert_oplog_tx(
     )
 }
 
+struct MergePolicy {
+    count_reuse: bool,
+    promote_duplicate: bool,
+}
+
 fn apply_progressive_plain_merge_tx(
     tx: &Transaction<'_>,
     prev: &RecentActiveTextRow,
@@ -940,9 +983,15 @@ fn apply_progressive_plain_merge_tx(
     effective_formats: &[NewFormatRecord],
     hlc: &str,
     stale: &mut BTreeSet<String>,
-    bump_use_count_on_keep: bool,
+    policy: MergePolicy,
 ) -> Result<(), StorageError> {
     let sync_uuid = ensure_sync_uuid(prev.cur_uuid.clone(), rec.timestamp_ms);
+    // Coalescing formats and recording a reuse must not implicitly reorder the timeline.
+    let ordered_at = if policy.promote_duplicate {
+        rec.timestamp_ms
+    } else {
+        prev.updated_at_ms
+    };
 
     if prev.kind == ClipKind::Text && rec.kind == ClipKind::RichText {
         // Release any non-active row holding `rec.content_hash` so the UNIQUE constraint on
@@ -1009,7 +1058,7 @@ fn apply_progressive_plain_merge_tx(
                 rec.source_app_name,
                 rec.source_app_id,
                 rec.byte_size as i64,
-                rec.timestamp_ms,
+                ordered_at,
                 hlc,
                 prev.id,
             ],
@@ -1027,7 +1076,7 @@ fn apply_progressive_plain_merge_tx(
         {
             stale.insert(h.clone());
         }
-        let use_delta: i64 = i64::from(bump_use_count_on_keep);
+        let use_delta: i64 = i64::from(policy.count_reuse);
         tx.execute(
             "UPDATE clip_items
              SET sync_uuid = ?1,
@@ -1042,7 +1091,7 @@ fn apply_progressive_plain_merge_tx(
                 use_delta,
                 rec.source_app_name,
                 rec.source_app_id,
-                rec.timestamp_ms,
+                ordered_at,
                 hlc,
                 prev.id,
             ],

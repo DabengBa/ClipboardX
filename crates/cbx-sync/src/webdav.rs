@@ -736,12 +736,27 @@ impl WebDavTransport {
         let _ = self.exists("repo_meta.json")?;
         // A real write probe (not just MKCOL/HEAD) catches read-only credentials that return
         // 405/501 on MKCOL but 401/403 on the first upload.
-        let probe_name = format!(".clipboardx-write-probe-{}", std::process::id());
-        self.put_bytes(&probe_name, b"clipboardx-write-probe")?;
+        // A collection can allow HEAD and PUT while redirecting downloads elsewhere.
+        // Exercise the same bounded read as sync without following redirects.
+        let probe_name = format!(".clipboardx-write-probe-{:032x}", rand::random::<u128>());
+        let payload = b"clipboardx-write-probe";
+        self.put_bytes(&probe_name, payload)?;
+        let read_back = self.get_optional_bounded(&probe_name, payload.len());
         let segments = self.combined_rel_segments(&probe_name)?;
         let url = self.build_url(&segments, false);
-        let _ = self.execute_webdav_request("DELETE", "DELETE", &url, &[], &[]);
-        Ok(())
+        let cleanup = self.execute_webdav_request("DELETE", "DELETE", &url, &[], &[]);
+        if read_back?.as_deref() != Some(payload.as_slice()) {
+            return Err(SyncError::Transport("GET probe content mismatch".into()));
+        }
+        let response = cleanup?;
+        match response.status().as_u16() {
+            200 | 202 | 204 | 404 => Ok(()),
+            status => Err(Self::map_webdav_error_status(
+                "DELETE",
+                status,
+                response.headers(),
+            )),
+        }
     }
 
     fn combined_rel_segments(&self, rel: &str) -> Result<Vec<String>, SyncError> {

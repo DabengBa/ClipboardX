@@ -677,7 +677,7 @@ fn killed_reader_releases_os_lease_and_opposite_schedule_stress_stays_deadlock_f
                 };
                 let _ = store
                     .clips()
-                    .ingest_record(&rec, Some(&text), 5_000)
+                    .ingest_record(&rec, Some(&text), 5_000, true)
                     .map_err(|e| e.to_string())?;
             }
             Ok(())

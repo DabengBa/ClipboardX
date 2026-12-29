@@ -57,7 +57,7 @@ fn counterexample_nonactivating_panel_holding_key_window_blocks_premature_cmd_v_
         self_pid,
         editor_pid,
     ));
-    assert!(is_macos_target_ready_for_paste(
+    assert!(!is_macos_target_ready_for_paste(
         false,
         Some(editor_pid),
         None,
@@ -227,4 +227,43 @@ fn counterexample_macos_popup_cas_unbind_preserves_superseded_transient_popup() 
     );
     assert!(effective_macos_popup_capture_exclusion(false, true));
     assert!(!effective_macos_popup_capture_exclusion(false, false));
+}
+
+#[test]
+fn captured_window_is_not_interchangeable_with_its_process_or_sibling() -> Result<(), &'static str>
+{
+    let mut table = WindowTargets::new();
+    let a = table.remember(41, 530).ok_or("expected target token")?;
+    let b = table.remember(41, 531).ok_or("expected target token")?;
+    assert_ne!(a, b);
+    assert!(!table.matches(a, 41, &531));
+    assert!(!table.matches(a, 42, &530));
+    assert_eq!(table.owner(a), Some(41));
+    assert!(table.matches(a, 41, &530));
+    assert_eq!(table.remember(41, 530), Some(a));
+    assert_eq!(table.owner(ForegroundWindowToken(41)), None);
+    assert!(!is_macos_target_ready_for_paste(
+        false,
+        Some(41),
+        Some(42),
+        10,
+        41
+    ));
+    Ok(())
+}
+
+#[test]
+fn evicted_windows_and_exhausted_ids_cannot_alias_new_targets() -> Result<(), &'static str> {
+    let mut table = WindowTargets::new();
+    let a = table.remember(41, 530).ok_or("expected target token")?;
+    for i in 1..=8 {
+        assert!(table.remember(41, i).is_some());
+    }
+    assert_eq!(table.entries.len(), 8);
+    assert_eq!(table.owner(a), None);
+    assert_ne!(table.remember(41, 530), Some(a));
+    assert!(!table.matches(a, 41, &530));
+    table.next = isize::MAX;
+    assert_eq!(table.remember(41, 999), None);
+    Ok(())
 }

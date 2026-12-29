@@ -744,6 +744,7 @@ mod tests {
         );
         assert_eq!(
             format_capsule_queue_badge(PasteQueueSnapshot {
+                head_generation: 0,
                 capture_recording: false,
                 cursor: 1,
                 total: 5,
@@ -752,6 +753,7 @@ mod tests {
         );
         assert_eq!(
             format_capsule_queue_badge(PasteQueueSnapshot {
+                head_generation: 0,
                 capture_recording: true,
                 cursor: 0,
                 total: 0,

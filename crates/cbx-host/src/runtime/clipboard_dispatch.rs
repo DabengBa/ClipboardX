@@ -79,10 +79,6 @@ impl ConfidentialClipboardWriter {
 }
 
 impl ClipboardDispatch {
-    pub fn paste_executor(&self) -> &PasteExecutor {
-        &self.paste_executor
-    }
-
     pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
         self.platform.write_clipboard_batch(batch)
     }
@@ -135,7 +131,7 @@ impl ClipboardDispatch {
         target: Option<ForegroundWindowToken>,
         label: &'static str,
         guard: super::paste_executor::PasteSessionGuard,
-    ) {
+    ) -> bool {
         self.paste_executor.enqueue_verify_and_paste(
             Arc::clone(&self.platform),
             target,
@@ -144,20 +140,28 @@ impl ClipboardDispatch {
             Arc::clone(&self.pending_toast),
             self.ui_tx.clone(),
             Arc::clone(&self.ui_wakeup),
-        );
+        )
     }
 
     pub fn dispatch_auto_paste_sync(
         &self,
         target: Option<ForegroundWindowToken>,
-        _label: &'static str,
+        guard: super::paste_executor::PasteSessionGuard,
+        current: &dyn Fn() -> bool,
     ) -> Result<(), PlatformError> {
         let Some(tok) = target else {
             return Err(PlatformError::input_simulation(
                 "no foreground target window for auto-paste".to_owned(),
             ));
         };
-        self.platform.verify_and_paste_rapid(tok)
+        self.platform.verify_and_paste_rapid(tok, &|send| {
+            guard.send_if_current(&self.platform, "sequential-queue-paste", &mut || {
+                if !current() {
+                    return Err(super::paste_handoff::superseded_paste());
+                }
+                send()
+            })
+        })
     }
 
     pub fn dispatch_vault_autofill(

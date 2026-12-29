@@ -301,6 +301,7 @@ pub struct HistoryPanel {
     pub(crate) batch_manage_mode: bool,
     pub(crate) batch_group_modal_open: bool,
     pub(crate) scoped_clear_ids: Option<Vec<ClipItemId>>,
+    pub(crate) dense_preview: bool,
     pub(crate) image_viewport: ImageViewportState,
     pub(crate) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
@@ -581,6 +582,7 @@ impl HistoryPanel {
             batch_manage_mode: false,
             batch_group_modal_open: false,
             scoped_clear_ids: None,
+            dense_preview: false,
             image_viewport: ImageViewportState::new(),
             vault_ui,
             _subscriptions: ime_subs

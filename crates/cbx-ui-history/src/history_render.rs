@@ -80,6 +80,7 @@ impl Render for HistoryPanel {
         let palette = self.palette.clone();
         let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
+        self.dense_preview = window.scale_factor() * ui_scale >= 1.25;
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
         if drawer.is_accounts {
             self.ensure_vault_inputs(window, cx);
@@ -444,8 +445,11 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let want_tier =
-            resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+        let want_tier = resolve_image_preview_load_tier(
+            self.is_slim,
+            self.image_viewport.actual_size,
+            self.dense_preview,
+        );
         let want_full_image = want_tier == ImagePreviewLoadTier::FullResolutionOnDemand;
         if show_right
             && self.preview_load_task.is_none()

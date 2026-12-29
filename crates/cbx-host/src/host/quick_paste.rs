@@ -1,4 +1,4 @@
-//! Zero-GUI headless quick-paste service shared by both `clipboardx-daemon` and `clipboardx`.
+//! Zero-GUI quick-paste slot resolution and delivery.
 //!
 //! Resolves 1-based clipboard history slots (`1..=9`, strictly excluding encrypted vault entries),
 //! honors per-application plain-text rules and optional dual-channel image staging, writes under
@@ -16,7 +16,7 @@ use cbx_domain::{
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_platform::PlatformBundle;
 
-use crate::host::paste_worker::PasteExecutor;
+use cbx_domain::{ForegroundWindowToken, PlatformError};
 
 /// Outcome of a zero-GUI out-of-panel quick-paste slot invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,12 +128,13 @@ pub fn attach_dual_channel_staged_image(
 /// Executes an out-of-panel `1..=9` history slot paste completely headless (zero GPU/UI).
 #[expect(
     clippy::too_many_arguments,
-    reason = "headless quick-paste coordinates engine, platform, serial executor, config, staging dir, slot, target override, and mutation hook"
+    reason = "headless quick-paste coordinates engine, platform, guarded write and dispatch, config, staging dir, slot, target override, and mutation hook"
 )]
-pub fn execute_headless_quick_paste_slot(
+pub fn execute_headless_quick_paste_slot<G>(
     engine: &CoreEngineActor,
     platform: &Arc<PlatformBundle>,
-    paste_executor: &PasteExecutor,
+    write: impl FnOnce(&ClipboardWriteBatch) -> Result<G, PlatformError>,
+    dispatch: impl FnOnce(Option<ForegroundWindowToken>, G) -> bool,
     cfg: &AppConfig,
     paste_staging_dir: &Path,
     slot: u8,
@@ -180,7 +181,7 @@ pub fn execute_headless_quick_paste_slot(
         effective_plain,
         paste_staging_dir,
     );
-    platform.write_clipboard_batch(&batch)?;
+    let guard = write(&batch)?;
 
     if engine
         .record_paste_usage(clip_id, active_app, cfg.portable.move_to_top_on_use)
@@ -206,55 +207,11 @@ pub fn execute_headless_quick_paste_slot(
             Ok(HeadlessQuickPasteOutcome::CopiedMissingAccessibility)
         }
         AutoPasteDispatch::EnqueueVerifyAndPaste => {
-            if let Some(tok) = target_window {
-                let plat = Arc::clone(platform);
-                if let Err(err) = paste_executor.enqueue(move || {
-                    if let Err(err) = plat.verify_and_paste(tok) {
-                        tracing::warn!(
-                            slot,
-                            error = %err,
-                            "quick-paste verify_and_paste failed; clipboard remains updated"
-                        );
-                    }
-                }) {
-                    tracing::warn!(
-                        slot,
-                        error = %err,
-                        "failed to enqueue quick-paste worker; clipboard remains updated"
-                    );
-                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-                } else {
-                    Ok(HeadlessQuickPasteOutcome::Pasted)
-                }
-            } else if !caps.foreground_window_capture {
-                // Pure Wayland sessions with RemoteDesktop/EIS enabled cannot capture an opaque
-                // foreground window handle, so paste directly into the compositor's active focus.
-                let plat = Arc::clone(platform);
-                if let Err(err) = paste_executor.enqueue(move || {
-                    if let Err(err) =
-                        plat.simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
-                    {
-                        tracing::warn!(
-                            slot,
-                            error = %err,
-                            "quick-paste direct EIS paste failed; clipboard remains updated"
-                        );
-                    }
-                }) {
-                    tracing::warn!(
-                        slot,
-                        error = %err,
-                        "failed to enqueue direct EIS quick-paste worker; clipboard remains updated"
-                    );
-                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
-                } else {
-                    Ok(HeadlessQuickPasteOutcome::Pasted)
-                }
+            if (target_window.is_some() || !caps.foreground_window_capture)
+                && dispatch(target_window, guard)
+            {
+                Ok(HeadlessQuickPasteOutcome::Pasted)
             } else {
-                tracing::debug!(
-                    slot,
-                    "quick-paste skipped simulated keystrokes: no external foreground window"
-                );
                 Ok(HeadlessQuickPasteOutcome::CopiedOnly)
             }
         }

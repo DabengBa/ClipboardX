@@ -698,6 +698,39 @@ fn linux_isolation_checks_wayland_clipboard_helper_and_grouped_paths() -> io::Re
     }
     Ok(())
 }
+
+fn forbids_unsafe_at_crate_root(source: &str) -> bool {
+    let code = strip_rust_comments_and_strings(source);
+    let tokens = platform_tokens(&code);
+    let mut rest = tokens.as_slice();
+    while let ["#", "!", "[", body @ ..] = rest {
+        if body.starts_with(&["forbid", "(", "unsafe_code", ")", "]"]) {
+            return true;
+        }
+        let Some(end) = body.iter().position(|token| *token == "]") else {
+            return false;
+        };
+        rest = &body[end + 1..];
+    }
+    false
+}
+
+#[test]
+fn only_a_crate_attribute_can_satisfy_the_unsafe_gate() {
+    assert!(forbids_unsafe_at_crate_root(
+        "//! Doc\n#![deny(warnings)]\n#![forbid( unsafe_code )]"
+    ));
+    for fake in [
+        "// #![forbid(unsafe_code)]",
+        "/* #![forbid(unsafe_code)] */",
+        r##"#![doc = "#![forbid(unsafe_code)]"]"##,
+        "mod inner { #![forbid(unsafe_code)] }",
+        "#![cfg_attr(test, forbid(unsafe_code))]",
+    ] {
+        assert!(!forbids_unsafe_at_crate_root(fake), "{fake}");
+    }
+}
+
 #[test]
 fn unsafe_code_strictly_quarantined_to_three_os_platform_crates() {
     let root = workspace_root();
@@ -719,7 +752,7 @@ fn unsafe_code_strictly_quarantined_to_three_os_platform_crates() {
             if entry.exists() {
                 let content = fs::read_to_string(&entry).unwrap_or_default();
                 assert!(
-                    content.contains("#![forbid(unsafe_code)]"),
+                    forbids_unsafe_at_crate_root(&content),
                     "safe crate `{member}` must declare `#![forbid(unsafe_code)]` in {:?}",
                     entry
                 );

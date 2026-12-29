@@ -313,6 +313,50 @@ fn history_v3_fixture_migrates_to_v4_preserving_pins_tags_favorites_previews_and
     let final_open = open_store(dir.path())?;
     assert_eq!(final_open.clips().total_count()?, 7);
     assert_eq!(final_open.clips().list_pinned_ids()?, pinned);
+    final_open
+        .clips()
+        .update_alias(ClipItemId(10), "restored-alias")?;
+    let expected = final_open.clips().export_all_items_with_formats()?;
+    let projection = final_open
+        .clips()
+        .query_summary_rows_only(FilterTab::All, None, false, 50)?;
+    assert_eq!(
+        projection.iter().map(|row| row.id.0).collect::<Vec<_>>(),
+        [10, 11, 16, 15, 14, 13, 12]
+    );
+    assert_eq!(projection[0].alias, "restored-alias");
+    drop(final_open);
+
+    // Interrupt an uncommitted mutation, then rebuild the actual external-content FTS index.
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "BEGIN IMMEDIATE; UPDATE clip_items SET alias = 'incomplete' WHERE id = 10;",
+        )?;
+    }
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch("INSERT INTO clip_items_fts(clip_items_fts) VALUES ('rebuild');
+                            INSERT INTO clip_items_fts(clip_items_fts, rank) VALUES ('integrity-check', 1);")?;
+        assert_eq!(
+            conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
+            "ok"
+        );
+    }
+    for _ in 0..2 {
+        let cold = open_store(dir.path())?;
+        assert_eq!(cold.clips().export_all_items_with_formats()?, expected);
+        assert_eq!(
+            cold.clips()
+                .query_summary_rows_only(FilterTab::All, None, false, 50)?,
+            projection
+        );
+        assert_eq!(cold.clips().list_pinned_ids()?, pinned);
+        assert_eq!(
+            BlobStore::new(dir.path().join("blobs"))?.get_bytes(LARGE_RICH_HASH)?,
+            payload_bytes
+        );
+    }
     Ok(())
 }
 

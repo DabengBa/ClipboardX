@@ -853,6 +853,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_scale_factor_change(1.0);
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
@@ -921,6 +922,18 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         images.cached_image_full(img_id).is_none(),
         "returning to fit mode must release the full-resolution cache"
     );
+
+    // Moving between standard and dense displays changes fit quality without a zoom gesture.
+    vcx.simulate_scale_factor_change(2.0);
+    redraw_headless(&mut vcx);
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(images.cached_image_full(img_id).is_some());
+    vcx.simulate_scale_factor_change(1.0);
+    redraw_headless(&mut vcx);
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(images.cached_image_full(img_id).is_none());
 
     // 5. Re-entering 1:1 full inspection and switching back to slim mode must release full cache cleanly.
     click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
@@ -1243,6 +1256,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_scale_factor_change(1.0);
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
@@ -1356,6 +1370,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     };
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_scale_factor_change(1.0);
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
     assert_file_image_canvas_rendered(&mut vcx, "first open");

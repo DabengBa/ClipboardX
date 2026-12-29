@@ -77,20 +77,24 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| take_pending_paste(&mut guard.pending, handoff));
         if let Some(pending) = pending.filter(|pending| matches_handoff_target(pending, target)) {
-            let guard = PasteSessionGuard {
-                current: Arc::clone(&self.ui.input_session),
-                requested: handoff.session,
-                ordinary: Some((Arc::clone(&self.ui.auto_paste), handoff.watermark)),
-            };
+            let guard = self.paste_guard(handoff);
             self.dispatch
                 .dispatch_auto_paste(pending.handoff.target, pending.label, guard);
         }
     }
 
-    pub(super) fn write_for_paste_handoff(
+    pub(super) fn paste_guard(&self, handoff: PasteHandoff) -> PasteSessionGuard {
+        PasteSessionGuard {
+            current: Arc::clone(&self.ui.input_session),
+            requested: handoff.session,
+            owner: Arc::clone(&self.ui.auto_paste),
+            watermark: handoff.watermark,
+        }
+    }
+
+    pub(super) fn reserve_paste(
         &self,
         origin: PasteHandoff,
-        write: impl FnOnce() -> Result<(), PlatformError>,
     ) -> Result<PasteHandoff, PlatformError> {
         let mut state = self
             .ui
@@ -105,8 +109,21 @@ impl AppRuntime {
         }
         state.watermark = state.watermark.wrapping_add(1);
         state.pending = None;
-        let watermark = state.watermark;
-        drop(state);
+        state.clipboard_sequence = None;
+        Ok(PasteHandoff {
+            session: origin.session,
+            watermark: state.watermark,
+            ..PasteHandoff::default()
+        })
+    }
+
+    pub(super) fn write_for_paste_handoff(
+        &self,
+        origin: PasteHandoff,
+        write: impl FnOnce() -> Result<(), PlatformError>,
+    ) -> Result<PasteHandoff, PlatformError> {
+        let handoff = self.reserve_paste(origin)?;
+        let watermark = handoff.watermark;
         let _transfer = self.ui.auto_paste.transfer.try_lock().map_err(|_| {
             PlatformError::input_simulation("a clipboard transfer is already in progress")
         })?;
@@ -123,11 +140,17 @@ impl AppRuntime {
             return Err(superseded_paste());
         }
         write()?;
-        Ok(PasteHandoff {
-            session: origin.session,
-            watermark,
-            ..PasteHandoff::default()
-        })
+        let sequence = self.platform.clipboard.sequence_number();
+        let mut state = self
+            .ui
+            .auto_paste
+            .current
+            .lock()
+            .map_err(|_| superseded_paste())?;
+        if state.watermark == watermark {
+            state.clipboard_sequence = sequence;
+        }
+        Ok(handoff)
     }
 
     pub(super) fn queue_auto_paste(

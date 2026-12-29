@@ -36,15 +36,14 @@ pub enum ImagePreviewLoadTier {
 
 /// Resolves the image loading tier for panel previews.
 ///
-/// Slim mode always stays on [`ImagePreviewLoadTier::ThumbnailCacheOnly`]. Dual-pane mode also
-/// uses the thumbnail cache during normal fit-to-pane browsing and only promotes to
-/// [`ImagePreviewLoadTier::FullResolutionOnDemand`] when the user explicitly inspects the full
-/// image (`1:1` / zoomed view).
+/// A dense dual-pane preview uses the bounded original rather than stretching a thumbnail.
+/// List icons and the slim panel keep their thumbnail-only budget.
 pub const fn resolve_image_preview_load_tier(
     is_slim: bool,
     viewing_actual_size: bool,
+    dense_preview: bool,
 ) -> ImagePreviewLoadTier {
-    if !is_slim && viewing_actual_size {
+    if !is_slim && (viewing_actual_size || dense_preview) {
         ImagePreviewLoadTier::FullResolutionOnDemand
     } else {
         ImagePreviewLoadTier::ThumbnailCacheOnly
@@ -767,10 +766,10 @@ mod tests {
     }
 
     #[test]
-    fn property_preview_load_tier_only_loads_full_in_dual_actual_size_mode() {
+    fn property_standard_density_only_loads_full_in_dual_actual_size_mode() {
         for is_slim in [false, true] {
             for viewing_actual_size in [false, true] {
-                let tier = resolve_image_preview_load_tier(is_slim, viewing_actual_size);
+                let tier = resolve_image_preview_load_tier(is_slim, viewing_actual_size, false);
                 if !is_slim && viewing_actual_size {
                     assert_eq!(tier, ImagePreviewLoadTier::FullResolutionOnDemand);
                 } else {
@@ -781,21 +780,33 @@ mod tests {
     }
 
     #[test]
+    fn dense_fit_preview_uses_original_only_for_the_dual_pane() {
+        assert_eq!(
+            resolve_image_preview_load_tier(false, false, true),
+            ImagePreviewLoadTier::FullResolutionOnDemand
+        );
+        assert_eq!(
+            resolve_image_preview_load_tier(true, false, true),
+            ImagePreviewLoadTier::ThumbnailCacheOnly
+        );
+    }
+
+    #[test]
     fn counterexample_slim_mode_never_promotes_to_full_resolution() {
         assert_eq!(
-            resolve_image_preview_load_tier(true, false),
+            resolve_image_preview_load_tier(true, false, false),
             ImagePreviewLoadTier::ThumbnailCacheOnly
         );
         assert_eq!(
-            resolve_image_preview_load_tier(true, true),
+            resolve_image_preview_load_tier(true, true, false),
             ImagePreviewLoadTier::ThumbnailCacheOnly
         );
         assert_eq!(
-            resolve_image_preview_load_tier(false, false),
+            resolve_image_preview_load_tier(false, false, false),
             ImagePreviewLoadTier::ThumbnailCacheOnly
         );
         assert_eq!(
-            resolve_image_preview_load_tier(false, true),
+            resolve_image_preview_load_tier(false, true, false),
             ImagePreviewLoadTier::FullResolutionOnDemand
         );
     }

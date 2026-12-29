@@ -257,9 +257,11 @@ tray:
   settings: "Settings"
   quit: "Quit ClipboardX"
 toast:
+  pin_sticker_failed: "Could not open the desktop sticker. Please try again."
   pin_sticker_queue_full: "Too many desktop stickers are opening. Try again in a moment."
   ignore_next_copy_armed: "One-shot privacy bypass armed: your next copy will not be recorded"
   paste_elevated_blocked: "Target window is elevated (Admin); copied to clipboard, press Ctrl+V manually"
+  paste_not_confirmed: "Automatic paste was not confirmed. Check the destination before trying again."
   paste_secure_input_blocked: "OS Secure Input mode is active; copied to clipboard, paste manually"
   paste_accessibility_denied: "Accessibility permission required; copied to clipboard — re-enable in System Settings → Privacy & Security → Accessibility"
   toggle_hotkey_conflict: "Toggle shortcut %{shortcut} is occupied by another app; change it in Settings → Hotkeys"
@@ -307,6 +309,9 @@ queue:
   empty_hint_toast: "Sequential paste queue is empty: select items and click 'Add to Queue' (or enable Auto-Queue), then press %{hotkey}"
   completed_toast: "Sequential paste queue finished (%{total} items)"
   failed_toast: "Could not copy this item to the clipboard. Queue progress was saved. Try again."
+  unavailable_toast: "Paste queue unavailable. Nothing was sent."
+  unconfirmed_toast: "Queue changed or progress could not be saved. Check the destination before pasting again."
+  cancelled_toast: "Paste cancelled. Release the shortcut and check the queue and target."
   auto_paste_failed_toast: "Auto-paste failed (%{error}). Queue progress was saved. Try again."
   cleared_toast: "Cleared sequential paste queue"
 transform:
@@ -485,6 +490,11 @@ settings:
     win_v_sub: "Updates Explorer DisabledHotkeys registry directly (zero hook overhead; restart Explorer or sign out to take full effect)"
     win_v_active_hint: "DisabledHotkeys('V') applied and Win+V bound; low-level hook seamlessly bridges until Explorer restarts"
   appearance:
+    renderer: "Renderer"
+    renderer_sub: "Restart to apply. GPU may help on dense or fast displays. Falls back to CPU if setup fails."
+    renderer_auto: "Auto"
+    renderer_cpu: "CPU"
+    renderer_gpu: "GPU"
     theme_mode: "Theme Polarity Mode"
     row_style_title: "List Row Style (Slim / Dual)"
     row_style_sub: "Default 2-line stays minimal, Classic restores left color tiles & thumbnails, Compact fits 9~10 rows"

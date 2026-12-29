@@ -368,6 +368,25 @@ impl HistoryStore {
 }
 
 impl ClipRepo<'_> {
+    // All duplicate and paste paths must break timestamp ties the same way.
+    pub(crate) fn promotion_time(
+        tx: &Transaction<'_>,
+        id: i64,
+        now_ms: i64,
+    ) -> Result<i64, StorageError> {
+        let latest: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM clip_items
+             WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
+             ORDER BY updated_at DESC LIMIT 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::database(format!("promotion time: {err}")))?;
+        Ok(latest.map_or(now_ms, |ts| now_ms.max(ts.saturating_add(1))))
+    }
+
     /// Fast-path deduplication check by `content_hash` over active items: when an existing active
     /// item matches, increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`),
     /// advances `hlc_clock`, appends an `Upsert` synchronization oplog entry in the same
@@ -408,28 +427,8 @@ impl ClipRepo<'_> {
         };
         let hlc = self.next_hlc_sortable(now_ms);
 
-        if move_to_top {
-            let bumped_at = if pin_order.is_none() {
-                let max_other_unpinned: Option<i64> = tx
-                    .query_row(
-                        "SELECT updated_at
-                         FROM clip_items
-                         WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
-                         ORDER BY updated_at DESC
-                         LIMIT 1",
-                        params![id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|err| {
-                        StorageError::database(format!(
-                            "touch_if_content_hash_exists max unpinned: {err}"
-                        ))
-                    })?;
-                max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)))
-            } else {
-                now_ms
-            };
+        if move_to_top && pin_order.is_none() {
+            let bumped_at = Self::promotion_time(&tx, id, now_ms)?;
             tx.execute(
                 "UPDATE clip_items
                  SET updated_at = ?1,
@@ -493,7 +492,7 @@ impl ClipRepo<'_> {
     ///   `item_tags` on active duplicates while non-destructively merging missing `item_formats`.
     /// - Atomically records a `SyncOpKind::Upsert` entry inside `sync_oplog`.
     pub fn upsert_item(&self, rec: &NewClipRecord) -> Result<ClipItemId, StorageError> {
-        Ok(self.ingest_record(rec, None, 0)?.id)
+        Ok(self.ingest_record(rec, None, 0, true)?.id)
     }
 
     /// Records a paste or copy invocation for frecency and per-app contextual search ranking.
@@ -529,22 +528,7 @@ impl ClipRepo<'_> {
         let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
         let should_promote = move_to_top && pin_order.is_none();
         if should_promote {
-            let max_other_unpinned: Option<i64> = tx
-                .query_row(
-                    "SELECT updated_at
-                     FROM clip_items
-                     WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1
-                     ORDER BY updated_at DESC
-                     LIMIT 1",
-                    params![id.0],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|err| {
-                    StorageError::database(format!("record_paste_usage max unpinned: {err}"))
-                })?;
-            let promoted_at =
-                max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)));
+            let promoted_at = Self::promotion_time(&tx, id.0, now_ms)?;
             tx.execute(
                 "UPDATE clip_items
                  SET paste_count = paste_count + 1,

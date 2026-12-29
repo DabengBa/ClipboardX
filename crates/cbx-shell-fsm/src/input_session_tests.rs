@@ -244,6 +244,72 @@ fn counterexample_resummon_while_hiding_supersedes_the_pending_hide() {
 }
 
 #[test]
+fn interrupted_handoff_cannot_mutate_the_resummoned_session() {
+    for settled_first in [false, true] {
+        let mut s = shown_passive();
+        let old = s.current_session();
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        let _ = focus(&mut s);
+        let _ = s.step(InputEvent::OwnFocus {
+            session: old,
+            gained: false,
+        });
+        assert_eq!(s.phase(), InputPhase::Bystander { session: old });
+        let _ = s.step(InputEvent::Hide);
+        let _ = s.step(InputEvent::Summon {
+            kind: SummonKind::Passive,
+            anchor: Some(ANCHOR),
+        });
+        let new = s.current_session();
+        assert_ne!(new, old);
+        let _ = s.step(InputEvent::Shown { session: new });
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        let stale = [
+            InputEvent::ForegroundRestored {
+                session: old,
+                confirmed: true,
+            },
+            InputEvent::ImeEnded { session: old },
+            InputEvent::PassiveKey {
+                session: old,
+                key: PassivePanelKeyEvent::TextInputSettled,
+            },
+            InputEvent::OwnFocus {
+                session: old,
+                gained: true,
+            },
+            InputEvent::ActivationFailed { session: old },
+            InputEvent::ShowFailed { session: old },
+            InputEvent::ImeStarted { session: old },
+            InputEvent::Shown { session: old },
+        ];
+        let settled = InputEvent::PassiveKey {
+            session: new,
+            key: PassivePanelKeyEvent::TextInputSettled,
+        };
+        let gained = InputEvent::OwnFocus {
+            session: new,
+            gained: true,
+        };
+        let (first, last) = if settled_first {
+            (settled, gained)
+        } else {
+            (gained, settled)
+        };
+        assert!(s.step(first).is_empty());
+        for event in stale {
+            assert!(s.step(event).is_empty(), "{event:?}");
+            assert_eq!(s.phase(), InputPhase::Activating { session: new });
+            assert!(s.is_capture_armed());
+        }
+        assert_eq!(s.step(last), vec![InputEffect::DisarmPassiveCapture]);
+        assert_eq!(s.phase(), InputPhase::Editing { session: new });
+        assert!(s.step(settled).is_empty());
+        assert!(!s.is_capture_armed());
+    }
+}
+
+#[test]
 fn counterexample_keys_captured_before_the_window_shows_are_not_lost() {
     let mut s = InputSession::new(POLICY);
     let _ = s.step(InputEvent::Summon {
@@ -549,4 +615,76 @@ fn counterexample_stale_ime_events_are_ignored_across_sessions() {
             .is_empty()
     );
     assert_eq!(s.phase(), InputPhase::Composing { session: session_b });
+}
+
+#[test]
+fn composition_during_focus_transfer_blocks_panel_commands_until_settled() {
+    for event in [
+        InputEvent::Paste {
+            kind: PasteKind::Regular,
+            keep_visible: false,
+        },
+        InputEvent::Paste {
+            kind: PasteKind::Sensitive,
+            keep_visible: true,
+        },
+        InputEvent::Summon {
+            kind: SummonKind::Passive,
+            anchor: None,
+        },
+    ] {
+        let mut s = shown_passive();
+        let session = s.current_session();
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        let _ = focus(&mut s);
+        let _ = s.step(InputEvent::ImeStarted { session });
+        assert!(s.step(event).is_empty());
+        assert!(key(&mut s, PassivePanelKeyEvent::TypeToSearch('n')).is_empty());
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+        assert_eq!(s.phase(), InputPhase::Composing { session });
+        let _ = s.step(InputEvent::ImeEnded { session });
+        assert_eq!(s.phase(), InputPhase::Editing { session });
+    }
+}
+
+#[test]
+fn failed_activation_does_not_leak_composition_into_the_next_focus_attempt() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = s.step(InputEvent::Promote);
+    let _ = s.step(InputEvent::ImeStarted { session });
+    let _ = s.step(InputEvent::ActivationFailed { session });
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+    let _ = s.step(InputEvent::Promote);
+    let _ = focus(&mut s);
+    assert_eq!(s.phase(), InputPhase::Editing { session });
+}
+
+#[test]
+fn loss_at_activation_settlement_releases_capture_during_ime_transfer() {
+    for ime_before_focus in [true, false] {
+        let mut s = shown_passive();
+        let session = s.current_session();
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        if ime_before_focus {
+            let _ = s.step(InputEvent::ImeStarted { session });
+        }
+        let _ = focus(&mut s);
+        if !ime_before_focus {
+            let _ = s.step(InputEvent::ImeStarted { session });
+        }
+        let effects = s.step(InputEvent::ActivationFailed { session });
+        assert!(effects.contains(&InputEffect::DisarmPassiveCapture));
+        assert_eq!(s.phase(), InputPhase::Bystander { session });
+        assert!(
+            key(
+                &mut s,
+                PassivePanelKeyEvent::Action(ShortcutAction::SelectNext)
+            )
+            .is_empty()
+        );
+        assert!(key(&mut s, PassivePanelKeyEvent::TextInputSettled).is_empty());
+        let _ = focus(&mut s);
+        assert_eq!(s.phase(), InputPhase::Editing { session });
+    }
 }

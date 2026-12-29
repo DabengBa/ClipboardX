@@ -354,6 +354,73 @@ async fn close_and_verify(
     }
 }
 
+/// Measure consecutive GPUI callbacks, independently of the native display scanout.
+fn sample_frame(window: &mut Window, samples: Rc<std::cell::RefCell<Vec<Instant>>>) {
+    window.on_next_frame(move |window, _| {
+        let now = Instant::now();
+        samples.borrow_mut().push(now);
+        let elapsed = now.duration_since(samples.borrow()[0]);
+        if elapsed < Duration::from_secs(2) {
+            sample_frame(window, samples);
+        }
+    });
+    window.refresh();
+}
+
+async fn measure_cadence(
+    first: &ProbeWindow,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    let samples = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let specs = cx.update(|cx| {
+        first.handle.update(cx, |_, window, _| {
+            sample_frame(window, Rc::clone(&samples));
+            window.gpu_specs()
+        })
+    })?;
+    if let Some(specs) = specs {
+        events.write(
+            "renderer",
+            &format!(
+                "emulated={};device={}",
+                specs.is_software_emulated, specs.device_name
+            ),
+        )?;
+    } else {
+        let backend = cx.update(|cx| {
+            cx.debug_state()
+                .pointer("/windows/0/platform/renderer/backend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_owned()
+        });
+        events.write("renderer", &backend)?;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(2400))
+        .await;
+    let samples = samples.borrow();
+    let mut gaps: Vec<_> = samples
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]).as_micros())
+        .collect();
+    if gaps.is_empty() || gaps.iter().sum::<u128>() < 1_990_000 {
+        return Err("incomplete frame cadence trace".into());
+    }
+    gaps.sort_unstable();
+    let fps = gaps.len() as f64 * 1_000_000.0 / gaps.iter().sum::<u128>() as f64;
+    events.write(
+        "callbacks",
+        &format!(
+            "fps={fps:.2};p95_us={};count={}",
+            gaps[(gaps.len() * 95).div_ceil(100) - 1],
+            gaps.len()
+        ),
+    )?;
+    Ok(())
+}
+
 pub(super) async fn run(
     options: &Options,
     runtime: &ProbeHost,
@@ -369,6 +436,9 @@ pub(super) async fn run(
     events.write("ready", "generation=1")?;
     match stage {
         Stage::FWake => {
+            if std::env::var_os("CBX_PERF_CADENCE").is_some() {
+                measure_cadence(&first, events, cx).await?;
+            }
             cx.background_executor().timer(options.hold).await;
             for _ in 0..5 {
                 if !runtime.platform.window_frame.set_main_window_visible(false) {

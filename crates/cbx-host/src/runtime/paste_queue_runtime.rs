@@ -116,30 +116,27 @@ impl AppRuntime {
     /// Commit progress only after both clipboard write and (when auto-paste is enabled) target
     /// paste delivery succeed, keeping the queue head intact for retry on any failure.
     pub fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with_ops(
-            |batch| self.write_clipboard_batch_checked(batch),
-            |token| {
-                self.dispatch
-                    .dispatch_auto_paste_sync(token, "sequential-queue-paste")
-            },
-        )
+        self.advance_sequential_paste_queue_with(|batch| self.write_clipboard_batch_checked(batch))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn advance_sequential_paste_queue_with(
         &self,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with_ops(write, |token| {
+        self.advance_sequential_paste_queue_with_ops(write, |token, guard, current| {
             self.dispatch
-                .dispatch_auto_paste_sync(token, "sequential-queue-paste")
+                .dispatch_auto_paste_sync(token, guard, current)
         })
     }
 
-    pub fn advance_sequential_paste_queue_with_ops(
+    pub(super) fn advance_sequential_paste_queue_with_ops(
         &self,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
-        auto_paste: impl FnOnce(Option<cbx_domain::ForegroundWindowToken>) -> Result<(), PlatformError>,
+        auto_paste: impl FnOnce(
+            Option<cbx_domain::ForegroundWindowToken>,
+            super::paste_executor::PasteSessionGuard,
+            &dyn Fn() -> bool,
+        ) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
         let queue = || {
             self.paste_queue
@@ -147,12 +144,17 @@ impl AppRuntime {
                 .map_err(|_| ClipboardXError::validation("paste queue unavailable"))
         };
         // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
-        let Some(item_id) = queue()?.peek() else {
+        let head = queue().map(|q| q.head()).inspect_err(|_| {
+            self.push_toast(cbx_config::t!("queue.unavailable_toast").into_owned());
+            self.notify_ui(UiEvent::HistoryUpdated);
+        })?;
+        let Some((item_id, _)) = head else {
             let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
             self.push_toast(cbx_config::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
             self.notify_ui(UiEvent::HistoryUpdated);
             return Ok(QueueAdvanceOutcome::Empty);
         };
+        let origin = self.pending_paste_handoff();
         let token = if !self.platform.window_focus.is_own_process_foreground() {
             let live_tok = self.platform.window_focus.capture_foreground_window();
             if live_tok.is_some()
@@ -172,7 +174,8 @@ impl AppRuntime {
         };
         let cfg = self.snapshot_config();
         let effective_plain = self.resolve_effective_paste_plain(&cfg, false, false);
-        self.engine
+        let handoff = self
+            .engine
             .load_write_batch(
                 item_id,
                 effective_plain,
@@ -185,7 +188,8 @@ impl AppRuntime {
                     effective_plain,
                     &self.paths.data_dir.join("paste_staging"),
                 );
-                write(&batch).map_err(ClipboardXError::from)
+                self.write_for_paste_handoff(origin, || write(&batch))
+                    .map_err(ClipboardXError::from)
             })
             .inspect_err(|err| {
                 tracing::warn!(
@@ -194,10 +198,20 @@ impl AppRuntime {
                     "sequential queue clipboard preparation failed"
                 );
                 self.push_toast(cbx_config::t!("queue.failed_toast").into_owned());
+                self.notify_ui(UiEvent::HistoryUpdated);
             })?;
 
         if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
-            auto_paste(token).inspect_err(|err| {
+            // Loading and writing can outlive a queue replacement, even with the same first ID.
+            let current = || queue().is_ok_and(|q| q.head() == head);
+            if !current() {
+                self.push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
+                self.notify_ui(UiEvent::HistoryUpdated);
+                return Err(ClipboardXError::validation(
+                    "paste queue replaced before dispatch",
+                ));
+            }
+            auto_paste(token, self.paste_guard(handoff), &current).inspect_err(|err| {
                 tracing::warn!(
                     error = %err,
                     item_id = item_id.0,
@@ -211,17 +225,17 @@ impl AppRuntime {
             })?;
         }
 
-        let outcome = {
-            let mut q = queue()?;
-            if q.peek() != Some(item_id) {
-                tracing::debug!(
-                    expected_item_id = item_id.0,
-                    "sequential queue head changed before commit"
-                );
-                return Err(ClipboardXError::validation("paste queue head changed"));
-            }
-            q.advance()
-        };
+        let outcome = queue()
+            .and_then(|mut q| {
+                if q.head() != head {
+                    return Err(ClipboardXError::validation("paste queue head changed"));
+                }
+                Ok(q.advance())
+            })
+            .inspect_err(|_| {
+                self.push_toast(cbx_config::t!("queue.unconfirmed_toast").into_owned());
+                self.notify_ui(UiEvent::HistoryUpdated);
+            })?;
         let _ = self.engine.record_paste_usage(
             item_id,
             self.last_foreground_app_name(),
@@ -305,6 +319,64 @@ mod tests {
     }
 
     #[test]
+    fn replaced_queue_cannot_send_after_write_barrier() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::AutoPaste);
+            ingest_text(rt, "handoff barrier", "Editor", 1_700_000_202_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let first = rt.paste_queue_snapshot().head_generation;
+            let mut sends = 0;
+            let result = rt.advance_sequential_paste_queue_with_ops(
+                |_| {
+                    rt.enqueue_sequential_paste(vec![id]);
+                    Ok(())
+                },
+                |_, _, _| {
+                    sends += 1;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(sends, 0);
+            let replacement = rt.paste_queue_snapshot();
+            assert_ne!(replacement.head_generation, first);
+            assert_eq!(replacement.badge_fraction(), (1, 1));
+            assert!(rt.take_pending_toast().is_some());
+            assert!(rt.take_pending_toast().is_none());
+            let retry = rt.advance_sequential_paste_queue_with_ops(
+                |_| Ok(()),
+                |_, _, _| {
+                    sends += 1;
+                    Ok(())
+                },
+            );
+            assert!(matches!(retry, Ok(QueueAdvanceOutcome::Completed { .. })));
+            assert_eq!(sends, usize::from(rt.capabilities().auto_paste));
+            assert!(!rt.paste_queue_snapshot().has_pending_items());
+        })
+    }
+
+    #[test]
+    fn replacement_batch_with_same_first_id_is_not_consumed() -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "replacement", "Editor", 1_700_000_201_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let result = rt.advance_sequential_paste_queue_with(|_| {
+                rt.enqueue_sequential_paste(vec![id]);
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
+            assert_eq!(
+                rt.take_pending_toast(),
+                Some(cbx_config::t!("queue.unconfirmed_toast").into_owned())
+            );
+        })
+    }
+
+    #[test]
     fn failed_write_preserves_queue_until_successful_retry() -> Result<(), ClipboardXError> {
         with_queue(|rt| {
             ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
@@ -364,7 +436,7 @@ mod tests {
         with_queue(|rt| {
             let outcome = rt.advance_sequential_paste_queue_with_ops(
                 |_| unreachable!("empty queue must not write clipboard"),
-                |_| unreachable!("empty queue must not dispatch auto-paste"),
+                |_, _, _| unreachable!("empty queue must not dispatch auto-paste"),
             );
             assert!(matches!(outcome, Ok(QueueAdvanceOutcome::Empty)));
             let hotkey = rt.snapshot_config().portable.queue_paste_hotkey.clone();
@@ -389,7 +461,7 @@ mod tests {
             if rt.capabilities().auto_paste {
                 let err = rt.advance_sequential_paste_queue_with_ops(
                     |_| Ok(()),
-                    |_| Err(PlatformError::input_simulation("pipe closed")),
+                    |_, _, _| Err(PlatformError::input_simulation("pipe closed")),
                 );
                 assert!(err.is_err());
                 assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
@@ -400,7 +472,7 @@ mod tests {
                     cbx_config::t!("queue.completed_toast", total = 1).into_owned()
                 );
 
-                let ok = rt.advance_sequential_paste_queue_with_ops(|_| Ok(()), |_| Ok(()));
+                let ok = rt.advance_sequential_paste_queue_with_ops(|_| Ok(()), |_, _, _| Ok(()));
                 assert!(matches!(
                     ok,
                     Ok(QueueAdvanceOutcome::Completed {

@@ -59,9 +59,35 @@ pub fn run_check_update_once() -> ExitCode {
 
 /// Runs a single headless E2EE WebDAV synchronization cycle and prints a concise status summary.
 pub fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
-    let Ok(paths) = AppPaths::resolve_default() else {
+    with_sync_root(AppPaths::resolve_default, |paths| {
+        sync_in_root(cli_args, paths)
+    })
+}
+
+fn with_sync_root(
+    mut resolve: impl FnMut() -> Result<AppPaths, cbx_domain::ClipboardXError>,
+    run: impl FnOnce(AppPaths) -> ExitCode,
+) -> ExitCode {
+    let Ok(paths) = resolve() else {
         return ExitCode::FAILURE;
     };
+    // The early CLI path bypasses GUI startup. Share its data-root lock through actor
+    // shutdown and status persistence, and reject a pointer switched during acquisition.
+    let Some(_owner) = cbx_updater::try_acquire_update_session_lock(&paths.data_dir) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "status=failed reason=storage_unavailable"
+        );
+        return ExitCode::FAILURE;
+    };
+    if !resolve().is_ok_and(|current| current.data_dir == paths.data_dir) {
+        let _ = writeln!(std::io::stderr(), "status=failed reason=storage_changed");
+        return ExitCode::FAILURE;
+    }
+    run(paths)
+}
+
+fn sync_in_root(cli_args: &[String], paths: AppPaths) -> ExitCode {
     let platform = global_platform_bundle();
     let caps = platform.capabilities();
     let Ok(mut cfg) =
@@ -162,6 +188,53 @@ fn parse_sync_direction(cli_args: &[String]) -> cbx_domain::SyncDirection {
 mod tests {
     use super::{format_sync_cli_summary, parse_sync_direction, parse_sync_trigger};
     use cbx_domain::{SyncCompletionStatus, SyncDirection, SyncRunReport, WebDavSyncTrigger};
+
+    #[test]
+    fn sync_cli_refuses_an_owned_or_relocated_root_and_releases_after_failure() {
+        use super::{AppPaths, ExitCode, with_sync_root};
+        use crate::test_support::IsolatedTestDir;
+        use cbx_updater::try_acquire_update_session_lock;
+
+        let dir = IsolatedTestDir::new("sync_cli_root");
+        let root = dir.path();
+        let resolve = || Ok(AppPaths::from_root(root.clone()));
+        let owner = try_acquire_update_session_lock(&root).expect("desktop owns root");
+        let mut entries = 0;
+        let rejected = with_sync_root(resolve, |_| {
+            entries += 1;
+            ExitCode::SUCCESS
+        });
+        assert_eq!(entries, 0);
+        assert_eq!(rejected, ExitCode::FAILURE);
+        drop(owner);
+
+        let mut resolutions = 0;
+        let moved = with_sync_root(
+            || {
+                resolutions += 1;
+                Ok(AppPaths::from_root(if resolutions == 1 {
+                    root.clone()
+                } else {
+                    root.join("other")
+                }))
+            },
+            |_| ExitCode::SUCCESS,
+        );
+        assert_eq!(moved, ExitCode::FAILURE);
+        assert!(!root.join("other").exists());
+
+        for outcome in [ExitCode::FAILURE, ExitCode::SUCCESS] {
+            let result = with_sync_root(resolve, |paths| {
+                assert_eq!(paths.data_dir, root);
+                assert!(try_acquire_update_session_lock(&root).is_none());
+                entries += 1;
+                outcome
+            });
+            assert_eq!(result, outcome);
+            assert!(try_acquire_update_session_lock(&root).is_some());
+        }
+        assert_eq!(entries, 2);
+    }
 
     #[test]
     fn sync_cli_summary_distinguishes_complete_partial_and_deferred_runs() {

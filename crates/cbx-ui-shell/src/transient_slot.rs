@@ -166,19 +166,65 @@ impl ShellController {
     }
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
-        if !self
-            .ports
-            .paste()
-            .paste_queue_snapshot()
-            .has_pending_items()
+        self.queue_release = None;
+        let snapshot = self.ports.paste().paste_queue_snapshot();
+        let pending = snapshot.has_pending_items();
+        if pending
+            && self.ports.config().snapshot_config().portable.paste_mode
+                == cbx_domain::PasteActionMode::AutoPaste
+            && self.ports.platform.input.are_any_modifiers_held()
         {
-            let _ = self.ports.paste().advance_sequential_paste_queue();
-            if !self.is_full_panel_visible(cx) {
-                self.show_panel(cx);
-            }
+            // A hotkey fires on key-down. Wait only for this chord, off the UI call stack.
+            let weak = self.weak_self.clone();
+            let input = self.ports.platform.input.clone();
+            let target = self.ports.platform.window_focus.capture_foreground_window();
+            let handoff = self.ports.paste().pending_paste_handoff();
+            let timing = cbx_platform::PasteTiming::DEFAULT;
+            let deadline = Instant::now() + timing.modifier_max_wait;
+            self.queue_release = Some(cx.spawn(async move |cx| {
+                while input.are_any_modifiers_held() && Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(timing.modifier_poll_interval)
+                        .await;
+                }
+                cx.update(|cx| {
+                    let Some(ctrl) = weak.upgrade() else {
+                        return;
+                    };
+                    let mut shell = ctrl.borrow_mut();
+                    let current = shell.ports.paste().paste_queue_snapshot();
+                    if handoff != shell.ports.paste().pending_paste_handoff()
+                        || current.head_generation != snapshot.head_generation
+                        || !current.has_pending_items()
+                        || target
+                            != shell
+                                .ports
+                                .platform
+                                .window_focus
+                                .capture_foreground_window()
+                        || Instant::now() >= deadline
+                        || input.are_any_modifiers_held()
+                    {
+                        shell
+                            .ports
+                            .shell()
+                            .push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
+                        shell
+                            .ports
+                            .shell()
+                            .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
+                        return;
+                    }
+                    shell.advance_ready_queue(true, cx);
+                });
+            }));
             return;
         }
-        if self.is_full_panel_visible(cx) {
+        self.advance_ready_queue(pending, cx);
+    }
+
+    fn advance_ready_queue(&mut self, pending: bool, cx: &mut App) {
+        if pending && self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
             self.ports.paste().restore_foreground_now();
             let is_favorite = !self.main_window_hidden
@@ -192,7 +238,14 @@ impl ShellController {
                 self.enter_pinned_bystander(cx);
             }
         }
-        let _ = self.ports.paste().advance_sequential_paste_queue();
+        // The host owns all feedback. Only an actual empty receipt should open the panel.
+        match self.ports.paste().advance_sequential_paste_queue() {
+            Ok(cbx_shell_fsm::QueueAdvanceOutcome::Empty) if !self.is_full_panel_visible(cx) => {
+                self.show_panel(cx)
+            }
+            Ok(_) => {}
+            Err(_) => tracing::debug!("sequential paste did not confirm progress"),
+        }
     }
 
     /// Permanently tears down the resident main window on application exit.

@@ -71,7 +71,11 @@ pub fn ingest_event_detailed(
             return Ok(None);
         }
         let hash = sha256_hex(png_bytes);
-        if let Some(existing) = clips.touch_if_content_hash_exists(&hash, captured_at_ms, true)? {
+        if let Some(existing) = clips.touch_if_content_hash_exists(
+            &hash,
+            captured_at_ms,
+            config.portable.move_to_top_on_use,
+        )? {
             return Ok(Some(IngestEventOutcome {
                 id: existing.id,
                 was_newly_created: false,
@@ -108,6 +112,7 @@ pub fn ingest_event_detailed(
             revert_id,
             actual_plain,
             &built.record,
+            config.portable.move_to_top_on_use,
         )?
     {
         return Ok(Some(IngestEventOutcome {
@@ -122,6 +127,7 @@ pub fn ingest_event_detailed(
         &built.record,
         built.exact_plain_for_merge.as_deref(),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        config.portable.move_to_top_on_use,
     )?;
     Ok(Some(IngestEventOutcome {
         id: write_out.id,
@@ -553,6 +559,58 @@ mod tests {
         assert_eq!(updated.summary.preview_text, updated_secret);
 
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_capture_respects_use_order_for_text_and_images() -> TestResult {
+        let (dir, store) = make_test_store("duplicate_order")?;
+        let mut cfg = AppConfig::default();
+        for (expected_top, payload) in [
+            (
+                30000,
+                ClipboardPayload::Text {
+                    plain: "older".to_owned(),
+                },
+            ),
+            (
+                30001,
+                ClipboardPayload::Image {
+                    png_bytes: make_png(32, 24)?,
+                    width: 32,
+                    height: 24,
+                },
+            ),
+            (
+                30002,
+                ClipboardPayload::Text {
+                    plain: "another older item".to_owned(),
+                },
+            ),
+        ] {
+            let event = |captured_at_ms| CapturedClipboardEvent {
+                payload: payload.clone(),
+                native_formats: Vec::new(),
+                source_app_name: None,
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms,
+            };
+            cfg.portable.move_to_top_on_use = false;
+            let id = ingest_event(&store, event(1000), &cfg)?.ok_or("missing original")?;
+            assert_eq!(ingest_event(&store, event(20000), &cfg)?, Some(id));
+            let retained = store.clips().get_item(id)?.summary;
+            assert_eq!((retained.updated_at_ms, retained.use_count), (1000, 2));
+            cfg.portable.move_to_top_on_use = true;
+            assert_eq!(ingest_event(&store, event(30000), &cfg)?, Some(id));
+            let promoted = store.clips().get_item(id)?.summary;
+            assert_eq!(
+                (promoted.updated_at_ms, promoted.use_count),
+                (expected_top, 3)
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

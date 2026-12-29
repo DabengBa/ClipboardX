@@ -63,6 +63,7 @@ pub(crate) struct AutoPasteState {
 
 #[derive(Debug, Default)]
 pub(crate) struct AutoPasteRequest {
+    pub clipboard_sequence: Option<u64>,
     pub pending: Option<PendingAutoPaste>,
     pub watermark: u64,
 }

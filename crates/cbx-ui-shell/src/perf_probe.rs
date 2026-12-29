@@ -161,6 +161,19 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
         && cbx_ui_core::platform_bridge::static_capabilities()
             .supports_windowless_graphics_session();
     let app = build_gpui_application();
+    let app = match std::env::var("CBX_PERF_RENDERER").as_deref() {
+        Ok("cpu") => app.with_renderer_preference(Some(false), 1.0),
+        Ok("gpu") => app.with_renderer_preference(Some(true), 1.0),
+        Ok("auto") => {
+            let display = &runtime.platform.display;
+            let scale = display
+                .cursor_screen_pos()
+                .and_then(|(x, y)| display.monitor_scale_factor_at(x, y))
+                .unwrap_or(1.0);
+            app.with_renderer_preference(None, scale)
+        }
+        _ => app,
+    };
     let app = if managed {
         app.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {

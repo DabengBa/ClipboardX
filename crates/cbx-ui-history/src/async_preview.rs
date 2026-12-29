@@ -390,6 +390,7 @@ impl HistoryPanel {
                         let live_tier = resolve_image_preview_load_tier(
                             panel.is_slim,
                             panel.image_viewport.actual_size,
+                            panel.dense_preview,
                         );
                         let (next_img, next_full) = match payload.image {
                             DecodedPreviewImage::BlobOrFile(ready) => {

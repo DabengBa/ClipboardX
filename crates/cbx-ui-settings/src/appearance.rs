@@ -367,6 +367,45 @@ impl SettingsView {
                     cx,
                 )),
         )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(s, 8.0)))
+                .child(title_subtitle_stack(
+                    cbx_config::t!("settings.appearance.renderer").into_owned(),
+                    Some(cbx_config::t!("settings.appearance.renderer_sub").into_owned()),
+                    SettingsTitleStyle::Card,
+                    false,
+                    s,
+                    palette,
+                ))
+                .child(self.config_enum_segmented(
+                    "renderer-mode-seg",
+                    mode_spec,
+                    bold,
+                    palette,
+                    cfg.local.render_preference,
+                    [
+                        (
+                            cbx_config::t!("settings.appearance.renderer_auto").into_owned(),
+                            cbx_domain::RenderPreference::Auto,
+                        ),
+                        (
+                            cbx_config::t!("settings.appearance.renderer_cpu").into_owned(),
+                            cbx_domain::RenderPreference::Cpu,
+                        ),
+                        (
+                            cbx_config::t!("settings.appearance.renderer_gpu").into_owned(),
+                            cbx_domain::RenderPreference::Gpu,
+                        ),
+                    ],
+                    |c, mode| c.local.render_preference = mode,
+                    cx,
+                )),
+        )
         .child(self.render_four_theme_preset_row(cfg, s, palette, cx))
         .into_any_element()
     }

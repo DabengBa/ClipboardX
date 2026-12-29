@@ -46,6 +46,8 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     pub(crate) fn AXUIElementCreateSystemWide() -> *mut c_void;
     pub(crate) fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+    pub(crate) fn AXUIElementGetTypeID() -> usize;
+    pub(crate) fn AXUIElementSetMessagingTimeout(element: *mut c_void, seconds: f32) -> i32;
     pub(crate) fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
     pub(crate) fn AXUIElementCopyAttributeValue(
         element: *mut c_void,
@@ -69,6 +71,7 @@ unsafe extern "C" {
     static kCFBooleanTrue: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
+    pub(crate) fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
     fn CFRelease(cf: *const c_void);
     pub(crate) fn CFGetTypeID(cf: *const c_void) -> usize;
     pub(crate) fn CFBooleanGetTypeID() -> usize;
@@ -534,7 +537,10 @@ pub(crate) fn post_key_event(
         };
 
         CGEventSetFlags(down.as_ptr().cast_mut(), flags);
-        CGEventSetFlags(up.as_ptr().cast_mut(), flags);
+        // A flagged key-up leaves the synthetic chord latched in the session. Preserve
+        // independent flags such as Caps Lock and release only the injected modifiers.
+        let prior = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION);
+        CGEventSetFlags(up.as_ptr().cast_mut(), prior & !flags);
         CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr().cast_mut());
         thread::sleep(SYNTHETIC_KEY_DOWN_UP_GAP);
         CGEventPost(K_CG_HID_EVENT_TAP, up.as_ptr().cast_mut());

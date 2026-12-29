@@ -4,6 +4,30 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.25] - 2026-12-29
+
+### 操作与可靠性
+
+- 关闭「用后移至列表顶部」后，重复捕获相同内容时保留原有时间线位置。开启后，连续使用不同条目时按使用顺序提到普通列表顶部。
+- 修复旧贴图任务阻塞新请求的问题。贴图读取、解码或开窗失败时显示提示。OCR 插件安装错误可换行显示。
+- 设置中的快捷键录入在系统监听没有返回按键时，也能处理当前窗口收到的组合键。Esc 可退出录入。
+- 输入法组字与焦点切换重叠时阻止误触粘贴。macOS 自动粘贴前核对原窗口，目标变化或无法确认时停止投递。
+- 修复图片在纯文本粘贴模式下可能变成尺寸描述的问题。文件路径和富文本仍支持转换为纯文本。
+- 历史搜索清空后只显示已确认的结果。Ditto 大库迁移分批处理并显示进度。
+- WebDAV 测试连接会写入并读回临时文件。服务器要求下载重定向时会报告失败，不自动跟随跳转。
+
+### 渲染与升级
+
+- 三端使用单进程 GPUI。在外观设置中可选择自动、CPU 或 GPU，重启生效。自动模式会参考显示器刷新率和缩放比例。高刷屏表现因设备和驱动而异。
+- 为支持旧版更新器，压缩包在本版保留 `clipboardx-daemon` 过渡副本。日常运行仅需启动 `clipboardx`。
+
+### English
+
+- Duplicate captures now respect Move to Top on Use. New sticker requests supersede stale ones. Sticker failures are reported and long OCR installation errors wrap.
+- Improved shortcut recording, IME handoff and macOS paste target checks. Plain paste preserves image pixels. Large Ditto imports show progress.
+- WebDAV connection tests now verify downloads. Redirected downloads remain unsupported.
+- Choose Auto, CPU or GPU in Appearance and restart. The single-process app includes a temporary daemon copy in tarballs for older updaters.
+
 ## [v0.8.24] - 2026-12-23
 
 > 输入法首字直达、WebDAV 凭据持久化、三端底层加固与 22-Crate 架构拆分版本：修复被动悬浮模式下中文输入法首字母未进入原生 IME 的问题（#71）；修复 WebDAV 连接测试与手动同步后后台同步缺少凭据的问题（#70）；修复 Linux Wayland EIS 自动粘贴协议握手与端序问题；系统加固 CAS 存储并发安全、三端原生剪贴板/热键/拖拽边界与自更新快照安全性，并完成 22-Crate 模块化拆分与外部契约金样守护。

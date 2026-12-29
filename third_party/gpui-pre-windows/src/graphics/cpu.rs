@@ -17,10 +17,17 @@ pub(crate) enum GraphicsSession {
 impl GraphicsSession {
     pub(crate) fn new(_disable: bool) -> Result<Self> {
         #[cfg(feature = "d3d11")]
-        if std::env::var("GPUI_WINDOWS_RENDERER")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("d3d11"))
-        {
-            return Ok(Self::Gpu(D3D11Session::new(_disable)?));
+        if gpui::requested_gpu().unwrap_or_else(|| {
+            std::env::var("GPUI_WINDOWS_RENDERER")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("d3d11"))
+        }) {
+            match D3D11Session::new(_disable) {
+                Ok(session) => return Ok(Self::Gpu(session)),
+                Err(error) => {
+                    gpui::reject_gpu();
+                    log::warn!("D3D11 unavailable, using software rendering: {error}");
+                }
+            }
         }
         Ok(Self::Cpu)
     }

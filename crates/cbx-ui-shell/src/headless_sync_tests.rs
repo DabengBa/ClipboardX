@@ -262,6 +262,17 @@ fn handle_stub_webdav_conn(stream: &mut TcpStream, files: &Arc<Mutex<BTreeMap<St
                 b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         }
+        "DELETE" => {
+            let status = if store.remove(path).is_some() {
+                "204 No Content"
+            } else {
+                "404 Not Found"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
         "GET" => match store.get(path) {
             Some(bytes) => {
                 let hdr = format!(

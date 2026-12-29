@@ -7,31 +7,11 @@ use cbx_domain::{ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 
 use crate::window_identity::NativeWindowHandle;
 
-/// Optional extension for zero-tear atomic window reposition/resize transitions
-/// (for example Windows DWM cloaking and macOS/X11 freeze curtains).
-pub trait AtomicCurtainOps: Send + Sync {
-    fn begin_transition(
-        &self,
-        phys_vis_x: i32,
-        phys_vis_y: i32,
-        phys_vis_w: i32,
-        phys_vis_h: i32,
-        flush_before_capture: bool,
-    ) -> bool;
-
-    fn finish_transition(&self, wait_vsync: bool);
-}
-
 /// Platform backend contract for main floating panel and pin-sticker native window chrome.
 ///
 /// Compositors without client-driven global placement (such as native Wayland) inherit the
 /// honest no-op / `None` / `false` default implementations instead of duplicating stubs.
 pub trait WindowFrameBackend: Send + Sync {
-    /// Returns the optional atomic freeze-curtain transition extension when supported.
-    fn atomic_curtain_ops(&self) -> Option<&dyn AtomicCurtainOps> {
-        None
-    }
-
     /// Deterministically binds an explicit `NativeWindowHandle` to `role` (`WindowRole::Main` or
     /// `WindowRole::PinSticker`), applying native borderless chrome and role exclusivity in O(1).
     fn bind_window_role(&self, _role: WindowRole, _handle: NativeWindowHandle) {}
@@ -161,29 +141,17 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Begins a zero-tear atomic window reposition/resize transition (e.g. DWM cloak + freeze curtain).
     fn begin_atomic_window_transition(
         &self,
-        phys_vis_x: i32,
-        phys_vis_y: i32,
-        phys_vis_w: i32,
-        phys_vis_h: i32,
-        flush_before_capture: bool,
+        _phys_vis_x: i32,
+        _phys_vis_y: i32,
+        _phys_vis_w: i32,
+        _phys_vis_h: i32,
+        _flush_before_capture: bool,
     ) -> bool {
-        self.atomic_curtain_ops().is_some_and(|ops| {
-            ops.begin_transition(
-                phys_vis_x,
-                phys_vis_y,
-                phys_vis_w,
-                phys_vis_h,
-                flush_before_capture,
-            )
-        })
+        false
     }
 
-    /// Finishes an active atomic window transition, optionally waiting for compositor vsync latch.
-    fn finish_atomic_window_transition(&self, wait_vsync: bool) {
-        if let Some(ops) = self.atomic_curtain_ops() {
-            ops.finish_transition(wait_vsync);
-        }
-    }
+    /// Finishes a successfully acquired transition.
+    fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
 }
 
 /// RAII guard guaranteeing that an active atomic window transition always uncloaks on drop.
@@ -243,26 +211,41 @@ mod tests {
         finish_drop: AtomicUsize,
     }
 
-    impl AtomicCurtainOps for MockFrame {
-        fn begin_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
+    impl WindowFrameBackend for MockFrame {
+        fn begin_atomic_window_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
             true
         }
-        fn finish_transition(&self, wait_vsync: bool) {
+        fn finish_atomic_window_transition(&self, wait_vsync: bool) {
             if wait_vsync {
                 self.finish_vsync.fetch_add(1, Ordering::AcqRel);
             } else {
                 self.finish_drop.fetch_add(1, Ordering::AcqRel);
             }
         }
-    }
-
-    impl WindowFrameBackend for MockFrame {
-        fn atomic_curtain_ops(&self) -> Option<&dyn AtomicCurtainOps> {
-            Some(self)
-        }
         fn main_window_visual_rect(&self) -> Option<ScreenRect> {
             Some((10, 20, 310, 420))
         }
+    }
+
+    #[test]
+    fn unsupported_transition_never_finishes() {
+        struct Unsupported;
+        impl WindowFrameBackend for Unsupported {
+            fn finish_atomic_window_transition(&self, _: bool) {
+                panic!("inactive transition must not be released");
+            }
+        }
+        let guard = AtomicWindowTransitionGuard::enter(Arc::new(Unsupported), 0, 0, 10, 10, false);
+        assert!(!guard.is_active());
+        guard.finish_after_paint();
+        drop(AtomicWindowTransitionGuard::enter(
+            Arc::new(Unsupported),
+            0,
+            0,
+            10,
+            10,
+            false,
+        ));
     }
 
     #[test]

@@ -115,8 +115,8 @@ pub use render_snapshot::{
 };
 pub use settings::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, ListItemStyle, LocalMachineConfig, Locale,
-    OcrLanguageStrategy, PasteActionMode, PortablePreferences, RetentionPolicy, SettingsTab,
-    SoundCue, UpdateChannel, VaultAuthOrigin, VaultAuthTicket, VaultLockReason,
+    OcrLanguageStrategy, PasteActionMode, PortablePreferences, RenderPreference, RetentionPolicy,
+    SettingsTab, SoundCue, UpdateChannel, VaultAuthOrigin, VaultAuthTicket, VaultLockReason,
     VaultPolicyChangeOutcome, VaultTrustedUnlockOrigin, VaultUnlockPolicy, WebDavSyncCadence,
     WindowBlurBehavior, WindowGeometryState, WindowPopupPosition,
 };

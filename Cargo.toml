@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["third_party/gpui-pre-windows", "third_party/gpui-pre"]
+exclude = ["third_party/gpui-pre-apple", "third_party/gpui-pre-linux", "third_party/gpui-pre-windows", "third_party/gpui-pre"]
 resolver = "3"
 members = [
     # Domain models, configuration, themes, geometry space, and error contracts
@@ -38,7 +38,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.24"
+version = "0.8.25"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -284,6 +284,6 @@ opt-level = 3
 gpui-pre = { path = "third_party/gpui-pre" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
 gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
-gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
-gpui-pre-apple = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }
+gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
+gpui-pre-apple = { path = "third_party/gpui-pre-apple" }
 gpui-pre-macos = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "c5c12747873126e7ed78970ff2ab74125fda9ef5" }

@@ -109,6 +109,43 @@ fn make_rich_rec(
 }
 
 #[test]
+fn disabled_promotion_preserves_order_across_format_upgrade_and_clipboard_reversion() -> TestResult
+{
+    let dir = TempDirGuard::new("keep_capture_order")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let clips = store.clips();
+    let text = "Folder name";
+    let initial = make_plain_rec(text, Some("Explorer"), 1000);
+    let id = clips
+        .ingest_record(&initial, Some(text), SAME_PLAIN_MERGE_WINDOW_MS, false)?
+        .id;
+    let rich = make_rich_rec(
+        text,
+        Some("<b>Folder name</b>"),
+        None,
+        Vec::new(),
+        Some("Explorer"),
+        1050,
+    );
+    assert_eq!(
+        clips
+            .ingest_record(&rich, Some(text), SAME_PLAIN_MERGE_WINDOW_MS, false)?
+            .id,
+        id
+    );
+    let merged = clips.get_item(id)?;
+    assert_eq!(merged.summary.kind, ClipKind::RichText);
+    assert_eq!(merged.summary.updated_at_ms, 1000);
+    let restored = make_plain_rec(text, Some("Explorer"), 1300);
+    assert!(clips.try_merge_into_active_item_by_exact_plain(id, text, &restored, false)?);
+    assert_eq!(clips.get_item(id)?.summary.updated_at_ms, 1000);
+    assert!(clips.try_merge_into_active_item_by_exact_plain(id, text, &restored, true)?);
+    assert_eq!(clips.get_item(id)?.summary.updated_at_ms, 1300);
+    Ok(())
+}
+
+#[test]
 fn counterexample_progressive_text_to_richtext_preserves_all_user_attributes_and_whitespace()
 -> TestResult {
     let dir = TempDirGuard::new("upgrade_preserve_attrs")?;
@@ -123,10 +160,12 @@ fn counterexample_progressive_text_to_richtext_preserves_all_user_attributes_and
         vec![0x11, 0x22],
     ));
 
-    let out1 =
-        store
-            .clips()
-            .ingest_record(&step1, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out1 = store.clips().ingest_record(
+        &step1,
+        Some(indented_code),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert!(out1.was_newly_created);
     let id = out1.id;
 
@@ -158,10 +197,12 @@ fn counterexample_progressive_text_to_richtext_preserves_all_user_attributes_and
         Some("code.exe"),
         1_080,
     );
-    let out2 =
-        store
-            .clips()
-            .ingest_record(&step2, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out2 = store.clips().ingest_record(
+        &step2,
+        Some(indented_code),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert_eq!(out2.id, id);
     assert!(!out2.was_newly_created);
     assert_eq!(store.clips().total_count()?, 1);
@@ -220,10 +261,12 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         Some("Browser"),
         2_000,
     );
-    let out1 =
-        store
-            .clips()
-            .ingest_record(&rich_first, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out1 = store.clips().ingest_record(
+        &rich_first,
+        Some(raw_plain),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert!(out1.was_newly_created);
 
     // 1. Follow-up plain `Text` with `None` source app within 120ms must NOT downgrade `RichText`.
@@ -233,10 +276,12 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         "Custom.Extra",
         vec![0x77],
     ));
-    let out2 =
-        store
-            .clips()
-            .ingest_record(&plain_second, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out2 = store.clips().ingest_record(
+        &plain_second,
+        Some(raw_plain),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert_eq!(out2.id, out1.id);
     assert!(!out2.was_newly_created);
 
@@ -249,10 +294,12 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         Some("browser"),
         2_200,
     );
-    let out3 =
-        store
-            .clips()
-            .ingest_record(&rtf_third, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out3 = store.clips().ingest_record(
+        &rtf_third,
+        Some(raw_plain),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert_eq!(out3.id, out1.id);
     assert!(!out3.was_newly_created);
 
@@ -278,6 +325,7 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         &trimmed_rec,
         Some(trimmed_plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert!(out_trimmed.was_newly_created);
     assert_ne!(out_trimmed.id, out1.id);
@@ -288,6 +336,7 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         &make_plain_rec(diff_app_plain, Some("Browser"), 3_000),
         Some(diff_app_plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     let app_b = store.clips().ingest_record(
         &make_rich_rec(
@@ -300,6 +349,7 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         ),
         Some(diff_app_plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert!(app_b.was_newly_created);
     assert_ne!(app_a.id, app_b.id);
@@ -310,6 +360,7 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         &make_plain_rec(late_plain, Some("Editor"), 4_000),
         Some(late_plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     let expired = store.clips().ingest_record(
         &make_rich_rec(
@@ -322,6 +373,7 @@ fn counterexample_richtext_followed_by_same_plain_text_never_downgrades_and_resp
         ),
         Some(late_plain),
         SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert!(expired.was_newly_created);
     assert_ne!(early.id, expired.id);
@@ -379,7 +431,7 @@ fn proptest_progressive_plain_merge_never_clobbers_user_metadata_or_downgrades_r
                     make_rich_rec(&plain, Some("<b>rich</b>"), None, Vec::new(), app1, clock)
                 };
 
-                let out1 = store.clips().ingest_record(&rec1, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
+                let out1 = store.clips().ingest_record(&rec1, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS, true)
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
                 let id1 = out1.id;
 
@@ -423,7 +475,7 @@ fn proptest_progressive_plain_merge_never_clobbers_user_metadata_or_downgrades_r
                     make_plain_rec(&plain, app2, ts2)
                 };
 
-                let out2 = store.clips().ingest_record(&rec2, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
+                let out2 = store.clips().ingest_record(&rec2, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS, true)
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
                 let should_merge =
@@ -487,10 +539,12 @@ fn counterexample_dedup_refreshes_source_window_title_without_losing_existing_me
         META_KEY_SOURCE_WINDOW_TITLE: "Page A"
     })
     .to_string();
-    let out1 =
-        store
-            .clips()
-            .ingest_record(&rec1, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out1 = store.clips().ingest_record(
+        &rec1,
+        Some("shared snippet"),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
 
     // Re-copying the exact same snippet from Page B refreshes `source_window_title` while
     // keeping `chars` and `lines` intact.
@@ -501,10 +555,12 @@ fn counterexample_dedup_refreshes_source_window_title_without_losing_existing_me
         META_KEY_SOURCE_WINDOW_TITLE: "Page B"
     })
     .to_string();
-    let out2 =
-        store
-            .clips()
-            .ingest_record(&rec2, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out2 = store.clips().ingest_record(
+        &rec2,
+        Some("shared snippet"),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert_eq!(out2.id, out1.id);
     assert!(!out2.was_newly_created);
 
@@ -517,10 +573,12 @@ fn counterexample_dedup_refreshes_source_window_title_without_losing_existing_me
     // Re-copying from an environment without window title (e.g. Wayland) keeps Page B intact.
     let mut rec3 = make_plain_rec("shared snippet", Some("Chrome"), 9_000);
     rec3.meta_json = json!({ "chars": 14, "lines": 1 }).to_string();
-    let out3 =
-        store
-            .clips()
-            .ingest_record(&rec3, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+    let out3 = store.clips().ingest_record(
+        &rec3,
+        Some("shared snippet"),
+        SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
+    )?;
     assert_eq!(out3.id, out1.id);
     let item_after_c = store.clips().get_item(out1.id)?;
     let meta_c: Value = serde_json::from_str(&item_after_c.summary.meta_json)?;

@@ -292,6 +292,11 @@ fn handle_webdav_request(
                 );
             }
         }
+        "GET" if clean_path.contains("/redirect-reads/") => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /storage/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
         "GET" => {
             if clean_path.contains("/nodes/")
                 && fault_state

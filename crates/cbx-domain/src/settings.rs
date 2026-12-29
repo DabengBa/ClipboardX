@@ -523,12 +523,23 @@ fn default_webdav_remote_dir() -> String {
     "ClipboardX-Sync".to_owned()
 }
 
+/// Graphics preference scoped to this machine and applied at application startup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderPreference {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
 /// Machine-local settings that are never exported into portable `.cbx` archives and never
 /// overwritten by imported archives (local executable hooks, vault unlock policy, OCR plugin
 /// selection, update channel state, and remote WebDAV sync endpoints).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalMachineConfig {
+    pub render_preference: RenderPreference,
     pub external_editor_command: String,
     pub launch_at_startup: bool,
     pub vault_unlock_policy: VaultUnlockPolicy,
@@ -553,6 +564,7 @@ pub struct LocalMachineConfig {
 impl Default for LocalMachineConfig {
     fn default() -> Self {
         Self {
+            render_preference: RenderPreference::Auto,
             external_editor_command: String::new(),
             launch_at_startup: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,

@@ -115,6 +115,7 @@ pub(crate) struct FakeTrace {
     toasts: RefCell<Vec<String>>,
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
+    pub(crate) fail_queue: Cell<bool>,
     raw_copies: RefCell<Vec<String>>,
     pub(crate) queued_ui_events: RefCell<VecDeque<UiEvent>>,
     queued_tray_actions: RefCell<VecDeque<TrayAction>>,
@@ -303,6 +304,13 @@ impl PastePort for FakePortsImpl {
             .set(self.trace.reconcile_queue_calls.get() + 1);
     }
     fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        if self.trace.fail_queue.get() {
+            self.trace
+                .toasts
+                .borrow_mut()
+                .push("synthetic queue failure".into());
+            return Err(ClipboardXError::validation("queue unavailable"));
+        }
         Ok(QueueAdvanceOutcome::Empty)
     }
     fn toggle_sequential_queue_recording(&self) -> bool {

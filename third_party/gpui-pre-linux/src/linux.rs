@@ -1,0 +1,115 @@
+mod dispatcher;
+mod display_connection;
+mod headless;
+mod keyboard;
+mod platform;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod power;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod renderer;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod shm_backing;
+mod system_notifications;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod text_system;
+#[cfg(feature = "wayland")]
+mod wayland;
+#[cfg(feature = "x11")]
+mod x11;
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod xdg_desktop_portal;
+
+pub use dispatcher::*;
+pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use gpui_swrast::{CpuAtlas as ShmAtlas, SceneRasterizer};
+pub(crate) use headless::*;
+pub(crate) use keyboard::*;
+pub(crate) use platform::*;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use renderer::use_wgpu_renderer;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use text_system::*;
+#[cfg(feature = "wayland")]
+pub(crate) use wayland::*;
+#[cfg(feature = "x11")]
+pub(crate) use x11::*;
+
+use std::rc::Rc;
+
+use gpui::WindowingModes;
+
+/// Returns the default platform implementation for the current OS.
+///
+/// A windowed platform connects to the display server the process environment names, or starts
+/// headless when it names none, and can switch between those modes later. A headless platform
+/// stays headless.
+pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
+    if headless || std::env::var_os("ZED_HEADLESS").is_some() {
+        linux_platform(WindowingModes::HEADLESS)
+    } else {
+        linux_platform(WindowingModes::all())
+    }
+}
+
+/// Returns a platform that may switch among `allowed_modes`.
+///
+/// It starts windowed in the process's own environment, or headless if that names no allowed
+/// display server. Set another initial mode with [`gpui::Application::with_windowing`].
+pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
+    Rc::new(LinuxPlatform::new(allowed_modes))
+}
+
+/// Returns the optional idle grace period before releasing the shared `WgpuContext` after the
+/// last Linux window closes. The default is three seconds. Set GPUI_IDLE_GPU_RELEASE_MS
+/// to a millisecond count or disable retirement with off, none or never.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn idle_gpu_release_delay() -> Option<std::time::Duration> {
+    match std::env::var("GPUI_IDLE_GPU_RELEASE_MS") {
+        Ok(raw) => parse_idle_gpu_release_delay(Some(&raw)),
+        Err(_) => Some(std::time::Duration::from_secs(3)),
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn parse_idle_gpu_release_delay(raw: Option<&str>) -> Option<std::time::Duration> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(val)
+            if val.eq_ignore_ascii_case("off")
+                || val.eq_ignore_ascii_case("none")
+                || val.eq_ignore_ascii_case("never") =>
+        {
+            None
+        }
+        Some(val) => val
+            .parse::<u64>()
+            .ok()
+            .map(std::time::Duration::from_millis),
+    }
+}
+
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod idle_gpu_release_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_idle_gpu_release_delay_handles_default_custom_zero_and_disable() {
+        assert_eq!(parse_idle_gpu_release_delay(None), None);
+        assert_eq!(parse_idle_gpu_release_delay(Some("")), None);
+        assert_eq!(
+            parse_idle_gpu_release_delay(Some("0")),
+            Some(Duration::from_millis(0))
+        );
+        assert_eq!(
+            parse_idle_gpu_release_delay(Some("50")),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(parse_idle_gpu_release_delay(Some("off")), None);
+        assert_eq!(parse_idle_gpu_release_delay(Some("NEVER")), None);
+        assert_eq!(parse_idle_gpu_release_delay(Some("none")), None);
+        assert_eq!(parse_idle_gpu_release_delay(Some("invalid")), None);
+    }
+}

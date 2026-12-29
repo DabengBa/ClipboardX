@@ -496,6 +496,7 @@ fn characterization_same_plain_merge_preserves_metadata_and_rejects_incompatible
         &first,
         Some(plain),
         cbx_storage::SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert!(first_out.was_newly_created);
     let first_id = first_out.id;
@@ -514,6 +515,7 @@ fn characterization_same_plain_merge_preserves_metadata_and_rejects_incompatible
         &second,
         Some(plain),
         cbx_storage::SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert_eq!(
         second_out.id, first_id,
@@ -552,6 +554,7 @@ fn characterization_same_plain_merge_preserves_metadata_and_rejects_incompatible
         &other_app,
         Some(plain),
         cbx_storage::SAME_PLAIN_MERGE_WINDOW_MS,
+        true,
     )?;
     assert_ne!(
         other_out.id, first_id,

@@ -37,6 +37,7 @@ struct SharedMockState {
     last_drag_badge_label: Mutex<Option<String>>,
     shutdown_hook_registrations: AtomicUsize,
     restore_calls: AtomicUsize,
+    modifiers: std::sync::atomic::AtomicBool,
     paste_calls: AtomicUsize,
     ctrl_shift_paste_calls: AtomicUsize,
     events: Mutex<Vec<&'static str>>,
@@ -59,6 +60,7 @@ impl SharedMockState {
             last_drag_badge_label: Mutex::new(None),
             shutdown_hook_registrations: AtomicUsize::new(0),
             restore_calls: AtomicUsize::new(0),
+            modifiers: std::sync::atomic::AtomicBool::new(false),
             paste_calls: AtomicUsize::new(0),
             ctrl_shift_paste_calls: AtomicUsize::new(0),
             events: Mutex::new(Vec::new()),
@@ -258,7 +260,7 @@ impl InputBackend for MockAll {
         false
     }
     fn are_any_modifiers_held(&self) -> bool {
-        false
+        self.0.modifiers.load(Ordering::Acquire)
     }
     fn is_left_mouse_button_down(&self) -> bool {
         false
@@ -433,6 +435,75 @@ fn restore_and_paste_blocks_elevated_uac_and_routes_terminals_to_ctrl_shift_v() 
     );
     assert_eq!(term_state.ctrl_shift_paste_calls.load(Ordering::Acquire), 1);
     assert_eq!(term_state.paste_calls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn queue_and_tokenless_dispatch_require_physical_release() {
+    let state = SharedMockState::new(PlatformCapabilities::macos_cocoa(true), [true; 20]);
+    let bundle = make_bundle(Arc::clone(&state));
+    let target = ForegroundWindowToken(90);
+    state.modifiers.store(true, Ordering::Release);
+    assert!(matches!(
+        bundle.verify_and_paste_rapid(target, &|send| send()),
+        Err(PlatformError::InputSimulation(_))
+    ));
+    assert!(matches!(
+        bundle.simulate_paste_with_shortcut(PasteShortcut::PrimaryV),
+        Err(PlatformError::InputSimulation(_))
+    ));
+    state.modifiers.store(false, Ordering::Release);
+    assert!(
+        bundle
+            .verify_and_paste_rapid(target, &|send| {
+                state.modifiers.store(true, Ordering::Release);
+                send()
+            })
+            .is_err()
+    );
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 0);
+    state.modifiers.store(false, Ordering::Release);
+    bundle
+        .verify_and_paste_rapid(target, &|send| send())
+        .expect("released chord");
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn foreground_lost_while_dispatching_never_receives_the_shortcut() {
+    let state = SharedMockState::new(PlatformCapabilities::macos_cocoa(true), [true; 20]);
+    let bundle = make_bundle(Arc::clone(&state));
+    let entered = std::cell::Cell::new(false);
+    let result = bundle.verify_and_paste_rapid(ForegroundWindowToken(90), &|send| {
+        entered.set(true);
+        state
+            .foreground_checks
+            .lock()
+            .expect("foreground trace")
+            .clear();
+        send()
+    });
+    assert!(entered.get());
+    assert!(result.is_err());
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn held_modifiers_never_dispatch_after_timeout_or_repress() {
+    for held_at_start in [true, false] {
+        let state =
+            SharedMockState::new(PlatformCapabilities::macos_cocoa(true), [true, true, true]);
+        let bundle = make_bundle(Arc::clone(&state));
+        let mut timing = fast_timing();
+        timing.modifier_max_wait = Duration::ZERO;
+        let mut held = held_at_start;
+        let result = bundle.verify_and_paste_with_timing(ForegroundWindowToken(90), timing, || {
+            let sample = held;
+            held = true;
+            sample
+        });
+        assert_eq!(state.paste_calls.load(Ordering::Acquire), 0);
+        assert!(result.is_err());
+    }
 }
 
 #[test]

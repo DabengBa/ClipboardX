@@ -335,6 +335,25 @@ impl InputSession {
     /// Advances the session and returns the effects to run, in order.
     pub fn step(&mut self, event: InputEvent) -> Vec<InputEffect> {
         let mut fx = Vec::new();
+        // Composition can start before the last held key has drained. Keep the
+        // hand-off live, but never dispatch panel commands through the IME.
+        // An unconfirmed activation may still be superseded by another session.
+        if self.ime_composing
+            && (self.focus_confirmed || !matches!(event, InputEvent::Summon { .. }))
+            && matches!(self.phase, InputPhase::Activating { .. })
+            && matches!(
+                event,
+                InputEvent::Summon { .. }
+                    | InputEvent::Paste { .. }
+                    | InputEvent::PassiveKey {
+                        key: PassivePanelKeyEvent::Action(_)
+                            | PassivePanelKeyEvent::TypeToSearch(_),
+                        ..
+                    }
+            )
+        {
+            return fx;
+        }
         match event {
             InputEvent::Summon { kind, anchor } => self.on_summon(kind, anchor, &mut fx),
             InputEvent::Shown { session } if self.admits(session) => self.on_shown(&mut fx),
@@ -364,8 +383,12 @@ impl InputSession {
                 }
             }
             InputEvent::ActivationFailed { session } if self.admits(session) => {
-                if matches!(self.phase, InputPhase::Activating { .. }) {
+                if matches!(self.phase, InputPhase::Activating { .. }) && self.focus_confirmed {
+                    // The final ownership probe observed focus leave during the drain.
+                    self.on_own_focus(false, &mut fx);
+                } else if matches!(self.phase, InputPhase::Activating { .. }) {
                     self.clear_handoff();
+                    self.ime_composing = false;
                     if self.capture_armed {
                         fx.push(InputEffect::ClickActivation { activates: false });
                         self.phase = InputPhase::Passive { session };

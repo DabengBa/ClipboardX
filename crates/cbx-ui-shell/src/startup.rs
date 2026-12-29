@@ -271,6 +271,7 @@ impl ShellController {
             pointer_motion_watch_armed: false,
             hotkey_release_watch: None,
             hotkey_release_watch_seq: 1,
+            queue_release: None,
             deadlines: crate::deadline_timers::DeadlineTimers::default(),
             awaiting_initial_focus: false,
             input: InputSession::new(SessionPolicy {
@@ -562,7 +563,17 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
 
     let manages_graphics =
         cbx_ui_core::platform_bridge::static_capabilities().supports_windowless_graphics_session();
-    let application = build_gpui_application();
+    let preference = match runtime.snapshot_config().local.render_preference {
+        cbx_domain::RenderPreference::Auto => None,
+        cbx_domain::RenderPreference::Cpu => Some(false),
+        cbx_domain::RenderPreference::Gpu => Some(true),
+    };
+    let display = &runtime.platform.display;
+    let scale = display
+        .cursor_screen_pos()
+        .and_then(|(x, y)| display.monitor_scale_factor_at(x, y))
+        .unwrap_or(1.0);
+    let application = build_gpui_application().with_renderer_preference(preference, scale);
     let application = if manages_graphics && start_minimized && initial_settings_tab.is_none() {
         application.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {

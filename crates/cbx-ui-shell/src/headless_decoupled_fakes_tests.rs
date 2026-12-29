@@ -24,6 +24,23 @@ use crate::tray_menu::{TrayMenuCommand, TrayMenuView};
 use crate::{ActivePage, AppWorkspaceView, ShellController};
 
 #[gpui_kit::test]
+fn queue_failure_does_not_open_panel_or_duplicate_host_feedback(cx: &mut TestAppContext) {
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    fake.trace.fail_queue.set(true);
+    cx.update(|cx| controller.borrow_mut().trigger_advance_paste_queue(cx));
+    let shell = controller.borrow();
+    assert!(shell.active_window.is_none() && !shell.main_window_opening);
+    assert_eq!(
+        shell.ports.shell().take_pending_toast().as_deref(),
+        Some("synthetic queue failure")
+    );
+    assert_eq!(shell.ports.shell().take_pending_toast(), None);
+}
+
+#[gpui_kit::test]
 fn stale_paste_callback_in_same_session_has_no_focus_or_window_side_effects(
     cx: &mut TestAppContext,
 ) {

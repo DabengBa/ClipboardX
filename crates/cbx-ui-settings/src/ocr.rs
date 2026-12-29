@@ -384,7 +384,8 @@ impl SettingsView {
                     .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
                     .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                     .text_color(palette.accent_red)
-                    .truncate()
+                    // Keep the actionable cause at the end of long installer errors visible.
+                    .w_full()
                     .child(err_msg.clone()),
             );
         }

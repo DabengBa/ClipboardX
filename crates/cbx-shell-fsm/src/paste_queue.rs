@@ -7,6 +7,8 @@ use cbx_domain::ClipItemId;
 /// Snapshot of the current sequential paste queue state for lock-free UI rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PasteQueueSnapshot {
+    /// Changes when a pending slot is replaced, including a batch with the same first clip.
+    pub head_generation: u64,
     /// Whether continuous copy-capture enqueue mode is currently armed.
     pub capture_recording: bool,
     /// Next slot, equal to `total` while recording waits for another capture.
@@ -63,6 +65,7 @@ pub enum QueueAdvanceOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequentialPasteQueue {
     items: Vec<ClipItemId>,
+    head_generation: u64,
     cursor: usize,
     capture_recording: bool,
 }
@@ -73,6 +76,7 @@ impl SequentialPasteQueue {
     pub const fn new() -> Self {
         Self {
             items: Vec::new(),
+            head_generation: 0,
             cursor: 0,
             capture_recording: false,
         }
@@ -80,6 +84,7 @@ impl SequentialPasteQueue {
 
     /// Replaces the queue with an ordered batch of selected clip IDs and resets `cursor = 0`.
     pub fn load_batch(&mut self, ordered_ids: impl IntoIterator<Item = ClipItemId>) -> usize {
+        self.head_generation = self.head_generation.wrapping_add(1);
         self.items.clear();
         self.items
             .extend(ordered_ids.into_iter().take(Self::MAX_QUEUE_ITEMS));
@@ -121,6 +126,7 @@ impl SequentialPasteQueue {
 
     /// Stable filtering keeps consumed and pending slots on their respective sides of the cursor.
     pub fn retain_items(&mut self, keep: impl Fn(ClipItemId) -> bool) -> bool {
+        let old_head = self.peek();
         let old_len = self.items.len();
         let mut index = 0;
         let old_cursor = self.cursor;
@@ -135,7 +141,16 @@ impl SequentialPasteQueue {
         if self.cursor == self.items.len() && !self.capture_recording {
             self.clear();
         }
+        if self.peek() != old_head {
+            self.head_generation = self.head_generation.wrapping_add(1);
+        }
         old_len != self.items.len()
+    }
+
+    /// Identifies a slot across I/O even when a replacement batch starts with the same clip.
+    /// Appending captures or compacting consumed entries leaves the current slot intact.
+    pub fn head(&self) -> Option<(ClipItemId, u64)> {
+        self.peek().map(|id| (id, self.head_generation))
     }
 
     /// Inspects the next slot without consuming it before a fallible clipboard write.
@@ -145,6 +160,7 @@ impl SequentialPasteQueue {
 
     /// Pops the current item at `cursor` and advances to the next slot.
     pub fn advance(&mut self) -> QueueAdvanceOutcome {
+        self.head_generation = self.head_generation.wrapping_add(1);
         if self.cursor >= self.items.len() {
             if !self.capture_recording {
                 self.clear();
@@ -171,6 +187,7 @@ impl SequentialPasteQueue {
 
     /// Clears all queued items, resets `cursor`, and disarms continuous recording.
     pub fn clear(&mut self) {
+        self.head_generation = self.head_generation.wrapping_add(1);
         self.items.clear();
         self.cursor = 0;
         self.capture_recording = false;
@@ -179,6 +196,11 @@ impl SequentialPasteQueue {
     /// Returns a lightweight [`PasteQueueSnapshot`] for UI badges and capsule rendering.
     pub fn snapshot(&self) -> PasteQueueSnapshot {
         PasteQueueSnapshot {
+            head_generation: if self.peek().is_some() {
+                self.head_generation
+            } else {
+                0
+            },
             capture_recording: self.capture_recording,
             cursor: self.cursor,
             total: self.items.len(),
