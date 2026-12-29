@@ -149,33 +149,6 @@ impl Drop for WarmWorker {
     }
 }
 
-#[cfg(not(windows))]
-fn is_executable_file_busy(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
-}
-
-/// Retries `Command::spawn` across transient Linux `ETXTBSY` (`os error 26`) races that can occur
-/// when another thread forks right after an executable script or extracted plugin was written.
-#[cfg(not(windows))]
-fn spawn_with_etxtbsy_retry(mut cmd: Command) -> Result<OwnedChild, OcrError> {
-    const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 120];
-    let mut attempt = 0usize;
-    loop {
-        match cmd.spawn() {
-            Ok(child) => return Ok(child.into()),
-            Err(err) if is_executable_file_busy(&err) && attempt < RETRY_DELAYS_MS.len() => {
-                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(OcrError::unavailable(format!(
-                    "spawn OCR plugin failed: {err}"
-                )));
-            }
-        }
-    }
-}
-
 /// Reads a single newline-terminated UTF-8 line with a hard byte ceiling so a misbehaving
 /// child process emitting unbounded data without `\n` cannot exhaust host memory.
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
@@ -474,15 +447,6 @@ impl JsonRpcOcrProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         configure_child_command(&mut cmd, self.command_configurator.as_ref());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-
-        #[cfg(not(windows))]
-        let mut child = spawn_with_etxtbsy_retry(cmd)?;
-        #[cfg(windows)]
         let mut child = OwnedChild::spawn(cmd)
             .map_err(|err| OcrError::unavailable(format!("spawn OCR plugin failed: {err}")))?;
 

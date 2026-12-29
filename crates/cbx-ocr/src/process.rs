@@ -19,13 +19,6 @@ pub(crate) struct OwnedChild {
     child: Child,
 }
 
-#[cfg(not(windows))]
-impl From<Child> for OwnedChild {
-    fn from(child: Child) -> Self {
-        Self { child }
-    }
-}
-
 impl OwnedChild {
     pub(crate) fn spawn(command: Command) -> io::Result<Self> {
         #[cfg(windows)]
@@ -44,7 +37,28 @@ impl OwnedChild {
         #[cfg(not(windows))]
         let child = {
             let mut command = command;
-            command.spawn()?
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            // A concurrent fork may briefly retain a writer for the freshly installed plugin.
+            let mut delays = [10, 20, 40, 80, 120].into_iter();
+            loop {
+                match command.spawn() {
+                    Ok(child) => break child,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::ExecutableFileBusy
+                            || err.raw_os_error() == Some(26) =>
+                    {
+                        let Some(ms) = delays.next() else {
+                            return Err(err);
+                        };
+                        thread::sleep(Duration::from_millis(ms));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         };
         Ok(Self { child })
     }
