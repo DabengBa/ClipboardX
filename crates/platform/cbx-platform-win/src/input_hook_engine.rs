@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use cbx_domain::CapturedHotkeyEvent;
 use cbx_domain::{
     HotkeyEventKind, PassivePanelKeyEvent, ShortcutAction,
-    classify_passive_overlay_key_with_residual,
+    classify_passive_overlay_key_with_residual, is_passive_navigation_or_control_key,
 };
 use cbx_platform_shared::{HotkeyModifiers, PlannedHookBinding, is_reserved_system_key};
 
@@ -96,13 +96,19 @@ impl HookDecisionEngine {
         self.swallowed_vks.clear();
     }
 
-    /// Latches `vk` so its key-up is swallowed: the handler consumed a passive text key.
+    /// Text ownership is decided by the handler after keyboard layout translation.
     pub(super) fn latch_swallowed(&mut self, vk: u32) {
-        let now = Instant::now();
+        self.claim_down(vk, Instant::now());
+    }
+
+    /// Refresh the release latch and report whether this is a new press.
+    fn claim_down(&mut self, vk: u32, now: Instant) -> bool {
         if let Some((_, since)) = self.swallowed_vks.iter_mut().find(|(v, _)| *v == vk) {
             *since = now;
+            false
         } else {
             self.swallowed_vks.push((vk, now));
+            true
         }
     }
 
@@ -160,33 +166,38 @@ impl HookDecisionEngine {
             .iter()
             .find(|b| b.vk == input.vk && b.modifiers == input.logical_mods)
         {
-            if let Some((_, since)) = self
-                .swallowed_vks
-                .iter_mut()
-                .find(|(vk, _)| *vk == input.vk)
-            {
-                *since = now;
-                return HookDecision {
-                    suppress: true,
-                    send_win_mask: false,
-                    emit: None,
-                    passive_key: None,
-                    passive_text: None,
-                };
-            }
-
-            self.swallowed_vks.push((input.vk, now));
+            let event = binding.event;
+            let first = self.claim_down(input.vk, now);
             return HookDecision {
                 suppress: true,
                 // Disarm BOTH Windows Start-menu (`Win+*`) and `SC_KEYMENU` menu-bar focus
                 // steal (`Alt+*`, e.g. Microsoft Edge `...` menu activation on `Alt` release).
-                send_win_mask: binding.modifiers.meta || binding.modifiers.alt,
-                emit: Some(binding.event),
+                send_win_mask: first && (input.logical_mods.meta || input.logical_mods.alt),
+                emit: first.then_some(event),
                 passive_key: None,
                 passive_text: None,
             };
         }
 
+        // Keep an owned navigation press out of the previous editor through
+        // release. Only a live panel can receive repeated navigation actions.
+        let panel_key = vk_to_panel_key(input.vk);
+        let is_horizontal = matches!(panel_key, Some("Left" | "Right"));
+        let retired_navigation = !passive_overlay_active
+            && !self.swallowed_vks.is_empty()
+            && panel_key.is_some_and(is_passive_navigation_or_control_key);
+        if (is_horizontal || retired_navigation)
+            && let Some((_, since)) = self
+                .swallowed_vks
+                .iter_mut()
+                .find(|(vk, _)| *vk == input.vk)
+        {
+            *since = now;
+            return HookDecision {
+                suppress: true,
+                ..HookDecision::PASS
+            };
+        }
         if !passive_overlay_active {
             return HookDecision::PASS;
         }
@@ -194,45 +205,38 @@ impl HookDecisionEngine {
         let is_alt_gr = mods.ctrl && mods.alt && !(residual_mods.ctrl || residual_mods.alt);
         let primary = mods.ctrl && !is_alt_gr;
         let alt = mods.alt && !is_alt_gr;
-        if let Some(panel_key) = vk_to_panel_key(input.vk)
-            && let Some(PassivePanelKeyEvent::Action(action)) =
-                classify_passive_overlay_key_with_residual(
-                    panel_key,
-                    primary,
-                    mods.shift,
-                    alt,
-                    mods.meta,
-                    residual_mods.ctrl,
-                    residual_mods.shift,
-                    residual_mods.alt,
-                    residual_mods.meta,
-                )
-        {
-            let routed = PassivePanelKeyEvent::Action(action);
-            let mask_residual_menu =
-                (mods.meta && residual_mods.meta) || (mods.alt && residual_mods.alt);
-            if let Some((_, since)) = self
-                .swallowed_vks
-                .iter_mut()
-                .find(|(vk, _)| *vk == input.vk)
-            {
-                *since = now;
+        if let Some(panel_key) = panel_key {
+            let event = classify_passive_overlay_key_with_residual(
+                panel_key,
+                primary,
+                mods.shift,
+                alt,
+                mods.meta,
+                residual_mods.ctrl,
+                residual_mods.shift,
+                residual_mods.alt,
+                residual_mods.meta,
+            );
+            // A passive list owns horizontal navigation even without a list action.
+            // Preserve independent browser, editor, AltGr and window-manager chords.
+            let horizontal = is_horizontal
+                && (!mods.ctrl || residual_mods.ctrl)
+                && (!mods.shift || residual_mods.shift)
+                && (!mods.alt || residual_mods.alt)
+                && (!mods.meta || residual_mods.meta);
+            let routed = event.filter(|key| matches!(key, PassivePanelKeyEvent::Action(_)));
+            if horizontal || routed.is_some() {
+                let mask_residual_menu =
+                    (mods.meta && residual_mods.meta) || (mods.alt && residual_mods.alt);
+                let first = self.claim_down(input.vk, now);
                 return HookDecision {
                     suppress: true,
-                    send_win_mask: false,
+                    send_win_mask: first && mask_residual_menu,
                     emit: None,
-                    passive_key: allows_passive_auto_repeat(routed).then_some(routed),
+                    passive_key: routed.filter(|key| first || allows_passive_auto_repeat(*key)),
                     passive_text: None,
                 };
             }
-            self.swallowed_vks.push((input.vk, now));
-            return HookDecision {
-                suppress: true,
-                send_win_mask: mask_residual_menu,
-                emit: None,
-                passive_key: Some(routed),
-                passive_text: None,
-            };
         }
         // Text keys: the handler translates them in the external app's layout. Until it
         // decides, the key is tentatively swallowed; the handler latches it when consumed.
@@ -391,6 +395,139 @@ mod tests {
         meta: false,
     };
     const NO_MODS: HotkeyModifiers = HotkeyModifiers::NONE;
+
+    #[test]
+    fn passive_horizontal_arrows_pair_repeats_and_release_after_panel_close() {
+        for vk in [0x25, 0x27] {
+            for injection in [
+                KeyInjectionKind::Hardware,
+                KeyInjectionKind::ExternalInjected,
+            ] {
+                for mods in [NO_MODS, ALT_ONLY, WIN_ONLY, CTRL_ALT] {
+                    let mut engine = HookDecisionEngine::new(Vec::new());
+                    let start = Instant::now();
+                    let down = RawKeyInput {
+                        vk,
+                        is_key_down: true,
+                        injection,
+                        logical_mods: mods,
+                    };
+                    let up = RawKeyInput {
+                        is_key_down: false,
+                        logical_mods: NO_MODS,
+                        ..down
+                    };
+                    let first = engine.process_at(down, true, mods, start);
+                    assert!(first.suppress, "{vk} {injection:?} {mods:?}");
+                    assert_eq!(first.send_win_mask, mods.meta || mods.alt);
+                    assert_eq!(first.emit, None);
+                    assert_eq!(first.passive_key, None);
+                    assert_eq!(first.passive_text, None);
+                    let repeat =
+                        engine.process_at(down, true, mods, start + Duration::from_secs(2));
+                    assert!(repeat.suppress);
+                    assert!(!repeat.send_win_mask);
+                    let end = start + Duration::from_secs(4);
+                    let after_close = engine.process_at(down, false, NO_MODS, end);
+                    assert!(after_close.suppress);
+                    assert!(!after_close.send_win_mask);
+                    assert!(engine.process_at(up, false, NO_MODS, end).suppress);
+                    assert!(!engine.process_at(up, false, NO_MODS, end).suppress);
+                    assert!(!engine.process_at(down, false, NO_MODS, end).suppress);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passive_navigation_repeats_cannot_escape_to_edge_when_panel_closes() {
+        for vk in [0x26, 0x28, 0x09] {
+            for mods in [ALT_ONLY, WIN_ONLY] {
+                let mut engine = HookDecisionEngine::new(Vec::new());
+                let down = RawKeyInput {
+                    vk,
+                    is_key_down: true,
+                    injection: KeyInjectionKind::Hardware,
+                    logical_mods: mods,
+                };
+                let first = engine.process(down, true, mods);
+                assert!(first.suppress && first.passive_key.is_some());
+                let held = RawKeyInput {
+                    logical_mods: NO_MODS,
+                    ..down
+                };
+                let repeat = engine.process(held, false, NO_MODS);
+                assert!(repeat.suppress && repeat.passive_key.is_none());
+                let up = RawKeyInput {
+                    is_key_down: false,
+                    ..held
+                };
+                assert!(engine.process(up, false, NO_MODS).suppress);
+                assert!(!engine.process(held, false, NO_MODS).suppress);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_arrows_leave_independent_chords_and_explicit_bindings_intact() {
+        for vk in [0x25, 0x27] {
+            let mut engine = HookDecisionEngine::new(Vec::new());
+            let down = RawKeyInput {
+                vk,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            };
+            assert!(!engine.process(down, false, NO_MODS).suppress);
+            let own = RawKeyInput {
+                injection: KeyInjectionKind::SelfSynthesized,
+                ..down
+            };
+            assert!(!engine.process(own, true, NO_MODS).suppress);
+            let shift = HotkeyModifiers {
+                shift: true,
+                ..NO_MODS
+            };
+            for (logical_mods, residual) in [
+                (ALT_ONLY, NO_MODS),
+                (WIN_ONLY, NO_MODS),
+                (shift, NO_MODS),
+                (CTRL_ALT, ALT_ONLY),
+                (CTRL_ALT, NO_MODS),
+            ] {
+                let chord = RawKeyInput {
+                    logical_mods,
+                    ..down
+                };
+                assert!(!engine.process(chord, true, residual).suppress);
+                assert!(
+                    !engine
+                        .process(
+                            RawKeyInput {
+                                is_key_down: false,
+                                ..chord
+                            },
+                            true,
+                            residual
+                        )
+                        .suppress
+                );
+            }
+            let mut bound = HookDecisionEngine::new(vec![PlannedHookBinding {
+                event: HotkeyEventKind::TogglePanelPressed,
+                modifiers: ALT_ONLY,
+                vk,
+            }]);
+            let chord = RawKeyInput {
+                logical_mods: ALT_ONLY,
+                ..down
+            };
+            assert_eq!(
+                bound.process(chord, true, ALT_ONLY).emit,
+                Some(HotkeyEventKind::TogglePanelPressed)
+            );
+        }
+    }
 
     #[test]
     fn counterexample_issue63_alt_summon_emits_menu_mask_and_strips_residual_alt_on_down_arrow() {
