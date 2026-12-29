@@ -18,6 +18,7 @@ mod macos_stage;
 pub mod macos_verify;
 pub mod manifest;
 mod tarball;
+mod verifier;
 pub mod windows_msi;
 
 pub use cbx_domain::SelfUpdateStrategy;
@@ -34,6 +35,7 @@ pub use installer::{
     download_and_verify_release, download_and_verify_release_cancellable,
     download_and_verify_release_with_progress,
 };
+pub use verifier::ManifestVerifier;
 
 /// Test-only re-export of the atomic copy helper so integration tests can exercise the
 /// snapshot fallback without growing the high-cohesion `installer.rs` module past its line budget.

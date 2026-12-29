@@ -63,6 +63,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
 
 
+      - name: Verify release manifests and archive fixtures without network support
+        run: cargo test -p cbx-updater --locked --no-default-features --profile ci
+
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
         run: cargo test --workspace --profile ci
 

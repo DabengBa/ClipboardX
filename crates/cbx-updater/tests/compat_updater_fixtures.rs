@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{UpdateChannel, UpdateReleaseInfo, UpdaterError};
 use cbx_updater::{
-    GitHubUpdateClient, MAX_EXTRACTED_BINARY_BYTES, MAX_UPDATE_ARCHIVE_BYTES, ManifestAsset,
+    MAX_EXTRACTED_BINARY_BYTES, MAX_UPDATE_ARCHIVE_BYTES, ManifestAsset, ManifestVerifier,
     RELEASE_MANIFEST_ASSET_NAME, SignedUpdateManifest, canonical_asset_signing_bytes,
     canonical_manifest_signing_bytes, verify_ed25519_hex, verify_staged_file,
 };
@@ -102,10 +102,33 @@ fn signed_release_info(
     }
 }
 
-fn client_with_platform(platform_key: &str) -> GitHubUpdateClient {
-    GitHubUpdateClient::new("0.8.23")
-        .with_public_key_hex(TEST_PUBLIC_KEY_HEX)
-        .with_platform_key(platform_key)
+fn verifier(platform_key: &str) -> ManifestVerifier<'_> {
+    ManifestVerifier::new("0.8.23", platform_key, TEST_PUBLIC_KEY_HEX)
+}
+
+#[test]
+fn discovery_tag_is_bound_before_filtering_platform_or_version() -> TestResult {
+    let raw = fs::read_to_string(fixture_path("manifest/clipboardx-manifest.json"))?;
+    for verifier in [
+        verifier("windows-x86_64"),
+        verifier("unavailable"),
+        ManifestVerifier::new("1.0.0", "windows-x86_64", TEST_PUBLIC_KEY_HEX),
+    ] {
+        for tag in ["v0.9.1", "v0.9.0+other", "vv0.9.0", "v0.9.0-rc.1"] {
+            assert!(
+                matches!(
+                    verifier.evaluate_for_tag(tag, &raw, UpdateChannel::Stable),
+                    Err(UpdaterError::VerificationFailed)
+                ),
+                "accepted mismatched tag {tag}"
+            );
+        }
+        assert!(matches!(
+            verifier.evaluate_for_tag("v0.9.0", "{", UpdateChannel::Stable),
+            Err(UpdaterError::VerificationFailed)
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -155,7 +178,7 @@ fn valid_manifest_fixture_parses_and_verifies_every_signature_field() -> TestRes
     assert_ne!(base_bytes, canonical_manifest_signing_bytes(&modified));
 
     // Evaluation yields the expected Windows release info for an older current version.
-    let client = client_with_platform("windows-x86_64");
+    let client = verifier("windows-x86_64");
     let info = client
         .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
         .ok_or("valid stable manifest must be offered to 0.8.23")?;
@@ -175,9 +198,7 @@ fn valid_manifest_fixture_parses_and_verifies_every_signature_field() -> TestRes
 
     // Boundary: same or newer current version is not offered as an update.
     for current in ["0.9.0", "0.10.0", "1.0.0"] {
-        let up_to_date = GitHubUpdateClient::new(current)
-            .with_public_key_hex(TEST_PUBLIC_KEY_HEX)
-            .with_platform_key("windows-x86_64");
+        let up_to_date = ManifestVerifier::new(current, "windows-x86_64", TEST_PUBLIC_KEY_HEX);
         assert!(
             up_to_date
                 .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
@@ -224,7 +245,7 @@ fn counterexample_manifests_fail_closed_with_verification_or_parse_errors() -> T
             false,
         ),
     ];
-    let client = client_with_platform("windows-x86_64");
+    let client = verifier("windows-x86_64");
     for (fixture, expect_verification_failed) in cases {
         let raw = fs::read_to_string(fixture_path(fixture))?;
         let err = client
@@ -252,7 +273,7 @@ fn valid_manifest_stages_windows_linux_and_tarball_archive_fixtures() -> TestRes
 
     // Windows ZIP archive referenced by the valid manifest stages the expected executable.
     let dir = TempDirGuard::new("stage_windows")?;
-    let client = client_with_platform("windows-x86_64");
+    let client = verifier("windows-x86_64");
     let info = client
         .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
         .ok_or("windows manifest must evaluate")?;
@@ -273,7 +294,7 @@ fn valid_manifest_stages_windows_linux_and_tarball_archive_fixtures() -> TestRes
 
     // Linux raw AppImage payload stages byte-for-byte.
     let dir = TempDirGuard::new("stage_linux")?;
-    let client = client_with_platform("linux-x86_64");
+    let client = verifier("linux-x86_64");
     let info = client
         .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
         .ok_or("linux manifest must evaluate")?;
@@ -297,7 +318,7 @@ fn valid_manifest_stages_windows_linux_and_tarball_archive_fixtures() -> TestRes
 
     // Linux tar.gz stages only the running executable; an extra legacy entry is skipped.
     let dir = TempDirGuard::new("stage_tarball")?;
-    let client = client_with_platform("linux-x86_64-tarball");
+    let client = verifier("linux-x86_64-tarball");
     let info = client
         .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
         .ok_or("tarball manifest must evaluate")?;

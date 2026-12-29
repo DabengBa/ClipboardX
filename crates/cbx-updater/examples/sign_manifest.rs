@@ -217,7 +217,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "network")]
     #[test]
     fn signed_channels_and_platforms_match_the_publisher() -> Result<(), Box<dyn Error>> {
         let key = SigningKey::from_bytes(&[42; 32]);
@@ -259,13 +258,11 @@ mod tests {
             )?;
             let json = serde_json::to_string(&manifest)?;
             for &(platform, name) in PLATFORM_ASSETS {
-                let client = cbx_updater::GitHubUpdateClient::new("1.0.0")
-                    .with_platform_key(platform)
-                    .with_public_key_hex(&public_key);
-                let stable = client.evaluate_manifest_json(&json, UpdateChannel::Stable)?;
+                let client = cbx_updater::ManifestVerifier::new("1.0.0", platform, &public_key);
+                let stable = client.evaluate_for_tag(tag, &json, UpdateChannel::Stable)?;
                 assert_eq!(stable.is_some(), !tag.contains('-'), "{tag} {platform}");
                 let release = client
-                    .evaluate_manifest_json(&json, UpdateChannel::Beta)?
+                    .evaluate_for_tag(tag, &json, UpdateChannel::Beta)?
                     .ok_or("missing asset")?;
                 assert_eq!(
                     release.download_url,
@@ -277,8 +274,7 @@ mod tests {
                 );
             }
             manifest.notes.push('!');
-            let client =
-                cbx_updater::GitHubUpdateClient::new("1.0.0").with_public_key_hex(&public_key);
+            let client = cbx_updater::ManifestVerifier::new("1.0.0", "windows-x86_64", &public_key);
             assert!(
                 client
                     .evaluate_manifest_json(&serde_json::to_string(&manifest)?, UpdateChannel::Beta)
