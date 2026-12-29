@@ -82,81 +82,12 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
-/// Returns `true` when `pid` is this ClipboardX process.
-pub const fn is_own_pid(pid: i32, self_pid: i32) -> bool {
-    pid > 0 && pid == self_pid
-}
+#[path = "focus_target.rs"]
+mod target;
 
-/// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
-/// synthetic `Cmd+V` keystrokes.
-///
-/// Rejects false-positive readiness whenever ClipboardX's own `NonactivatingPanel` still holds
-/// `[NSApp keyWindow]` (`own_holds_key == true`) or when Accessibility cannot confirm
-/// the target application as the focused keyboard receiver.
-pub const fn is_macos_target_ready_for_paste(
-    own_holds_key: bool,
-    frontmost_pid: Option<i32>,
-    ax_focused_pid: Option<i32>,
-    self_pid: i32,
-    target_pid: i32,
-) -> bool {
-    if target_pid <= 0 || own_holds_key || is_own_pid(target_pid, self_pid) {
-        return false;
-    }
-    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
-        return false;
-    }
-    matches!(ax_focused_pid, Some(ap) if ap == target_pid)
-}
-
-/// A raw PID can keep a passive panel visible, never authorize keyboard delivery.
-/// Opaque AX identities must still match the captured window, even within one app.
 #[cfg(any(target_os = "macos", test))]
-fn panel_anchor_matches(
-    token: ForegroundWindowToken,
-    self_pid: i32,
-    frontmost: impl FnOnce() -> Option<i32>,
-    verify_window: impl FnOnce() -> bool,
-) -> bool {
-    if token.0 <= 0 {
-        return false;
-    }
-    match i32::try_from(token.0) {
-        Ok(pid) => pid != self_pid && frontmost() == Some(pid),
-        Err(_) => verify_window(),
-    }
-}
-
-/// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
-/// processes, or refused AppKit activations fail fast with [`PlatformError::Window`] consistently
-/// with Windows focus restoration instead of stalling downstream 180ms verification loops.
-pub fn validate_macos_restore_outcome(
-    token: ForegroundWindowToken,
-    app_found: bool,
-    activated: bool,
-) -> Result<(), PlatformError> {
-    let Ok(pid) = i32::try_from(token.0) else {
-        return Err(PlatformError::window(
-            "invalid macOS target process token".to_owned(),
-        ));
-    };
-    if pid <= 0 {
-        return Err(PlatformError::window(
-            "invalid non-positive macOS target process token".to_owned(),
-        ));
-    }
-    if !app_found {
-        return Err(PlatformError::window(
-            "target macOS application no longer exists".to_owned(),
-        ));
-    }
-    if !activated {
-        return Err(PlatformError::window(
-            "NSRunningApplication activateWithOptions returned false".to_owned(),
-        ));
-    }
-    Ok(())
-}
+use target::{WindowTargets, panel_anchor_matches};
+pub use target::{is_macos_target_ready_for_paste, is_own_pid, validate_macos_restore_outcome};
 
 /// macOS AppKit / Accessibility / CoreGraphics backend implementing [`WindowFocusBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -165,55 +96,6 @@ pub struct MacosWindowFocusBackend;
 impl MacosWindowFocusBackend {
     pub const fn new() -> Self {
         Self
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-struct WindowTargets<T> {
-    next: isize,
-    entries: std::collections::VecDeque<(ForegroundWindowToken, i32, T)>,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl<T: PartialEq> WindowTargets<T> {
-    const fn new() -> Self {
-        Self {
-            next: i32::MAX as isize,
-            entries: std::collections::VecDeque::new(),
-        }
-    }
-
-    fn remember(&mut self, pid: i32, window: T) -> Option<ForegroundWindowToken> {
-        if pid <= 0 {
-            return None;
-        }
-        if let Some(i) = self
-            .entries
-            .iter()
-            .position(|(_, owner, w)| *owner == pid && w == &window)
-        {
-            let entry = self.entries.remove(i)?;
-            let token = entry.0;
-            self.entries.push_back(entry);
-            return Some(token);
-        }
-        self.next = self.next.checked_add(1)?;
-        let token = ForegroundWindowToken(self.next);
-        if self.entries.len() == 8 {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((token, pid, window));
-        Some(token)
-    }
-
-    fn owner(&self, token: ForegroundWindowToken) -> Option<i32> {
-        self.entries.iter().find(|e| e.0 == token).map(|e| e.1)
-    }
-
-    fn matches(&self, token: ForegroundWindowToken, pid: i32, window: &T) -> bool {
-        self.entries
-            .iter()
-            .any(|(t, owner, w)| *t == token && *owner == pid && w == window)
     }
 }
 
@@ -288,32 +170,97 @@ mod macos_impl {
     }
 
     fn capture_target(pid: i32) -> Option<ForegroundWindowToken> {
-        let window = AxWindow(copy_focused_ax_window(pid)?);
+        let ax_window = copy_focused_ax_window(pid).map(AxWindow);
+        let cg_window = query_frontmost_cg_window_number(pid);
         if frontmost_application_pid() != Some(pid) {
             return None;
         }
-        TARGETS.with(|table| table.try_borrow_mut().ok()?.remember(pid, window))
+        TARGETS.with(|table| {
+            table
+                .try_borrow_mut()
+                .ok()?
+                .remember(pid, ax_window, cg_window)
+        })
     }
 
     fn verify_target(token: ForegroundWindowToken) -> bool {
-        let Some(pid) = captured_owner(token) else {
-            return false;
-        };
-        let Some(window) = copy_focused_ax_window(pid) else {
-            return false;
-        };
-        let same = TARGETS.with(|table| {
+        let Some((pid, needs_ax)) = TARGETS.with(|table| {
             table
                 .try_borrow()
-                .is_ok_and(|t| t.matches(token, pid, &AxWindow(window)))
-        });
-        same && is_macos_target_ready_for_paste(
+                .ok()?
+                .lookup_owner_and_ax_requirement(token)
+        }) else {
+            return false;
+        };
+        if !is_macos_target_ready_for_paste(
             own_panel_holds_key(),
             frontmost_application_pid(),
             query_ax_focused_application_pid(),
             std::process::id() as i32,
             pid,
-        )
+        ) {
+            return false;
+        }
+        let current_ax = needs_ax
+            .then(|| copy_focused_ax_window(pid).map(AxWindow))
+            .flatten();
+        let current_cg = if current_ax.is_some() {
+            None
+        } else {
+            query_frontmost_cg_window_number(pid)
+        };
+        TARGETS.with(|table| {
+            table
+                .try_borrow()
+                .is_ok_and(|t| t.matches(token, pid, current_ax.as_ref(), current_cg))
+        })
+    }
+
+    /// Returns the WindowServer `kCGWindowNumber` of the frontmost on-screen normal-layer window
+    /// owned by `pid`, without querying target-process Accessibility IPC.
+    fn query_frontmost_cg_window_number(pid: i32) -> Option<u32> {
+        if pid <= 0 {
+            return None;
+        }
+        let (key_pid, key_layer, key_num, key_bounds) = (
+            cf_str("kCGWindowOwnerPID")?,
+            cf_str("kCGWindowLayer")?,
+            cf_str("kCGWindowNumber")?,
+            cf_str("kCGWindowBounds")?,
+        );
+        let opts =
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+        // SAFETY: `CGWindowListCopyWindowInfo` returns an owned `CFArrayRef` in front-to-back
+        // Z-order; wrapped in `CfGuard` while reading owned dictionary entries via the Get Rule.
+        unsafe {
+            let list_guard = CfGuard::from_owned(CGWindowListCopyWindowInfo(opts, 0))?;
+            let count = CFArrayGetCount(list_guard.as_ptr());
+            for idx in 0..count {
+                let dict = CFArrayGetValueAtIndex(list_guard.as_ptr(), idx);
+                if dict.is_null()
+                    || cfnumber_to_i32(CFDictionaryGetValue(dict, key_pid.as_ptr())) != Some(pid)
+                    || cfnumber_to_i32(CFDictionaryGetValue(dict, key_layer.as_ptr())) != Some(0)
+                {
+                    continue;
+                }
+                let bounds_dict = CFDictionaryGetValue(dict, key_bounds.as_ptr());
+                let mut cg_rect = CgRect::default();
+                if bounds_dict.is_null()
+                    || !cg_rect_make_with_dict(bounds_dict, &mut cg_rect)
+                    || cg_rect.size.width < 1.0
+                    || cg_rect.size.height < 1.0
+                {
+                    continue;
+                }
+                if let Some(win_id) = cfnumber_to_i32(CFDictionaryGetValue(dict, key_num.as_ptr()))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                {
+                    return Some(win_id);
+                }
+            }
+            None
+        }
     }
 
     fn frontmost_application_pid() -> Option<i32> {

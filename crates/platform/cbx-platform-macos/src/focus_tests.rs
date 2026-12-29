@@ -49,7 +49,8 @@ fn counterexample_nonactivating_panel_holding_key_window_blocks_premature_cmd_v_
     ));
 
     // Once `relinquish_own_window_focus` resigns keyWindow and Accessibility focus leaves
-    // `self_pid`, paste emission proceeds cleanly.
+    // `self_pid`, paste emission proceeds cleanly—including for Electron/Chromium apps whose
+    // Accessibility tree is unexposed (`ax_focused_pid == None`) while frontmost matches.
     assert!(is_macos_target_ready_for_paste(
         false,
         Some(editor_pid),
@@ -57,10 +58,19 @@ fn counterexample_nonactivating_panel_holding_key_window_blocks_premature_cmd_v_
         self_pid,
         editor_pid,
     ));
-    assert!(!is_macos_target_ready_for_paste(
+    assert!(is_macos_target_ready_for_paste(
         false,
         Some(editor_pid),
         None,
+        self_pid,
+        editor_pid,
+    ));
+    // A third-party non-activating panel holding AX focus while `frontmost_pid` stays on
+    // `editor_pid` must still be rejected.
+    assert!(!is_macos_target_ready_for_paste(
+        false,
+        Some(editor_pid),
+        Some(7777),
         self_pid,
         editor_pid,
     ));
@@ -233,14 +243,23 @@ fn counterexample_macos_popup_cas_unbind_preserves_superseded_transient_popup() 
 fn captured_window_is_not_interchangeable_with_its_process_or_sibling() -> Result<(), &'static str>
 {
     let mut table = WindowTargets::new();
-    let a = table.remember(41, 530).ok_or("expected target token")?;
-    let b = table.remember(41, 531).ok_or("expected target token")?;
+    let a = table
+        .remember(41, Some(530), Some(100))
+        .ok_or("expected target token")?;
+    let b = table
+        .remember(41, Some(531), Some(101))
+        .ok_or("expected target token")?;
     assert_ne!(a, b);
-    assert!(!table.matches(a, 41, &531));
-    assert!(!table.matches(a, 42, &530));
+    assert!(!table.matches(a, 41, Some(&531), Some(100)));
+    assert!(!table.matches(a, 42, Some(&530), Some(100)));
     assert_eq!(table.owner(a), Some(41));
-    assert!(table.matches(a, 41, &530));
-    assert_eq!(table.remember(41, 530), Some(a));
+    assert_eq!(table.lookup_owner_and_ax_requirement(a), Some((41, true)));
+    assert!(table.matches(a, 41, Some(&530), None));
+    // Transient AX unavailability falls back to the captured CGWindowID, still blocking siblings.
+    assert!(table.matches(a, 41, None, Some(100)));
+    assert!(!table.matches(a, 41, None, Some(101)));
+    assert!(!table.matches(a, 41, None, None));
+    assert_eq!(table.remember(41, Some(530), Some(100)), Some(a));
     assert_eq!(table.owner(ForegroundWindowToken(41)), None);
     assert!(!is_macos_target_ready_for_paste(
         false,
@@ -253,18 +272,82 @@ fn captured_window_is_not_interchangeable_with_its_process_or_sibling() -> Resul
 }
 
 #[test]
+fn counterexample_electron_without_ax_window_verifies_via_cg_window_and_blocks_siblings()
+-> Result<(), &'static str> {
+    let mut table = WindowTargets::<u32>::new();
+    let codex_win_a = table
+        .remember(7001, None, Some(9010))
+        .ok_or("expected opaque token for Electron window without AX tree")?;
+    let codex_win_b = table
+        .remember(7001, None, Some(9011))
+        .ok_or("expected distinct opaque token for sibling Electron window")?;
+    assert_ne!(codex_win_a, codex_win_b);
+    assert!(codex_win_a.0 > i32::MAX as isize);
+    assert_eq!(
+        table.lookup_owner_and_ax_requirement(codex_win_a),
+        Some((7001, false))
+    );
+    // Same Electron window verifies without AX, while sibling window or switched app fails.
+    assert!(table.matches(codex_win_a, 7001, None, Some(9010)));
+    assert!(!table.matches(codex_win_a, 7001, None, Some(9011)));
+    assert!(!table.matches(codex_win_a, 7001, None, None));
+    assert!(!table.matches(codex_win_a, 7002, None, Some(9010)));
+
+    // Special app with neither AX nor normal-layer CGWindow still receives an opaque token
+    // distinct from unverified raw PID hints, and matches only for its captured PID.
+    let app_only = table
+        .remember(7003, None, None)
+        .ok_or("expected opaque token for app-only capture")?;
+    assert!(table.matches(app_only, 7003, None, None));
+    assert!(!table.matches(app_only, 7004, None, None));
+    assert!(!table.matches(ForegroundWindowToken(7003), 7003, None, None));
+    Ok(())
+}
+
+#[test]
+fn property_macos_paste_readiness_gate_blocks_own_key_switched_frontmost_and_foreign_ax() {
+    let self_pid = 1000;
+    for own_holds_key in [false, true] {
+        for target_pid in [-1, 0, self_pid, 2000] {
+            for frontmost_pid in [None, Some(self_pid), Some(2000), Some(3000)] {
+                for ax_focused_pid in [None, Some(self_pid), Some(2000), Some(3000)] {
+                    let ready = is_macos_target_ready_for_paste(
+                        own_holds_key,
+                        frontmost_pid,
+                        ax_focused_pid,
+                        self_pid,
+                        target_pid,
+                    );
+                    let expected = target_pid > 0
+                        && target_pid != self_pid
+                        && !own_holds_key
+                        && frontmost_pid == Some(target_pid)
+                        && (ax_focused_pid.is_none() || ax_focused_pid == Some(target_pid));
+                    assert_eq!(
+                        ready, expected,
+                        "own_holds_key={own_holds_key} target={target_pid} frontmost={frontmost_pid:?} ax={ax_focused_pid:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn evicted_windows_and_exhausted_ids_cannot_alias_new_targets() -> Result<(), &'static str> {
     let mut table = WindowTargets::new();
-    let a = table.remember(41, 530).ok_or("expected target token")?;
+    let a = table
+        .remember(41, Some(530), Some(100))
+        .ok_or("expected target token")?;
     for i in 1..=8 {
-        assert!(table.remember(41, i).is_some());
+        assert!(table.remember(41, Some(i), Some(i as u32)).is_some());
     }
     assert_eq!(table.entries.len(), 8);
     assert_eq!(table.owner(a), None);
-    assert_ne!(table.remember(41, 530), Some(a));
-    assert!(!table.matches(a, 41, &530));
+    assert_ne!(table.remember(41, Some(530), Some(100)), Some(a));
+    assert!(!table.matches(a, 41, Some(&530), Some(100)));
     table.next = isize::MAX;
-    assert_eq!(table.remember(41, 999), None);
+    assert_eq!(table.remember(41, Some(999), Some(999)), None);
     Ok(())
 }
 
@@ -272,10 +355,17 @@ fn evicted_windows_and_exhausted_ids_cannot_alias_new_targets() -> Result<(), &'
 fn passive_app_hints_never_authorize_paste_or_replace_an_exact_window() -> Result<(), &'static str>
 {
     let mut windows = WindowTargets::new();
-    let exact = windows.remember(41, 530).ok_or("missing AX identity")?;
+    let exact = windows
+        .remember(41, Some(530), Some(100))
+        .ok_or("missing AX identity")?;
     let hint = ForegroundWindowToken(41);
     let matches = |token, front, focused| {
-        panel_anchor_matches(token, 10, || front, || windows.matches(token, 41, &focused))
+        panel_anchor_matches(
+            token,
+            10,
+            || front,
+            || windows.matches(token, 41, Some(&focused), Some(100)),
+        )
     };
     assert!(matches(hint, Some(41), 530));
     assert!(!matches(hint, Some(42), 530));
@@ -284,7 +374,7 @@ fn passive_app_hints_never_authorize_paste_or_replace_an_exact_window() -> Resul
     assert!(!matches(ForegroundWindowToken(0), Some(0), 530));
     assert!(!matches(ForegroundWindowToken(-1), Some(-1), 530));
     assert_eq!(windows.owner(hint), None);
-    assert!(!windows.matches(hint, 41, &530));
+    assert!(!windows.matches(hint, 41, Some(&530), Some(100)));
     assert!(matches(exact, Some(41), 530));
     assert!(!matches(exact, Some(41), 531));
     Ok(())
