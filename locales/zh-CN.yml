@@ -695,7 +695,7 @@ settings:
     retry_download_btn: "重试下载"
     enabled_badge: "已启用"
     import_card_title: "离线导入插件包 / 本机 Tesseract"
-    import_card_sub: "支持断网导入 .zip / .tar.gz 插件或绑定系统 CLI"
+    import_card_sub: "支持断网导入 .zip / .7z 插件或绑定系统 CLI"
     import_btn: "导入离线包"
     choose_zip_prompt: "选择 OCR 离线插件包 (.zip)"
     security_banner: "平时零外联；历史库采用开放极速 SQLite 3，账号保险箱采用独立主密码信封加密。"

@@ -54,6 +54,7 @@ impl OcrCancellation {
         }
     }
 
+    #[cfg(feature = "network")]
     pub(crate) fn reader<R: std::io::Read>(&self, reader: R) -> impl std::io::Read {
         struct CheckedRead<'a, R> {
             cancellation: &'a OcrCancellation,

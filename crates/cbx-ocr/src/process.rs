@@ -1,4 +1,4 @@
-//! Bounded subprocess teardown for owned archive and OCR children.
+//! Bounded subprocess teardown for owned OCR children.
 
 use std::io;
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus};

@@ -695,7 +695,7 @@ settings:
     retry_download_btn: "Retry"
     enabled_badge: "Enabled"
     import_card_title: "Import Offline Package / Local Tesseract"
-    import_card_sub: "Import local .zip / .tar.gz plugin or bind system CLI"
+    import_card_sub: "Import local .zip / .7z plugin or bind system CLI"
     import_btn: "Import Package"
     choose_zip_prompt: "Select an offline OCR plugin package (.zip)"
     security_banner: "Zero background telemetry; history uses open high-speed SQLite 3 while the account vault is sealed with master-passphrase envelope encryption."

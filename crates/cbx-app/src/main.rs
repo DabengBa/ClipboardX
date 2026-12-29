@@ -10,3 +10,10 @@ fn main() -> ExitCode {
     cbx_platform::configure_process_allocator();
     cbx_ui_shell::startup::run_ui_binary(env!("CARGO_BIN_NAME"))
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_desktop_entry_links_with_delayed_imports() {
+    // Retain the production import graph in the test binary without starting the desktop.
+    std::hint::black_box(main as fn() -> ExitCode);
+}

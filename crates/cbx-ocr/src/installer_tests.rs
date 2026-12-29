@@ -22,38 +22,128 @@ fn make_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-#[test]
-fn libarchive_round_trips_a_plugin_in_a_localized_directory()
--> Result<(), Box<dyn std::error::Error>> {
-    use std::process::Command;
+// A solid LZMA archive with two directories, an executable and a binary model.
+const SOLID: &str = concat!(
+    "377ABCAF271C000372459BCEBB00000000000000220000000000000008492A680026967C20180DB1",
+    "087C5DA5E711FFFF6BD800000000813307AE0FCF39B00C07C8438083815BFFAC76CF783F0E650615",
+    "3016327253260BCFBFB350C6A8346E84D43A63935E3213AB48AA05E7F66A9B3A8786BD99E4FAE5EB",
+    "8DF48E456AD9FB973D1E2979383006227F6A027E196ADF5650ED548AF3172088E91CF1BD006C7A86",
+    "998C19253AB750F5508F376E33DA2FB2A9B7B72DD36C349E75DB909D6F43754E0C86C7F2AF50ADCF",
+    "15F7B47DF37EC769E07F3693DD1FFFD6E2A000170614010980A700070B01000123030101055D0000",
+    "80000C81290A018ACACD110000",
+);
 
-    // GNU tar cannot author the 7z fixture.
-    let Ok(version) = Command::new("tar").arg("--version").output() else {
-        return Ok(());
+#[test]
+fn localized_solid_7z_install_preserves_bytes_and_rolls_back_corruption()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDirGuard::new(make_test_dir("cbx_安装 测试"));
+    let plugins = root.path().join("插件");
+    let manager = OcrPluginManager::new(plugins.clone());
+    let path = root.path().join("插件.7z");
+    let mut bytes = hex::decode(SOLID)?;
+    fs::write(&path, &bytes)?;
+    let installed = manager.install_from_local_zip(&path, None)?;
+    let dir = installed.install_dir;
+    let check = || -> std::io::Result<()> {
+        assert_eq!(fs::read(dir.join("RapidOCR-json.exe"))?, [77, 90, 1, 2, 3]);
+        assert_eq!(fs::read(dir.join("models/test.onnx"))?, [0, 1, 2, 255]);
+        assert_eq!(fs::read_dir(&plugins)?.count(), 1);
+        Ok(())
     };
-    if !String::from_utf8_lossy(&version.stdout).contains("bsdtar") {
-        return Ok(());
+    check()?;
+    for (count, size) in [(3, 9), (4, 8)] {
+        let dest = root.path().join("empty");
+        fs::create_dir_all(&dest)?;
+        assert!(
+            verify_and_extract_7z_archive(&path, &dest, count, size, &manager.cancellation)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&dest)?.count(), 0);
     }
-    let root = make_test_dir("cbx_安装 测试");
-    let dest = root.join("staging");
-    let archive = root.join("plugin.7z");
-    fs::create_dir(&dest)?;
-    fs::write(root.join("model file.bin"), b"fixture")?;
-    let created = Command::new("tar")
-        .current_dir(&root)
-        .args(["--format", "7zip", "-cf", "plugin.7z", "model file.bin"])
-        .status()?;
-    assert!(created.success());
-    crate::archive_gate::verify_and_extract_7z_archive(
-        &archive,
-        &dest,
-        1,
-        7,
-        None,
-        &crate::OcrCancellation::default(),
-    )?;
-    assert_eq!(fs::read(dest.join("model file.bin"))?, b"fixture");
-    fs::remove_dir_all(root)?;
+    for offset in [34, 16, bytes.len() - 1] {
+        bytes[offset] ^= 0x55;
+        fs::write(&path, &bytes)?;
+        assert!(manager.install_from_local_zip(&path, None).is_err());
+        check()?;
+        bytes[offset] ^= 0x55;
+    }
+    Ok(())
+}
+
+// Build a one-stream 7z with visible metadata so each negative case has a valid header CRC.
+fn tiny_archive(name: &str, attributes: u32, declared: u8, coder: &[u8]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> [u8; 4] {
+        let mut value = u32::MAX;
+        for &byte in bytes {
+            value ^= u32::from(byte);
+            for _ in 0..8 {
+                value = (value >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(value & 1));
+            }
+        }
+        (!value).to_le_bytes()
+    }
+    let body = b"abc";
+    let mut header = vec![1, 4, 6, 0, 1, 9, 3, 0, 7, 11, 1, 0, 1];
+    header.extend_from_slice(coder);
+    header.extend([12, declared, 10, 1]);
+    header.extend(crc(body));
+    header.extend([0, 8, 0, 0, 5, 1, 17]);
+    let utf16: Vec<_> = name
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    header.extend([1 + utf16.len() as u8, 0]);
+    header.extend(utf16);
+    header.extend([21, 6, 1, 0]);
+    header.extend(attributes.to_le_bytes());
+    header.extend([0, 0]);
+    let mut start = Vec::from(3u64.to_le_bytes());
+    start.extend((header.len() as u64).to_le_bytes());
+    start.extend(crc(&header));
+    let mut bytes = Vec::from(*b"7z\xbc\xaf\x27\x1c\0\x04");
+    bytes.extend(crc(&start));
+    bytes.extend(start);
+    bytes.extend(body);
+    bytes.extend(header);
+    bytes
+}
+
+#[test]
+fn reject_7z_links_devices_escape_bombs_and_excess_dictionary_without_residue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDirGuard::new(make_test_dir("cbx_7z"));
+    let plugins = root.path().join("plugins");
+    let manager = OcrPluginManager::new(plugins.clone());
+    let path = root.path().join("archive.7z");
+    let exe = "RapidOCR-json.exe";
+    let copy = &[1, 0];
+    fs::write(&path, tiny_archive(exe, 32, 3, copy))?;
+    let installed = manager.install_from_local_zip(&path, None)?;
+    assert_eq!(fs::read(installed.install_dir.join(exe))?, b"abc");
+    manager.uninstall(&installed.manifest.id)?;
+    let reject = |bytes: Vec<u8>| -> std::io::Result<()> {
+        fs::write(&path, bytes)?;
+        assert!(manager.install_from_local_zip(&path, None).is_err());
+        assert_eq!(fs::read_dir(&plugins)?.count(), 0);
+        Ok(())
+    };
+    for name in [
+        "../RapidOCR-json.exe",
+        "/RapidOCR-json.exe",
+        r"C:\RapidOCR-json.exe",
+        "CON/RapidOCR-json.exe",
+        "NUL/RapidOCR-json.exe",
+    ] {
+        reject(tiny_archive(name, 32, 3, copy))?;
+    }
+    for attr in [0x400, 0x40, 0xa1ff8000, 0x11ff8000, 0x61ff8000, 0xc1ff8000] {
+        reject(tiny_archive(exe, attr, 3, copy))?;
+    }
+    reject(tiny_archive(exe, 32, 2, copy))?;
+    reject(tiny_archive(exe, 32, 4, copy))?;
+    reject(tiny_archive(exe, 32, 3, &[0x21, 0x21, 1, 39]))?;
+    assert!(!plugins.join(exe).exists());
     Ok(())
 }
 
@@ -607,3 +697,18 @@ fn counterexample_audit_extracted_plugin_tree_and_load_provider_enforce_integrit
 }
 #[path = "installer/tests/installer_id_binding_tests.rs"]
 mod installer_id_binding_tests;
+
+#[test]
+fn staging_refuses_existing_hard_link_without_modifying_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDirGuard::new(make_test_dir("cbx_links"));
+    let outside = root.path().join("keep");
+    fs::write(&outside, b"untouched")?;
+    let stage = TempDirGuard::create(root.path().join("stage"))?;
+    fs::hard_link(&outside, stage.path().join("model"))?;
+    let cancel = crate::OcrCancellation::default();
+    let mut writer = StagingWriter::new(stage.path(), 10, &cancel);
+    assert!(writer.extract("model", false, 3, &mut &b"new"[..]).is_err());
+    assert_eq!(fs::read(outside)?, b"untouched");
+    Ok(())
+}

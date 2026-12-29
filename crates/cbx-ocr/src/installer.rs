@@ -1,7 +1,6 @@
-//! OCR plugin installation lifecycle, bounded ZIP extraction, and Ed25519 manifest updates.
+//! OCR plugin installation lifecycle, bounded archive extraction, and Ed25519 manifest updates.
 
 use cbx_domain::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
-use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -15,7 +14,7 @@ use cbx_domain::{OcrError, OsKind};
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
 
-use crate::archive_gate::{normalized_archive_relative_components, verify_and_extract_7z_archive};
+use crate::archive_gate::{Manifest, StagingWriter, verify_and_extract_7z_archive};
 #[cfg(any(feature = "network", test))]
 use crate::catalog::resolve_rapidocr_download_sources;
 #[cfg(test)]
@@ -37,8 +36,8 @@ use crate::catalog::{
 };
 use crate::plugin::{ChildCommandConfigurator, JsonRpcOcrProvider, validate_plugin_executable};
 
-const MAX_ZIP_ENTRIES: usize = 2048;
-const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 2048;
+const MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const EXECUTABLE_SHA256_FILE: &str = "executable.sha256";
 const RAPIDOCR_EXECUTABLE_CANDIDATES: &[&str] = &["RapidOCR-json.exe", "RapidOCR-json"];
 
@@ -78,6 +77,12 @@ struct TempDirGuard {
 }
 
 impl TempDirGuard {
+    fn create(path: PathBuf) -> Result<Self, OcrError> {
+        fs::create_dir(&path)
+            .map_err(|err| OcrError::plugin_invalid(format!("create staging dir failed: {err}")))?;
+        Ok(Self::new(path))
+    }
+
     fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
@@ -203,9 +208,9 @@ pub(crate) fn audit_extracted_plugin_tree(
             let meta = fs::symlink_metadata(&path).map_err(|err| {
                 OcrError::plugin_invalid(format!("inspect extracted entry failed: {err}"))
             })?;
-            if meta.file_type().is_symlink() {
+            if !meta.is_dir() && !meta.is_file() {
                 return Err(OcrError::plugin_invalid(
-                    "symbolic links are forbidden inside OCR plugin archives".to_owned(),
+                    "links and special files are forbidden inside OCR plugin archives".to_owned(),
                 ));
             }
             if meta.is_dir() {
@@ -283,7 +288,7 @@ impl OcrPluginManager {
         replace_plugin_dir_atomically(staged, target)
     }
 
-    /// Attaches an optional child command configurator propagated to spawned helper tools and workers.
+    /// Attaches an optional child command configurator for OCR workers.
     pub fn with_command_configurator(mut self, configurator: ChildCommandConfigurator) -> Self {
         self.command_configurator = Some(configurator);
         self
@@ -705,28 +710,21 @@ impl OcrPluginManager {
         fs::create_dir_all(&self.plugins_dir)
             .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
-        let staging_root = TempDirGuard::new(
+        let staging_root = TempDirGuard::create(
             self.plugins_dir
                 .join(format!(".staging_7z_{}", next_temp_suffix())),
-        );
-        if staging_root.path().exists() {
-            let _ = fs::remove_dir_all(staging_root.path());
-        }
-        fs::create_dir_all(staging_root.path())
-            .map_err(|err| OcrError::plugin_invalid(format!("create staging dir failed: {err}")))?;
-
+        )?;
         verify_and_extract_7z_archive(
             archive_path,
             staging_root.path(),
-            MAX_ZIP_ENTRIES,
-            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
-            self.command_configurator.as_ref(),
+            MAX_ARCHIVE_ENTRIES,
+            MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES,
             &self.cancellation,
         )?;
         audit_extracted_plugin_tree(
             staging_root.path(),
-            MAX_ZIP_ENTRIES,
-            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+            MAX_ARCHIVE_ENTRIES,
+            MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES,
         )?;
 
         let Some((exe_path, exe_name)) = find_rapidocr_executable(staging_root.path()) else {
@@ -742,7 +740,7 @@ impl OcrPluginManager {
         let manifest_dest = package_root.join("plugin.json");
         if fs::symlink_metadata(&manifest_dest).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(OcrError::plugin_invalid(
-                "symbolic links are forbidden inside OCR plugin archives".to_owned(),
+                "links and special files are forbidden inside OCR plugin archives".to_owned(),
             ));
         }
         #[cfg(unix)]
@@ -813,8 +811,8 @@ impl OcrPluginManager {
             zip_path,
             expected_plugin_id,
             MAX_PLUGIN_MANIFEST_BYTES,
-            MAX_ZIP_ENTRIES,
-            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+            MAX_ARCHIVE_ENTRIES,
+            MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES,
         )
     }
 
@@ -842,6 +840,20 @@ impl OcrPluginManager {
             )));
         }
 
+        let mut audit = Manifest::default();
+        for i in 0..zip.len() {
+            self.cancellation.check()?;
+            let entry = zip
+                .by_index_raw(i)
+                .map_err(|err| OcrError::plugin_invalid(format!("read zip entry failed: {err}")))?;
+            audit.check(
+                entry.name(),
+                entry.is_dir(),
+                entry.unix_mode().unwrap_or_default(),
+                entry.size(),
+                max_total_bytes,
+            )?;
+        }
         let manifest: OcrPluginManifest = {
             let mf = zip.by_name("plugin.json").map_err(|_| {
                 OcrError::plugin_invalid("plugin package missing root plugin.json".to_owned())
@@ -874,79 +886,32 @@ impl OcrPluginManager {
         let target_dir = self.plugins_dir.join(&manifest.id);
         validate_plugin_executable(&target_dir, &manifest.executable)?;
 
-        let mut staging_dir = TempDirGuard::new(self.plugins_dir.join(format!(
+        let mut staging_dir = TempDirGuard::create(self.plugins_dir.join(format!(
             ".staging_{}_{}",
             manifest.id,
             next_temp_suffix()
-        )));
-        if staging_dir.path().exists() {
-            let _ = fs::remove_dir_all(staging_dir.path());
-        }
-        fs::create_dir_all(staging_dir.path())
-            .map_err(|err| OcrError::plugin_invalid(format!("create staging dir failed: {err}")))?;
-
-        let mut total_extracted = 0u64;
-        let mut seen_normalized_paths = HashSet::new();
+        )))?;
+        let mut writer =
+            StagingWriter::new(staging_dir.path(), max_total_bytes, &self.cancellation);
         for i in 0..zip.len() {
             self.cancellation.check()?;
-            let entry = zip
+            let mut entry = zip
                 .by_index(i)
                 .map_err(|err| OcrError::plugin_invalid(format!("read zip entry failed: {err}")))?;
-            if entry.is_symlink() {
-                return Err(OcrError::plugin_invalid(
-                    "symbolic links are forbidden in plugin archives".to_owned(),
-                ));
+            let name = entry.name().to_owned();
+            let dest = writer.extract(&name, entry.is_dir(), entry.size(), &mut entry)?;
+            #[cfg(unix)]
+            if !entry.is_dir()
+                && let Some(mode) = entry.unix_mode()
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o777)).map_err(
+                    |err| OcrError::plugin_invalid(format!("set plugin permissions failed: {err}")),
+                )?;
             }
-            let components = normalized_archive_relative_components(entry.name())?;
-            let normalized_key = components.join("/").to_ascii_lowercase();
-            if !seen_normalized_paths.insert(normalized_key) {
-                return Err(OcrError::plugin_invalid(format!(
-                    "duplicate archive entry path in plugin package: {}",
-                    entry.name()
-                )));
-            }
-            let mut rel_path = PathBuf::new();
-            for component in &components {
-                rel_path.push(component);
-            }
-            let dest = staging_dir.path().join(&rel_path);
-            if entry.is_dir() {
-                fs::create_dir_all(&dest)
-                    .map_err(|err| OcrError::plugin_invalid(format!("mkdir failed: {err}")))?;
-            } else {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| OcrError::plugin_invalid(format!("mkdir failed: {err}")))?;
-                }
-                let unix_mode = entry.unix_mode();
-                let mut out = File::create(&dest).map_err(|err| {
-                    OcrError::plugin_invalid(format!("create file failed: {err}"))
-                })?;
-                let remaining = max_total_bytes.saturating_sub(total_extracted);
-                let mut limited = self
-                    .cancellation
-                    .reader(entry.take(remaining.saturating_add(1)));
-                let written = io::copy(&mut limited, &mut out).map_err(|err| {
-                    OcrError::plugin_invalid(format!("extract file failed: {err}"))
-                })?;
-                total_extracted = total_extracted.saturating_add(written);
-                if total_extracted > max_total_bytes {
-                    drop(out);
-                    return Err(OcrError::plugin_invalid(format!(
-                        "plugin archive uncompressed size exceeds limit ({max_total_bytes} bytes)"
-                    )));
-                }
-                drop(out);
-                #[cfg(unix)]
-                if let Some(mode) = unix_mode {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o777));
-                }
-                #[cfg(not(unix))]
-                let _ = unix_mode;
-            }
+            #[cfg(not(unix))]
+            let _ = dest;
         }
-
         let staged_exe = validate_plugin_executable(staging_dir.path(), &manifest.executable)?;
         #[cfg(unix)]
         if staged_exe.is_file() {
