@@ -116,6 +116,7 @@ pub(crate) struct FakeTrace {
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
     pub(crate) fail_queue: Cell<bool>,
+    pub(crate) queue_guard: Cell<Option<cbx_ipc::host::QueuePasteGuard>>,
     pub(crate) queue: RefCell<cbx_shell_fsm::SequentialPasteQueue>,
     pub(crate) deliveries: RefCell<Vec<ClipItemId>>,
     raw_copies: RefCell<Vec<String>>,
@@ -307,8 +308,9 @@ impl PastePort for FakePortsImpl {
     }
     fn advance_sequential_paste_queue(
         &self,
-        _expected: Option<cbx_ipc::host::QueuePasteGuard>,
+        expected: Option<cbx_ipc::host::QueuePasteGuard>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        self.trace.queue_guard.set(expected);
         if self.trace.fail_queue.get() {
             self.trace
                 .toasts

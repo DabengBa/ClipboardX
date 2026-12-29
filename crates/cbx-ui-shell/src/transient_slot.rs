@@ -185,22 +185,29 @@ impl ShellController {
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
         let snapshot = self.ports.paste().paste_queue_snapshot();
-        let pending = snapshot.has_pending_items();
-        if !pending
-            || self.ports.config().snapshot_config().portable.paste_mode
-                != cbx_domain::PasteActionMode::AutoPaste
-            || (self.queue_release.is_none() && !self.ports.platform.input.are_any_modifiers_held())
-        {
+        if !snapshot.has_pending_items() {
             self.queue_release = None;
-            self.advance_ready_queue(pending, None, cx);
+            self.advance_ready_queue(None, cx);
             return;
         }
 
+        let mode = self.ports.config().snapshot_config().portable.paste_mode;
+        let copy = mode == cbx_domain::PasteActionMode::CopyOnly;
+        let immediate = copy
+            || (self.queue_release.is_none()
+                && !self.ports.platform.input.are_any_modifiers_held());
         let guard = QueuePasteGuard {
-            target: self.queue_destination(),
+            mode,
+            immediate,
+            target: if copy { None } else { self.queue_destination() },
             head_generation: snapshot.head_generation,
             handoff: self.ports.paste().pending_paste_handoff(),
         };
+        if immediate {
+            self.queue_release = None;
+            self.advance_ready_queue(Some(guard), cx);
+            return;
+        }
         let timing = cbx_platform::PasteTiming::DEFAULT;
         let now = Instant::now();
         let deadline = now + timing.modifier_max_wait;
@@ -260,7 +267,7 @@ impl ShellController {
                 .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
             return None;
         }
-        let outcome = self.advance_ready_queue(true, Some(burst.guard), cx);
+        let outcome = self.advance_ready_queue(Some(burst.guard), cx);
         if let Some(QueueAdvanceOutcome::Advanced { snapshot_after, .. }) = outcome
             && burst.remaining > 1
             && snapshot_after.has_pending_items()
@@ -279,11 +286,10 @@ impl ShellController {
 
     fn advance_ready_queue(
         &mut self,
-        pending: bool,
         expected: Option<QueuePasteGuard>,
         cx: &mut App,
     ) -> Option<QueueAdvanceOutcome> {
-        if pending && self.is_full_panel_visible(cx) {
+        if expected.is_some() && self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
             self.ports.paste().restore_foreground_now();
             let is_favorite = !self.main_window_hidden

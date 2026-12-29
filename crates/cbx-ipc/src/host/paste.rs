@@ -27,9 +27,12 @@ impl PasteHandoff {
     }
 }
 
-/// A deferred queue press must still refer to the same slot, input session and destination.
+/// Bind every occupied queue press before the shell changes focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuePasteGuard {
+    pub mode: cbx_domain::PasteActionMode,
+    /// Only an immediate press can use compositor focus on tokenless platforms.
+    pub immediate: bool,
     pub head_generation: u64,
     pub handoff: PasteHandoff,
     pub target: Option<ForegroundWindowToken>,
@@ -113,7 +116,7 @@ pub trait PastePort: PreviewCopyPort {
     fn paste_queue_snapshot(&self) -> PasteQueueSnapshot;
     /// Drops queued items that no longer exist.
     fn reconcile_paste_queue(&self);
-    /// Pastes the next queued item.
+    /// A missing guard reports an empty press and never spends a later capture.
     fn advance_sequential_paste_queue(
         &self,
         expected: Option<QueuePasteGuard>,

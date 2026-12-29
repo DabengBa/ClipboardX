@@ -119,9 +119,19 @@ impl AppRuntime {
         &self,
         expected: Option<cbx_ipc::host::QueuePasteGuard>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with(expected, |batch| {
+        let Some(guard) = expected else {
+            return Ok(self.report_empty_queue());
+        };
+        self.advance_sequential_paste_queue_with(Some(guard), |batch| {
             self.write_clipboard_batch_checked(batch)
         })
+    }
+
+    fn report_empty_queue(&self) -> QueueAdvanceOutcome {
+        let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
+        self.push_toast(cbx_config::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
+        self.notify_ui(UiEvent::HistoryUpdated);
+        QueueAdvanceOutcome::Empty
     }
 
     pub fn advance_sequential_paste_queue_with(
@@ -160,22 +170,21 @@ impl AppRuntime {
         let cancelled = || {
             self.push_toast(cbx_config::t!("queue.cancelled_toast").into_owned());
             self.notify_ui(UiEvent::HistoryUpdated);
-            ClipboardXError::validation("deferred queue press superseded")
+            ClipboardXError::validation("queue press superseded")
         };
         if expected.is_some_and(|guard| {
             head.map(|(_, generation)| generation) != Some(guard.head_generation)
                 || guard.handoff != origin
-                || cfg.portable.paste_mode != PasteActionMode::AutoPaste
+                || cfg.portable.paste_mode != guard.mode
         }) {
             return Err(cancelled());
         }
         let Some((item_id, _)) = head else {
-            let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
-            self.push_toast(cbx_config::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
-            self.notify_ui(UiEvent::HistoryUpdated);
-            return Ok(QueueAdvanceOutcome::Empty);
+            return Ok(self.report_empty_queue());
         };
-        let token = if !self.platform.window_focus.is_own_process_foreground() {
+        let token = if cfg.portable.paste_mode == PasteActionMode::CopyOnly {
+            None
+        } else if !self.platform.window_focus.is_own_process_foreground() {
             let live_tok = self.platform.window_focus.capture_foreground_window();
             if expected.is_some_and(|guard| guard.target != live_tok) {
                 return Err(cancelled());
@@ -191,11 +200,7 @@ impl AppRuntime {
             {
                 *guard = Some(app_name);
             }
-            if expected.is_some() {
-                live_tok
-            } else {
-                live_tok.or_else(|| self.current_foreground_target())
-            }
+            live_tok
         } else {
             self.current_foreground_target()
         };
@@ -205,12 +210,22 @@ impl AppRuntime {
         let current = || {
             queue().is_ok_and(|q| q.head() == head)
                 && expected.is_none_or(|guard| {
-                    !self.platform.input.are_any_modifiers_held()
-                        && self.snapshot_config().portable.paste_mode == PasteActionMode::AutoPaste
-                        && match guard.target {
-                            Some(target) => self.platform.window_focus.is_foreground_window(target),
-                            None => !self.capabilities().auto_paste,
+                    if self.snapshot_config().portable.paste_mode != guard.mode {
+                        return false;
+                    }
+                    if guard.mode == PasteActionMode::CopyOnly {
+                        return true;
+                    }
+                    if self.platform.input.are_any_modifiers_held() {
+                        return false;
+                    }
+                    match guard.target {
+                        Some(target) => self.platform.window_focus.is_foreground_window(target),
+                        None => {
+                            let caps = self.capabilities();
+                            !caps.auto_paste || (guard.immediate && !caps.foreground_window_capture)
                         }
+                    }
                 })
         };
         if !current() {
@@ -320,6 +335,51 @@ mod tests {
     }
 
     #[test]
+    fn empty_press_cannot_spend_a_new_capture_and_copy_cannot_turn_into_paste()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "late capture", "Editor", 1_700_000_202_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let guard = cbx_ipc::host::QueuePasteGuard {
+                mode: PasteActionMode::CopyOnly,
+                immediate: true,
+                head_generation: rt.paste_queue_snapshot().head_generation,
+                handoff: rt.pending_paste_handoff(),
+                target: None,
+            };
+            assert_eq!(
+                rt.advance_sequential_paste_queue(None)
+                    .expect("empty receipt"),
+                QueueAdvanceOutcome::Empty
+            );
+            assert_eq!(
+                rt.paste_queue_snapshot().head_generation,
+                guard.head_generation
+            );
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::AutoPaste);
+            assert!(
+                rt.advance_sequential_paste_queue_with_ops(
+                    Some(guard),
+                    |_| unreachable!("stale copy wrote clipboard"),
+                    |_, _, _| unreachable!("stale copy sent input"),
+                )
+                .is_err()
+            );
+            assert!(rt.paste_queue_snapshot().has_pending_items());
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
+            let copied = rt.advance_sequential_paste_queue_with_ops(
+                Some(guard),
+                |_| Ok(()),
+                |_, _, _| unreachable!("copy sent input"),
+            );
+            assert!(
+                matches!(copied, Ok(QueueAdvanceOutcome::Completed { item_id, .. }) if item_id == id)
+            );
+        })
+    }
+
+    #[test]
     fn deferred_queue_press_rejects_replaced_batch_and_new_session_before_writing()
     -> Result<(), ClipboardXError> {
         with_queue(|rt| {
@@ -328,6 +388,8 @@ mod tests {
             let id = rt.render_snapshot().clips[0].id;
             rt.enqueue_sequential_paste(vec![id]);
             let mut guard = cbx_ipc::host::QueuePasteGuard {
+                mode: PasteActionMode::AutoPaste,
+                immediate: false,
                 head_generation: rt.paste_queue_snapshot().head_generation,
                 handoff: rt.pending_paste_handoff(),
                 target: None,
@@ -342,6 +404,8 @@ mod tests {
                 assert!(result.is_err());
                 assert!(rt.paste_queue_snapshot().has_pending_items());
             };
+            reject(guard);
+            guard.immediate = true;
             reject(guard);
             guard.head_generation = rt.paste_queue_snapshot().head_generation;
             rt.publish_input_session(guard.handoff.session.wrapping_add(1));

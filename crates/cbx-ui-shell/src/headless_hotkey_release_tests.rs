@@ -280,6 +280,7 @@ mod tests {
             tick(cx);
         }
         assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..3]);
+        assert!(!fake.trace.queue_guard.get().expect("chord guard").immediate);
         assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[3]));
 
         // After the first receipt, every subsequent press must still belong
@@ -355,6 +356,28 @@ mod tests {
         tick(cx);
         assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..1]);
         assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[1]));
+
+        // A callback can arrive after key-up. It still belongs to the observed destination.
+        let generation = fake.trace.queue.borrow().snapshot().head_generation;
+        let handoff = fake.trace.paste_handoff.get();
+        fake.trace.queue_guard.set(None);
+        press(cx);
+        let guard = fake
+            .trace
+            .queue_guard
+            .get()
+            .expect("released press must be bound");
+        assert!(guard.immediate);
+        assert_eq!(guard.mode, cbx_domain::PasteActionMode::AutoPaste);
+        assert_eq!(
+            guard.target,
+            Some(cbx_domain::ForegroundWindowToken(
+                focus.0.load(Ordering::Acquire) as isize,
+            ))
+        );
+        assert_eq!(guard.head_generation, generation);
+        assert_eq!(guard.handoff, handoff);
+        assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..2]);
     }
 
     fn build_shell_with_mock_input(
