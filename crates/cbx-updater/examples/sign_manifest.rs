@@ -20,7 +20,6 @@ use sha2::{Digest, Sha256};
 
 const PLATFORM_ASSETS: &[(&str, &str)] = &[
     ("windows-x86_64", "clipboardx-windows-x86_64-portable.zip"),
-    ("windows-aarch64", "clipboardx-windows-aarch64-portable.zip"),
     ("macos-aarch64", "clipboardx-macos-aarch64.zip"),
     ("macos-x86_64", "clipboardx-macos-x86_64.zip"),
     ("linux-x86_64", "clipboardx-linux-x86_64.AppImage"),
@@ -44,6 +43,64 @@ fn sha256_file_hex(path: &Path) -> Result<(String, u64), Box<dyn Error>> {
     Ok((hex::encode(hasher.finalize()), size_bytes))
 }
 
+type Inventory = BTreeMap<&'static str, (&'static str, String, u64)>;
+
+const INSTALLERS: &[&str] = &[
+    "clipboardx-windows-x86_64-setup.exe",
+    "clipboardx-macos-aarch64.dmg",
+    "clipboardx-macos-x86_64.dmg",
+];
+
+const WINDOWS_ARM: (&str, &str) = ("windows-aarch64", "clipboardx-windows-aarch64-portable.zip");
+
+fn release_inventory(artifacts_dir: &Path) -> Result<Inventory, Box<dyn Error>> {
+    let mut files = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(artifacts_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(format!("not a regular release file: {:?}", entry.file_name()).into());
+        }
+        files.insert(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "invalid filename")?,
+        );
+    }
+    files.remove("SHA256SUMS.txt");
+    let mut sums = BTreeMap::new();
+    for line in fs::read_to_string(artifacts_dir.join("SHA256SUMS.txt"))?.lines() {
+        let (digest, name) = line.split_once("  ").ok_or("malformed checksum line")?;
+        if sums.insert(name.to_owned(), digest.to_owned()).is_some() {
+            return Err(format!("duplicate checksum: {name}").into());
+        }
+    }
+    let mut inventory = BTreeMap::new();
+    let optional = files.contains(WINDOWS_ARM.1).then_some(WINDOWS_ARM);
+    let updates = PLATFORM_ASSETS
+        .iter()
+        .copied()
+        .chain(optional)
+        .map(|(key, file)| (Some(key), file));
+    let installers = INSTALLERS.iter().map(|&file| (None, file));
+    for (key, name) in updates.chain(installers) {
+        if !files.remove(name) {
+            return Err(format!("missing release file: {name}").into());
+        }
+        let (digest, size) = sha256_file_hex(&artifacts_dir.join(name))?;
+        if size == 0 || sums.remove(name).as_ref() != Some(&digest) {
+            return Err(format!("empty or mismatched release file: {name}").into());
+        }
+        if let Some(key) = key {
+            inventory.insert(key, (name, digest, size));
+        }
+    }
+    if !files.is_empty() || !sums.is_empty() {
+        return Err("unexpected release files or checksums".into());
+    }
+    Ok(inventory)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
@@ -62,6 +119,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("ClipboardX {tag}"));
 
+    let inventory = release_inventory(artifacts_dir)?;
     let key_hex = env::var("CLIPBOARDX_RELEASE_SIGNING_KEY")?;
     let seed_bytes = hex::decode(key_hex.trim())?;
     let seed_array: [u8; 32] = seed_bytes
@@ -77,29 +135,46 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let version = tag.trim_start_matches(['v', 'V']).to_owned();
-    let lower_ver = version.to_ascii_lowercase();
-    let channel =
-        if lower_ver.contains("-beta") || lower_ver.contains("-rc") || lower_ver.contains("-alpha")
-        {
-            UpdateChannel::Beta
-        } else {
-            UpdateChannel::Stable
-        };
+    let manifest = sign_release(tag, repo, published_at, notes, inventory, &signing_key)?;
+    let out_path = artifacts_dir.join(RELEASE_MANIFEST_ASSET_NAME);
+    let json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(&out_path, json)?;
+    println!("Signed update manifest generated at {}", out_path.display());
+    Ok(())
+}
+
+fn sign_release(
+    tag: &str,
+    repo: &str,
+    published_at: String,
+    notes: String,
+    inventory: Inventory,
+    signing_key: &SigningKey,
+) -> Result<SignedUpdateManifest, Box<dyn Error>> {
+    let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+    let version = tag
+        .strip_prefix('v')
+        .ok_or("expected a v-prefixed release tag")?
+        .to_owned();
+    let channel = if tag.contains('-') {
+        UpdateChannel::Beta
+    } else {
+        UpdateChannel::Stable
+    };
+    if version.starts_with(['v', 'V'])
+        || !cbx_updater::version_matches_update_channel(&version, channel)
+    {
+        return Err("release version is not accepted by the updater".into());
+    }
 
     let mut assets = BTreeMap::new();
-    for (platform_key, filename) in PLATFORM_ASSETS {
-        let asset_path = artifacts_dir.join(filename);
-        if !asset_path.is_file() {
-            continue;
-        }
-        let (sha256_hex, size_bytes) = sha256_file_hex(&asset_path)?;
+    for (platform_key, (filename, sha256_hex, size_bytes)) in inventory {
         let signing_msg = canonical_asset_signing_bytes(&version, platform_key, &sha256_hex);
         let signature_hex = hex::encode(signing_key.sign(&signing_msg).to_bytes());
-        verify_ed25519_hex(DEFAULT_RELEASE_PUBLIC_KEY_HEX, &signing_msg, &signature_hex)?;
+        verify_ed25519_hex(&public_key, &signing_msg, &signature_hex)?;
 
         assets.insert(
-            (*platform_key).to_owned(),
+            platform_key.to_owned(),
             ManifestAsset {
                 url: format!("https://github.com/{repo}/releases/download/{tag}/{filename}"),
                 sha256_hex,
@@ -107,14 +182,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 size_bytes,
             },
         );
-    }
-
-    if assets.is_empty() {
-        return Err(format!(
-            "no supported assets found under {}",
-            artifacts_dir.display()
-        )
-        .into());
     }
 
     let mut manifest = SignedUpdateManifest {
@@ -128,12 +195,155 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let manifest_msg = canonical_manifest_signing_bytes(&manifest);
     let manifest_sig = hex::encode(signing_key.sign(&manifest_msg).to_bytes());
-    verify_ed25519_hex(DEFAULT_RELEASE_PUBLIC_KEY_HEX, &manifest_msg, &manifest_sig)?;
+    verify_ed25519_hex(&public_key, &manifest_msg, &manifest_sig)?;
     manifest.manifest_signature_hex = Some(manifest_sig);
 
-    let out_path = artifacts_dir.join(RELEASE_MANIFEST_ASSET_NAME);
-    let json = serde_json::to_string_pretty(&manifest)?;
-    fs::write(&out_path, json)?;
-    println!("Signed update manifest generated at {}", out_path.display());
-    Ok(())
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_requires_every_package_and_matching_checksums() -> Result<(), Box<dyn Error>> {
+        let root = env::temp_dir().join(format!("cbx-release-{}", rand::random::<u64>()));
+        fs::create_dir(&root)?;
+        let result = std::panic::catch_unwind(|| exercise_inventory(&root));
+        fs::remove_dir_all(root)?;
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn signed_channels_and_platforms_match_the_publisher() -> Result<(), Box<dyn Error>> {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let public_key = hex::encode(key.verifying_key().to_bytes());
+        for invalid in ["vbad", "vv1.2.3", "v1.2.3-preview..1"] {
+            assert!(
+                sign_release(
+                    invalid,
+                    "fixture/clipboardx",
+                    String::new(),
+                    String::new(),
+                    Inventory::new(),
+                    &key
+                )
+                .is_err()
+            );
+        }
+        for tag in ["v1.2.3", "v1.2.3-rc.1", "v1.2.3-preview.1"] {
+            let inventory = PLATFORM_ASSETS
+                .iter()
+                .map(|&(platform, name)| {
+                    (
+                        platform,
+                        (
+                            name,
+                            hex::encode(Sha256::digest(name.as_bytes())),
+                            name.len() as u64,
+                        ),
+                    )
+                })
+                .collect();
+            let mut manifest = sign_release(
+                tag,
+                "fixture/clipboardx",
+                "2026-01-01T00:00:00Z".into(),
+                "fixture".into(),
+                inventory,
+                &key,
+            )?;
+            let json = serde_json::to_string(&manifest)?;
+            for &(platform, name) in PLATFORM_ASSETS {
+                let client = cbx_updater::GitHubUpdateClient::new("1.0.0")
+                    .with_platform_key(platform)
+                    .with_public_key_hex(&public_key);
+                let stable = client.evaluate_manifest_json(&json, UpdateChannel::Stable)?;
+                assert_eq!(stable.is_some(), !tag.contains('-'), "{tag} {platform}");
+                let release = client
+                    .evaluate_manifest_json(&json, UpdateChannel::Beta)?
+                    .ok_or("missing asset")?;
+                assert_eq!(
+                    release.download_url,
+                    format!("https://github.com/fixture/clipboardx/releases/download/{tag}/{name}")
+                );
+                assert_eq!(
+                    release.sha256_hex,
+                    hex::encode(Sha256::digest(name.as_bytes()))
+                );
+            }
+            manifest.notes.push('!');
+            let client =
+                cbx_updater::GitHubUpdateClient::new("1.0.0").with_public_key_hex(&public_key);
+            assert!(
+                client
+                    .evaluate_manifest_json(&serde_json::to_string(&manifest)?, UpdateChannel::Beta)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    fn exercise_inventory(root: &Path) -> Result<(), Box<dyn Error>> {
+        let required = [
+            "clipboardx-windows-x86_64-portable.zip",
+            "clipboardx-windows-x86_64-setup.exe",
+            "clipboardx-macos-aarch64.zip",
+            "clipboardx-macos-aarch64.dmg",
+            "clipboardx-macos-x86_64.zip",
+            "clipboardx-macos-x86_64.dmg",
+            "clipboardx-linux-x86_64.AppImage",
+            "clipboardx-linux-x86_64.tar.gz",
+            "clipboardx-linux-aarch64.AppImage",
+            "clipboardx-linux-aarch64.tar.gz",
+        ];
+        let checksums = root.join("SHA256SUMS.txt");
+        let mut sums = String::new();
+        for name in required {
+            let path = root.join(name);
+            fs::write(&path, name)?;
+            sums.push_str(&format!("{}  {name}\n", sha256_file_hex(&path)?.0));
+        }
+        fs::write(&checksums, &sums)?;
+        let assets = release_inventory(root)?;
+        assert_eq!(assets.len(), 7);
+        for name in required {
+            let path = root.join(name);
+            let valid_sum = sha256_file_hex(&path)?.0;
+            fs::remove_file(&path)?;
+            assert!(release_inventory(root).is_err(), "accepted missing {name}");
+            fs::write(&path, [])?;
+            let empty_sum = sha256_file_hex(&path)?.0;
+            fs::write(&checksums, sums.replace(&valid_sum, &empty_sum))?;
+            assert!(release_inventory(root).is_err(), "accepted empty {name}");
+            fs::write(&checksums, &sums)?;
+            fs::write(&path, "changed")?;
+            assert!(release_inventory(root).is_err(), "accepted modified {name}");
+            fs::write(&path, name)?;
+        }
+        fs::write(&checksums, format!("{sums}{sums}"))?;
+        assert!(release_inventory(root).is_err());
+        fs::write(
+            &checksums,
+            sums.lines().skip(1).collect::<Vec<_>>().join("\n"),
+        )?;
+        assert!(release_inventory(root).is_err());
+        fs::write(&checksums, &sums)?;
+        let optional = root.join(WINDOWS_ARM.1);
+        fs::write(&optional, b"arm")?;
+        assert!(release_inventory(root).is_err());
+        let extra = format!("{}  {}\n", sha256_file_hex(&optional)?.0, WINDOWS_ARM.1);
+        fs::write(&checksums, format!("{sums}{extra}"))?;
+        assert_eq!(release_inventory(root)?.len(), 8);
+        fs::remove_file(optional)?;
+        assert!(release_inventory(root).is_err());
+        fs::write(&checksums, sums)?;
+        fs::write(root.join("stale.zip"), b"old")?;
+        assert!(release_inventory(root).is_err());
+        Ok(())
+    }
 }

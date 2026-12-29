@@ -354,6 +354,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
           merge-multiple: true
 
@@ -407,6 +408,7 @@ jobs:
           make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           body_path: release_notes.md
           generate_release_notes: false
+          fail_on_unmatched_files: true
           files: artifacts/*
 
       - name: Update Homebrew Cask

@@ -28,3 +28,7 @@ zip.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 rand.workspace = true
+
+[[example]]
+name = "sign_manifest"
+test = true
