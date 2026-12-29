@@ -228,6 +228,8 @@ pub enum SearchFocusTrigger {
     ExplicitPointerClick,
     /// User explicitly pressed `Ctrl+F` (or `Cmd+F` on macOS).
     ExplicitShortcut,
+    /// A printable character routed through the summon-key repeat guard.
+    TypedCharacter,
     /// Panel initialized, summoned via global hotkey, expanded from capsule, or returned from Settings.
     PanelSummonOrRestore,
     /// Global summon hotkey was physically released.
@@ -238,19 +240,16 @@ pub enum SearchFocusTrigger {
 
 /// Decides whether the search text input is allowed to claim keyboard focus for `trigger`.
 ///
-/// Search focus is strictly opt-in: only an explicit pointer click on the search slot or an
-/// explicit `Ctrl/Cmd+F` shortcut focuses the text input; every automatic summon, restore,
-/// hotkey release, or submodal exit keeps focus on the panel root handle so no unwanted caret
-/// blinks and hover-expanded panels never lock open unexpectedly.
-pub const fn should_focus_search_input(
-    trigger: SearchFocusTrigger,
-    arbiter_allows_focus: bool,
-) -> bool {
-    arbiter_allows_focus
-        && matches!(
-            trigger,
-            SearchFocusTrigger::ExplicitPointerClick | SearchFocusTrigger::ExplicitShortcut
-        )
+/// A late summon-key release may block repeated characters but never a deliberate
+/// search command. Automatic visibility changes always keep focus on the panel root.
+pub const fn should_focus_search_input(trigger: SearchFocusTrigger, allow_typing: bool) -> bool {
+    match trigger {
+        SearchFocusTrigger::ExplicitPointerClick | SearchFocusTrigger::ExplicitShortcut => true,
+        SearchFocusTrigger::TypedCharacter => allow_typing,
+        SearchFocusTrigger::PanelSummonOrRestore
+        | SearchFocusTrigger::HotkeyPhysicalRelease
+        | SearchFocusTrigger::SubmodalDismissed => false,
+    }
 }
 
 /// Inputs deciding whether a capsule hover-expanded panel has been explicitly locked open by the

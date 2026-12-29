@@ -876,7 +876,7 @@ impl HistoryPanel {
     }
 
     /// Transfers keyboard focus according to [`should_focus_search_input`]: focuses the search
-    /// input strictly on explicit pointer click or `Ctrl/Cmd+F`, and keeps focus on the panel
+    /// input for explicit user actions and accepted text, and keeps focus on the panel
     /// root handle for every automatic summon, restore, hotkey release, or submodal dismissal.
     pub fn focus_for_trigger(
         &self,
@@ -891,10 +891,9 @@ impl HistoryPanel {
         }
     }
 
-    /// Like [`Self::focus_for_trigger`] for an explicit shortcut, without requesting active
-    /// input: used for keys the passive hook routes into the panel.
+    /// Keep literal passive typing subject to the summon-key guard without activating the OS window.
     pub fn focus_search_in_place(&self, window: &mut Window, cx: &mut App) {
-        if should_focus_search_input(SearchFocusTrigger::ExplicitShortcut, allows_search_focus()) {
+        if should_focus_search_input(SearchFocusTrigger::TypedCharacter, allows_search_focus()) {
             focus_text_input_in_place(&self.search_input, window, cx);
         } else {
             focus_raw_handle(&self.focus_handle, window, cx);

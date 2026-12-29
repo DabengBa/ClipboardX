@@ -177,6 +177,10 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
         self.engine.reset_latched_state();
     }
 
+    fn on_text_handoff_started(&mut self) {
+        push_passive_overlay_key(PassivePanelKeyEvent::TextInputHandoff);
+    }
+
     fn on_text_handoff_settled(&mut self) {
         push_passive_overlay_key(PassivePanelKeyEvent::TextInputSettled);
     }
@@ -241,12 +245,10 @@ impl RuntimeHookHandler {
                 action.suppress = false;
             }
             KeyText::DeadKey => {
-                push_passive_overlay_key(PassivePanelKeyEvent::TextInputHandoff);
                 action.text_handoff = Some(TextHandoffRequest { wanted: None });
             }
             KeyText::Text(chars) => {
                 if requires_native_text_input(target.cjk, target.ime) {
-                    push_passive_overlay_key(PassivePanelKeyEvent::TextInputHandoff);
                     action.text_handoff = Some(TextHandoffRequest { wanted: target.ime });
                 } else {
                     self.engine.latch_swallowed(text.vk);

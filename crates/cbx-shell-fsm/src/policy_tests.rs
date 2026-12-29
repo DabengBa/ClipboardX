@@ -194,11 +194,11 @@ fn counterexample_search_focus_rejects_panel_summon_hotkey_release_and_submodal_
         SearchFocusTrigger::ExplicitShortcut,
         true
     ));
-    assert!(!should_focus_search_input(
+    assert!(should_focus_search_input(
         SearchFocusTrigger::ExplicitPointerClick,
         false
     ));
-    assert!(!should_focus_search_input(
+    assert!(should_focus_search_input(
         SearchFocusTrigger::ExplicitShortcut,
         false
     ));
@@ -235,6 +235,7 @@ fn property_hover_expand_lock_and_search_focus_gate_invariants() {
     let triggers = [
         SearchFocusTrigger::ExplicitPointerClick,
         SearchFocusTrigger::ExplicitShortcut,
+        SearchFocusTrigger::TypedCharacter,
         SearchFocusTrigger::PanelSummonOrRestore,
         SearchFocusTrigger::HotkeyPhysicalRelease,
         SearchFocusTrigger::SubmodalDismissed,
@@ -246,7 +247,10 @@ fn property_hover_expand_lock_and_search_focus_gate_invariants() {
                 trigger,
                 SearchFocusTrigger::ExplicitPointerClick | SearchFocusTrigger::ExplicitShortcut
             );
-            assert_eq!(got, arbiter_ok && is_explicit);
+            assert_eq!(
+                got,
+                is_explicit || (arbiter_ok && trigger == SearchFocusTrigger::TypedCharacter)
+            );
         }
     }
 

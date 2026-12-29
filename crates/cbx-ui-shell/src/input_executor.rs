@@ -178,12 +178,26 @@ impl ShellController {
     /// The activation request ran: report focus or a refused activation to the session.
     pub(crate) fn on_activation_settled(&mut self, session: SessionId, cx: &mut App) {
         self.drain_passive_overlay_keys(cx);
+        self.probe_activation(session, cx);
+    }
+
+    fn probe_activation(&mut self, session: SessionId, cx: &mut App) {
         if !self.input.admits(session)
             || !matches!(self.input.phase(), InputPhase::Activating { .. })
         {
             return;
         }
         let gained = self.current_panel_owns_focus(cx);
+        // A native activation can precede the toolkit focus event. Recheck once on
+        // settlement, including the literal fallback when the hook times out.
+        if !gained
+            && self.input.awaiting_editor_focus()
+            && cbx_ui_core::platform_bridge::static_capabilities().strict_os_foreground_focus
+            && self.ports.platform.window_focus.is_own_process_foreground()
+        {
+            self.deferred_editor_probe = Some(session);
+            return;
+        }
         let event = if gained {
             InputEvent::OwnFocus {
                 session,
@@ -265,7 +279,11 @@ impl ShellController {
                 continue;
             }
             let session = self.input.current_session();
+            let settled = key == PassivePanelKeyEvent::TextInputSettled;
             self.run_input(InputEvent::PassiveKey { session, key }, cx);
+            if settled && self.deferred_editor_probe.take() == Some(session) {
+                self.probe_activation(session, cx);
+            }
         }
         if take_active_input_promotion_request() {
             self.run_input(InputEvent::Promote, cx);
@@ -406,6 +424,7 @@ impl ShellController {
     /// Activates the panel window; when it already holds focus the confirmation is immediate.
     fn request_panel_activation(&mut self, session: SessionId, cx: &mut App) -> Option<InputEvent> {
         self.ports.control.trigger_mark_interacted();
+        self.deferred_editor_probe = None;
         self.awaiting_initial_focus = false;
         self.queue_focus(FocusInput::ActivationRequested);
 

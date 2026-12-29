@@ -266,6 +266,7 @@ pub struct ShellController {
     /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
     pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,
+    pub(crate) deferred_editor_probe: Option<cbx_shell_fsm::SessionId>,
     pub(crate) input: InputSession,
     /// Maps an in-flight asynchronous capsule expand `geom_token` to the session it belongs to.
     pub(crate) pending_capsule_expand: Option<(u64, cbx_shell_fsm::SessionId)>,

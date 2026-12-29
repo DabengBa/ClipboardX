@@ -261,6 +261,14 @@ impl InputSession {
         self.capture_armed
     }
 
+    /// Native input may be waiting for the first toolkit focus notification.
+    pub const fn awaiting_editor_focus(&self) -> bool {
+        matches!(self.phase, InputPhase::Activating { .. })
+            && self.capture_armed
+            && self.handoff_pending
+            && !self.focus_confirmed
+    }
+
     /// Whether an effect minted under `session` may still run.
     pub const fn admits(&self, session: SessionId) -> bool {
         session != 0 && session == self.session

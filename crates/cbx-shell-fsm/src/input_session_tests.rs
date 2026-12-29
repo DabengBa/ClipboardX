@@ -688,3 +688,30 @@ fn loss_at_activation_settlement_releases_capture_during_ime_transfer() {
         assert_eq!(s.phase(), InputPhase::Editing { session });
     }
 }
+
+#[test]
+fn only_an_unconfirmed_live_handoff_can_delay_activation_failure() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = s.step(InputEvent::Promote);
+    assert!(!s.awaiting_editor_focus());
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    assert!(s.awaiting_editor_focus());
+    let _ = focus(&mut s);
+    assert!(!s.awaiting_editor_focus());
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    assert_eq!(s.phase(), InputPhase::Editing { session });
+    for terminal in [InputEvent::Hide, InputEvent::ActivationFailed { session }] {
+        let mut s = shown_passive();
+        let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        assert!(s.awaiting_editor_focus());
+        let _ = s.step(terminal);
+        assert!(!s.awaiting_editor_focus());
+    }
+    let mut s = shown_passive();
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    assert!(!s.awaiting_editor_focus());
+    let _ = s.step(InputEvent::ActivationFailed { session });
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+}

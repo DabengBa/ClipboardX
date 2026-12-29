@@ -373,6 +373,8 @@ pub(crate) struct LowLevelHookAction {
 pub(crate) trait LowLevelKeyHandler: Send + 'static {
     fn on_key(&mut self, input: RawKeyInput) -> LowLevelHookAction;
     fn on_power_resume(&mut self) {}
+    /// Notify the panel only after the gate owns the first key.
+    fn on_text_handoff_started(&mut self) {}
     /// Every key held for a text-input hand-off reached the panel.
     fn on_text_handoff_settled(&mut self) {}
     /// The hand-off was released without the panel taking focus; `held` are the keys it held,
@@ -847,7 +849,7 @@ unsafe extern "system" fn power_watcher_wndproc(
         set_raw_keyboard_watch(hwnd, wparam.0 != 0);
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_DRAIN {
-        match handoff::drain(wparam.0) {
+        match handoff::drain(wparam.0, lparam.0 as usize) {
             handoff::HandoffOutcome::None => {}
             handoff::HandoffOutcome::Settled => {
                 with_hook_handler(|handler| handler.on_text_handoff_settled());
@@ -871,6 +873,7 @@ unsafe extern "system" fn power_watcher_wndproc(
             for key in rest {
                 let _ = handoff::route_real_key(*key);
             }
+            handoff::request_editor_paint();
         }
         return LRESULT(0);
     } else if msg == WM_TIMER && wparam.0 == handoff::HANDOFF_LIVENESS_TIMER_ID {
@@ -1022,6 +1025,7 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
             if let Some(act) = action {
                 if let Some(request) = act.text_handoff {
                     handoff::begin(held, request.wanted);
+                    with_hook_handler(|handler| handler.on_text_handoff_started());
                     return LRESULT(1);
                 }
                 if act.send_win_mask {
@@ -1239,7 +1243,7 @@ mod handoff;
 pub(crate) use handoff::{
     CLIPBOARDX_REPLAY_EXTRA_INFO, check_panel_text_ready,
     request_abort as request_text_handoff_abort, request_reset as request_text_handoff_reset,
-    request_typed_key_handoff,
+    request_typed_key_handoff, waiting_for_panel,
 };
 
 #[path = "kbd_hook_keymap.rs"]

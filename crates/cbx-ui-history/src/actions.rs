@@ -1005,7 +1005,7 @@ impl HistoryPanel {
     /// text field, the platform may take the key over so the search box's input method
     /// composes it; otherwise the character is inserted literally and the filter runs at once.
     pub fn type_search_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
+        self.focus_for_trigger(SearchFocusTrigger::TypedCharacter, window, cx);
         if window.is_window_active() && self.ports.desktop().hand_off_typed_char(ch) {
             return;
         }
@@ -1052,7 +1052,8 @@ impl HistoryPanel {
     /// Focuses the search box ahead of a text-input hand-off; the input session activates the
     /// window itself.
     pub fn focus_search_for_typing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.focus_search_in_place(window, cx);
+        // The hook already accepted this key. The session owns OS activation.
+        super::focus_text_input_in_place(&self.search_input, window, cx);
     }
 }
 

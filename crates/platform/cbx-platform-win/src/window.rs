@@ -105,7 +105,9 @@ mod frame {
     };
     use windows::core::PCWSTR;
 
-    use crate::ffi::kbd_hook::{check_panel_text_ready, request_text_handoff_abort};
+    use crate::ffi::kbd_hook::{
+        check_panel_text_ready, request_text_handoff_abort, waiting_for_panel,
+    };
 
     use crate::ffi::layered_curtain;
     use crate::ffi::win32_hwnd::{
@@ -339,10 +341,10 @@ mod frame {
         }
         // SAFETY: Forwards the message to the original toolkit `WNDPROC` and retires on `WM_NCDESTROY`.
         let result = unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) };
-        if completes_text_input_readiness(msg, wparam.0) {
-            // The toolkit has handled focus, activation, paint (where it attaches the input
-            // method to a focused text field) or an input-method state change.
+        if msg == WM_PAINT {
             check_panel_text_ready(hwnd);
+        } else if affects_text_input(msg, wparam.0) {
+            request_input_paint(hwnd);
         }
         result
     }
@@ -350,10 +352,19 @@ mod frame {
     const IMN_SETCONVERSIONMODE: usize = 0x0006;
     const IMN_SETOPENSTATUS: usize = 0x0008;
 
-    /// Messages after which the panel may have become ready for a pending text hand-off.
-    const fn completes_text_input_readiness(msg: u32, wparam: usize) -> bool {
+    fn request_input_paint(hwnd: HWND) {
+        if waiting_for_panel() {
+            // SAFETY: Only invalidate the panel. Let toolkit focus updates
+            // finish before the queued paint publishes an input context.
+            unsafe {
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE);
+            }
+        }
+    }
+
+    const fn affects_text_input(msg: u32, wparam: usize) -> bool {
         match msg {
-            WM_SETFOCUS | WM_ACTIVATE | WM_PAINT => true,
+            WM_SETFOCUS | WM_ACTIVATE => true,
             WM_IME_NOTIFY => matches!(wparam, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS),
             _ => false,
         }
@@ -751,7 +762,7 @@ mod frame {
         // treats ClipboardX as a background process; `force_foreground_window` first makes it the
         // source of the latest input event.
         if force_foreground_window(hwnd) {
-            check_panel_text_ready(hwnd);
+            request_input_paint(hwnd);
         } else {
             request_text_handoff_abort();
         }
