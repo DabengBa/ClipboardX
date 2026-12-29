@@ -1236,7 +1236,7 @@ use inject::recovery_inputs_after_partial_send;
 #[cfg(test)]
 use inject::{build_key_tap_inputs, build_paste_inputs_for_state, build_win_menu_mask_inputs};
 use inject::{ensure_win_menu_mask_worker, schedule_win_menu_mask};
-pub(crate) use inject::{send_native_key_tap, send_native_paste_chord};
+pub(crate) use inject::{sample_held_modifier_keys, send_native_key_tap, send_native_paste_chord};
 
 #[path = "kbd_hook_handoff.rs"]
 mod handoff;

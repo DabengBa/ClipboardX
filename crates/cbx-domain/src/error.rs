@@ -43,6 +43,7 @@ pub enum ErrorCode {
     ElevatedTargetBlocked,
     SecureInputBlocked,
     AccessibilityPermissionDenied,
+    ModifiersHeld,
     ArchiveBadPassphrase,
 }
 
@@ -81,6 +82,7 @@ impl ErrorCode {
             Self::ElevatedTargetBlocked => "platform.elevated_target_blocked",
             Self::SecureInputBlocked => "platform.secure_input_blocked",
             Self::AccessibilityPermissionDenied => "platform.accessibility_permission_denied",
+            Self::ModifiersHeld => "platform.modifiers_held",
             Self::ArchiveBadPassphrase => "archive.bad_passphrase",
         }
     }
@@ -294,6 +296,9 @@ pub enum PlatformError {
     #[error("OS Accessibility permission denied; copied to clipboard without simulated paste")]
     AccessibilityPermissionDenied,
 
+    #[error("paste cancelled while modifier keys are still held; copied to clipboard")]
+    ModifiersHeld,
+
     #[error("operation unsupported in current desktop session: {0}")]
     Unsupported(ErrorDetail),
 }
@@ -339,6 +344,7 @@ impl PlatformError {
             Self::ElevatedTargetBlocked => ErrorCode::ElevatedTargetBlocked,
             Self::SecureInputBlocked => ErrorCode::SecureInputBlocked,
             Self::AccessibilityPermissionDenied => ErrorCode::AccessibilityPermissionDenied,
+            Self::ModifiersHeld => ErrorCode::ModifiersHeld,
             Self::Unsupported(_) => ErrorCode::Unsupported,
         }
     }

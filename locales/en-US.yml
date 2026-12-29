@@ -261,6 +261,7 @@ toast:
   pin_sticker_queue_full: "Too many desktop stickers are opening. Try again in a moment."
   ignore_next_copy_armed: "One-shot privacy bypass armed: your next copy will not be recorded"
   paste_elevated_blocked: "Target window is elevated (Admin); copied to clipboard, press Ctrl+V manually"
+  paste_modifiers_held: "Modifier keys are still held; copied to clipboard, release keys and paste manually"
   paste_not_confirmed: "Automatic paste was not confirmed. Check the destination before trying again."
   paste_secure_input_blocked: "OS Secure Input mode is active; copied to clipboard, paste manually"
   paste_accessibility_denied: "Accessibility permission required; copied to clipboard — re-enable in System Settings → Privacy & Security → Accessibility"

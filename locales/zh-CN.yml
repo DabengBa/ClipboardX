@@ -261,6 +261,7 @@ toast:
   pin_sticker_queue_full: "正在打开的桌面贴纸过多，请稍后重试。"
   ignore_next_copy_armed: "已启用隐私单次跳过：下一次复制不会写入历史"
   paste_elevated_blocked: "目标为管理员权限窗口，已写入剪贴板，请手动 Ctrl+V 粘贴"
+  paste_modifiers_held: "检测到修饰键仍处于按下状态，已写入剪贴板，请松开按键后手动粘贴"
   paste_not_confirmed: "未能确认自动粘贴结果，请先检查目标内容，避免重复粘贴。"
   paste_secure_input_blocked: "系统处于安全密码输入模式，已写入剪贴板，请手动粘贴"
   paste_accessibility_denied: "未授予辅助功能权限，已写入剪贴板；请到系统设置 → 隐私与安全性 → 辅助功能重新授权"

@@ -355,6 +355,9 @@ impl ConfigPersister {
 /// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
 pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
     match err {
+        PlatformError::ModifiersHeld => {
+            Some(cbx_config::t!("toast.paste_modifiers_held").into_owned())
+        }
         PlatformError::InputSimulation(_) => {
             Some(cbx_config::t!("toast.paste_not_confirmed").into_owned())
         }
@@ -597,7 +600,19 @@ mod tests {
         let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
         assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));
         let blocked = PlatformError::input_simulation("synthetic");
-        assert!(toast_message_for_platform_error(&blocked).is_some_and(|s| s.contains("目标")));
+        let not_confirmed_zh = toast_message_for_platform_error(&blocked);
+        assert!(
+            not_confirmed_zh
+                .as_deref()
+                .is_some_and(|s| s.contains("目标"))
+        );
+        let mods_zh = toast_message_for_platform_error(&PlatformError::ModifiersHeld);
+        assert!(
+            mods_zh
+                .as_deref()
+                .is_some_and(|s| s.contains("修饰键") && !s.contains("避免重复"))
+        );
+        assert_ne!(mods_zh, not_confirmed_zh);
         let secure_zh = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
         assert!(secure_zh.as_deref().is_some_and(|s| s.contains("安全")));
         let ax_zh = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
@@ -610,9 +625,19 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.to_ascii_lowercase().contains("elevated"))
         );
+        let not_confirmed_en = toast_message_for_platform_error(&blocked);
         assert!(
-            toast_message_for_platform_error(&blocked).is_some_and(|s| s.contains("destination"))
+            not_confirmed_en
+                .as_deref()
+                .is_some_and(|s| s.contains("destination"))
         );
+        let mods_en = toast_message_for_platform_error(&PlatformError::ModifiersHeld);
+        assert!(
+            mods_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("modifier"))
+        );
+        assert_ne!(mods_en, not_confirmed_en);
         let secure_en = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
         assert!(
             secure_en

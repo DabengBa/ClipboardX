@@ -80,6 +80,25 @@ pub struct ChordKeyStep {
     pub press: bool,
 }
 
+/// Returns `true` when `held` contains any physical modifier that conflicts with `shortcut`
+/// on Ctrl-based desktop platforms (`Windows` / `Linux X11`):
+/// - `PrimaryV` (`Ctrl+V`): holding `Ctrl` alone has zero conflict; holding `Shift`, `Alt`,
+///   or `Meta` conflicts.
+/// - `CtrlShiftV` (`Ctrl+Shift+V`): holding `Ctrl` and/or `Shift` has zero conflict; holding
+///   `Alt` or `Meta` conflicts.
+pub const fn has_conflicting_paste_modifiers(
+    shortcut: PasteShortcut,
+    held: HeldModifierKeys,
+) -> bool {
+    if held.any_alt() || held.any_meta() {
+        return true;
+    }
+    match shortcut {
+        PasteShortcut::PrimaryV => held.any_shift(),
+        PasteShortcut::CtrlShiftV => false,
+    }
+}
+
 /// Plans an atomic modifier-preserving key sequence for `shortcut` given the currently `held`
 /// physical modifier keys:
 ///
@@ -180,6 +199,70 @@ mod tests {
             ChordKey::LeftMeta => state.left_meta = step.press,
             ChordKey::RightMeta => state.right_meta = step.press,
             ChordKey::KeyV => {}
+        }
+    }
+
+    #[test]
+    fn counterexample_ctrl_only_has_zero_conflict_for_primary_paste_while_alt_shift_meta_conflict()
+    {
+        let ctrl_only = HeldModifierKeys {
+            left_ctrl: true,
+            ..HeldModifierKeys::default()
+        };
+        assert!(!has_conflicting_paste_modifiers(
+            PasteShortcut::PrimaryV,
+            ctrl_only
+        ));
+        assert!(!has_conflicting_paste_modifiers(
+            PasteShortcut::CtrlShiftV,
+            ctrl_only
+        ));
+
+        let ctrl_shift = HeldModifierKeys {
+            left_ctrl: true,
+            left_shift: true,
+            ..HeldModifierKeys::default()
+        };
+        assert!(has_conflicting_paste_modifiers(
+            PasteShortcut::PrimaryV,
+            ctrl_shift
+        ));
+        assert!(!has_conflicting_paste_modifiers(
+            PasteShortcut::CtrlShiftV,
+            ctrl_shift
+        ));
+
+        let alt_only = HeldModifierKeys {
+            left_alt: true,
+            ..HeldModifierKeys::default()
+        };
+        assert!(has_conflicting_paste_modifiers(
+            PasteShortcut::PrimaryV,
+            alt_only
+        ));
+        assert!(has_conflicting_paste_modifiers(
+            PasteShortcut::CtrlShiftV,
+            alt_only
+        ));
+    }
+
+    #[test]
+    fn property_conflict_predicate_matches_whether_planner_temporarily_releases_any_key() {
+        for mask in 0u8..=u8::MAX {
+            let held = HeldModifierKeys::from_mask(mask);
+            for shortcut in [PasteShortcut::PrimaryV, PasteShortcut::CtrlShiftV] {
+                let steps = plan_modifier_aware_paste_steps(shortcut, held);
+                let v_pos = steps
+                    .iter()
+                    .position(|s| s.key == ChordKey::KeyV && s.press)
+                    .unwrap_or(0);
+                let released_before_v = steps[..v_pos].iter().any(|s| !s.press);
+                assert_eq!(
+                    has_conflicting_paste_modifiers(shortcut, held),
+                    released_before_v,
+                    "mask={mask:#010b} shortcut={shortcut:?}"
+                );
+            }
         }
     }
 

@@ -166,7 +166,7 @@ fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     make_keyboard_input_with_flags(vk, key_up, false)
 }
 
-fn sample_held_modifier_keys() -> HeldModifierKeys {
+pub(crate) fn sample_held_modifier_keys() -> HeldModifierKeys {
     HeldModifierKeys {
         left_ctrl: is_vk_down(i32::from(VK_LCONTROL.0)),
         right_ctrl: is_vk_down(i32::from(VK_RCONTROL.0)),

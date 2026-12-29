@@ -52,7 +52,9 @@ mod sim {
         VK_XBUTTON1, VK_XBUTTON2,
     };
 
-    pub(super) use crate::ffi::kbd_hook::{send_native_key_tap, send_native_paste_chord};
+    pub(super) use crate::ffi::kbd_hook::{
+        sample_held_modifier_keys, send_native_key_tap, send_native_paste_chord,
+    };
     use crate::ffi::win32_hwnd::is_vk_down;
 
     /// Hands `ch`, already received by the focused panel without an input method, to the
@@ -111,6 +113,12 @@ mod sim {
         ]
         .into_iter()
         .any(is_vk_down)
+    }
+
+    pub(super) fn has_conflicting_modifiers_held(
+        shortcut: cbx_platform_shared::PasteShortcut,
+    ) -> bool {
+        cbx_platform_shared::has_conflicting_paste_modifiers(shortcut, sample_held_modifier_keys())
     }
 
     fn is_modifier_held_with<F>(hotkey_spec: &str, is_down: F) -> bool
@@ -232,6 +240,14 @@ impl InputBackend for WinInputBackend {
 
     fn are_any_modifiers_held(&self) -> bool {
         sim::are_any_modifiers_held()
+    }
+
+    fn supports_modifier_aware_paste(&self) -> bool {
+        true
+    }
+
+    fn has_conflicting_modifiers_held(&self, shortcut: PasteShortcut) -> bool {
+        sim::has_conflicting_modifiers_held(shortcut)
     }
 
     fn is_left_mouse_button_down(&self) -> bool {

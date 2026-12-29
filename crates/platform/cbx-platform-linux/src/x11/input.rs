@@ -310,6 +310,31 @@ mod imp {
         .unwrap_or(false)
     }
 
+    pub(super) fn supports_modifier_aware_paste() -> bool {
+        !should_use_linux_wayland_backends_from_process()
+    }
+
+    pub(super) fn has_conflicting_modifiers_held(shortcut: PasteShortcut) -> bool {
+        if should_use_linux_wayland_backends_from_process() {
+            return are_any_modifiers_held();
+        }
+        with_x11(|conn| {
+            let km = conn.read_keymap();
+            let held = cbx_platform_shared::HeldModifierKeys {
+                left_ctrl: conn.keymap_is_any_sym_down(&km, &[XK_CONTROL_L]),
+                right_ctrl: conn.keymap_is_any_sym_down(&km, &[XK_CONTROL_R]),
+                left_shift: conn.keymap_is_any_sym_down(&km, &[XK_SHIFT_L]),
+                right_shift: conn.keymap_is_any_sym_down(&km, &[XK_SHIFT_R]),
+                left_alt: conn.keymap_is_any_sym_down(&km, &[XK_ALT_L]),
+                right_alt: conn.keymap_is_any_sym_down(&km, &[XK_ALT_R]),
+                left_meta: conn.keymap_is_any_sym_down(&km, &[XK_SUPER_L]),
+                right_meta: conn.keymap_is_any_sym_down(&km, &[XK_SUPER_R]),
+            };
+            cbx_platform_shared::has_conflicting_paste_modifiers(shortcut, held)
+        })
+        .unwrap_or_else(are_any_modifiers_held)
+    }
+
     pub(super) fn send_native_paste_with_shortcut(
         shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
@@ -637,6 +662,29 @@ impl InputBackend for LinuxX11InputBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            false
+        }
+    }
+
+    fn supports_modifier_aware_paste(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::supports_modifier_aware_paste()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn has_conflicting_modifiers_held(&self, shortcut: PasteShortcut) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::has_conflicting_modifiers_held(shortcut)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = shortcut;
             false
         }
     }

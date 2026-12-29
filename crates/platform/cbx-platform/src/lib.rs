@@ -80,31 +80,43 @@ impl PasteTiming {
     };
 }
 
-fn wait_for_modifiers_release(
+fn wait_until_modifiers_clear(
     mut modifiers_held: impl FnMut() -> bool,
     max_wait: Duration,
     poll_interval: Duration,
-) -> Result<(), PlatformError> {
+) -> bool {
     let deadline = Instant::now() + max_wait;
     if !modifiers_held() {
-        return Ok(());
+        return true;
     }
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(modifier_conflict());
+            return false;
         }
         if !poll_interval.is_zero() {
             thread::sleep(poll_interval.min(remaining));
         }
         if !modifiers_held() && Instant::now() < deadline {
-            return Ok(());
+            return true;
         }
     }
 }
 
-fn modifier_conflict() -> PlatformError {
-    PlatformError::input_simulation("paste cancelled while modifiers are held")
+fn wait_for_modifiers_release(
+    modifiers_held: impl FnMut() -> bool,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> Result<(), PlatformError> {
+    if wait_until_modifiers_clear(modifiers_held, max_wait, poll_interval) {
+        Ok(())
+    } else {
+        Err(modifier_conflict())
+    }
+}
+
+const fn modifier_conflict() -> PlatformError {
+    PlatformError::ModifiersHeld
 }
 
 fn wait_until_own_focus_released(
@@ -451,7 +463,9 @@ impl PlatformBundle {
                 if !self.input.is_accessibility_trusted() {
                     return Err(PlatformError::AccessibilityPermissionDenied);
                 }
-                if self.input.are_any_modifiers_held() {
+                if !self.input.supports_modifier_aware_paste()
+                    && self.input.are_any_modifiers_held()
+                {
                     return Err(modifier_conflict());
                 }
                 if let Some(target) = verified_target {
@@ -668,11 +682,22 @@ impl PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
 
-        wait_for_modifiers_release(
-            || self.input.are_any_modifiers_held(),
-            MODIFIER_RELEASE_MAX_WAIT,
-            MODIFIER_RELEASE_POLL_INTERVAL,
-        )?;
+        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
+        if target.is_none() && self.input.supports_modifier_aware_paste() {
+            // Modifier-aware backends (Windows / Linux X11) handle held chord modifiers
+            // atomically; wait briefly only for conflicting modifiers and proceed either way.
+            let _cleared = wait_until_modifiers_clear(
+                || self.input.has_conflicting_modifiers_held(shortcut),
+                MODIFIER_RELEASE_MAX_WAIT,
+                MODIFIER_RELEASE_POLL_INTERVAL,
+            );
+        } else {
+            wait_for_modifiers_release(
+                || self.input.are_any_modifiers_held(),
+                MODIFIER_RELEASE_MAX_WAIT,
+                MODIFIER_RELEASE_POLL_INTERVAL,
+            )?;
+        }
 
         if plan.extra_modifier_wait_ms > 0 {
             let extra_wait =
@@ -702,7 +727,6 @@ impl PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
 
-        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         if target.is_none() {
             return self.send_ordinary_paste(shortcut, None, dispatch);
         }
@@ -847,11 +871,24 @@ impl PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
 
-        wait_for_modifiers_release(
-            &mut modifiers_held,
-            timing.modifier_max_wait,
-            timing.modifier_poll_interval,
-        )?;
+        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
+        let modifier_aware = self.input.supports_modifier_aware_paste();
+        if modifier_aware {
+            // Backends implementing modifier-aware paste chords reuse non-conflicting modifiers
+            // (such as holding `Ctrl` while tapping `Ctrl+1..5`) with zero wait, and only wait
+            // briefly for conflicting modifiers before letting the atomic chord planner handle them.
+            let _cleared = wait_until_modifiers_clear(
+                || modifiers_held() && self.input.has_conflicting_modifiers_held(shortcut),
+                timing.modifier_max_wait,
+                timing.modifier_poll_interval,
+            );
+        } else {
+            wait_for_modifiers_release(
+                &mut modifiers_held,
+                timing.modifier_max_wait,
+                timing.modifier_poll_interval,
+            )?;
+        }
 
         if plan.extra_modifier_wait_ms > 0 {
             let extra_wait =
@@ -869,8 +906,7 @@ impl PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
 
-        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
-        if modifiers_held() {
+        if !modifier_aware && modifiers_held() {
             return Err(modifier_conflict());
         }
         self.send_ordinary_paste(

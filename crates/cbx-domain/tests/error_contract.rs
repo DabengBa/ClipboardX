@@ -47,6 +47,7 @@ fn error_codes_have_unique_non_empty_dotted_names() {
         ErrorCode::ElevatedTargetBlocked,
         ErrorCode::SecureInputBlocked,
         ErrorCode::AccessibilityPermissionDenied,
+        ErrorCode::ModifiersHeld,
         ErrorCode::ArchiveBadPassphrase,
     ];
     let mut names = std::collections::BTreeSet::new();

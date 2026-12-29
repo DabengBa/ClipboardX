@@ -38,6 +38,8 @@ struct SharedMockState {
     shutdown_hook_registrations: AtomicUsize,
     restore_calls: AtomicUsize,
     modifiers: std::sync::atomic::AtomicBool,
+    modifier_aware_paste: bool,
+    conflicting_modifiers: std::sync::atomic::AtomicBool,
     paste_calls: AtomicUsize,
     ctrl_shift_paste_calls: AtomicUsize,
     events: Mutex<Vec<&'static str>>,
@@ -61,6 +63,8 @@ impl SharedMockState {
             shutdown_hook_registrations: AtomicUsize::new(0),
             restore_calls: AtomicUsize::new(0),
             modifiers: std::sync::atomic::AtomicBool::new(false),
+            modifier_aware_paste: false,
+            conflicting_modifiers: std::sync::atomic::AtomicBool::new(false),
             paste_calls: AtomicUsize::new(0),
             ctrl_shift_paste_calls: AtomicUsize::new(0),
             events: Mutex::new(Vec::new()),
@@ -262,6 +266,16 @@ impl InputBackend for MockAll {
     fn are_any_modifiers_held(&self) -> bool {
         self.0.modifiers.load(Ordering::Acquire)
     }
+    fn supports_modifier_aware_paste(&self) -> bool {
+        self.0.modifier_aware_paste
+    }
+    fn has_conflicting_modifiers_held(&self, _shortcut: PasteShortcut) -> bool {
+        if self.0.modifier_aware_paste {
+            self.0.conflicting_modifiers.load(Ordering::Acquire)
+        } else {
+            self.are_any_modifiers_held()
+        }
+    }
     fn is_left_mouse_button_down(&self) -> bool {
         false
     }
@@ -445,11 +459,11 @@ fn queue_and_tokenless_dispatch_require_physical_release() {
     state.modifiers.store(true, Ordering::Release);
     assert!(matches!(
         bundle.verify_and_paste_rapid(target, &|send| send()),
-        Err(PlatformError::InputSimulation(_))
+        Err(PlatformError::ModifiersHeld)
     ));
     assert!(matches!(
         bundle.simulate_paste_with_shortcut(PasteShortcut::PrimaryV),
-        Err(PlatformError::InputSimulation(_))
+        Err(PlatformError::ModifiersHeld)
     ));
     state.modifiers.store(false, Ordering::Release);
     assert!(
@@ -764,4 +778,41 @@ fn own_focus_paste_rule_resolution_uses_pre_panel_fallback_app() {
         ext_bundle.resolve_foreground_app_paste_format(&rules, Some("other-app")),
         AppPasteFormatMode::ForcePlainText
     );
+}
+
+#[test]
+fn counterexample_modifier_aware_backend_pastes_immediately_with_ctrl_held_and_handles_conflict() {
+    let mut state = SharedMockState::new(PlatformCapabilities::windows_desktop(), [true; 20]);
+    if let Some(mut_ref) = Arc::get_mut(&mut state) {
+        mut_ref.modifier_aware_paste = true;
+    }
+    let bundle = make_bundle(Arc::clone(&state));
+    let target = ForegroundWindowToken(77);
+
+    // 1. Holding `Ctrl` while triggering `Ctrl+1..5` (zero conflicting modifiers for PrimaryV):
+    //    must dispatch immediately without waiting for modifier release or returning ModifiersHeld.
+    state.modifiers.store(true, Ordering::Release);
+    state.conflicting_modifiers.store(false, Ordering::Release);
+    let started = std::time::Instant::now();
+    bundle
+        .verify_and_paste_with_timing(target, PasteTiming::DEFAULT, || {
+            state.modifiers.load(Ordering::Acquire)
+        })
+        .expect("Ctrl-held paste must succeed immediately on modifier-aware backend");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "non-conflicting held Ctrl must not incur full modifier wait: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 1);
+
+    // 2. Holding a conflicting modifier (e.g. Alt) past the short wait: still dispatches so the
+    //    backend's atomic chord planner can temporarily release and restore it cleanly.
+    state.conflicting_modifiers.store(true, Ordering::Release);
+    bundle
+        .verify_and_paste_with_timing(target, fast_timing(), || {
+            state.modifiers.load(Ordering::Acquire)
+        })
+        .expect("conflicting held modifier falls through to modifier-aware chord planner");
+    assert_eq!(state.paste_calls.load(Ordering::Acquire), 2);
 }

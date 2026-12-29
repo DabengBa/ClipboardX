@@ -37,7 +37,10 @@ pub use passive_session::{
     PassiveOverlayEpoch, PassiveOverlaySession, PassiveSessionPhase,
     RECENT_SUMMON_MODIFIER_INHERIT_MS, decode_hotkey_modifiers, encode_hotkey_modifiers,
 };
-pub use paste_chord::{ChordKey, ChordKeyStep, HeldModifierKeys, plan_modifier_aware_paste_steps};
+pub use paste_chord::{
+    ChordKey, ChordKeyStep, HeldModifierKeys, has_conflicting_paste_modifiers,
+    plan_modifier_aware_paste_steps,
+};
 pub use quirks::{
     BUILTIN_CTRL_SHIFT_V_TERMINALS, QuirkAction, QuirkEngine, QuirkOsFilter, QuirkPlan, QuirkRule,
     is_safe_posix_override_mode, normalize_quirk_app_id, resolve_user_app_paste_format,
@@ -293,6 +296,18 @@ pub trait InputBackend: Send + Sync {
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool;
     fn is_hotkey_main_key_held(&self, hotkey_spec: &str) -> bool;
     fn are_any_modifiers_held(&self) -> bool;
+
+    /// Returns `true` when `send_native_paste_with_shortcut` handles held physical modifiers
+    /// atomically (e.g. via [`plan_modifier_aware_paste_steps`]) so ordinary paste can proceed
+    /// without cancelling when the user keeps a shortcut modifier pressed.
+    fn supports_modifier_aware_paste(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when any currently held physical modifier conflicts with `shortcut`.
+    fn has_conflicting_modifiers_held(&self, _shortcut: PasteShortcut) -> bool {
+        self.are_any_modifiers_held()
+    }
     fn is_left_mouse_button_down(&self) -> bool;
     fn is_any_mouse_button_down(&self) -> bool;
     fn is_mouse_trigger_button_down(&self, _button: MouseTriggerButton) -> bool {
