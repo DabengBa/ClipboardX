@@ -569,9 +569,9 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         cbx_domain::RenderPreference::Cpu => Some(false),
         cbx_domain::RenderPreference::Gpu => Some(true),
     };
-    let display = &runtime.platform.display;
-    let scale = display.max_monitor_scale_factor().unwrap_or(1.0);
-    let application = build_gpui_application().with_renderer_preference(preference, scale);
+    let display = Arc::clone(&runtime.platform.display);
+    let application = build_gpui_application()
+        .with_renderer_preference(preference, move || display.max_monitor_scale_factor());
     let application = if manages_graphics && start_minimized && initial_settings_tab.is_none() {
         application.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {

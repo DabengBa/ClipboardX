@@ -261,7 +261,7 @@ pub fn reject_gpu() {
     RENDER_GPU.set(Some(false));
 }
 
-/// Resolve the highest valid display scale factor from the launch-time probe and all currently
+/// Resolve the highest valid display scale factor from the native probe and all currently
 /// attached platform displays.
 fn effective_auto_scale(base_scale: f32, display_scales: impl IntoIterator<Item = f32>) -> f32 {
     let mut max_scale = if base_scale.is_finite() && base_scale >= 0.5 {
@@ -277,7 +277,13 @@ fn effective_auto_scale(base_scale: f32, display_scales: impl IntoIterator<Item 
     max_scale
 }
 
-/// Resolve the application preference once per launch without changing the process environment.
+fn refreshed_scale(previous: f32, current: Option<f32>) -> f32 {
+    current
+        .filter(|scale| scale.is_finite() && *scale >= 0.5)
+        .unwrap_or(previous)
+}
+
+/// Resolve the application preference before attaching a graphics device.
 fn select_gpu(scale: f32, fast_display: bool) -> bool {
     fast_display || (scale.is_finite() && scale >= 1.75)
 }
@@ -286,8 +292,15 @@ fn select_gpu(scale: f32, fast_display: bool) -> bool {
 /// configured, you'll start the app with `App::run`.
 impl Application {
     /// Select before the platform attaches its first graphics device.
-    pub fn with_renderer_preference(self, preference: Option<bool>, scale: f32) -> Self {
-        AUTO_SCALE.set(preference.is_none().then_some(scale));
+    pub fn with_renderer_preference(
+        self,
+        preference: Option<bool>,
+        probe: impl Fn() -> Option<f32> + 'static,
+    ) -> Self {
+        self.0.borrow_mut().renderer_scale_probe = preference
+            .is_none()
+            .then(|| Box::new(probe) as Box<dyn Fn() -> Option<f32>>);
+        AUTO_SCALE.set(preference.is_none().then_some(1.0));
         RENDER_GPU.set(preference);
         self.0.borrow().refresh_auto_renderer();
         self
@@ -1016,6 +1029,7 @@ enum PlatformOwnedDragState {
 pub struct App {
     pub(crate) this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
+    renderer_scale_probe: Option<Box<dyn Fn() -> Option<f32>>>,
     text_system: Arc<TextSystem>,
 
     pub(crate) actions: Rc<ActionRegistry>,
@@ -1162,6 +1176,7 @@ impl App {
             app: RefCell::new(App {
                 this: this.clone(),
                 platform: platform.clone(),
+                renderer_scale_probe: None,
                 text_system,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
@@ -1839,9 +1854,14 @@ impl App {
     }
 
     fn refresh_auto_renderer(&self) {
-        let Some(base_scale) = AUTO_SCALE.get() else {
+        let Some(previous) = AUTO_SCALE.get() else {
             return;
         };
+        let base_scale = refreshed_scale(
+            previous,
+            self.renderer_scale_probe.as_ref().and_then(|probe| probe()),
+        );
+        AUTO_SCALE.set(Some(base_scale));
         let displays = self.displays();
         let fast_display = displays.iter().any(|display| {
             display.refresh_interval().is_some_and(|interval| {
@@ -2052,6 +2072,9 @@ impl App {
     }
 
     pub(crate) fn displays_changed(&mut self) {
+        if self.windows.is_empty() {
+            self.refresh_auto_renderer();
+        }
         let current = read_displays(self.platform.as_ref());
         let events = display_events(&self.displays, &current);
         self.displays = current;
@@ -4465,6 +4488,17 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[test]
+    fn reconnect_drops_stale_scale_but_retains_last_valid_probe_on_failure() {
+        let low = super::refreshed_scale(2.0, Some(1.0));
+        assert!(!super::select_gpu(low, false));
+        assert!(super::select_gpu(low, true));
+        let high = super::refreshed_scale(low, Some(2.0));
+        for invalid in [None, Some(f32::NAN), Some(0.0)] {
+            assert_eq!(super::refreshed_scale(high, invalid), 2.0);
+        }
     }
 
     #[test]
