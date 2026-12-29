@@ -525,6 +525,10 @@ impl X11Conn {
     /// `win` so EWMH window managers apply `SKIP_TASKBAR`, `SKIP_PAGER`, and optional `ABOVE`
     /// atomically on first frame without flashing a taskbar entry.
     pub(crate) fn pre_map_net_wm_state(&mut self, win: c_ulong, above: bool) {
+        // A minimized client is still managed. Keep the manager's state until it restores us.
+        if self.window_has_net_wm_state(win, "_NET_WM_STATE_HIDDEN") {
+            return;
+        }
         let wm_state = self.atom("_NET_WM_STATE");
         let skip_taskbar = self.atom("_NET_WM_STATE_SKIP_TASKBAR");
         let skip_pager = self.atom("_NET_WM_STATE_SKIP_PAGER");

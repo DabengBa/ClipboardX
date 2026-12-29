@@ -40,6 +40,12 @@ pub trait WindowFrameBackend: Send + Sync {
         false
     }
 
+    /// Requests a managed hide, returning a one-shot confirmation for this window.
+    /// Drop the confirmation when a newer presentation supersedes the hide.
+    fn request_managed_hide(&self) -> Option<Box<dyn FnOnce()>> {
+        None
+    }
+
     /// Enables or disables OS-level screen-capture / screen-sharing exclusion on the main window.
     fn set_main_window_capture_protection(&self, _enabled: bool) -> bool {
         false

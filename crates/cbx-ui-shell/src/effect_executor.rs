@@ -346,6 +346,10 @@ pub(super) fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h:
     window.resize(size(px(visual_w + pad), px(visual_h + pad)));
 }
 
+fn hide_confirmation_is_current(request: u64, current: u64, hidden: bool) -> bool {
+    request == current && hidden
+}
+
 /// Defers resident main-window native hiding outside active GPUI `App` borrows, falling back to
 /// `window.remove_window()` only on compositors (such as native Wayland) where client-driven
 /// unmap/remap is unsupported.
@@ -363,7 +367,8 @@ pub(super) fn schedule_main_window_hide(
         if guard_cell.get() != token {
             return;
         }
-        if !platform.window_frame.set_main_window_visible(false) {
+        let confirmation = platform.window_frame.request_managed_hide();
+        if confirmation.is_none() && !platform.window_frame.set_main_window_visible(false) {
             cx.update(|cx| {
                 if guard_cell.get() != token {
                     return;
@@ -384,11 +389,23 @@ pub(super) fn schedule_main_window_hide(
             });
         }
 
-        // Give the compositor a short grace window after hiding before immediately dropping large
-        // preview textures, SQLite pages, and reusable heap pages so hidden standby RAM plunges
-        // without waiting 10 seconds for the light idle reclamation tier.
+        // Bound a refused hide without blocking the UI thread or polling the compositor.
+        let mut grace_ms = 200;
+        if let Some(confirm) = confirmation {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let hidden = weak_ctrl
+                .upgrade()
+                .is_some_and(|ctrl| ctrl.borrow().main_window_hidden);
+            if !hide_confirmation_is_current(token, guard_cell.get(), hidden) {
+                return;
+            }
+            confirm();
+            grace_ms -= 16;
+        }
         cx.background_executor()
-            .timer(Duration::from_millis(200))
+            .timer(Duration::from_millis(grace_ms))
             .await;
         if guard_cell.get() != token {
             return;

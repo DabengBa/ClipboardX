@@ -20,6 +20,25 @@ impl LinuxX11WindowFrameBackend {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+mod managed {
+    pub(super) const NORMAL: u64 = 1;
+    pub(super) const ICONIC: u64 = 3;
+
+    pub(super) fn eligible(
+        state: &[u64],
+        can_minimize: bool,
+        skip_taskbar: bool,
+        skip_pager: bool,
+    ) -> bool {
+        matches!(state, [NORMAL, _]) && can_minimize && skip_taskbar && skip_pager
+    }
+
+    pub(super) fn confirmed(state: &[u64], hidden: bool) -> bool {
+        matches!(state, [ICONIC, _]) && hidden
+    }
+}
+
 /// Returns the `_MOTIF_WM_HINTS` 32-bit tuple (`flags = MWM_HINTS_DECORATIONS`, `decorations = 0`)
 /// used to strip X11 server titlebars/borders on WM-managed floating windows.
 pub const fn motif_borderless_hints() -> [u32; 5] {
@@ -64,11 +83,12 @@ mod imp {
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
-        motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,
+        managed, motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,
         x11_moveresize_direction,
     };
     use crate::ffi::x11::{
-        NET_WM_MOVERESIZE_MOVE, cint_to_clong, i64_to_clong, usize_to_ulong, with_x11,
+        NET_WM_MOVERESIZE_MOVE, XA_ATOM, cint_to_clong, i64_to_clong, ulong_to_u64, usize_to_ulong,
+        with_x11,
     };
 
     #[derive(Debug, PartialEq)]
@@ -172,6 +192,46 @@ mod imp {
                 conn.set_window_above(win, topmost);
             }
         });
+    }
+
+    pub(super) fn request_managed_hide() -> Option<Box<dyn FnOnce()>> {
+        let win = with_x11(|conn| {
+            let win = conn.resolve_main_window()?;
+            let state = conn.atom("WM_STATE");
+            let current = conn.read_u64_prop(win, state, state);
+            if current.is_empty() {
+                return None;
+            }
+            let actions = conn.atom("_NET_WM_ALLOWED_ACTIONS");
+            let minimize = conn.atom("_NET_WM_ACTION_MINIMIZE");
+            if !managed::eligible(
+                &current,
+                conn.read_u64_prop(win, actions, XA_ATOM)
+                    .contains(&ulong_to_u64(minimize)),
+                conn.window_has_net_wm_state(win, "_NET_WM_STATE_SKIP_TASKBAR"),
+                conn.window_has_net_wm_state(win, "_NET_WM_STATE_SKIP_PAGER"),
+            ) {
+                return None;
+            }
+            // Withdrawing the client forces a new management cycle before the next focus request.
+            let change = conn.atom("WM_CHANGE_STATE");
+            conn.send_root_client_msg(win, change, [managed::ICONIC as _, 0, 0, 0, 0]);
+            Some(win)
+        })??;
+        Some(Box::new(move || {
+            let _ = with_x11(|conn| {
+                if conn.resolve_main_window() != Some(win) {
+                    return;
+                }
+                let state = conn.atom("WM_STATE");
+                if !managed::confirmed(
+                    &conn.read_u64_prop(win, state, state),
+                    conn.window_has_net_wm_state(win, "_NET_WM_STATE_HIDDEN"),
+                ) {
+                    conn.unmap_window(win);
+                }
+            });
+        }))
     }
 
     pub(super) fn set_main_window_visible(visible: bool) -> bool {
@@ -384,6 +444,11 @@ mod imp {
 }
 
 impl WindowFrameBackend for LinuxX11WindowFrameBackend {
+    #[cfg(target_os = "linux")]
+    fn request_managed_hide(&self) -> Option<Box<dyn FnOnce()>> {
+        imp::request_managed_hide()
+    }
+
     fn can_activate_resident_inline(&self, handle: NativeWindowHandle) -> bool {
         // This backend sends requests on a separate X connection. GPUI observes events later.
         matches!(handle, NativeWindowHandle::X11Window(id)
@@ -629,6 +694,23 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_hide_requires_a_skipped_minimizable_client_and_both_hidden_receipts() {
+        for mask in 0..8 {
+            assert_eq!(
+                managed::eligible(&[1, 0], mask & 1 != 0, mask & 2 != 0, mask & 4 != 0),
+                mask == 7
+            );
+        }
+        for state in [&[][..], &[1], &[0, 0], &[1, 0, 0], &[3, 0]] {
+            assert!(!managed::eligible(state, true, true, true));
+        }
+        assert!(managed::confirmed(&[3, 0], true));
+        assert!(!managed::confirmed(&[3, 0], false));
+        assert!(!managed::confirmed(&[1, 0], true));
+        assert!(!managed::confirmed(&[], true));
+    }
 
     #[test]
     fn moveresize_directions_workarea_quads_and_visual_frame_conversion_roundtrip() {

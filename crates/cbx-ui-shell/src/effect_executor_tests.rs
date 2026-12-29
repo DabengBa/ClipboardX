@@ -7,6 +7,14 @@ use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 use super::*;
 
 #[test]
+fn delayed_hide_cannot_withdraw_a_reopened_or_replaced_panel() {
+    assert!(hide_confirmation_is_current(7, 7, true));
+    assert!(!hide_confirmation_is_current(7, 7, false));
+    assert!(!hide_confirmation_is_current(7, 8, true));
+    assert!(!hide_confirmation_is_current(7, 8, false));
+}
+
+#[test]
 fn monotonic_effect_generation_advances_and_invalidates_older_tokens() {
     let cell = Rc::new(Cell::new(0));
     let (c1, t1) = bump_effect_gen(&cell);
