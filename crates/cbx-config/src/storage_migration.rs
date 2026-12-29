@@ -192,6 +192,37 @@ pub fn storage_location_pointer_path(bootstrap_dir: &Path) -> PathBuf {
     bootstrap_dir.join(STORAGE_LOCATION_POINTER_FILE)
 }
 
+impl StorageLocationConfig {
+    /// Check before session locks can create an absent source directory.
+    pub(crate) fn validate_pending_source(&self, bootstrap: &Path) -> Result<(), ClipboardXError> {
+        if let Some(pending) = &self.pending_migration {
+            if pending.from_dir != self.custom_data_dir.as_deref().unwrap_or(bootstrap) {
+                return Err(ClipboardXError::config(
+                    "pending storage source is no longer active",
+                ));
+            }
+            pending.check_source()?;
+        }
+        Ok(())
+    }
+}
+
+impl PendingStorageMigration {
+    fn check_source(&self) -> Result<(), ClipboardXError> {
+        if self.mode == StorageSwitchMode::MigrateCurrent {
+            let metadata = fs::metadata(&self.from_dir).map_err(|err| {
+                ClipboardXError::config(format!("migration source is unavailable: {err}"))
+            })?;
+            if !metadata.is_dir() {
+                return Err(ClipboardXError::config(
+                    "migration source is not a directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Loads `<bootstrap_dir>/storage-location.toml` with fail-closed semantics:
 /// - Missing file returns `Ok(StorageLocationConfig::default())`.
 /// - Unreadable or malformed TOML returns `Err(ClipboardXError::config(...))` rather than
@@ -533,9 +564,6 @@ fn copy_tree_verified(
         fs::create_dir_all(dst_dir)?;
         journal.created_dirs.push(dst_dir.to_path_buf());
     }
-    if !src_dir.exists() {
-        return Ok(0);
-    }
 
     let mut total = 0u64;
     for entry_res in fs::read_dir(src_dir)? {
@@ -604,9 +632,8 @@ fn cleanup_migrated_source_entries(
 /// Executes any staged [`PendingStorageMigration`] inside `bootstrap_dir` while no SQLite
 /// databases or log files are open.
 ///
-/// On failure, rolls back newly copied destination artifacts, leaves `from_dir` and the previous
-/// pointer untouched, clears `pending_migration`, and records a `RolledBackError` notice so the
-/// application still starts safely from the previous directory with zero data loss.
+/// A stale plan or unavailable endpoint stops startup before the pointer changes.
+/// Recoverable copy failures roll back new artifacts and record a notice at the old root.
 pub fn reconcile_pending_storage_migration_in(
     bootstrap_dir: &Path,
 ) -> Result<Option<MigrationNotice>, ClipboardXError> {
@@ -618,6 +645,7 @@ pub(crate) fn reconcile_pending_storage_migration_with(
     mut lock_dir: impl FnMut(&Path) -> Result<(), ClipboardXError>,
 ) -> Result<Option<MigrationNotice>, ClipboardXError> {
     let mut cfg = load_storage_location_config(bootstrap_dir)?;
+    cfg.validate_pending_source(bootstrap_dir)?;
     let Some(pending) = cfg.pending_migration.take() else {
         return Ok(None);
     };
@@ -627,7 +655,13 @@ pub(crate) fn reconcile_pending_storage_migration_with(
     })? {
         lock_dir(&pending.from_dir)?;
     }
+    if pending.mode == StorageSwitchMode::AttachExisting && !pending.to_dir.is_dir() {
+        return Err(ClipboardXError::config(
+            "existing storage target is unavailable",
+        ));
+    }
     lock_dir(&pending.to_dir)?;
+    pending.check_source()?;
 
     let target_custom = if pending.target_is_default {
         None
@@ -642,10 +676,10 @@ pub(crate) fn reconcile_pending_storage_migration_with(
                     "target directory contains an interrupted migration sentinel; refusing to attach partial dataset"
                         .to_owned(),
                 )
+            } else if !directory_contains_existing_dataset(&pending.to_dir) {
+                Err("existing storage target no longer contains a dataset".to_owned())
             } else {
-                fs::create_dir_all(&pending.to_dir)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| probe_directory_writable(&pending.to_dir))
+                probe_directory_writable(&pending.to_dir)
             };
             match verify_res {
                 Ok(()) => {
@@ -749,6 +783,7 @@ pub(crate) fn reconcile_pending_storage_migration_with(
                 }
                 Err(err) => {
                     journal.rollback();
+                    pending.check_source()?;
                     let notice = MigrationNotice {
                         kind: MigrationNoticeKind::RolledBackError,
                         target_dir: pending.to_dir,

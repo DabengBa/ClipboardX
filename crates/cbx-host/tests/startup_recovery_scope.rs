@@ -181,3 +181,95 @@ fn production_startup_recovery_and_spawn_engine_actor_respect_ownership_boundari
 
     Ok(())
 }
+
+#[test]
+fn disconnected_migration_source_preserves_pointer_and_recovers_original_history() -> TestResult {
+    use cbx_config::{PendingStorageMigration, StorageLocationConfig, StorageSwitchMode};
+    use cbx_domain::{ClipboardPayload, ClipboardXError, OsKind};
+    use cbx_updater::try_acquire_update_session_lock;
+
+    let sandbox = StartupSandbox::new("source_disconnected")?;
+    let source = sandbox.root.join("source");
+    let offline = sandbox.root.join("offline");
+    let target = sandbox.root.join("target");
+    let bootstrap = sandbox.root.join("ClipboardX");
+    let paths = AppPaths::from_root(source.clone());
+    fs::create_dir_all(&paths.blobs_dir)?;
+    let start = |p: &AppPaths| {
+        spawn_engine_actor(
+            p,
+            AppConfig::default(),
+            &PlatformCapabilities::windows_desktop(),
+            true,
+            None,
+            || Ok(()),
+        )
+    };
+    let text = "synthetic long migration payload ".repeat(3000);
+    let id = {
+        let (writer, _credentials) = start(&paths)?;
+        let id = writer.create_text_item(text.clone(), "", None)?;
+        writer.shutdown();
+        id
+    };
+    cbx_config::save_storage_location_config_atomic(
+        &bootstrap,
+        &StorageLocationConfig {
+            custom_data_dir: Some(source.clone()),
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: source.clone(),
+                to_dir: target.clone(),
+                target_is_default: false,
+                mode: StorageSwitchMode::MigrateCurrent,
+            }),
+            ..StorageLocationConfig::default()
+        },
+    )?;
+    let pointer = cbx_config::storage_location_pointer_path(&bootstrap);
+    let saved = fs::read(&pointer)?;
+    let environment =
+        |key: &str| (key == "LOCALAPPDATA").then(|| sandbox.root.as_os_str().to_owned());
+    let resolve = || {
+        let mut locks = std::collections::BTreeMap::new();
+        let (p, _) = AppPaths::reconcile_and_resolve_with_inputs(
+            OsKind::Windows,
+            &[],
+            None,
+            environment,
+            |dir| {
+                if !locks.contains_key(dir) {
+                    locks.insert(
+                        dir.to_owned(),
+                        try_acquire_update_session_lock(dir)
+                            .ok_or_else(|| ClipboardXError::config("busy"))?,
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        Ok::<_, ClipboardXError>((p, locks))
+    };
+    fs::rename(&source, &offline)?;
+    let disconnected = resolve();
+    assert!(
+        disconnected.is_err(),
+        "startup selected an empty directory after losing the source"
+    );
+    assert!(AppPaths::resolve_with_inputs(OsKind::Windows, &[], None, environment).is_err());
+    assert_eq!(fs::read(&pointer)?, saved);
+    assert!(!source.exists() && !target.exists());
+    fs::rename(&offline, &source)?;
+    for _ in 0..2 {
+        let (active, _locks) = resolve()?;
+        assert_eq!(active.data_dir, target);
+        let (reader, _credentials) = start(&active)?;
+        let ClipboardPayload::Text { plain } = reader.load_write_batch(id, true, None)?.primary
+        else {
+            return Err("unexpected payload".into());
+        };
+        assert_eq!(plain, text);
+        assert_eq!(reader.current_snapshot().total_clip_count, 1);
+        reader.shutdown();
+    }
+    Ok(())
+}

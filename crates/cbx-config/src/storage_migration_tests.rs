@@ -605,16 +605,105 @@ fn migration_lock_does_not_recreate_missing_source_or_copy_lock_files() -> TestR
             ..StorageLocationConfig::default()
         },
     )?;
+    let pointer = storage_location_pointer_path(&root);
+    let saved = fs::read(&pointer)?;
+    let mut requests = Vec::new();
+    let result = reconcile_pending_storage_migration_with(&root, |dir| {
+        requests.push(dir.to_owned());
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(requests.is_empty());
+    assert_eq!(fs::read(&pointer)?, saved);
+    assert!(!source.exists() && !destination.exists());
+
+    fs::create_dir(&source)?;
+    fs::write(source.join("update-session.lock"), b"source lock")?;
+    fs::write(source.join("history.db"), b"reconnected")?;
     let notice = reconcile_pending_storage_migration_with(&root, |dir| {
-        assert_eq!(dir, destination);
-        fs::create_dir(dir).map_err(|err| ClipboardXError::config(err.to_string()))?;
-        fs::write(dir.join("update-session.lock"), b"")
-            .map_err(|err| ClipboardXError::config(err.to_string()))
+        if dir == destination {
+            fs::create_dir(dir).map_err(|err| ClipboardXError::config(err.to_string()))?;
+            fs::write(dir.join("update-session.lock"), b"target lock")
+                .map_err(|err| ClipboardXError::config(err.to_string()))?;
+        }
+        Ok(())
     })?
     .ok_or("expected migration notice")?;
-
     assert_eq!(notice.kind, MigrationNoticeKind::Migrated);
-    assert!(!source.exists());
-    assert!(destination.join("update-session.lock").is_file());
+    assert_eq!(fs::read(destination.join("history.db"))?, b"reconnected");
+    assert_eq!(
+        fs::read(destination.join("update-session.lock"))?,
+        b"target lock"
+    );
+    assert_eq!(
+        fs::read(source.join("update-session.lock"))?,
+        b"source lock"
+    );
+    Ok(())
+}
+
+#[test]
+fn disappearing_endpoints_never_select_an_empty_dataset() -> TestResult {
+    let root = unique_temp_dir("disconnected_endpoint");
+    let _cleanup = TempCleanup(root.clone());
+    let source = root.join("source");
+    let target = root.join("target");
+    let pointer = storage_location_pointer_path(&root);
+    for mode in [
+        StorageSwitchMode::MigrateCurrent,
+        StorageSwitchMode::AttachExisting,
+    ] {
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&target)?;
+        let mut config = StorageLocationConfig {
+            custom_data_dir: Some(source.clone()),
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: source.clone(),
+                to_dir: target.clone(),
+                target_is_default: false,
+                mode,
+            }),
+            ..Default::default()
+        };
+        save_storage_location_config_atomic(&root, &config)?;
+        let saved = fs::read(&pointer)?;
+        if mode == StorageSwitchMode::MigrateCurrent {
+            let result = reconcile_pending_storage_migration_with(&root, |dir| {
+                if dir == target {
+                    fs::remove_dir(&source)
+                        .map_err(|err| ClipboardXError::config(err.to_string()))?;
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&pointer)?, saved);
+        } else {
+            fs::remove_dir(&target)?;
+            assert!(reconcile_pending_storage_migration_in(&root).is_err());
+            assert!(!target.exists());
+            assert_eq!(fs::read(&pointer)?, saved);
+            fs::create_dir(&target)?;
+            fs::write(target.join("history.db"), b"existing")?;
+            let notice = reconcile_pending_storage_migration_with(&root, |dir| {
+                if dir == target {
+                    fs::remove_file(target.join("history.db"))
+                        .map_err(|err| ClipboardXError::config(err.to_string()))?;
+                }
+                Ok(())
+            })?
+            .ok_or("missing rollback")?;
+            assert_eq!(notice.kind, MigrationNoticeKind::RolledBackError);
+            assert_eq!(
+                load_storage_location_config(&root)?
+                    .custom_data_dir
+                    .as_ref(),
+                Some(&source)
+            );
+        }
+        config.custom_data_dir = Some(root.join("other"));
+        save_storage_location_config_atomic(&root, &config)?;
+        assert!(reconcile_pending_storage_migration_in(&root).is_err());
+        assert_eq!(load_storage_location_config(&root)?, config);
+    }
     Ok(())
 }

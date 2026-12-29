@@ -117,6 +117,7 @@ impl AppPaths {
 
         let bootstrap_dir = resolve_os_data_root(os, &get_env)?;
         let current = load_storage_location_config(&bootstrap_dir)?;
+        current.validate_pending_source(&bootstrap_dir)?;
         let active_root = current.custom_data_dir.as_deref().unwrap_or(&bootstrap_dir);
         let migrating_current = current
             .pending_migration
@@ -158,6 +159,7 @@ impl AppPaths {
 
         let bootstrap_dir = resolve_os_data_root(os, &get_env)?;
         let ptr_cfg = load_storage_location_config(&bootstrap_dir)?;
+        ptr_cfg.validate_pending_source(&bootstrap_dir)?;
         match ptr_cfg.custom_data_dir {
             Some(custom) if custom != bootstrap_dir => Ok(Self::from_root_with_meta(
                 custom,
