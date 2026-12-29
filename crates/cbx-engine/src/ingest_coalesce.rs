@@ -314,6 +314,55 @@ mod tests {
         Ok((dir, engine))
     }
 
+    #[test]
+    fn admitted_ingest_survives_concurrent_shutdown_before_publication() -> TestResult {
+        use crate::actor_queue::{EngineTaskClass, WorkEnvelope};
+        use crate::{CoreEngineActor, EngineCommand};
+        use std::time::Duration;
+
+        let (_dir, engine) = make_engine("closing")?;
+        let store = engine.store().clone();
+        let actor = CoreEngineActor::spawn(engine)?;
+        let permit = actor.work_tx.load_full().ok_or("admission closed")?;
+        actor.send(EngineCommand::Shutdown)?;
+        assert!(actor.send(EngineCommand::Task(Box::new(|_| {}))).is_err());
+        let (done, joined) = crossbeam_channel::bounded(1);
+        let closing = actor.clone();
+        let waiter = std::thread::spawn(move || {
+            closing.shutdown();
+            let _ = done.send(());
+        });
+        let early = joined.recv_timeout(Duration::from_millis(150));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let result = actor.accounting.publish_admitted(
+            permit,
+            WorkEnvelope {
+                class: EngineTaskClass::InteractiveWrite,
+                estimated_bytes: 256,
+                cancel_gen: 0,
+                task: Box::new(move |engine, reservation| {
+                    let outcome = engine.ingest_event(text_event(
+                        "late publication",
+                        Some("Editor"),
+                        1_700_000_000_000,
+                    ));
+                    let _ = reservation.reply(tx, outcome);
+                }),
+            },
+        );
+        waiter.join().map_err(|_| "shutdown thread panicked")?;
+        assert!(matches!(
+            early,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(result, Ok(()));
+        assert!(rx.recv_timeout(Duration::from_secs(2))??.is_some());
+        assert_eq!(store.clips().total_count()?, 1);
+        assert_eq!(actor.queue_metrics().work_current_depth, 0);
+        assert_eq!(actor.queue_metrics().work_current_bytes, 0);
+        Ok(())
+    }
+
     fn text_event(plain: &str, app: Option<&str>, ts: i64) -> CapturedClipboardEvent {
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {

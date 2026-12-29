@@ -1,6 +1,7 @@
 //! Bounded dual-channel queue limits, byte-budget accounting, cancellation generations, and
 //! observability metrics for [`crate::actor::CoreEngineActor`].
 
+use arc_swap::ArcSwapOption;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use cbx_domain::{
@@ -239,7 +240,6 @@ pub(crate) enum EnqueueReject {
 /// Lock-free accounting and cancellation state shared between producers and the engine loop.
 pub(crate) struct EngineQueueAccounting {
     limits: EngineQueueLimits,
-    shutting_down: AtomicBool,
     cancel_generation: AtomicU64,
     work_depth: AtomicUsize,
     work_peak_depth: AtomicUsize,
@@ -256,7 +256,6 @@ impl EngineQueueAccounting {
     pub(crate) fn new(limits: EngineQueueLimits) -> Self {
         Self {
             limits,
-            shutting_down: AtomicBool::new(false),
             cancel_generation: AtomicU64::new(0),
             work_depth: AtomicUsize::new(0),
             work_peak_depth: AtomicUsize::new(0),
@@ -272,14 +271,6 @@ impl EngineQueueAccounting {
 
     pub(crate) fn limits(&self) -> EngineQueueLimits {
         self.limits
-    }
-
-    pub(crate) fn mark_shutting_down(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
     }
 
     pub(crate) fn bump_cancel_generation(&self) -> u64 {
@@ -315,17 +306,28 @@ impl EngineQueueAccounting {
     /// Reserves byte budget and enqueues `envelope` via non-blocking `try_send`.
     pub(crate) fn try_enqueue(
         &self,
-        tx: &Sender<WorkEnvelope>,
+        ingress: &ArcSwapOption<Sender<WorkEnvelope>>,
         envelope: WorkEnvelope,
     ) -> Result<(), EnqueueReject> {
         let class = envelope.class;
-        if self.is_shutting_down() {
+        // A live sender pins the drain until this admission publishes or rolls back.
+        let Some(tx) = ingress.load_full() else {
             self.record_rejection(class);
             return Err(EnqueueReject::EngineClosed);
-        }
+        };
 
+        self.publish_admitted(tx, envelope)
+    }
+
+    pub(crate) fn publish_admitted(
+        &self,
+        tx: std::sync::Arc<Sender<WorkEnvelope>>,
+        envelope: WorkEnvelope,
+    ) -> Result<(), EnqueueReject> {
+        let class = envelope.class;
         if !self.try_reserve_slot() {
             self.record_rejection(class);
+            drop(tx);
             return Err(EnqueueReject::QueueFull);
         }
 
@@ -333,24 +335,22 @@ impl EngineQueueAccounting {
         if !self.try_reserve_bytes(cost) {
             self.work_depth.fetch_sub(1, Ordering::AcqRel);
             self.record_rejection(class);
+            drop(tx);
             return Err(EnqueueReject::ByteBudgetExceeded);
         }
 
-        match tx.try_send(envelope) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.work_depth.fetch_sub(1, Ordering::AcqRel);
-                self.release_bytes(cost);
-                self.record_rejection(class);
-                Err(EnqueueReject::QueueFull)
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.work_depth.fetch_sub(1, Ordering::AcqRel);
-                self.release_bytes(cost);
-                self.record_rejection(class);
-                Err(EnqueueReject::EngineClosed)
-            }
-        }
+        let outcome = tx.try_send(envelope);
+        let rejection = match &outcome {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(_)) => EnqueueReject::QueueFull,
+            Err(TrySendError::Disconnected(_)) => EnqueueReject::EngineClosed,
+        };
+        self.work_depth.fetch_sub(1, Ordering::AcqRel);
+        self.release_bytes(cost);
+        self.record_rejection(class);
+        // Release admission before dropping user captures that may initiate shutdown.
+        drop(tx);
+        Err(rejection)
     }
 
     /// Decrements queued task depth when popped by the engine loop and returns an RAII
@@ -1013,6 +1013,7 @@ mod tests {
 
         // Verify RAII guard releases reserved bytes strictly on drop.
         let (tx, rx) = crossbeam_channel::bounded(4);
+        let tx = ArcSwapOption::from_pointee(tx);
         accounting
             .try_enqueue(
                 &tx,

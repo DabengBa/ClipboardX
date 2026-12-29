@@ -379,3 +379,39 @@ fn scale_hot_index_10k_issue77_and_100k_mixed_corpus_stays_strictly_bounded() {
         proj.projected_bytes
     );
 }
+
+#[test]
+fn saturated_control_queue_cannot_extend_the_checkpoint_deadline() -> TestResult {
+    let dir = TempDirGuard::new("checkpoint_deadline")?;
+    let (store, vault) = open_services(dir.path())?;
+    let engine = CoreEngine::new(store, vault, AppConfig::default())?;
+    let actor = CoreEngineActor::spawn_with_limits(
+        engine,
+        EngineQueueLimits {
+            control_capacity: 4,
+            ..Default::default()
+        },
+    )?;
+    let (started, ready) = crossbeam_channel::bounded(1);
+    let (release, blocked) = crossbeam_channel::bounded(1);
+    actor.send(EngineCommand::Task(Box::new(move |_| {
+        let _ = started.send(());
+        let _ = blocked.recv_timeout(Duration::from_secs(8));
+    })))?;
+    ready.recv_timeout(Duration::from_secs(2))?;
+    for _ in 0..4 {
+        actor.cancel_background_work();
+    }
+    let request = actor.clone();
+    let (done, receipt) = crossbeam_channel::bounded(1);
+    let caller = thread::spawn(move || {
+        request.checkpoint_wal_truncate();
+        let _ = done.send(());
+    });
+    let result = receipt.recv_timeout(Duration::from_millis(2500));
+    release.send(())?;
+    caller.join().map_err(|_| "checkpoint thread panicked")?;
+    actor.shutdown();
+    assert!(result.is_ok(), "checkpoint blocked on full control channel");
+    Ok(())
+}

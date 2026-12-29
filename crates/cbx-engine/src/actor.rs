@@ -1,6 +1,7 @@
 //! Background single-writer engine actor ([`CoreEngineActor`]) decoupling UI threads from
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
+use arc_swap::ArcSwapOption;
 use cbx_domain::{
     BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
     CommandId, CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand,
@@ -48,7 +49,7 @@ pub enum EngineCommand {
 #[derive(Clone)]
 pub struct CoreEngineActor {
     pub(crate) control_tx: Sender<ControlCommand>,
-    pub(crate) work_tx: Sender<WorkEnvelope>,
+    pub(crate) work_tx: Arc<ArcSwapOption<Sender<WorkEnvelope>>>,
     pub(crate) accounting: Arc<EngineQueueAccounting>,
     pub(crate) control_state: Arc<PendingControlState>,
     pub(crate) snapshot: SnapshotReadHandle,
@@ -101,7 +102,7 @@ impl CoreEngineActor {
             })?;
         Ok(Self {
             control_tx,
-            work_tx,
+            work_tx: Arc::new(ArcSwapOption::from_pointee(work_tx)),
             accounting,
             control_state,
             snapshot,
@@ -190,17 +191,22 @@ impl CoreEngineActor {
                 256,
                 Box::new(move |engine, _reservation| task(engine)),
             ),
-            EngineCommand::Shutdown => {
-                self.accounting.mark_shutting_down();
-                self.accounting.bump_cancel_generation();
-                self.control_state.request_shutdown();
-                match self.control_tx.try_send(ControlCommand::Shutdown) {
-                    Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
-                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                        self.control_state.mark_closed();
-                        Err(actor_closed_error())
-                    }
-                }
+            EngineCommand::Shutdown => self.request_shutdown(),
+        }
+    }
+
+    fn request_shutdown(&self) -> Result<(), ClipboardXError> {
+        // Detach admission for all actor clones. The last sender wakes a blocked drain.
+        let last = self.work_tx.swap(None);
+        self.accounting.bump_cancel_generation();
+        self.control_state.request_shutdown();
+        let wake = self.control_tx.try_send(ControlCommand::Shutdown);
+        drop(last);
+        match wake {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.control_state.mark_closed();
+                Err(actor_closed_error())
             }
         }
     }
@@ -1022,13 +1028,17 @@ impl CoreEngineActor {
     /// a bounded `1500ms` timeout so OS shutdown hooks never block behind queued background work.
     pub fn checkpoint_wal_truncate(&self) {
         const SHUTDOWN_WAL_TIMEOUT: Duration = Duration::from_millis(1500);
+        let started = std::time::Instant::now();
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         if self
             .control_tx
-            .send(ControlCommand::WalCheckpointTruncate(reply_tx))
+            .send_timeout(
+                ControlCommand::WalCheckpointTruncate(reply_tx),
+                SHUTDOWN_WAL_TIMEOUT,
+            )
             .is_ok()
         {
-            let _ = reply_rx.recv_timeout(SHUTDOWN_WAL_TIMEOUT);
+            let _ = reply_rx.recv_timeout(SHUTDOWN_WAL_TIMEOUT.saturating_sub(started.elapsed()));
         }
     }
 
@@ -1065,15 +1075,8 @@ impl CoreEngineActor {
     /// cancels queued background jobs, drains every already-accepted interactive write to a
     /// terminal reply, checkpoints WAL, and joins the engine thread.
     pub fn shutdown(&self) {
-        self.accounting.mark_shutting_down();
-        self.accounting.bump_cancel_generation();
-        self.control_state.request_shutdown();
-        match self.control_tx.try_send(ControlCommand::Shutdown) {
-            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                self.control_state.mark_closed();
-                tracing::debug!("CoreEngineActor control channel already closed during shutdown");
-            }
+        if self.request_shutdown().is_err() {
+            tracing::debug!("CoreEngineActor control channel already closed during shutdown");
         }
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
@@ -1259,7 +1262,7 @@ fn run_actor_loop(
             recv(work_rx) -> msg => match msg {
                 Ok(env) => {
                     visibility.record_loop_wakeup();
-                    process_work_envelope(&mut engine, env, &accounting, false);
+                    process_work_envelope(&mut engine, env, &accounting, control_state.is_shutdown_requested());
                     drain_pending_controls(&mut engine, &visibility, &control_state);
                 }
                 Err(_) => break,
@@ -1274,14 +1277,14 @@ fn run_actor_loop(
     // remaining background jobs and queries, then apply any coalesced lock_vault and visibility
     // updates before marking the actor closed.
     drain_pending_controls(&mut engine, &visibility, &control_state);
-    while let Ok(env) = work_rx.try_recv() {
+    // A transiently empty channel may still have an admitted publisher.
+    for env in &work_rx {
         process_work_envelope(&mut engine, env, &accounting, true);
     }
     while let Ok(ctrl) = control_rx.try_recv() {
         handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state);
     }
     drain_pending_controls(&mut engine, &visibility, &control_state);
-    accounting.mark_shutting_down();
     visibility.mark_closed();
     control_state.mark_closed();
     engine.checkpoint_wal_passive();
