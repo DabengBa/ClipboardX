@@ -90,7 +90,17 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
             if stage == StorageFaultStage::BeforeGcUnlink
                 && delay_once.swap(false, Ordering::AcqRel)
             {
-                std::thread::sleep(Duration::from_millis(25));
+                // Bound the timer coalescing interval while still charging the entire
+                // wall-clock stall to this slice, including any scheduler overshoot.
+                let start = Instant::now();
+                let stall = Duration::from_millis(25);
+                while let Some(left) = stall.checked_sub(start.elapsed()) {
+                    std::thread::sleep(left.min(Duration::from_millis(1)));
+                }
+                println!(
+                    "[DIR-AUDIT-STALL] actual_us={}",
+                    start.elapsed().as_micros()
+                );
             }
             Ok(())
         })));
@@ -142,6 +152,7 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert!(report.max_slice_duration_ms <= 50);
     assert!(report.max_lock_hold_ms <= 20);
     if count == 17 {
+        assert!(report.max_candidate_prepare_ms >= 25);
         assert!(
             report.max_deferred_path_bytes > 0,
             "the over-budget unlink must retry in another slice"
