@@ -546,6 +546,19 @@ fn ordinary_targetless_paste_attests_clipboard_again_after_backend_preparation()
 }
 
 #[test]
+fn queue_dispatch_rechecks_confidential_marker_after_ownership_wait() {
+    let state = MockState::new(PlatformCapabilities::windows_desktop());
+    let bundle = bundle_from(Arc::clone(&state));
+    let result = bundle.verify_and_paste_rapid(ForegroundWindowToken(77), &|send| {
+        state.confidential_clipboard.store(true, Ordering::Release);
+        send()
+    });
+    assert!(state.confidential_clipboard.load(Ordering::Acquire));
+    assert!(matches!(result, Err(PlatformError::InputSimulation(_))));
+    assert!(state.pastes.lock().expect("test pastes").is_empty());
+}
+
+#[test]
 fn ordinary_targeted_paste_refuses_marked_clipboard_contents() {
     let state = MockState::new(PlatformCapabilities::windows_desktop());
     let bundle = bundle_from(Arc::clone(&state));

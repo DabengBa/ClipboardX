@@ -450,13 +450,13 @@ impl PlatformBundle {
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         self.input.send_native_ordinary_paste(shortcut, &|send| {
-            if self.clipboard.has_confidential_marker() {
-                return Err(PlatformError::input_simulation(
-                    "simulated paste cannot dispatch confidential clipboard contents; paste manually",
-                ));
-            }
             dispatch(&mut || {
                 // The host may wait for ownership or recheck the queue before invoking us.
+                if self.clipboard.has_confidential_marker() {
+                    return Err(PlatformError::input_simulation(
+                        "simulated paste cannot dispatch confidential clipboard contents; paste manually",
+                    ));
+                }
                 if self.system.is_secure_event_input_enabled() {
                     return Err(PlatformError::SecureInputBlocked);
                 }
