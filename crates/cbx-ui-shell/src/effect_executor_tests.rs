@@ -525,7 +525,9 @@ fn characterization_passive_panel_show_action_matrix() {
         let action = passive_panel_show_action(true, from_hover, 1, None);
         assert!(!matches!(
             action,
-            MainWindowShowAction::Activate { .. } | MainWindowShowAction::TopmostOnly(_)
+            MainWindowShowAction::Activate { .. }
+                | MainWindowShowAction::ActivateResidentInline { .. }
+                | MainWindowShowAction::TopmostOnly(_)
         ));
     }
 }

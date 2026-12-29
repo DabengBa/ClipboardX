@@ -386,6 +386,12 @@ mod imp {
 }
 
 impl WindowFrameBackend for LinuxX11WindowFrameBackend {
+    fn can_activate_resident_inline(&self, handle: NativeWindowHandle) -> bool {
+        // This backend sends requests on a separate X connection. GPUI observes events later.
+        matches!(handle, NativeWindowHandle::X11Window(id)
+            if id.get() as usize == global_window_roles().main_handle_lock_free())
+    }
+
     fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
         let NativeWindowHandle::X11Window(nz) = handle else {
             return;
@@ -653,7 +659,12 @@ mod tests {
         if let Some(h) = NativeWindowHandle::from_x11_window(0xABCD) {
             backend.bind_window_role(WindowRole::Main, h);
             assert_eq!(global_window_roles().get(WindowRole::Main), 0xABCD);
+            assert!(backend.can_activate_resident_inline(h));
+            if let Some(other) = NativeWindowHandle::from_x11_window(0xABCE) {
+                assert!(!backend.can_activate_resident_inline(other));
+            }
             backend.unbind_window_role(WindowRole::Main, Some(h));
+            assert!(!backend.can_activate_resident_inline(h));
             assert_eq!(global_window_roles().get(WindowRole::Main), 0);
         }
         assert_eq!(motif_borderless_hints(), [2, 0, 0, 0, 0]);

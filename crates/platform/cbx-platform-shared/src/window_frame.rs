@@ -12,6 +12,12 @@ use crate::window_identity::NativeWindowHandle;
 /// Compositors without client-driven global placement (such as native Wayland) inherit the
 /// honest no-op / `None` / `false` default implementations instead of duplicating stubs.
 pub trait WindowFrameBackend: Send + Sync {
+    /// A bound resident window may be positioned and activated on the current UI turn
+    /// only if native calls cannot synchronously re-enter the toolkit.
+    fn can_activate_resident_inline(&self, _handle: NativeWindowHandle) -> bool {
+        false
+    }
+
     /// Deterministically binds an explicit `NativeWindowHandle` to `role` (`WindowRole::Main` or
     /// `WindowRole::PinSticker`), applying native borderless chrome and role exclusivity in O(1).
     fn bind_window_role(&self, _role: WindowRole, _handle: NativeWindowHandle) {}
@@ -234,6 +240,9 @@ mod tests {
             fn finish_atomic_window_transition(&self, _: bool) {
                 panic!("inactive transition must not be released");
             }
+        }
+        if let Some(handle) = NativeWindowHandle::from_x11_window(1) {
+            assert!(!Unsupported.can_activate_resident_inline(handle));
         }
         let guard = AtomicWindowTransitionGuard::enter(Arc::new(Unsupported), 0, 0, 10, 10, false);
         assert!(!guard.is_active());

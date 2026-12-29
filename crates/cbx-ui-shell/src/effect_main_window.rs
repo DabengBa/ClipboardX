@@ -1,7 +1,4 @@
-//! Deferred main-window placement and show actions: the physical placement request, the
-//! show-action vocabulary, and the generation-guarded `schedule_main_window_placement` executor.
-//!
-//! Moved verbatim from `shell/effect_executor.rs`; behavior is unchanged.
+//! Generation-guarded native window placement, activation, and asynchronous settlement.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -63,6 +60,8 @@ pub(crate) enum MainWindowShowAction {
     /// Keys captured before activation are replayed by the input session once the window
     /// reports focus.
     Activate { keep_topmost: bool },
+    /// The resident panel has completed its window update and can take focus before paint.
+    ActivateResidentInline { keep_topmost: bool },
     /// Shows the panel for passive keyboard navigation without activating the app process.
     ShowPassiveKey { keep_topmost: bool },
     /// Shows and raises the window above external popups without stealing OS or key-window focus,
@@ -113,9 +112,8 @@ pub(crate) fn passive_panel_show_action(
 /// or a newer request superseded it.
 pub(crate) type PlacementSettled = Box<dyn FnOnce(&mut App)>;
 
-/// Defers OS main-window visual bounds, foreground activation, or non-activating topmost changes
-/// outside active GPUI `App` borrows using decoupled `bounds_gen` and `focus_gen` tokens so
-/// focus/topmost updates (`placement == None`) can never cancel an in-flight cold-start placement.
+/// Bounds and focus have separate generations. Re-entrant backends and fresh windows always
+/// wait until the current GPUI borrow ends. Settlement is asynchronous on every backend.
 pub(crate) fn schedule_main_window_placement(
     bounds_gen_cell: &Rc<Cell<u64>>,
     focus_gen_cell: &Rc<Cell<u64>>,
@@ -126,6 +124,16 @@ pub(crate) fn schedule_main_window_placement(
 ) {
     let bounds_guard = placement.map(|_| bump_effect_gen(bounds_gen_cell));
     let focus_guard = action.map(|_| bump_effect_gen(focus_gen_cell));
+    if matches!(
+        action,
+        Some(MainWindowShowAction::ActivateResidentInline { .. })
+    ) {
+        apply_scheduled_placement(bounds_guard, focus_guard, placement, action);
+        if let Some(done) = on_settled {
+            cx.defer(done);
+        }
+        return;
+    }
     cx.spawn(async move |cx| {
         apply_scheduled_placement(bounds_guard, focus_guard, placement, action);
         if let Some(done) = on_settled {
@@ -176,7 +184,10 @@ fn apply_scheduled_placement(
     }
     if run_action {
         match action {
-            Some(MainWindowShowAction::Activate { keep_topmost }) => {
+            Some(
+                MainWindowShowAction::Activate { keep_topmost }
+                | MainWindowShowAction::ActivateResidentInline { keep_topmost },
+            ) => {
                 platform
                     .window_frame
                     .bring_main_window_to_front(keep_topmost);

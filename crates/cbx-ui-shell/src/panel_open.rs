@@ -309,13 +309,21 @@ impl ShellController {
         self.main_native_handle = refreshed_native;
         let target_on_settings =
             req.open_settings_immediately || presentation.currently_on_settings;
-        let keep_topmost = resolve_visible_panel_topmost(
-            target_on_settings,
-            self.ports.shell().has_active_modal_dialog(),
-            presentation.is_favorite,
-        );
+        let has_modal = self.ports.shell().has_active_modal_dialog();
+        let keep_topmost =
+            resolve_visible_panel_topmost(target_on_settings, has_modal, presentation.is_favorite);
         self.last_applied_topmost = Some(keep_topmost);
         let show_act = match presentation.focus_mode {
+            PanelFocusMode::ActiveInput
+                if presentation.was_hidden
+                    && !target_on_settings
+                    && !has_modal
+                    && refreshed_native.is_some_and(|handle| {
+                        platform.window_frame.can_activate_resident_inline(handle)
+                    }) =>
+            {
+                MainWindowShowAction::ActivateResidentInline { keep_topmost }
+            }
             PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
