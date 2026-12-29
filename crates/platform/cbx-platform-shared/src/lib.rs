@@ -147,8 +147,8 @@ pub use system::{
 };
 pub use unc_path::is_network_unc_path;
 pub use window_focus::{
-    FocusVerifyTiming, ForegroundChange, ForegroundChangeSink, FullscreenChange,
-    FullscreenChangeSink, WindowFocusBackend, restore_and_verify_foreground,
+    FocusVerifyTiming, ForegroundChange, ForegroundChangeSink, ForegroundObservation,
+    FullscreenChange, FullscreenChangeSink, WindowFocusBackend, restore_and_verify_foreground,
     verify_foreground_active,
 };
 pub use window_frame::{AtomicWindowTransitionGuard, WindowFrameBackend};

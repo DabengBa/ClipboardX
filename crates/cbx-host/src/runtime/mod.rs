@@ -53,7 +53,7 @@ use cbx_platform::{
     HotkeyTriggerStateMachine, PlatformBundle, SelfWriteSuppressor, TrayController, TriggerOutcome,
     cleanup_stale_temp_drag_pngs, is_reserved_system_hotkey, parse_hotkey,
 };
-use cbx_platform_shared::ShutdownHookGuard;
+use cbx_platform_shared::{ForegroundObservation, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 
@@ -775,10 +775,11 @@ impl AppRuntime {
     }
 
     pub fn remember_foreground_window(&self) {
-        if self.platform.window_focus.is_own_process_foreground() {
-            return;
-        }
-        let token = self.platform.window_focus.capture_foreground_window();
+        let token = match self.platform.window_focus.observe_foreground() {
+            ForegroundObservation::Own => return,
+            ForegroundObservation::External(token) => Some(token),
+            ForegroundObservation::Unavailable => None,
+        };
         let prev_token = if let Ok(mut guard) = self.last_foreground.lock() {
             let prev = *guard;
             if token.is_some() {

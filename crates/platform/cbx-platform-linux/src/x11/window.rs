@@ -398,6 +398,11 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
             return;
         }
         let raw = nz.get() as usize;
+        // A resident panel keeps its utility type until unbound. Reapplying initial
+        // chrome on every summon also clears the current above-state before mapping.
+        if role == WindowRole::Main && global_window_roles().main_handle_lock_free() == raw {
+            return;
+        }
         global_window_roles().register(role, raw);
         #[cfg(target_os = "linux")]
         imp::apply_bound_role_chrome(role, raw);

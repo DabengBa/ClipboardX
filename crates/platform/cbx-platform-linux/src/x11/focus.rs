@@ -12,7 +12,7 @@ use cbx_domain::{
 #[cfg(any(test, not(target_os = "linux")))]
 use cbx_platform_shared::global_window_chrome;
 use cbx_platform_shared::global_window_roles;
-use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend};
+use cbx_platform_shared::{ForegroundObservation, NativeWindowHandle, WindowFocusBackend};
 pub use cbx_platform_shared::{parse_net_workarea_quads, parse_wm_class_bytes};
 
 /// Isolated Linux X11 foreground focus tracking and auxiliary popup coordination backend.
@@ -81,10 +81,27 @@ pub const fn is_own_x11_foreground_match(active_is_own: bool, input_focus_is_own
     active_is_own || input_focus_is_own
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn classify_foreground(
+    active: Option<usize>,
+    keyboard: Option<usize>,
+    mut owned: impl FnMut(usize) -> bool,
+) -> ForegroundObservation {
+    let active_is_own = active.is_some_and(&mut owned);
+    let keyboard_is_own = !active_is_own && keyboard != active && keyboard.is_some_and(owned);
+    if is_own_x11_foreground_match(active_is_own, keyboard_is_own) {
+        return ForegroundObservation::Own;
+    }
+    active
+        .or(keyboard)
+        .map_or(ForegroundObservation::Unavailable, |raw| {
+            ForegroundObservation::External(ForegroundWindowToken(raw as isize))
+        })
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::BTreeSet;
-    use std::ffi::c_ulong;
 
     use cbx_domain::{
         ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HOVER_PREVIEW_FALLBACK_WORK_AREA,
@@ -92,7 +109,7 @@ mod imp {
         compute_transient_popup_origin, point_in_rect, rect_covers_display,
         select_work_area_for_point,
     };
-    use cbx_platform_shared::{global_window_chrome, global_window_roles};
+    use cbx_platform_shared::{ForegroundObservation, global_window_chrome, global_window_roles};
 
     use super::{
         compute_x11_transient_popup_outer_frame, parse_wm_class_bytes, resolve_x11_app_identity,
@@ -196,19 +213,16 @@ mod imp {
         .unwrap_or(false)
     }
 
-    pub(super) fn is_own_process_foreground() -> bool {
+    pub(super) fn observe_foreground() -> ForegroundObservation {
         with_x11(|conn| {
-            let self_pid = std::process::id();
-            let is_own = |conn: &mut crate::ffi::x11_conn::X11Conn, win: c_ulong| {
-                conn.window_pid(win) == Some(self_pid)
-                    || global_window_roles().role_of(ulong_to_usize(win)).is_some()
-            };
-            let active_is_own = conn.active_window().is_some_and(|w| is_own(conn, w));
-            let focus_is_own =
-                !active_is_own && conn.input_focus_window().is_some_and(|w| is_own(conn, w));
-            super::is_own_x11_foreground_match(active_is_own, focus_is_own)
+            let active = conn.ewmh_active_window().map(ulong_to_usize);
+            let keyboard = conn.input_focus_window().map(ulong_to_usize);
+            super::classify_foreground(active, keyboard, |raw| {
+                global_window_roles().role_of(raw).is_some()
+                    || conn.window_pid(usize_to_ulong(raw)) == Some(std::process::id())
+            })
         })
-        .unwrap_or(false)
+        .unwrap_or(ForegroundObservation::Unavailable)
     }
 
     pub(super) fn list_running_desktop_apps() -> Vec<String> {
@@ -590,13 +604,17 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
     }
 
     fn is_own_process_foreground(&self) -> bool {
+        self.observe_foreground() == ForegroundObservation::Own
+    }
+
+    fn observe_foreground(&self) -> ForegroundObservation {
         #[cfg(target_os = "linux")]
         {
-            imp::is_own_process_foreground()
+            imp::observe_foreground()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            ForegroundObservation::Unavailable
         }
     }
 
@@ -774,6 +792,29 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_snapshot_checks_each_distinct_window_once_and_excludes_owned_popups() {
+        use ForegroundObservation::{External, Own, Unavailable};
+        let target = External(ForegroundWindowToken(42));
+        for (active, keyboard, expected, queries) in [
+            (None, None, Unavailable, vec![]),
+            (None, Some(42), target, vec![42]),
+            (Some(42), Some(42), target, vec![42]),
+            (Some(42), Some(43), target, vec![42, 43]),
+            (Some(42), Some(99), Own, vec![42, 99]),
+            (Some(99), Some(42), Own, vec![99]),
+            (None, Some(99), Own, vec![99]),
+        ] {
+            let mut seen = Vec::new();
+            let observation = classify_foreground(active, keyboard, |raw| {
+                seen.push(raw);
+                raw == 99
+            });
+            assert_eq!(observation, expected);
+            assert_eq!(seen, queries);
+        }
+    }
 
     #[test]
     fn wm_class_identity_and_workarea_parsers_handle_edge_cases() {

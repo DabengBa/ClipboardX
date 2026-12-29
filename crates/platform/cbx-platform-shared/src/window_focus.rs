@@ -53,6 +53,14 @@ pub struct FullscreenChange {
 /// Receives [`FullscreenChange`]s on a platform thread; must return without blocking.
 pub type FullscreenChangeSink = Arc<dyn Fn(FullscreenChange) + Send + Sync + 'static>;
 
+/// Foreground ownership and paste target observed during an explicit summon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundObservation {
+    Own,
+    External(ForegroundWindowToken),
+    Unavailable,
+}
+
 /// Platform backend contract for foreground application tracking and auxiliary popup windows.
 pub trait WindowFocusBackend: Send + Sync {
     /// Starts (`Some`) or stops (`None`) reporting foreground-window changes to `sink`, replacing
@@ -75,6 +83,18 @@ pub trait WindowFocusBackend: Send + Sync {
     /// Captures an opaque token representing the currently focused external OS window.
     fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
         None
+    }
+
+    /// Backends with separate active and keyboard windows can sample both together.
+    fn observe_foreground(&self) -> ForegroundObservation {
+        if self.is_own_process_foreground() {
+            ForegroundObservation::Own
+        } else {
+            self.capture_foreground_window().map_or(
+                ForegroundObservation::Unavailable,
+                ForegroundObservation::External,
+            )
+        }
     }
 
     /// Restores keyboard input focus back to a previously captured OS window token.
@@ -255,6 +275,33 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn foreground_observation_never_captures_a_target_while_own_window_is_active() {
+        struct Desktop(bool, Option<ForegroundWindowToken>);
+        impl WindowFocusBackend for Desktop {
+            fn is_own_process_foreground(&self) -> bool {
+                self.0
+            }
+            fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
+                assert!(!self.0);
+                self.1
+            }
+        }
+        let token = ForegroundWindowToken(42);
+        assert_eq!(
+            Desktop(true, Some(token)).observe_foreground(),
+            ForegroundObservation::Own
+        );
+        assert_eq!(
+            Desktop(false, None).observe_foreground(),
+            ForegroundObservation::Unavailable
+        );
+        assert_eq!(
+            Desktop(false, Some(token)).observe_foreground(),
+            ForegroundObservation::External(token)
+        );
+    }
 
     struct MockFocus {
         checks: Mutex<VecDeque<bool>>,

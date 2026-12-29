@@ -260,20 +260,17 @@ impl X11Conn {
     }
 
     pub(crate) fn active_window(&mut self) -> Option<c_ulong> {
+        self.ewmh_active_window()
+            .or_else(|| self.input_focus_window())
+    }
+
+    pub(crate) fn ewmh_active_window(&mut self) -> Option<c_ulong> {
         let atom = self.atom("_NET_ACTIVE_WINDOW");
-        let vals = self.read_u64_prop(self.root(), atom, XA_WINDOW);
-        if let Some(&w) = vals.first()
-            && w != 0
-        {
-            return Some(u64_to_ulong(w));
-        }
-        let mut focus_win: c_ulong = 0;
-        let mut revert: c_int = 0;
-        // SAFETY: Queries X11 input focus window when `_NET_ACTIVE_WINDOW` is absent.
-        unsafe {
-            let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
-        }
-        if focus_win > 1 { Some(focus_win) } else { None }
+        self.read_u64_prop(self.root(), atom, XA_WINDOW)
+            .first()
+            .copied()
+            .filter(|&win| win != 0)
+            .map(u64_to_ulong)
     }
 
     /// Returns the current X11 keyboard input focus window (`XGetInputFocus`).
@@ -396,6 +393,16 @@ impl X11Conn {
         if ok == 0 || w == 0 || h == 0 {
             return None;
         }
+        let (root_x, root_y) = self.window_origin(win)?;
+        Some((
+            root_x,
+            root_y,
+            root_x.saturating_add(w as i32),
+            root_y.saturating_add(h as i32),
+        ))
+    }
+
+    fn window_origin(&self, win: c_ulong) -> Option<(i32, i32)> {
         let mut root_x: c_int = 0;
         let mut root_y: c_int = 0;
         let mut child: c_ulong = 0;
@@ -412,15 +419,7 @@ impl X11Conn {
                 &mut child,
             )
         };
-        if tr == 0 {
-            return None;
-        }
-        Some((
-            root_x,
-            root_y,
-            root_x.saturating_add(w as i32),
-            root_y.saturating_add(h as i32),
-        ))
+        (tr != 0).then_some((root_x, root_y))
     }
 
     fn query_pointer_state(&self) -> Option<(i32, i32, c_uint)> {
@@ -829,18 +828,25 @@ impl X11Conn {
     }
 
     pub(crate) fn resolve_main_window(&mut self) -> Option<c_ulong> {
-        self.resolve_main_geometry().map(|(win, _)| win)
+        // A successful translation validates the window against this root without
+        // a second round trip for dimensions that the caller will discard.
+        self.resolve_main_with(Self::window_origin)
+            .map(|(win, _)| win)
     }
 
     pub(crate) fn resolve_main_geometry(&mut self) -> Option<(c_ulong, ScreenRect)> {
+        self.resolve_main_with(Self::window_rect)
+    }
+
+    fn resolve_main_with<T>(&self, query: fn(&Self, c_ulong) -> Option<T>) -> Option<(c_ulong, T)> {
         let roles = global_window_roles();
         let raw = roles.main_handle_lock_free();
         if raw == 0 {
             return None;
         }
         let win = usize_to_ulong(raw);
-        if let Some(rect) = self.window_rect(win) {
-            Some((win, rect))
+        if let Some(value) = query(self, win) {
+            Some((win, value))
         } else {
             let _ = roles.unbind_role(WindowRole::Main, Some(raw));
             None
