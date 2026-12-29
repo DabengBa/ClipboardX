@@ -169,15 +169,7 @@ impl LanDropServer {
         let expires_at = Instant::now()
             .checked_add(config.ttl)
             .ok_or_else(|| SyncError::LanDrop("invalid LAN session lifetime".to_owned()))?;
-        let state = Arc::new(SessionState {
-            stopped: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-            network: Mutex::new(SessionNetwork {
-                listener: Some(listener),
-                clients: std::array::from_fn(|_| None),
-            }),
-            shared_clip: Mutex::new(None),
-        });
+        let state = Arc::new(SessionState::new(listener));
         let thread_state = Arc::clone(&state);
         let thread_token = token.clone();
         let callback: LanDropReceiveCallback = Arc::new(event_callback);
@@ -270,6 +262,18 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn new(listener: TcpListener) -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            network: Mutex::new(SessionNetwork {
+                listener: Some(listener),
+                clients: std::array::from_fn(|_| None),
+            }),
+            shared_clip: Mutex::new(None),
+        }
+    }
+
     fn close(&self) {
         self.stopped.store(true, Ordering::Release);
         let mut network = self
@@ -353,6 +357,9 @@ fn run_accept_loop(
         let Ok(mut network) = state.network.lock() else {
             break;
         };
+        if state.stopped.load(Ordering::Acquire) || Instant::now() >= expires_at {
+            break;
+        }
         let Some(listener) = network.listener.as_ref() else {
             break;
         };
@@ -432,7 +439,7 @@ fn spawn_connection(
     thread::Builder::new()
         .name("cbx-lan-conn".to_owned())
         .spawn(move || {
-            if !state.stopped.load(Ordering::Acquire) {
+            if !state.stopped.load(Ordering::Acquire) && Instant::now() < expires_at {
                 if is_lan_peer_allowed(peer.ip()) {
                     let deadline = expires_at.min(Instant::now() + MAX_LAN_CONN_TOTAL_DURATION);
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -454,6 +461,12 @@ fn spawn_connection(
                         b"LAN peers only",
                     );
                 }
+            }
+            // A reader can observe session expiry before the accept loop wakes.
+            // Retire the listener before this client observes EOF. A shorter
+            // per-request deadline must never retire a still-valid session.
+            if Instant::now() >= expires_at || state.stopped.load(Ordering::Acquire) {
+                state.close();
             }
             let _ = stream.shutdown(Shutdown::Both);
         })
@@ -546,10 +559,47 @@ mod tests {
     }
 
     #[test]
+    fn connection_observing_expiry_closes_session_without_accept_loop_progress() -> TestResult {
+        // Hold the accept loop back so the reader necessarily observes expiry first.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let mut client = TcpStream::connect(address)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (stream, peer) = listener.accept()?;
+        let state = Arc::new(SessionState::new(listener));
+        state.network.lock().expect("network").clients[0] = Some(stream.try_clone()?);
+        *state.shared_clip.lock().expect("clip") = Some(LanSharedClip::Text {
+            plain: "fixture".into(),
+        });
+        client.write_all(b"POST /d/test/text HTTP/1.1\r\nContent-Length: 64\r\n\r\npartial")?;
+        let worker = spawn_connection(
+            stream,
+            peer,
+            Arc::clone(&state),
+            "test".into(),
+            Instant::now() + Duration::from_millis(100),
+            Arc::new(|_| Ok(())),
+        )?;
+        worker.join().expect("connection worker");
+        assert!(state.stopped.load(Ordering::Acquire));
+        let network = state.network.lock().expect("network");
+        assert!(network.listener.is_none());
+        assert!(network.clients.iter().all(Option::is_none));
+        drop(network);
+        assert!(state.shared_clip.lock().expect("clip").is_none());
+        assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn expired_session_closes_partial_upload_and_drops_shared_content() -> TestResult {
-        let mut server = LanDropServer::start(loopback_config(Duration::from_secs(1)), |_| {
-            panic!("partial body must never reach ingestion")
-        })?;
+        let ingested = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&ingested);
+        let mut server =
+            LanDropServer::start(loopback_config(Duration::from_secs(1)), move |_| {
+                observed.store(true, Ordering::Release);
+                Ok(())
+            })?;
         let address = server.local_addr();
         let shutdown = server.shutdown_handle();
         server.set_shared_clip(Some(LanSharedClip::Text {
@@ -572,8 +622,10 @@ mod tests {
                 ))
         );
         assert!(!response.starts_with(b"HTTP/1.1 200"));
+        assert!(shutdown.is_closed());
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_err());
         shutdown.drain();
+        assert!(!ingested.load(Ordering::Acquire));
         assert!(
             shutdown
                 .state
