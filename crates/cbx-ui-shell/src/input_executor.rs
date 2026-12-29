@@ -314,8 +314,10 @@ impl ShellController {
                 } else {
                     self.ports.paste().restore_foreground_now();
                 }
-                let confirmed = target
-                    .is_some_and(|tok| platform.window_focus.is_anchor_context_foreground(tok));
+                // A visible anchor can be only an app hint. Restoring keyboard
+                // delivery requires the exact foreground target.
+                let confirmed =
+                    target.is_some_and(|tok| platform.window_focus.is_foreground_window(tok));
                 Some(InputEvent::ForegroundRestored { session, confirmed })
             }
             InputEffect::RequestPaste {

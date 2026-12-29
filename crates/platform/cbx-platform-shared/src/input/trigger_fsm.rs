@@ -70,6 +70,11 @@ impl HotkeyTriggerStateMachine {
         }
     }
 
+    /// Timestamp of the current physical press, independent of presentation latency.
+    pub const fn active_press_started_at(&self) -> Option<Instant> {
+        if self.visible { self.pressed_at } else { None }
+    }
+
     fn allocate_session(&mut self) -> TriggerSessionId {
         let raw = self.next_session_seq.max(1);
         let next = raw.wrapping_add(1);

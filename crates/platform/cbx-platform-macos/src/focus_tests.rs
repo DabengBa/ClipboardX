@@ -267,3 +267,25 @@ fn evicted_windows_and_exhausted_ids_cannot_alias_new_targets() -> Result<(), &'
     assert_eq!(table.remember(41, 999), None);
     Ok(())
 }
+
+#[test]
+fn passive_app_hints_never_authorize_paste_or_replace_an_exact_window() -> Result<(), &'static str>
+{
+    let mut windows = WindowTargets::new();
+    let exact = windows.remember(41, 530).ok_or("missing AX identity")?;
+    let hint = ForegroundWindowToken(41);
+    let matches = |token, front, focused| {
+        panel_anchor_matches(token, 10, || front, || windows.matches(token, 41, &focused))
+    };
+    assert!(matches(hint, Some(41), 530));
+    assert!(!matches(hint, Some(42), 530));
+    assert!(!matches(hint, None, 530));
+    assert!(!matches(ForegroundWindowToken(10), Some(10), 530));
+    assert!(!matches(ForegroundWindowToken(0), Some(0), 530));
+    assert!(!matches(ForegroundWindowToken(-1), Some(-1), 530));
+    assert_eq!(windows.owner(hint), None);
+    assert!(!windows.matches(hint, 41, &530));
+    assert!(matches(exact, Some(41), 530));
+    assert!(!matches(exact, Some(41), 531));
+    Ok(())
+}

@@ -109,6 +109,24 @@ pub const fn is_macos_target_ready_for_paste(
     matches!(ax_focused_pid, Some(ap) if ap == target_pid)
 }
 
+/// A raw PID can keep a passive panel visible, never authorize keyboard delivery.
+/// Opaque AX identities must still match the captured window, even within one app.
+#[cfg(any(target_os = "macos", test))]
+fn panel_anchor_matches(
+    token: ForegroundWindowToken,
+    self_pid: i32,
+    frontmost: impl FnOnce() -> Option<i32>,
+    verify_window: impl FnOnce() -> bool,
+) -> bool {
+    if token.0 <= 0 {
+        return false;
+    }
+    match i32::try_from(token.0) {
+        Ok(pid) => pid != self_pid && frontmost() == Some(pid),
+        Err(_) => verify_window(),
+    }
+}
+
 /// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
 /// processes, or refused AppKit activations fail fast with [`PlatformError::Window`] consistently
 /// with Windows focus restoration instead of stalling downstream 180ms verification loops.
@@ -691,6 +709,15 @@ mod macos_impl {
                 verify_target(token)
             })
             .unwrap_or(false)
+        }
+
+        fn is_anchor_context_foreground(&self, anchor: ForegroundWindowToken) -> bool {
+            super::panel_anchor_matches(
+                anchor,
+                std::process::id() as i32,
+                frontmost_application_pid,
+                || self.is_foreground_window(anchor),
+            )
         }
 
         fn is_own_process_foreground(&self) -> bool {

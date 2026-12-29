@@ -613,8 +613,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected SmartHybrid sink"));
             mock.main_held.store(false, Ordering::Release);
             mock.mod_held.store(false, Ordering::Release);
+            // The event happened relative to key-down, even if delivery waited for a frame.
+            let pressed_at = runtime
+                .trigger_sm
+                .lock()
+                .expect("trigger state")
+                .active_press_started_at()
+                .expect("active SmartHybrid press");
             sink(HotkeyReleaseEvent {
-                occurred_at: Instant::now() + Duration::from_millis(delta_ms),
+                occurred_at: pressed_at + Duration::from_millis(delta_ms),
                 main_key_held: false,
                 modifier_held: false,
             });

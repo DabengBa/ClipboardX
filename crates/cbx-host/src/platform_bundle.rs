@@ -43,6 +43,18 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
         DesktopBackend, ForegroundWindowProbe, SelfWriteSuppressor, TrayController,
     };
 
+    // GPUI test windows have no native handle. Never query a real desktop or
+    // interpret a failed native hide as destruction of the in-memory window.
+    struct HeadlessWindow;
+
+    impl cbx_platform_shared::WindowFrameBackend for HeadlessWindow {
+        fn set_main_window_visible(&self, _visible: bool) -> bool {
+            true
+        }
+    }
+
+    impl cbx_platform_shared::WindowFocusBackend for HeadlessWindow {}
+
     struct HeadlessTestTray;
 
     impl TrayController for HeadlessTestTray {
@@ -208,6 +220,8 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
         png_format,
     });
     bundle.desktop = Arc::new(HeadlessTestDesktop);
+    bundle.window_frame = Arc::new(HeadlessWindow);
+    bundle.window_focus = Arc::new(HeadlessWindow);
     Arc::new(bundle)
 }
 
