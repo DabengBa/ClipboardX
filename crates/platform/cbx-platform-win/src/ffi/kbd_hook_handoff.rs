@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use cbx_platform_shared::{
     DrainProgress, HandoffPhase, HeldKey, HeldVerdict, ImeTextState, KeystrokeHandoffGate,
@@ -48,8 +49,12 @@ static AWAITING_PANEL: AtomicUsize = AtomicUsize::new(0);
 static WANTED_STATE: AtomicU8 = AtomicU8::new(WANTED_ANY);
 /// Every new gate or cancellation retires the preceding paint and replay sequence.
 static HANDOFF_GEN: AtomicUsize = AtomicUsize::new(1);
+// Multiple typed keys may queue before the first key starts a replay generation.
+static PANEL_SESSION: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
+    static HOOK_SESSION: Cell<usize> = const { Cell::new(1) };
+    static TIMER_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static REPLAY: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static GATE: RefCell<KeystrokeHandoffGate> = const { RefCell::new(KeystrokeHandoffGate::new()) };
 }
@@ -108,21 +113,29 @@ fn post_control(msg: u32, wparam: usize, target: usize) -> bool {
     unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(target as isize)).is_ok() }
 }
 
-fn arm_liveness_timer() {
-    if let Some(hwnd) = control_hwnd() {
-        // SAFETY: Runs on the hook thread that owns the control window.
-        unsafe {
-            let _ = SetTimer(
-                Some(hwnd),
-                HANDOFF_LIVENESS_TIMER_ID,
-                HANDOFF_LIVENESS_MS,
-                None,
-            );
-        }
+fn arm_liveness_timer() -> bool {
+    let Some(hwnd) = control_hwnd() else {
+        return false;
+    };
+    let started = Instant::now();
+    // SAFETY: The hook thread owns this control window and timer.
+    let timer = unsafe {
+        SetTimer(
+            Some(hwnd),
+            HANDOFF_LIVENESS_TIMER_ID,
+            HANDOFF_LIVENESS_MS,
+            None,
+        )
+    };
+    if timer == 0 {
+        return false;
     }
+    TIMER_STARTED.set(Some(started));
+    true
 }
 
 fn disarm_liveness_timer() {
+    TIMER_STARTED.set(None);
     if let Some(hwnd) = control_hwnd() {
         // SAFETY: Runs on the hook thread that owns the control window.
         unsafe {
@@ -132,25 +145,42 @@ fn disarm_liveness_timer() {
 }
 
 /// Hook thread: starts holding with `first` and waits for the panel to reach `wanted`.
-pub(super) fn begin(first: HeldKey, wanted: Option<ImeTextState>) {
-    let started = GATE.with(|gate| {
-        let mut gate = gate.borrow_mut();
-        let started = !gate.is_engaged();
-        gate.begin(first);
-        started
-    });
+pub(super) fn begin(first: HeldKey, wanted: Option<ImeTextState>) -> bool {
+    let started = GATE.with(|gate| !gate.borrow().is_engaged());
+    if started && !arm_liveness_timer() {
+        return false;
+    }
+    GATE.with(|gate| gate.borrow_mut().begin(first));
     if !started {
-        return;
+        return true;
     }
     let generation = next_generation();
     REPLAY.set((generation, 0));
     WANTED_STATE.store(encode_wanted(wanted), Ordering::Release);
     AWAITING_PANEL.store(generation, Ordering::Release);
-    arm_liveness_timer();
+    true
+}
+
+/// A reset message is only a wakeup. Its delivery may trail input for a new panel.
+pub(super) fn sync_session() -> usize {
+    let live = PANEL_SESSION.load(Ordering::Acquire);
+    if HOOK_SESSION.replace(live) != live {
+        reset();
+    }
+    live
+}
+
+pub(super) fn abort_pending(expected: usize) -> Option<Vec<HeldKey>> {
+    sync_session();
+    if expected == 0 || REPLAY.get() != (expected, 0) {
+        return None;
+    }
+    Some(abort())
 }
 
 /// Hook thread: routes a real key while the gate may be engaged.
 pub(super) fn route_real_key(key: HeldKey) -> GateRoute {
+    sync_session();
     GATE.with(|gate| match gate.borrow_mut().on_real_key(key) {
         HeldVerdict::Hold => GateRoute::Hold,
         HeldVerdict::Pass => GateRoute::Pass,
@@ -235,6 +265,7 @@ fn admit_replay(
 /// Hook thread: re-injects the held keys in order. The hook callbacks for the injected keys run
 /// re-entrantly on this thread and are counted by [`on_replayed_key`].
 pub(super) fn drain(expected_gen: usize, target: usize) -> HandoffOutcome {
+    sync_session();
     if !admit_replay(
         REPLAY.get(),
         (expected_gen, target),
@@ -246,12 +277,13 @@ pub(super) fn drain(expected_gen: usize, target: usize) -> HandoffOutcome {
         return release_held();
     }
     REPLAY.set((expected_gen, target));
+    if !arm_liveness_timer() {
+        return release_held();
+    }
     let Some(batch) = GATE.with(|gate| gate.borrow_mut().take_batch()) else {
         disarm_liveness_timer();
         return HandoffOutcome::None;
     };
-    // Keep the liveness timer armed while draining so any dropped replay event still recovers.
-    arm_liveness_timer();
     let inputs: Vec<INPUT> = batch.iter().copied().map(replay_input).collect();
     // SAFETY: `inputs` holds fully initialized `INPUT_KEYBOARD` structs.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
@@ -314,8 +346,18 @@ fn release_held() -> HandoffOutcome {
     }
 }
 
-/// Hook thread: the liveness bound elapsed without a readiness report or drain completion.
+fn timer_due(started: Option<Instant>, now: Instant) -> bool {
+    started.is_some_and(|start| {
+        now.saturating_duration_since(start)
+            >= Duration::from_millis(u64::from(HANDOFF_LIVENESS_MS))
+    })
+}
+
 pub(super) fn on_liveness_timeout() -> HandoffOutcome {
+    sync_session();
+    if !timer_due(TIMER_STARTED.get(), Instant::now()) {
+        return HandoffOutcome::None;
+    }
     disarm_liveness_timer();
     let phase = GATE.with(|gate| gate.borrow().phase());
     if phase == HandoffPhase::Open {
@@ -391,16 +433,16 @@ pub(crate) fn check_panel_text_ready(hwnd: HWND) {
 
 /// Any thread: the panel could not take the foreground; return the held keys as text.
 pub(crate) fn request_abort() {
-    next_generation();
-    if AWAITING_PANEL.swap(0, Ordering::AcqRel) != 0 {
-        let _ = post_control(WM_APP_HANDOFF_ABORT, 0, 0);
+    let generation = AWAITING_PANEL.swap(0, Ordering::AcqRel);
+    if generation != 0 {
+        let _ = post_control(WM_APP_HANDOFF_ABORT, generation, 0);
     }
 }
 
 /// Any thread: the input session ended; drop any hand-off state.
 pub(crate) fn request_reset() {
-    next_generation();
     AWAITING_PANEL.store(0, Ordering::Release);
+    PANEL_SESSION.fetch_add(1, Ordering::AcqRel);
     let _ = post_control(WM_APP_HANDOFF_RESET, 0, 0);
 }
 
@@ -408,7 +450,11 @@ pub(crate) fn request_reset() {
 /// `vk | shift << 16`; the hook thread starts holding with it.
 pub(crate) fn request_typed_key_handoff(vk: u32, shift: bool) -> bool {
     let packed = (vk as usize & 0xFFFF) | (usize::from(shift) << 16);
-    post_control(WM_APP_HANDOFF_TYPED_KEY, packed, 0)
+    post_control(
+        WM_APP_HANDOFF_TYPED_KEY,
+        packed,
+        PANEL_SESSION.load(Ordering::Acquire),
+    )
 }
 
 /// The focused editor may have painted before the hook received the typed key.
@@ -449,6 +495,30 @@ pub(super) fn typed_key_sequence(packed: usize, shift_vk: u32, shift_scan: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_timer_cannot_expire_a_rearmed_gate() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(u64::from(HANDOFF_LIVENESS_MS));
+        assert!(!timer_due(None, now));
+        assert!(!timer_due(
+            Some(now),
+            now + interval - Duration::from_millis(1)
+        ));
+        assert!(timer_due(Some(now), now + interval));
+    }
+
+    #[test]
+    fn stale_abort_and_duplicate_reset_leave_current_keys_held() {
+        let session = sync_session();
+        let key = typed_key_sequence(0x41, 0xa0, 0x2a)[0];
+        GATE.with(|gate| gate.borrow_mut().begin(key));
+        REPLAY.set((7, 0));
+        assert_eq!(sync_session(), session);
+        assert_eq!(abort_pending(6), None);
+        assert_eq!(abort_pending(7), Some(vec![key]));
+        assert_eq!(abort_pending(7), None);
+    }
 
     #[test]
     fn timeout_returns_unconfirmed_text_once_and_never_repeats_an_inflight_batch() {

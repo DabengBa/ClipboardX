@@ -860,16 +860,23 @@ unsafe extern "system" fn power_watcher_wndproc(
         }
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_ABORT {
-        let held = handoff::abort();
-        with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+        if let Some(held) = handoff::abort_pending(wparam.0) {
+            with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+        }
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_RESET {
-        handoff::reset();
+        handoff::sync_session();
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_TYPED_KEY {
+        if handoff::sync_session() != lparam.0 as usize {
+            return LRESULT(0);
+        }
         let keys = handoff::typed_key_sequence(wparam.0, u32::from(VK_LSHIFT.0), LSHIFT_SCAN_CODE);
         if let Some((first, rest)) = keys.split_first() {
-            handoff::begin(*first, None);
+            if !handoff::begin(*first, None) {
+                with_hook_handler(|handler| handler.on_text_handoff_released(&keys));
+                return LRESULT(0);
+            }
             for key in rest {
                 let _ = handoff::route_real_key(*key);
             }
@@ -1024,8 +1031,11 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
 
             if let Some(act) = action {
                 if let Some(request) = act.text_handoff {
-                    handoff::begin(held, request.wanted);
+                    let armed = handoff::begin(held, request.wanted);
                     with_hook_handler(|handler| handler.on_text_handoff_started());
+                    if !armed {
+                        with_hook_handler(|handler| handler.on_text_handoff_released(&[held]));
+                    }
                     return LRESULT(1);
                 }
                 if act.send_win_mask {
