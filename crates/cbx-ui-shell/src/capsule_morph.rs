@@ -190,17 +190,11 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
+        // Only the session-bound shell may return focus. A detached restore can outlive collapse.
         (self.on_action)(ShellAction::HideInput(self.view_session.get()));
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
-        if self.platform.window_focus.is_own_process_foreground() {
-            let host = self.ports.clone();
-            cx.spawn(async move |_, _| {
-                host.paste().restore_foreground_now();
-            })
-            .detach();
-        }
         self.ports.shell().mark_trigger_hidden();
 
         let now = Instant::now();

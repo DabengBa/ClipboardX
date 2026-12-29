@@ -610,7 +610,7 @@ fn queued_input_from_previous_summon_cannot_mutate_reused_panel(cx: &mut TestApp
     use cbx_shell_fsm::{InputEvent, InputPhase, SummonKind};
     let _lock = acquire_headless_ui_test_lock();
     cx.update(gpui_kit::init);
-    let (_, _, ports) = build_fake_bundles(Vec::new());
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
     let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
     let lifetime = Arc::new(());
     cx.update(|cx| {
@@ -650,6 +650,7 @@ fn queued_input_from_previous_summon_cannot_mutate_reused_panel(cx: &mut TestApp
             ShellAction::HideInput(shell.view_session.get()),
         ];
         shell.run_input(InputEvent::Hide, cx);
+        assert_eq!(fake.trace.foreground_restores.get(), 1);
         let session = show(&mut shell, cx);
         assert_ne!(a, session);
         shell.pending_capsule_expand = Some((8, session));
@@ -658,6 +659,7 @@ fn queued_input_from_previous_summon_cannot_mutate_reused_panel(cx: &mut TestApp
             shell.drain_pending_actions(cx);
             assert_eq!(shell.input.phase(), InputPhase::Editing { session });
             assert_eq!(shell.pending_capsule_expand, Some((8, session)));
+            assert_eq!(fake.trace.foreground_restores.get(), 1);
         }
         for (composing, expected) in [
             (true, InputPhase::Composing { session }),
@@ -755,4 +757,51 @@ fn partial_native_delivery_is_not_retried_after_session_replacement() {
     assert_eq!(gate.on_replayed_key(), DrainProgress::Settled);
     assert!(!gate.is_engaged());
     assert_eq!(received, [(a, key(65)), (b, key(68))]);
+}
+
+#[gpui_kit::test]
+fn reversing_capsule_collapse_cannot_restore_focus_over_the_reopened_panel(
+    cx: &mut TestAppContext,
+) {
+    struct OwnFocus;
+    impl cbx_platform::WindowFocusBackend for OwnFocus {
+        fn is_own_process_foreground(&self) -> bool {
+            true
+        }
+    }
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    let mut platform = cbx_platform::PlatformBundle::detect();
+    platform.window_focus = Arc::new(OwnFocus);
+    let slot = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&slot);
+    let handle = cx.open_window(size(px(796.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            AppWorkspaceView::new_standalone_with_ports(
+                ports.workspace,
+                Arc::new(platform),
+                window,
+                cx,
+            )
+        });
+        *capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = slot.borrow_mut().take().expect("workspace mounted");
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        view.update(cx, |ws, cx| {
+            ws.enter_mini_capsule_idle(window, cx);
+            let closing = ws.geom_gen;
+            ws.restore_full_panel(true, true, true, window, cx);
+            assert_ne!(ws.geom_gen, closing);
+        })
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        fake.trace.foreground_restores.get(),
+        0,
+        "stale focus restore"
+    );
 }
