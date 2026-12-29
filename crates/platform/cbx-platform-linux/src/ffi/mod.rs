@@ -77,3 +77,19 @@ pub fn resolve_linux_monitor_work_areas(
         _ => Vec::new(),
     }
 }
+
+/// Retire the matching popup and its hit geometry together, even when X11 detects loss first.
+pub(crate) fn unbind_popup_role(role: cbx_domain::WindowRole, expected: Option<usize>) {
+    use cbx_platform_shared::{global_window_chrome, global_window_roles};
+
+    let roles = global_window_roles();
+    if !roles.unbind_role(role, expected) {
+        return;
+    }
+    if role == cbx_domain::WindowRole::HoverPreview {
+        global_window_chrome().set_hover_card_rect_phys(None);
+    } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
+        global_window_chrome().set_tray_shadow_margin_phys(0);
+        global_window_chrome().set_transient_popup_hit_rects_phys(None);
+    }
+}

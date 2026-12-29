@@ -109,16 +109,7 @@ impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
             Some(NativeWindowHandle::WaylandSurface(nz)) => Some(nz.get()),
             Some(_) => return,
         };
-        let roles = global_window_roles();
-        if !roles.unbind_role(role, exp) {
-            return;
-        }
-        if role == WindowRole::HoverPreview {
-            global_window_chrome().set_hover_card_rect_phys(None);
-        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
-            global_window_chrome().set_tray_shadow_margin_phys(0);
-            global_window_chrome().set_transient_popup_hit_rects_phys(None);
-        }
+        crate::ffi::unbind_popup_role(role, exp);
     }
 
     fn configure_transient_popup_window(

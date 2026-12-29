@@ -800,11 +800,15 @@ impl X11Conn {
         if raw == 0 {
             return None;
         }
+        let bound = roles.role_of(raw)?;
+        if bound != role && !(bound.is_transient_popup() && role.is_transient_popup()) {
+            return None;
+        }
         let win = usize_to_ulong(raw);
         if self.window_rect(win).is_some() {
             Some(win)
         } else {
-            roles.unregister_handle(raw);
+            super::unbind_popup_role(bound, Some(raw));
             None
         }
     }

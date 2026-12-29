@@ -9,8 +9,10 @@ use cbx_domain::{
     ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
     WindowRole,
 };
+#[cfg(any(test, not(target_os = "linux")))]
+use cbx_platform_shared::global_window_chrome;
+use cbx_platform_shared::global_window_roles;
 use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend};
-use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, parse_wm_class_bytes};
 
 /// Isolated Linux X11 foreground focus tracking and auxiliary popup coordination backend.
@@ -643,16 +645,7 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
             Some(NativeWindowHandle::X11Window(nz)) => Some(nz.get() as usize),
             Some(_) => return,
         };
-        let roles = global_window_roles();
-        if !roles.unbind_role(role, exp_raw) {
-            return;
-        }
-        if role == WindowRole::HoverPreview {
-            global_window_chrome().set_hover_card_rect_phys(None);
-        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
-            global_window_chrome().set_tray_shadow_margin_phys(0);
-            global_window_chrome().set_transient_popup_hit_rects_phys(None);
-        }
+        crate::ffi::unbind_popup_role(role, exp_raw);
     }
 
     fn configure_transient_popup_window(
@@ -844,11 +837,34 @@ mod tests {
         if let Some(tp) = NativeWindowHandle::from_x11_window(0x3333) {
             backend.bind_popup_window_role(WindowRole::TrayMenu, tp);
             backend.configure_transient_popup_window(100, 100, 200, 240, 12);
-            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 12);
+            // A live X server rejects the synthetic handle before explicit teardown.
+            let bound = global_window_roles().get(WindowRole::TrayMenu);
+            assert_eq!(
+                global_window_chrome().tray_shadow_margin_phys(),
+                if bound == 0 { 0 } else { 12 }
+            );
             backend.unbind_popup_window_role(WindowRole::TrayMenu, Some(tp));
             assert_eq!(global_window_roles().get(WindowRole::TrayMenu), 0);
             assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
         }
+    }
+
+    #[test]
+    fn late_popup_teardown_preserves_successor_geometry() {
+        let _chrome = window_chrome_test_lock();
+        let roles = global_window_roles();
+        let chrome = global_window_chrome();
+        roles.register(WindowRole::TrayMenu, 111);
+        chrome.set_tray_shadow_margin_phys(12);
+        crate::ffi::unbind_popup_role(WindowRole::TrayMenu, Some(111));
+        assert_eq!(chrome.tray_shadow_margin_phys(), 0);
+        roles.register(WindowRole::TrayMenu, 222);
+        chrome.set_tray_shadow_margin_phys(16);
+        crate::ffi::unbind_popup_role(WindowRole::TrayMenu, Some(111));
+        assert_eq!(roles.active_transient_popup(), 222);
+        assert_eq!(chrome.tray_shadow_margin_phys(), 16);
+        crate::ffi::unbind_popup_role(WindowRole::TrayMenu, Some(222));
+        assert_eq!(chrome.tray_shadow_margin_phys(), 0);
     }
 
     #[test]
