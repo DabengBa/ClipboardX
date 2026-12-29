@@ -104,6 +104,14 @@ type RaiseWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type MapRaisedFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type UnmapWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type SetInputFocusFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int;
+type QueryTreeFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut c_ulong,
+    *mut c_uint,
+) -> c_int;
 type GetInputFocusFn = unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int;
 type GrabPointerFn = unsafe extern "C" fn(
     *mut c_void,
@@ -207,6 +215,7 @@ pub(super) unsafe fn resolve_x11_api() -> Option<X11Api> {
             map_raised: sym!(c"XMapRaised", MapRaisedFn),
             unmap_window: sym!(c"XUnmapWindow", UnmapWindowFn),
             set_input_focus: sym!(c"XSetInputFocus", SetInputFocusFn),
+            query_tree: sym!(c"XQueryTree", QueryTreeFn),
             get_input_focus: sym!(c"XGetInputFocus", GetInputFocusFn),
             grab_pointer: sym!(c"XGrabPointer", GrabPointerFn),
             ungrab_pointer: sym!(c"XUngrabPointer", UngrabPointerFn),

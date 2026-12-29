@@ -72,6 +72,7 @@ impl InputBackend for TestDesktop {
     fn send_native_paste_with_shortcut(
         &self,
         _: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         pause(&self.blocked_send);
         let target = ForegroundWindowToken(self.target.load(Ordering::Acquire));
@@ -81,11 +82,12 @@ impl InputBackend for TestDesktop {
     fn send_native_ordinary_paste(
         &self,
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         pause(&self.blocked_injection);
         dispatch(&mut || {
-            self.send_native_paste_with_shortcut(shortcut)
+            self.send_native_paste_with_shortcut(shortcut, target)
                 .expect("fake backend")
         })
     }

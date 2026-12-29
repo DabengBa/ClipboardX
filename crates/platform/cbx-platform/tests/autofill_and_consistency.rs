@@ -321,6 +321,7 @@ impl InputBackend for MockBackend {
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         self.0.record("paste");
         if let Ok(mut guard) = self.0.pastes.lock() {
@@ -331,6 +332,7 @@ impl InputBackend for MockBackend {
     fn send_native_ordinary_paste(
         &self,
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         if self
@@ -341,7 +343,7 @@ impl InputBackend for MockBackend {
             self.0.confidential_clipboard.store(true, Ordering::Release);
         }
         dispatch(&mut || {
-            self.send_native_paste_with_shortcut(shortcut)
+            self.send_native_paste_with_shortcut(shortcut, target)
                 .ok_or_else(|| PlatformError::unsupported("test native paste unavailable"))?
         })
     }

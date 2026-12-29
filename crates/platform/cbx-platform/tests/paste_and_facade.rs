@@ -288,6 +288,7 @@ impl InputBackend for MockAll {
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         match shortcut {
             PasteShortcut::PrimaryV => {

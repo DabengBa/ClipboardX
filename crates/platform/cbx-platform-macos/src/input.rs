@@ -516,6 +516,7 @@ impl InputBackend for MacosInputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         if let Err(err) = check_macos_accessibility_for_input(self.is_accessibility_trusted()) {
             return Some(Err(err));
@@ -582,6 +583,7 @@ impl InputBackend for MacosInputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         _shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         Some(Err(PlatformError::unsupported(
             "macOS input backend requires macOS".to_owned(),

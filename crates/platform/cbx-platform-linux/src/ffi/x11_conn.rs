@@ -22,6 +22,27 @@ const REVERT_TO_POINTER_ROOT: c_int = 1;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
 const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
 
+fn focus_in_target_tree(
+    target: c_ulong,
+    mut focus: c_ulong,
+    root: c_ulong,
+    mut parent: impl FnMut(c_ulong) -> Option<c_ulong>,
+) -> bool {
+    for _ in 0..32 {
+        if focus <= 1 || focus == root {
+            return false;
+        }
+        if focus == target {
+            return true;
+        }
+        let Some(next) = parent(focus) else {
+            return false;
+        };
+        focus = next;
+    }
+    false
+}
+
 static SHARED_X11_CONN: Mutex<Option<X11Conn>> = Mutex::new(None);
 
 pub(crate) struct X11Conn {
@@ -267,6 +288,41 @@ impl X11Conn {
             let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
         }
         if focus_win > 1 { Some(focus_win) } else { None }
+    }
+
+    /// EWMH may still name a destroyed window. Require a live keyboard focus in its subtree.
+    pub(crate) fn keyboard_target_matches(&mut self, target: c_ulong) -> bool {
+        let root = self.root();
+        if target <= 1 || target == root || self.active_window() != Some(target) {
+            return false;
+        }
+        let Some(focus) = self.input_focus_window() else {
+            return false;
+        };
+        focus_in_target_tree(target, focus, root, |child| {
+            let mut tree_root = 0;
+            let mut parent = 0;
+            let mut children = null_mut();
+            let mut count = 0;
+            // SAFETY: All outputs are writable and belong to this synchronous Xlib call.
+            let ok = unsafe {
+                (self.api.query_tree)(
+                    self.dpy,
+                    child,
+                    &mut tree_root,
+                    &mut parent,
+                    &mut children,
+                    &mut count,
+                )
+            };
+            if !children.is_null() {
+                // SAFETY: XQueryTree returns a caller-owned Xlib array, freed exactly once.
+                unsafe {
+                    (self.api.free)(children.cast());
+                }
+            }
+            (ok != 0 && tree_root == root).then_some(parent)
+        }) && self.input_focus_window() == Some(focus)
     }
 
     pub(crate) fn window_pid(&mut self, win: c_ulong) -> Option<u32> {
@@ -878,5 +934,27 @@ mod tests {
         expected[5] = 57;
         expected[6] = 87;
         assert_eq!(hints, expected);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_focus_tests {
+    use super::focus_in_target_tree;
+
+    #[test]
+    fn keyboard_focus_requires_target_or_descendant_and_rejects_stale_hints() {
+        let parent = |w| match w {
+            11 => Some(10),
+            12 => Some(11),
+            20 => Some(2),
+            _ => None,
+        };
+        for focus in [10, 11, 12] {
+            assert!(focus_in_target_tree(10, focus, 2, parent));
+        }
+        for focus in [0, 1, 2, 20, 30] {
+            assert!(!focus_in_target_tree(10, focus, 2, parent));
+        }
+        assert!(!focus_in_target_tree(10, 20, 2, Some));
     }
 }

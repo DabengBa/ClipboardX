@@ -167,7 +167,7 @@ mod imp {
             return false;
         };
         let target = usize_to_ulong(raw);
-        with_x11(|conn| conn.active_window() == Some(target)).unwrap_or(false)
+        with_x11(|conn| conn.keyboard_target_matches(target)).unwrap_or(false)
     }
 
     pub(super) fn is_anchor_context_foreground(token: ForegroundWindowToken) -> bool {

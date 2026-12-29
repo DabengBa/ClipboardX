@@ -171,6 +171,7 @@ mod tests {
         fn send_native_paste_with_shortcut(
             &self,
             _shortcut: PasteShortcut,
+            _target: Option<cbx_domain::ForegroundWindowToken>,
         ) -> Option<Result<(), PlatformError>> {
             Some(Ok(()))
         }

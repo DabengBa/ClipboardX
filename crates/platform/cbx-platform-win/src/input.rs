@@ -277,6 +277,7 @@ impl InputBackend for WinInputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         Some(sim::send_native_paste_chord(shortcut))
     }
@@ -393,6 +394,7 @@ impl InputBackend for WinInputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         _shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         None
     }

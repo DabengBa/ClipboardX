@@ -338,22 +338,24 @@ pub trait InputBackend: Send + Sync {
     }
 
     fn send_native_paste(&self) -> Option<Result<(), PlatformError>> {
-        self.send_native_paste_with_shortcut(PasteShortcut::PrimaryV)
+        self.send_native_paste_with_shortcut(PasteShortcut::PrimaryV, None)
     }
 
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>>;
 
     /// Dispatches ordinary paste close to the OS send, after preparation or permission waits.
     fn send_native_ordinary_paste(
         &self,
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         dispatch(&mut || {
-            self.send_native_paste_with_shortcut(shortcut)
+            self.send_native_paste_with_shortcut(shortcut, target)
                 .ok_or_else(|| PlatformError::unsupported("native OS paste backend unavailable"))?
         })
     }

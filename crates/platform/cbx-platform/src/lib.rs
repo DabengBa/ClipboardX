@@ -449,34 +449,35 @@ impl PlatformBundle {
         verified_target: Option<ForegroundWindowToken>,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
-        self.input.send_native_ordinary_paste(shortcut, &|send| {
-            dispatch(&mut || {
-                // The host may wait for ownership or recheck the queue before invoking us.
-                if self.clipboard.has_confidential_marker() {
-                    return Err(PlatformError::PasteConfidential);
-                }
-                if self.system.is_secure_event_input_enabled() {
-                    return Err(PlatformError::SecureInputBlocked);
-                }
-                if !self.input.is_accessibility_trusted() {
-                    return Err(PlatformError::AccessibilityPermissionDenied);
-                }
-                if self.input.has_conflicting_modifiers_held(shortcut) {
-                    return Err(modifier_conflict());
-                }
-                if let Some(target) = verified_target {
-                    if self.window_focus.is_foreground_target_elevated(target) {
-                        return Err(PlatformError::ElevatedTargetBlocked);
+        self.input
+            .send_native_ordinary_paste(shortcut, verified_target, &|send| {
+                dispatch(&mut || {
+                    // The host may wait for ownership or recheck the queue before invoking us.
+                    if self.clipboard.has_confidential_marker() {
+                        return Err(PlatformError::PasteConfidential);
                     }
-                    if !self.window_focus.is_foreground_window(target) {
-                        return Err(PlatformError::window(
-                            "target foreground window changed before paste",
-                        ));
+                    if self.system.is_secure_event_input_enabled() {
+                        return Err(PlatformError::SecureInputBlocked);
                     }
-                }
-                send()
+                    if !self.input.is_accessibility_trusted() {
+                        return Err(PlatformError::AccessibilityPermissionDenied);
+                    }
+                    if self.input.has_conflicting_modifiers_held(shortcut) {
+                        return Err(modifier_conflict());
+                    }
+                    if let Some(target) = verified_target {
+                        if self.window_focus.is_foreground_target_elevated(target) {
+                            return Err(PlatformError::ElevatedTargetBlocked);
+                        }
+                        if !self.window_focus.is_foreground_window(target) {
+                            return Err(PlatformError::window(
+                                "target foreground window changed before paste",
+                            ));
+                        }
+                    }
+                    send()
+                })
             })
-        })
     }
 
     /// Resolves the foreground application display name or identifier for terminal paste routing.
@@ -730,7 +731,7 @@ impl PlatformBundle {
         if self.input.are_any_modifiers_held() {
             return Err(modifier_conflict());
         }
-        match self.input.send_native_paste_with_shortcut(shortcut) {
+        match self.input.send_native_paste_with_shortcut(shortcut, target) {
             Some(res) => res,
             None => Err(PlatformError::unsupported(
                 "native OS paste backend unavailable".to_owned(),

@@ -341,6 +341,7 @@ mod imp {
 
     pub(super) fn send_native_paste_with_shortcut(
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         if should_use_linux_wayland_backends_from_process() {
             return Some(Err(PlatformError::unsupported(
@@ -399,6 +400,17 @@ mod imp {
                 right_meta: conn.keymap_is_any_sym_down(&km, &[XK_SUPER_R]),
             };
 
+            // Keymap and extension lookups can outlive the preceding focus check.
+            if let Some(target) = target {
+                let Ok(xid) = std::ffi::c_ulong::try_from(target.0) else {
+                    return Err(PlatformError::window("invalid X11 paste target"));
+                };
+                if !conn.keyboard_target_matches(xid) {
+                    return Err(PlatformError::window(
+                        "X11 keyboard target changed before paste",
+                    ));
+                }
+            }
             let outcome =
                 execute_x11_paste_sequence_with(shortcut, keycodes, held, |kc, is_press| {
                     conn.xtest_fake_key(kc, is_press)
@@ -753,14 +765,15 @@ impl InputBackend for LinuxX11InputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         shortcut: PasteShortcut,
+        target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         #[cfg(target_os = "linux")]
         {
-            imp::send_native_paste_with_shortcut(shortcut)
+            imp::send_native_paste_with_shortcut(shortcut, target)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = shortcut;
+            let _ = (shortcut, target);
             Some(Err(PlatformError::unsupported(
                 "Linux XTest backend unavailable on non-Linux target".to_owned(),
             )))

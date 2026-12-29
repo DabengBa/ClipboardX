@@ -162,6 +162,7 @@ impl InputBackend for LinuxWaylandInputBackend {
     fn send_native_paste_with_shortcut(
         &self,
         _shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
     ) -> Option<Result<(), PlatformError>> {
         // Only the checked ordinary paste path may use a targetless portal session.
         Some(Err(PlatformError::unsupported(
@@ -172,6 +173,7 @@ impl InputBackend for LinuxWaylandInputBackend {
     fn send_native_ordinary_paste(
         &self,
         shortcut: PasteShortcut,
+        _target: Option<cbx_domain::ForegroundWindowToken>,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
@@ -352,7 +354,7 @@ mod tests {
             Some(Err(PlatformError::Unsupported(_)))
         ));
         assert!(matches!(
-            input.send_native_paste_with_shortcut(PasteShortcut::CtrlShiftV),
+            input.send_native_paste_with_shortcut(PasteShortcut::CtrlShiftV, None),
             Some(Err(PlatformError::Unsupported(_)))
         ));
         assert!(matches!(

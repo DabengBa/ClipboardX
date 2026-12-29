@@ -634,6 +634,14 @@ pub(crate) struct X11Api {
     pub(super) map_raised: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     pub(super) unmap_window: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int,
     pub(super) set_input_focus: unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int,
+    pub(super) query_tree: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_ulong,
+        *mut c_uint,
+    ) -> c_int,
     pub(super) get_input_focus:
         unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int,
 
