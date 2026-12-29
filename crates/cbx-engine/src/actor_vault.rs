@@ -511,7 +511,10 @@ impl CoreEngineActor {
     ) -> Result<(), ClipboardXError> {
         let cur = Zeroizing::new(current.to_vec());
         let nxt = Zeroizing::new(next.to_vec());
-        self.exec(move |e| e.change_vault_passphrase(&cur, &nxt))
+        let bytes = 256usize
+            .saturating_add(cur.capacity())
+            .saturating_add(nxt.capacity());
+        self.exec_sized(bytes, move |e| e.change_vault_passphrase(&cur, &nxt))
     }
 
     pub fn attach_vault_passphrase_while_unlocked(

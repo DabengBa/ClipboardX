@@ -18,18 +18,41 @@ fn checked_acc(total: usize, add: usize) -> usize {
     total.saturating_add(add)
 }
 
+pub(crate) fn vector_bytes<T>(capacity: usize) -> usize {
+    capacity.saturating_mul(std::mem::size_of::<T>())
+}
+
+pub(crate) fn string_list_bytes(capacity: usize, strings: &[String]) -> usize {
+    strings
+        .iter()
+        .fold(vector_bytes::<String>(capacity), |total, s| {
+            total.saturating_add(s.capacity())
+        })
+}
+
+pub(crate) fn restore_bytes(
+    capacity: usize,
+    snapshots: &[cbx_domain::DeletedClipSnapshot],
+) -> usize {
+    let spare =
+        vector_bytes::<cbx_domain::DeletedClipSnapshot>(capacity.saturating_sub(snapshots.len()));
+    snapshots.iter().fold(spare, |total, snap| {
+        total.saturating_add(snap.estimated_bytes())
+    })
+}
+
 /// Conservative byte cost of a [`CreateTextCommand`] including command envelope and string buffers.
 pub fn estimate_create_text_bytes(cmd: &CreateTextCommand) -> usize {
     let mut total = std::mem::size_of::<CreateTextCommand>();
-    total = checked_acc(total, cmd.text.len());
-    checked_acc(total, cmd.alias.len())
+    total = checked_acc(total, cmd.text.capacity());
+    checked_acc(total, cmd.alias.capacity())
 }
 
 /// Conservative byte cost of an [`UpdateItemTextCommand`].
 pub fn estimate_update_item_text_bytes(cmd: &UpdateItemTextCommand) -> usize {
     checked_acc(
         std::mem::size_of::<UpdateItemTextCommand>(),
-        cmd.new_text.len(),
+        cmd.new_text.capacity(),
     )
 }
 
@@ -37,7 +60,7 @@ pub fn estimate_update_item_text_bytes(cmd: &UpdateItemTextCommand) -> usize {
 pub fn estimate_batch_delete_bytes(cmd: &BatchDeleteCommand) -> usize {
     let ids_bytes = cmd
         .ids
-        .len()
+        .capacity()
         .saturating_mul(std::mem::size_of::<cbx_domain::ClipItemId>());
     checked_acc(std::mem::size_of::<BatchDeleteCommand>(), ids_bytes)
 }
@@ -45,23 +68,22 @@ pub fn estimate_batch_delete_bytes(cmd: &BatchDeleteCommand) -> usize {
 /// Conservative byte cost of a [`RestoreDeletedBatchCommand`], covering every snapshot's nested
 /// text, tags, inline formats, canonical/native format blobs, and PNG thumbnail bytes.
 pub fn estimate_restore_batch_bytes(cmd: &RestoreDeletedBatchCommand) -> usize {
-    let mut total = std::mem::size_of::<RestoreDeletedBatchCommand>();
-    for snap in &cmd.snapshots {
-        total = checked_acc(total, snap.estimated_bytes());
-    }
-    total
+    checked_acc(
+        std::mem::size_of::<RestoreDeletedBatchCommand>(),
+        restore_bytes(cmd.snapshots.capacity(), &cmd.snapshots),
+    )
 }
 
 /// Conservative byte cost of a [`VaultEntryDraft`] covering all credential string fields.
 pub fn estimate_vault_draft_bytes(draft: &VaultEntryDraft) -> usize {
     let mut total = std::mem::size_of::<VaultEntryDraft>();
     for len in [
-        draft.title.len(),
-        draft.username.len(),
-        draft.password.len(),
-        draft.login_url.len(),
-        draft.totp_secret.len(),
-        draft.note.len(),
+        draft.title.capacity(),
+        draft.username.capacity(),
+        draft.password.capacity(),
+        draft.login_url.capacity(),
+        draft.totp_secret.capacity(),
+        draft.note.capacity(),
     ] {
         total = checked_acc(total, len);
     }

@@ -468,3 +468,74 @@ fn budget_returns_to_zero_across_reject_cancel_error_dropped_receipt_and_shutdow
     assert!(final_metrics.cancelled_tasks >= 1);
     Ok(())
 }
+
+#[test]
+fn direct_writes_reserve_owned_buffers_before_touching_storage() -> TestResult {
+    let dir = TempDirGuard::new("direct_write_budget")?;
+    let (store, vault) = open_services(dir.path())?;
+    let engine = CoreEngine::new(store, vault, AppConfig::default())?;
+    let actor = CoreEngineActor::spawn_with_limits(
+        engine,
+        EngineQueueLimits {
+            control_capacity: 8,
+            work_capacity: 8,
+            work_max_bytes: 4096,
+        },
+    )?;
+    let id = actor.create_text_item("seed", "", None)?;
+    let before = actor.queue_metrics();
+    let oversized = || "sample".repeat(1024);
+    let mut spare = String::with_capacity(8192);
+    spare.push_str("short");
+    let results = [
+        actor.create_text_item(oversized(), "", None).map(drop),
+        actor.create_text_item("alias", oversized(), None).map(drop),
+        actor.update_item_text(id, oversized()).map(drop),
+        actor.update_ocr_text(id, oversized()),
+        actor.set_derived_text(id, Some(oversized())),
+        actor.update_alias(id, oversized()),
+        actor.add_item_tags(id, vec![String::new(); 256]).map(drop),
+        actor.assign_group_batch(vec![id; 1024], None).map(drop),
+        actor
+            .create_vault_entry(make_vault_draft_with_note("draft", "test", 8192))
+            .map(drop),
+        actor.update_vault_entry(
+            cbx_domain::VaultEntryId(1),
+            make_vault_draft_with_note("edit", "test", 8192),
+        ),
+        actor
+            .ingest_event(CapturedClipboardEvent {
+                payload: ClipboardPayload::Text { plain: spare },
+                native_formats: Vec::new(),
+                source_app_name: None,
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 1234,
+            })
+            .map(drop),
+    ];
+    let background = [
+        actor.set_search_query(oversized()),
+        actor.set_active_app(Some(oversized())),
+        actor.set_filter(cbx_domain::ViewFilterState {
+            active_app: Some(oversized()),
+            ..Default::default()
+        }),
+    ];
+    let after = actor.queue_metrics();
+    actor.shutdown();
+    assert_eq!(
+        after.rejected_background - before.rejected_background,
+        background.len() as u64
+    );
+    assert_eq!(
+        after.rejected_writes - before.rejected_writes,
+        results.len() as u64
+    );
+    for result in results.into_iter().chain(background) {
+        assert!(result.is_err_and(|e| e.to_string().contains("byte budget exceeded")));
+    }
+    assert_eq!(actor.queue_metrics().completed_writes, 1);
+    assert_eq!((after.work_current_bytes, after.work_current_depth), (0, 0));
+    Ok(())
+}

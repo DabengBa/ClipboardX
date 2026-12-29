@@ -11,6 +11,7 @@ use cbx_domain::{
     UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand, ViewFilterState,
     WriteOutcome, WriteRejectReason,
 };
+mod history_edits;
 mod preview;
 use std::collections::HashSet;
 use std::path::Path;
@@ -30,11 +31,14 @@ use zeroize::Zeroizing;
 use crate::actor_queue::{
     ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
     EngineTaskClass, EnqueueReject, PendingControlState, ReservedEngineTask, VisibilityCoalescer,
-    VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope,
+    VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope, estimate_vault_draft_bytes,
+    restore_bytes, string_list_bytes, vector_bytes,
 };
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
 use crate::snapshot::{SnapshotReadHandle, SnapshotRevocationGate};
+
+const WRITE_ENVELOPE_BYTES: usize = 256;
 
 type BoxedEngineTask = Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>;
 
@@ -271,7 +275,7 @@ impl CoreEngineActor {
         &self,
         f: impl FnOnce(&mut CoreEngine) -> Result<T, ClipboardXError> + Send + 'static,
     ) -> Result<T, ClipboardXError> {
-        self.exec_sized(256, f)
+        self.exec_sized(WRITE_ENVELOPE_BYTES, f)
     }
 
     pub(crate) fn exec_sized<T: Send + 'static>(
@@ -321,11 +325,12 @@ impl CoreEngineActor {
     fn fire_logged(
         &self,
         op: &'static str,
+        payload_bytes: usize,
         f: impl FnOnce(&mut CoreEngine) -> Result<(), ClipboardXError> + Send + 'static,
     ) -> Result<(), ClipboardXError> {
         self.enqueue_work(
             EngineTaskClass::BackgroundWork,
-            128,
+            128usize.saturating_add(payload_bytes),
             Box::new(move |engine, _reservation| {
                 if let Err(err) = f(engine) {
                     tracing::warn!(error = %err, "CoreEngineActor {op} failed");
@@ -343,7 +348,9 @@ impl CoreEngineActor {
     }
 
     pub fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
-        self.fire_logged("set_filter", move |e| e.set_filter(filter))
+        self.fire_logged("set_filter", filter_bytes(&filter), move |e| {
+            e.set_filter(filter)
+        })
     }
 
     /// Executes a normalized [`QueryRequest`] on the single-writer engine and returns an explicit
@@ -375,7 +382,7 @@ impl CoreEngineActor {
         }
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         let cancel_gen = self.accounting.current_cancel_generation();
-        let estimated_bytes = request.filter.search_query.len().saturating_add(128);
+        let estimated_bytes = filter_bytes(&request.filter).saturating_add(128);
         let task_generation = latest.clone();
         let send_res = self.accounting.try_enqueue(
             &self.work_tx,
@@ -415,20 +422,26 @@ impl CoreEngineActor {
     }
 
     pub fn set_active_tab(&self, tab: FilterTab) -> Result<(), ClipboardXError> {
-        self.fire_logged("set_active_tab", move |e| e.set_active_tab(tab))
+        self.fire_logged("set_active_tab", 0, move |e| e.set_active_tab(tab))
     }
 
     pub fn set_active_group(&self, group_id: Option<GroupId>) -> Result<(), ClipboardXError> {
-        self.fire_logged("set_active_group", move |e| e.set_active_group(group_id))
+        self.fire_logged("set_active_group", 0, move |e| e.set_active_group(group_id))
     }
 
     pub fn set_search_query(&self, query: impl Into<String>) -> Result<(), ClipboardXError> {
         let query = query.into();
-        self.fire_logged("set_search_query", move |e| e.set_search_query(query))
+        self.fire_logged("set_search_query", query.capacity(), move |e| {
+            e.set_search_query(query)
+        })
     }
 
     pub fn set_active_app(&self, app: Option<String>) -> Result<(), ClipboardXError> {
-        self.fire_logged("set_active_app", move |e| e.set_active_app(app))
+        self.fire_logged(
+            "set_active_app",
+            app.as_ref().map_or(0, String::capacity),
+            move |e| e.set_active_app(app),
+        )
     }
 
     pub fn toggle_favorite(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
@@ -465,16 +478,11 @@ impl CoreEngineActor {
         target_app_name: Option<String>,
         move_to_top: bool,
     ) -> Result<bool, ClipboardXError> {
-        self.exec(move |e| e.record_paste_usage(id, target_app_name.as_deref(), move_to_top))
-    }
-
-    pub fn update_alias(
-        &self,
-        id: ClipItemId,
-        alias: impl Into<String>,
-    ) -> Result<(), ClipboardXError> {
-        let alias = alias.into();
-        self.exec(move |e| e.update_alias(id, &alias))
+        let bytes = WRITE_ENVELOPE_BYTES
+            .saturating_add(target_app_name.as_ref().map_or(0, String::capacity));
+        self.exec_sized(bytes, move |e| {
+            e.record_paste_usage(id, target_app_name.as_deref(), move_to_top)
+        })
     }
 
     pub fn resolve_quick_paste_slot_clip_id(
@@ -482,103 +490,6 @@ impl CoreEngineActor {
         slot: u8,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
         self.exec(move |e| e.resolve_quick_paste_slot_clip_id(slot))
-    }
-
-    pub fn update_ocr_text(
-        &self,
-        id: ClipItemId,
-        ocr_text: impl Into<String>,
-    ) -> Result<(), ClipboardXError> {
-        let ocr_text = ocr_text.into();
-        self.exec(move |e| e.update_ocr_text(id, &ocr_text))
-    }
-
-    pub fn create_text_item(
-        &self,
-        text: impl Into<String>,
-        alias: impl Into<String>,
-        group_id: Option<GroupId>,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let text = text.into();
-        let alias = alias.into();
-        self.exec(move |e| e.create_text_item(&text, &alias, group_id))
-    }
-
-    pub fn update_item_text(
-        &self,
-        id: ClipItemId,
-        new_text: impl Into<String>,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let new_text = new_text.into();
-        self.exec(move |e| e.update_item_text(id, &new_text))
-    }
-
-    pub fn create_group(&self, name: impl Into<String>) -> Result<GroupId, ClipboardXError> {
-        let name = name.into();
-        self.exec(move |e| e.create_group(&name))
-    }
-
-    pub fn rename_group(
-        &self,
-        id: GroupId,
-        new_name: impl Into<String>,
-    ) -> Result<String, ClipboardXError> {
-        let new_name = new_name.into();
-        self.exec(move |e| e.rename_group(id, &new_name))
-    }
-
-    pub fn delete_group(&self, id: GroupId) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.delete_group(id))
-    }
-
-    pub fn assign_group(
-        &self,
-        item_id: ClipItemId,
-        group_id: Option<GroupId>,
-    ) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.assign_group(item_id, group_id))
-    }
-
-    pub fn assign_group_batch(
-        &self,
-        ids: Vec<ClipItemId>,
-        group_id: Option<GroupId>,
-    ) -> Result<usize, ClipboardXError> {
-        self.exec(move |e| e.assign_group_batch(&ids, group_id))
-    }
-
-    pub fn add_item_tags(
-        &self,
-        id: ClipItemId,
-        tags: Vec<String>,
-    ) -> Result<Vec<String>, ClipboardXError> {
-        self.exec(move |e| e.add_item_tags(id, tags))
-    }
-
-    pub fn add_item_tag(
-        &self,
-        id: ClipItemId,
-        tag: impl Into<String>,
-    ) -> Result<Vec<String>, ClipboardXError> {
-        let tag = tag.into();
-        self.exec(move |e| e.add_item_tag(id, &tag))
-    }
-
-    pub fn remove_item_tag(
-        &self,
-        id: ClipItemId,
-        tag: impl Into<String>,
-    ) -> Result<Vec<String>, ClipboardXError> {
-        let tag = tag.into();
-        self.exec(move |e| e.remove_item_tag(id, &tag))
-    }
-
-    pub fn set_item_tags(
-        &self,
-        id: ClipItemId,
-        tags: Vec<String>,
-    ) -> Result<Vec<String>, ClipboardXError> {
-        self.exec(move |e| e.set_item_tags(id, tags))
     }
 
     /// Executes a checked single-item deletion under the five-state [`WriteOutcome`] contract,
@@ -722,21 +633,25 @@ impl CoreEngineActor {
         ids: Vec<ClipItemId>,
         undo_budget: Option<UndoCaptureBudget>,
     ) -> Result<BatchDeleteOutcome, ClipboardXError> {
-        self.exec(move |e| e.delete_items_batch(&ids, undo_budget))
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(vector_bytes::<ClipItemId>(ids.capacity()));
+        self.exec_sized(bytes, move |e| e.delete_items_batch(&ids, undo_budget))
     }
 
     pub fn restore_deleted_item(
         &self,
         snapshot: DeletedClipSnapshot,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        self.exec(move |e| e.restore_deleted_item(&snapshot))
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(snapshot.estimated_bytes());
+        self.exec_sized(bytes, move |e| e.restore_deleted_item(&snapshot))
     }
 
     pub fn restore_deleted_items_batch(
         &self,
         snapshots: Vec<DeletedClipSnapshot>,
     ) -> Result<BatchRestoreOutcome, ClipboardXError> {
-        self.exec(move |e| e.restore_deleted_items_batch(&snapshots))
+        let bytes =
+            WRITE_ENVELOPE_BYTES.saturating_add(restore_bytes(snapshots.capacity(), &snapshots));
+        self.exec_sized(bytes, move |e| e.restore_deleted_items_batch(&snapshots))
     }
 
     pub fn clear_unprotected(&self) -> Result<usize, ClipboardXError> {
@@ -752,7 +667,7 @@ impl CoreEngineActor {
         &self,
         load: impl FnOnce() -> AppConfig + Send + 'static,
     ) -> Result<(), ClipboardXError> {
-        self.fire_logged("update_config", move |e| e.update_config(load()))
+        self.fire_logged("update_config", 0, move |e| e.update_config(load()))
     }
 
     pub fn purge_expired_otp(&self) -> Result<usize, ClipboardXError> {
@@ -834,7 +749,8 @@ impl CoreEngineActor {
         &self,
         draft: VaultEntryDraft,
     ) -> Result<VaultEntryId, ClipboardXError> {
-        self.exec(move |e| e.create_vault_entry(&draft))
+        let bytes = estimate_vault_draft_bytes(&draft);
+        self.exec_sized(bytes, move |e| e.create_vault_entry(&draft))
     }
 
     pub fn update_vault_entry(
@@ -842,7 +758,8 @@ impl CoreEngineActor {
         id: VaultEntryId,
         draft: VaultEntryDraft,
     ) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.update_vault_entry(id, &draft))
+        let bytes = estimate_vault_draft_bytes(&draft);
+        self.exec_sized(bytes, move |e| e.update_vault_entry(id, &draft))
     }
 
     pub fn toggle_vault_auto_submit(
@@ -873,7 +790,9 @@ impl CoreEngineActor {
         &self,
         filter: ViewFilterState,
     ) -> Result<Vec<ClipItemId>, ClipboardXError> {
-        self.exec(move |e| e.query_unprotected_ids_for_filter(&filter))
+        self.exec_sized(filter_bytes(&filter).saturating_add(256), move |e| {
+            e.query_unprotected_ids_for_filter(&filter)
+        })
     }
 
     /// Resolves the exact 0-based index of `id` in the unfiltered timeline for `tab`.
@@ -890,7 +809,8 @@ impl CoreEngineActor {
         &self,
         ids: HashSet<ClipItemId>,
     ) -> Result<HashSet<ClipItemId>, ClipboardXError> {
-        self.exec(move |engine| {
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(vector_bytes::<ClipItemId>(ids.capacity()));
+        self.exec_sized(bytes, move |engine| {
             let mut missing = HashSet::new();
             for id in ids {
                 if engine.hot_index().contains(id) {
@@ -923,14 +843,6 @@ impl CoreEngineActor {
         target_os: Option<OsKind>,
     ) -> Result<ClipboardWriteBatch, ClipboardXError> {
         self.exec(move |e| e.load_write_batch(id, force_plain, target_os))
-    }
-
-    pub fn set_derived_text(
-        &self,
-        id: ClipItemId,
-        derived_text: Option<String>,
-    ) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.set_derived_text(id, derived_text.as_deref()))
     }
 
     pub fn capture_undo_snapshot(
@@ -997,7 +909,7 @@ impl CoreEngineActor {
 
     pub fn load_blob_png(&self, blob_ref: impl Into<String>) -> Result<Vec<u8>, ClipboardXError> {
         let blob_ref = blob_ref.into();
-        let bytes = blob_ref.len().saturating_add(128);
+        let bytes = blob_ref.capacity().saturating_add(128);
         self.exec_query(bytes, move |e| {
             Ok(e.store().blobs().get_image_png_bytes(&blob_ref)?)
         })
@@ -1009,7 +921,12 @@ impl CoreEngineActor {
         separator: impl Into<String>,
     ) -> Result<String, ClipboardXError> {
         let separator = separator.into();
-        self.exec(move |e| load_merged_plain_text(e.store(), &ids, &separator))
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(
+            vector_bytes::<ClipItemId>(ids.capacity()).saturating_add(separator.capacity()),
+        );
+        self.exec_sized(bytes, move |e| {
+            load_merged_plain_text(e.store(), &ids, &separator)
+        })
     }
 
     pub fn reclaim_disk_space(&self) -> Result<cbx_domain::DiskReclaimOutcome, ClipboardXError> {
@@ -1049,7 +966,14 @@ impl CoreEngineActor {
     ) -> Result<CbxExportStats, ClipboardXError> {
         let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
         let target = path.to_path_buf();
-        self.exec(move |e| e.export_cbx(&target, pass.as_deref().map(Vec::as_slice)))
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(
+            target
+                .capacity()
+                .saturating_add(passphrase.map_or(0, <[u8]>::len)),
+        );
+        self.exec_sized(bytes, move |e| {
+            e.export_cbx(&target, pass.as_deref().map(Vec::as_slice))
+        })
     }
 
     pub fn import_cbx(
@@ -1059,7 +983,14 @@ impl CoreEngineActor {
     ) -> Result<(CbxImportStats, Option<cbx_domain::PortablePreferences>), ClipboardXError> {
         let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
         let target = path.to_path_buf();
-        self.exec(move |e| e.import_cbx(&target, pass.as_deref().map(Vec::as_slice)))
+        let bytes = WRITE_ENVELOPE_BYTES.saturating_add(
+            target
+                .capacity()
+                .saturating_add(passphrase.map_or(0, <[u8]>::len)),
+        );
+        self.exec_sized(bytes, move |e| {
+            e.import_cbx(&target, pass.as_deref().map(Vec::as_slice))
+        })
     }
 
     /// Opens `path` for an incremental import; each step applies one bounded batch on the
@@ -1107,20 +1038,44 @@ pub(crate) fn enqueue_reject_to_error(reject: EnqueueReject) -> ClipboardXError 
     }
 }
 
+fn filter_bytes(filter: &ViewFilterState) -> usize {
+    filter
+        .search_query
+        .capacity()
+        .saturating_add(filter.active_app.as_ref().map_or(0, String::capacity))
+}
+
 fn estimate_captured_event_bytes(event: &CapturedClipboardEvent) -> usize {
     let payload_bytes = match &event.payload {
-        ClipboardPayload::Text { plain } => plain.len(),
+        ClipboardPayload::Text { plain } => plain.capacity(),
         ClipboardPayload::RichText { plain, html, rtf } => plain
-            .len()
-            .saturating_add(html.as_ref().map_or(0, String::len))
-            .saturating_add(rtf.as_ref().map_or(0, String::len)),
-        ClipboardPayload::Image { png_bytes, .. } => png_bytes.len(),
-        ClipboardPayload::Files { paths } => paths.iter().map(String::len).sum(),
+            .capacity()
+            .saturating_add(html.as_ref().map_or(0, String::capacity))
+            .saturating_add(rtf.as_ref().map_or(0, String::capacity)),
+        ClipboardPayload::Image { png_bytes, .. } => png_bytes.capacity(),
+        ClipboardPayload::Files { paths } => string_list_bytes(paths.capacity(), paths),
     };
-    let formats_bytes: usize = event.native_formats.iter().map(|f| f.bytes.len()).sum();
-    payload_bytes
-        .saturating_add(formats_bytes)
+    let mut total = payload_bytes
         .saturating_add(256)
+        .saturating_add(vector_bytes::<cbx_domain::CapturedNativeFormat>(
+            event.native_formats.capacity(),
+        ));
+    for format in &event.native_formats {
+        total = total
+            .saturating_add(format.format_name.capacity())
+            .saturating_add(format.bytes.capacity());
+    }
+    for name in [
+        &event.source_app_name,
+        &event.source_app_id,
+        &event.source_window_title,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total = total.saturating_add(name.capacity());
+    }
+    total
 }
 
 fn drain_pending_lock_vault(engine: &mut CoreEngine, control_state: &PendingControlState) {
