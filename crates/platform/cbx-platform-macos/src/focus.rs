@@ -2,9 +2,11 @@
 //! application enumeration, Accessibility caret geometry, `CGWindowListCopyWindowInfo` fullscreen
 //! detection, and auxiliary popup (`HoverPreview` / `TrayMenu`) coordination.
 
+use cbx_domain::ScreenRect;
 #[cfg(not(target_os = "macos"))]
 use cbx_domain::{ActiveWindowInfo, HoverPopupPlacement, WindowRole};
-use cbx_domain::{ForegroundWindowToken, PlatformError, ScreenRect};
+#[cfg(any(not(target_os = "macos"), test))]
+use cbx_domain::{ForegroundWindowToken, PlatformError};
 #[cfg(not(target_os = "macos"))]
 use cbx_platform_shared::NativeWindowHandle;
 #[cfg(any(not(target_os = "macos"), test))]
@@ -142,7 +144,8 @@ mod macos_impl {
         CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGRECT,
         K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
         K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_value_get_value, cf_boolean_get_value, cf_str,
-        cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict, is_accessibility_trusted,
+        cfnumber_to_f64, cfnumber_to_i32, cfstring_to_rust, cg_rect_make_with_dict,
+        is_accessibility_trusted,
     };
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_ptr, msg_bool1_usize,
@@ -171,7 +174,7 @@ mod macos_impl {
 
     fn capture_target(pid: i32) -> Option<ForegroundWindowToken> {
         let ax_window = copy_focused_ax_window(pid).map(AxWindow);
-        let cg_window = query_frontmost_cg_window_number(pid);
+        let cg_window = query_frontmost_cg_window_number(pid, ax_window.is_some());
         if frontmost_application_pid() != Some(pid) {
             return None;
         }
@@ -207,7 +210,7 @@ mod macos_impl {
         let current_cg = if current_ax.is_some() {
             None
         } else {
-            query_frontmost_cg_window_number(pid)
+            query_frontmost_cg_window_number(pid, needs_ax)
         };
         TARGETS.with(|table| {
             table
@@ -218,15 +221,16 @@ mod macos_impl {
 
     /// Returns the WindowServer `kCGWindowNumber` of the frontmost on-screen normal-layer window
     /// owned by `pid`, without querying target-process Accessibility IPC.
-    fn query_frontmost_cg_window_number(pid: i32) -> Option<u32> {
+    fn query_frontmost_cg_window_number(pid: i32, require_unique: bool) -> Option<u32> {
         if pid <= 0 {
             return None;
         }
-        let (key_pid, key_layer, key_num, key_bounds) = (
+        let (key_pid, key_layer, key_num, key_bounds, key_alpha) = (
             cf_str("kCGWindowOwnerPID")?,
             cf_str("kCGWindowLayer")?,
             cf_str("kCGWindowNumber")?,
             cf_str("kCGWindowBounds")?,
+            cf_str("kCGWindowAlpha")?,
         );
         let opts =
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
@@ -235,6 +239,7 @@ mod macos_impl {
         unsafe {
             let list_guard = CfGuard::from_owned(CGWindowListCopyWindowInfo(opts, 0))?;
             let count = CFArrayGetCount(list_guard.as_ptr());
+            let mut candidate = None;
             for idx in 0..count {
                 let dict = CFArrayGetValueAtIndex(list_guard.as_ptr(), idx);
                 if dict.is_null()
@@ -247,8 +252,11 @@ mod macos_impl {
                 let mut cg_rect = CgRect::default();
                 if bounds_dict.is_null()
                     || !cg_rect_make_with_dict(bounds_dict, &mut cg_rect)
-                    || cg_rect.size.width < 1.0
-                    || cg_rect.size.height < 1.0
+                    || !super::target::eligible_window(
+                        cfnumber_to_f64(CFDictionaryGetValue(dict, key_alpha.as_ptr()))?,
+                        cg_rect.size.width,
+                        cg_rect.size.height,
+                    )
                 {
                     continue;
                 }
@@ -256,10 +264,16 @@ mod macos_impl {
                     .and_then(|n| u32::try_from(n).ok())
                     .filter(|&n| n > 0)
                 {
-                    return Some(win_id);
+                    // AX focus and front-to-back order cannot be paired across sibling windows.
+                    if !require_unique {
+                        return Some(win_id);
+                    }
+                    if candidate.replace(win_id).is_some() {
+                        return None;
+                    }
                 }
             }
-            None
+            candidate
         }
     }
 

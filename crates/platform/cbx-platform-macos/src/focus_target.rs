@@ -87,11 +87,22 @@ pub fn validate_macos_restore_outcome(
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(PartialEq)]
+enum WindowIdentity<T> {
+    Accessibility(T, Option<u32>),
+    WindowServer(u32),
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn eligible_window(alpha: f64, width: f64, height: f64) -> bool {
+    alpha > 0.0 && alpha <= 1.0 && [width, height].iter().all(|n| n.is_finite() && *n > 1.0)
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(super) struct CapturedTargetEntry<T> {
     pub(super) token: ForegroundWindowToken,
     pub(super) pid: i32,
-    pub(super) ax_window: Option<T>,
-    pub(super) cg_window: Option<u32>,
+    identity: WindowIdentity<T>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -118,9 +129,16 @@ impl<T: PartialEq> WindowTargets<T> {
         if pid <= 0 {
             return None;
         }
-        if let Some(i) = self.entries.iter().position(|entry| {
-            entry.pid == pid && entry.ax_window == ax_window && entry.cg_window == cg_window
-        }) {
+        let cg_window = cg_window.filter(|id| *id != 0);
+        let identity = match ax_window {
+            Some(ax) => WindowIdentity::Accessibility(ax, cg_window),
+            None => WindowIdentity::WindowServer(cg_window?),
+        };
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|entry| entry.pid == pid && entry.identity == identity)
+        {
             let entry = self.entries.remove(i)?;
             let token = entry.token;
             self.entries.push_back(entry);
@@ -134,8 +152,7 @@ impl<T: PartialEq> WindowTargets<T> {
         self.entries.push_back(CapturedTargetEntry {
             token,
             pid,
-            ax_window,
-            cg_window,
+            identity,
         });
         Some(token)
     }
@@ -151,10 +168,12 @@ impl<T: PartialEq> WindowTargets<T> {
         &self,
         token: ForegroundWindowToken,
     ) -> Option<(i32, bool)> {
-        self.entries
-            .iter()
-            .find(|e| e.token == token)
-            .map(|e| (e.pid, e.ax_window.is_some()))
+        self.entries.iter().find(|e| e.token == token).map(|e| {
+            (
+                e.pid,
+                matches!(e.identity, WindowIdentity::Accessibility(..)),
+            )
+        })
     }
 
     pub(super) fn matches(
@@ -171,15 +190,14 @@ impl<T: PartialEq> WindowTargets<T> {
         else {
             return false;
         };
-        match (&entry.ax_window, entry.cg_window) {
-            (Some(expected_ax), fallback_cg) => match current_ax {
+        match &entry.identity {
+            WindowIdentity::Accessibility(expected_ax, fallback_cg) => match current_ax {
                 Some(cur_ax) => cur_ax == expected_ax,
                 // Fall back to the captured WindowServer ID only when AX is momentarily
                 // unavailable; sibling windows still fail with distinct CGWindowIDs.
                 None => fallback_cg.is_some_and(|expected_cg| current_cg == Some(expected_cg)),
             },
-            (None, Some(expected_cg)) => current_cg == Some(expected_cg),
-            (None, None) => true,
+            WindowIdentity::WindowServer(expected_cg) => current_cg == Some(*expected_cg),
         }
     }
 }

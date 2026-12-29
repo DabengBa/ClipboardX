@@ -16,6 +16,7 @@ use super::objc::CgRect;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL: u32 = 0;
 const K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG: u32 = 1;
@@ -318,6 +319,17 @@ pub(crate) fn cfnumber_to_i32(cf: *const c_void) -> Option<i32> {
         } else {
             None
         }
+    }
+}
+
+pub(crate) fn cfnumber_to_f64(cf: *const c_void) -> Option<f64> {
+    // SAFETY: The caller holds the owning dictionary. Check the type before reading into an f64.
+    unsafe {
+        if cf.is_null() || CFGetTypeID(cf) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out = 0.0_f64;
+        (CFNumberGetValue(cf, K_CF_NUMBER_FLOAT64_TYPE, (&raw mut out).cast()) != 0).then_some(out)
     }
 }
 

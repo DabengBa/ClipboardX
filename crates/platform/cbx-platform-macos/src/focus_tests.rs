@@ -293,15 +293,23 @@ fn counterexample_electron_without_ax_window_verifies_via_cg_window_and_blocks_s
     assert!(!table.matches(codex_win_a, 7001, None, None));
     assert!(!table.matches(codex_win_a, 7002, None, Some(9010)));
 
-    // Special app with neither AX nor normal-layer CGWindow still receives an opaque token
-    // distinct from unverified raw PID hints, and matches only for its captured PID.
-    let app_only = table
-        .remember(7003, None, None)
-        .ok_or("expected opaque token for app-only capture")?;
-    assert!(table.matches(app_only, 7003, None, None));
-    assert!(!table.matches(app_only, 7004, None, None));
+    assert_eq!(table.remember(7003, None, None), None);
+    assert_eq!(table.remember(7003, None, Some(0)), None);
     assert!(!table.matches(ForegroundWindowToken(7003), 7003, None, None));
+    assert!(!table.matches(ForegroundWindowToken(7003), 7003, None, Some(9012)));
     Ok(())
+}
+
+#[test]
+fn invisible_and_degenerate_windows_cannot_authorize_paste() {
+    for alpha in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(!target::eligible_window(alpha, 800.0, 600.0));
+    }
+    for edge in [0.0, 1.0, f64::NAN, f64::INFINITY] {
+        assert!(!target::eligible_window(1.0, edge, 600.0));
+        assert!(!target::eligible_window(1.0, 800.0, edge));
+    }
+    assert!(target::eligible_window(0.9, 800.0, 600.0));
 }
 
 #[test]
