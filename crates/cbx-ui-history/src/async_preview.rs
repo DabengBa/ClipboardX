@@ -18,8 +18,7 @@ use cbx_ui_core::image_decode::{
     load_image_for_tier_from_item_off_thread, load_image_thumb_from_summary_off_thread,
 };
 use cbx_ui_core::image_registry::{
-    CachedGpuImage, FULL_GPU_MAX_EDGE, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE,
-    resolve_image_preview_load_tier,
+    CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
 };
 use gpui_kit::Context;
 
@@ -87,11 +86,7 @@ fn load_preview_image_off_thread(
             None => DecodedPreviewImage::FileMissing,
         }
     } else if item.summary.subtype == SmartSubtype::Base64 {
-        let target_edge = if want_full {
-            FULL_GPU_MAX_EDGE
-        } else {
-            THUMB_GPU_MAX_EDGE
-        };
+        let target_edge = tier.max_edge();
         match load_data_uri_image(item.full_text.trim(), target_edge) {
             Some(decoded) => DecodedPreviewImage::DataUri {
                 image: decoded,
@@ -132,45 +127,98 @@ impl HistoryPanel {
     }
 
     pub(super) fn sync_fit_preview(&mut self, show_right: bool, cx: &mut Context<'_, Self>) {
-        let Some(item) = self.selected_item.as_ref().filter(|item| {
-            show_right
-                && !self.is_slim
-                && !self.image_viewport.actual_size
-                && self.selected_item_hydrated
-                && self.preview_load_task.is_none()
-                && item.summary.kind == ClipKind::Image
-        }) else {
+        if !show_right
+            || self.is_slim
+            || self.image_viewport.actual_size
+            || !self.selected_item_hydrated
+            || self.preview_load_task.is_some()
+        {
+            self.fit_preview = None;
+            return;
+        }
+        let Some(item) = self.selected_item.as_ref() else {
             self.fit_preview = None;
             return;
         };
-        if self
-            .fit_preview
-            .as_ref()
-            .is_some_and(|detail| detail.matches(&item.summary))
-        {
+        let id = item.summary.id;
+        if item.summary.kind == ClipKind::Image {
+            if self
+                .fit_preview
+                .as_ref()
+                .is_some_and(|detail| detail.matches(&item.summary))
+            {
+                return;
+            }
+            let orig_dims = self.prepared_preview.as_ref().map_or((0, 0), |prep| {
+                (prep.image_dims.0 as u32, prep.image_dims.1 as u32)
+            });
+            self.fit_preview = cbx_ui_core::image_decode::FitPreview::schedule(
+                &item.summary,
+                orig_dims,
+                self.ports.query(),
+                Some(self.ports.desktop()),
+                cx,
+                move |panel, image| {
+                    if !panel.is_slim
+                        && !panel.image_viewport.actual_size
+                        && panel.selected_item.as_ref().is_some_and(|item| {
+                            item.summary.id == id
+                                && panel
+                                    .fit_preview
+                                    .as_ref()
+                                    .is_some_and(|d| d.matches(&item.summary))
+                        })
+                    {
+                        let image = panel.images.bind_fit_preview(id, image);
+                        panel.replace_cached_image(Some((id, image)), false);
+                    }
+                },
+            );
             return;
         }
-        let id = item.summary.id;
-        self.fit_preview = cbx_ui_core::image_decode::FitPreview::schedule(
-            &item.summary,
-            self.ports.query(),
-            cx,
-            move |panel, image| {
-                if !panel.is_slim
-                    && !panel.image_viewport.actual_size
-                    && panel.selected_item.as_ref().is_some_and(|item| {
-                        item.summary.id == id
-                            && panel
-                                .fit_preview
-                                .as_ref()
-                                .is_some_and(|d| d.matches(&item.summary))
-                    })
-                {
-                    let image = panel.images.bind_fit_preview(id, image);
-                    panel.replace_cached_image(Some((id, image)), false);
-                }
-            },
-        );
+
+        if let Some(file) = self
+            .prepared_preview
+            .as_ref()
+            .filter(|prep| prep.item_id == id)
+            .and_then(|prep| prep.file_image.clone())
+        {
+            let key = file.viewport_key();
+            if self
+                .fit_preview
+                .as_ref()
+                .is_some_and(|detail| detail.matches_key(id, &key))
+            {
+                return;
+            }
+            let expected_key = key.clone();
+            self.fit_preview = cbx_ui_core::image_decode::FitPreview::schedule_file(
+                id,
+                &file,
+                self.ports.query(),
+                Some(self.ports.desktop()),
+                cx,
+                move |panel, image| {
+                    if !panel.is_slim
+                        && !panel.image_viewport.actual_size
+                        && panel
+                            .selected_item
+                            .as_ref()
+                            .is_some_and(|item| item.summary.id == id)
+                        && panel
+                            .fit_preview
+                            .as_ref()
+                            .is_some_and(|d| d.matches_key(id, &expected_key))
+                    {
+                        let image = panel.images.bind_fit_preview(id, image);
+                        panel.replace_cached_image(Some((id, image)), false);
+                    }
+                },
+            );
+            return;
+        }
+
+        self.fit_preview = None;
     }
 
     /// Schedules a single bounded, cancellable off-thread warm-up pass for visible thumbnails and

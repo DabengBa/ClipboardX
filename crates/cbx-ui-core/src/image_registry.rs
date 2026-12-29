@@ -38,6 +38,17 @@ pub enum ImagePreviewLoadTier {
     FullResolutionOnDemand,
 }
 
+impl ImagePreviewLoadTier {
+    /// Returns the longest-edge pixel bound for this image preview tier.
+    pub const fn max_edge(self) -> u32 {
+        match self {
+            Self::ThumbnailCacheOnly => THUMB_GPU_MAX_EDGE,
+            Self::PreviewFit => PREVIEW_FIT_MAX_EDGE,
+            Self::FullResolutionOnDemand => FULL_GPU_MAX_EDGE,
+        }
+    }
+}
+
 /// Resolves the image loading tier for panel previews.
 ///
 /// Only an explicit inspection request can load the bounded original.
@@ -307,12 +318,12 @@ impl BoundedImageLruCache {
         drained
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -450,9 +461,18 @@ impl ImageRegistry {
 
     /// Fit and inspection share a slot, but a fit texture can never satisfy an original request.
     pub fn bind_fit_preview(&self, id: ClipItemId, entry: CachedImageThumb) -> CachedGpuImage {
+        if entry.estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+            self.mark_deferred_allocator_trim();
+        }
         let image = entry.image.clone();
         self.insert_full_image_cache(id, entry);
         image
+    }
+
+    /// Returns the current number of entries held in the single-slot preview/full cache.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn full_image_cache_len(&self) -> usize {
+        self.state.full_image_cache.borrow().len()
     }
 
     /// Binds an already off-thread decoded thumbnail into the bounded UI-thread LRU cache.
@@ -956,6 +976,9 @@ mod tests {
             assert!(THUMB_GPU_MAX_EDGE < PREVIEW_FIT_MAX_EDGE);
             assert!(PREVIEW_FIT_MAX_EDGE < FULL_GPU_MAX_EDGE);
             assert!(FULL_GPU_MAX_EDGE == 2048);
+            assert!(ImagePreviewLoadTier::ThumbnailCacheOnly.max_edge() == THUMB_GPU_MAX_EDGE);
+            assert!(ImagePreviewLoadTier::PreviewFit.max_edge() == PREVIEW_FIT_MAX_EDGE);
+            assert!(ImagePreviewLoadTier::FullResolutionOnDemand.max_edge() == FULL_GPU_MAX_EDGE);
             assert!(MAX_FULL_IMAGE_CACHE == 1);
             assert!(THUMB_GPU_MAX_EDGE * THUMB_GPU_MAX_EDGE * 4 <= 256 * 1024);
             assert!(

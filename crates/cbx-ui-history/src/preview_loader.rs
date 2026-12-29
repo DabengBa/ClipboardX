@@ -621,6 +621,9 @@ impl HistoryPanel {
                             schedule_bg_image = true;
                             self.replace_cached_image(None, false);
                         } else {
+                            for img in self.images.drain_full_image_cache() {
+                                self.images.enqueue_evicted_gpu_image(img);
+                            }
                             self.replace_cached_image(None, false);
                         }
                     }
@@ -672,10 +675,8 @@ impl HistoryPanel {
             Some(RowEntry::Vault(entry)) => {
                 self.cancel_active_preview_load();
                 let entry = entry.clone();
-                if self.cached_image_full_res {
-                    for img in self.images.drain_full_image_cache() {
-                        self.images.enqueue_evicted_gpu_image(img);
-                    }
+                for img in self.images.drain_full_image_cache() {
+                    self.images.enqueue_evicted_gpu_image(img);
                 }
                 self.replace_selected_item_with_state(None, false);
                 self.prepared_preview = None;
@@ -702,10 +703,8 @@ impl HistoryPanel {
             }
             None => {
                 self.cancel_active_preview_load();
-                if self.cached_image_full_res {
-                    for img in self.images.drain_full_image_cache() {
-                        self.images.enqueue_evicted_gpu_image(img);
-                    }
+                for img in self.images.drain_full_image_cache() {
+                    self.images.enqueue_evicted_gpu_image(img);
                 }
                 self.replace_selected_item_with_state(None, false);
                 self.prepared_preview = None;

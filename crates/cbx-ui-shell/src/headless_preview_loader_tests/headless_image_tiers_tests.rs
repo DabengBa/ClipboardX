@@ -713,3 +713,145 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
+
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
+#[gpui_kit::test]
+fn counterexample_large_local_file_image_refines_to_fit_tier_and_cancels_on_fast_switch(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("file_image_fit_tier_debounce");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime
+        .config()
+        .update_config(|c| c.portable.smooth_collapse_animation = false);
+
+    // Ingest a text item first and a large local screenshot file second so row 0 is the image
+    // file and row 1 is plain text.
+    let text_id = runtime
+        .history()
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: "plain text target for fast switch".to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Editor".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 1_700_011_000_000,
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("expected text clip id"));
+
+    let shot = dir.path().join("HiResShot.png");
+    let large_buf = image::RgbaImage::from_fn(1024, 768, |x, y| {
+        image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255])
+    });
+    assert!(
+        large_buf
+            .save_with_format(&shot, image::ImageFormat::Png)
+            .is_ok()
+    );
+    let file_id = runtime
+        .history()
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Files {
+                paths: vec![shot.to_string_lossy().into_owned()],
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("CleanShot X".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 1_700_011_001_000,
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("expected file image clip id"));
+    let _ = runtime.history().sync_barrier();
+
+    cx.update(cbx_ui_primitives::init_gpui_kit_with_fonts);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.simulate_scale_factor_change(2.0);
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    let images = vcx.read(|cx| history.read(cx).image_registry());
+
+    // 1. Immediately on selection, dual-pane renders the 256px thumbnail placeholder without
+    //    jumping straight to 2048px full resolution even on a 2x display.
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_preview_width()),
+        Some(256)
+    );
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+
+    // 2. After the 90ms settle debounce, the single-slot preview upgrades smoothly to 768px.
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(150));
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_preview_width()),
+        Some(768)
+    );
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert_eq!(images.full_image_cache_len(), 1);
+
+    // 3. Switching away to the plain text row immediately drains the single-slot fit cache.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_select_clip_by_id(text_id, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(images.full_image_cache_len(), 0);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_preview_width()),
+        None
+    );
+
+    // 4. Scrubbing onto the image file and moving away before the 90ms debounce cancels
+    //    refinement so no stale 768px texture lands after the timer elapses.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_select_clip_by_id(file_id, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_select_clip_by_id(text_id, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.background_executor
+        .advance_clock(std::time::Duration::from_millis(150));
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(images.full_image_cache_len(), 0);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_preview_width()),
+        None
+    );
+
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

@@ -17,7 +17,13 @@ impl HoverPreviewPopupView {
         let Some(query) = &self.image_query else {
             return;
         };
-        let HoverPreviewContent::Clip { item, image, .. } = &mut self.spec.content else {
+        let HoverPreviewContent::Clip {
+            item,
+            image,
+            image_orig_dims,
+            ..
+        } = &mut self.spec.content
+        else {
             return;
         };
         if let Some(next) = self.pending_thumbnail.take()
@@ -28,8 +34,15 @@ impl HoverPreviewPopupView {
         if self.refinement.is_some() {
             return;
         }
-        self.refinement = FitPreview::schedule(&item.summary, query.clone(), cx, |view, next| {
-            view.pending_thumbnail = Some(next.image);
-        });
+        self.refinement = FitPreview::schedule(
+            &item.summary,
+            *image_orig_dims,
+            query.clone(),
+            None,
+            cx,
+            |view, next| {
+                view.pending_thumbnail = Some(next.image);
+            },
+        );
     }
 }

@@ -267,7 +267,9 @@ impl HoverPreviewPopupView {
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
         self.refinement = None;
-        self.pending_thumbnail = None;
+        if let Some(pending) = self.pending_thumbnail.take() {
+            release_gpu_image(pending, Some(window), cx);
+        }
         let previous = std::mem::replace(&mut self.spec, spec);
         if let HoverPreviewContent::Clip {
             image: Some(previous),
@@ -329,7 +331,9 @@ impl HoverPreviewPopupView {
         self.vault_access = None;
         sync_readonly_textarea(&self.selectable_text, "", window, cx);
         self.refinement = None;
-        self.pending_thumbnail = None;
+        if let Some(pending) = self.pending_thumbnail.take() {
+            release_gpu_image(pending, Some(window), cx);
+        }
         let placeholder = empty_hover_preview_content();
         let previous = std::mem::replace(&mut self.spec.content, placeholder);
         cx.notify();

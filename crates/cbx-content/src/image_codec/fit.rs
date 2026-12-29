@@ -5,7 +5,8 @@ use super::{
 };
 use std::io::Cursor;
 
-/// Stream static PNGs and allow only bounded WebP frames from the lossless blob store.
+/// Stream static PNGs row-by-row when possible, and fall back to bounded static-image decoding
+/// for interlaced/EXIF/non-8-bit PNGs as well as WebP, JPEG, and BMP payloads.
 pub fn decode_preview_image(
     bytes: &[u8],
     edge: u32,
@@ -15,46 +16,95 @@ pub fn decode_preview_image(
         return None;
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return decode_fit_png(bytes, edge, cancelled);
+        match decode_fit_png_outcome(bytes, edge, &cancelled) {
+            PngStreamOutcome::Decoded(img) => return Some(img),
+            PngStreamOutcome::Rejected => return None,
+            PngStreamOutcome::Fallback => {}
+        }
     }
-    // The WebP decoder needs a complete frame. Bound its input pixels before allocation.
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP);
+    if cancelled() {
+        return None;
+    }
+    // Static raster fallback (WebP, JPEG, BMP, or non-streamable PNGs such as interlaced / 16-bit
+    // / EXIF-tagged payloads). Bound dimensions before full-frame allocation.
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let format = reader.format()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Bmp
+    ) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(super::bounded_decode_limits());
     let (w, h) = reader.into_dimensions().ok()?;
-    if u64::from(w) * u64::from(h) > 4_000_000 || cancelled() {
+    if w == 0
+        || h == 0
+        || w.max(h) > MAX_DECODE_IMAGE_EDGE
+        || u64::from(w) * u64::from(h) > 16_000_000
+        || cancelled()
+    {
         return None;
     }
     super::decode_image_to_bgra_for_gpu(bytes, edge)
 }
 
+enum PngStreamOutcome {
+    Decoded(BoundedBgraImage),
+    Fallback,
+    Rejected,
+}
+
+#[cfg(test)]
 fn decode_fit_png(
     bytes: &[u8],
     edge: u32,
     cancelled: impl Fn() -> bool,
 ) -> Option<BoundedBgraImage> {
+    match decode_fit_png_outcome(bytes, edge, &cancelled) {
+        PngStreamOutcome::Decoded(img) => Some(img),
+        PngStreamOutcome::Fallback | PngStreamOutcome::Rejected => None,
+    }
+}
+
+fn decode_fit_png_outcome(
+    bytes: &[u8],
+    edge: u32,
+    cancelled: &impl Fn() -> bool,
+) -> PngStreamOutcome {
     if !(1..=2048).contains(&edge) || cancelled() {
-        return None;
+        return PngStreamOutcome::Rejected;
     }
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_limits(png::Limits { bytes: 4 << 20 });
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_ignore_text_chunk(true);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
+    let Ok(mut reader) = decoder.read_info() else {
+        return PngStreamOutcome::Rejected;
+    };
     let info = reader.info();
     let (w, h) = (info.width, info.height);
-    if info.interlaced
-        || info.animation_control.is_some()
-        || info.exif_metadata.is_some()
+    if info.animation_control.is_some()
+        || w == 0
+        || h == 0
         || w.max(h) > MAX_DECODE_IMAGE_EDGE
         || u64::from(w) * u64::from(h) * 4 > MAX_DECODE_IMAGE_ALLOC_BYTES
     {
-        return None;
+        return PngStreamOutcome::Rejected;
+    }
+    if info.interlaced || info.exif_metadata.is_some() {
+        return PngStreamOutcome::Fallback;
     }
     let (dw, dh) = compute_downscaled_dimensions(w, h, edge);
     let (color, depth) = reader.output_color_type();
     if depth != png::BitDepth::Eight {
-        return None;
+        return PngStreamOutcome::Fallback;
     }
     let channels = color.samples();
     let mut bgra = Vec::with_capacity((dw * dh * 4) as usize);
@@ -63,12 +113,14 @@ fn decode_fit_png(
     // Work in integer subpixels. A source pixel spans at most two cells per axis.
     for y in 0..h {
         if cancelled() {
-            return None;
+            return PngStreamOutcome::Rejected;
         }
-        let row = reader.next_row().ok()??;
+        let Ok(Some(row)) = reader.next_row() else {
+            return PngStreamOutcome::Rejected;
+        };
         let data = row.data();
         if data.len() != w as usize * channels {
-            return None;
+            return PngStreamOutcome::Rejected;
         }
         let bottom = (y + 1) * dh;
         for dy in y * dh / h..=(bottom - 1) / h {
@@ -80,7 +132,7 @@ fn decode_fit_png(
                     [r, g, b] => [*b, *g, *r, 255],
                     [v, a] => [*v, *v, *v, *a],
                     [v] => [*v, *v, *v, 255],
-                    _ => return None,
+                    _ => return PngStreamOutcome::Rejected,
                 };
                 let left = x as u32 * dw;
                 let right = left + dw;
@@ -108,11 +160,16 @@ fn decode_fit_png(
             }
         }
     }
-    reader.finish().ok()?;
-    if reader.info().exif_metadata.is_some() || bgra.len() != (dw * dh * 4) as usize {
-        return None;
+    if reader.finish().is_err() {
+        return PngStreamOutcome::Rejected;
     }
-    Some(BoundedBgraImage {
+    if reader.info().exif_metadata.is_some() {
+        return PngStreamOutcome::Fallback;
+    }
+    if bgra.len() != (dw * dh * 4) as usize {
+        return PngStreamOutcome::Rejected;
+    }
+    PngStreamOutcome::Decoded(BoundedBgraImage {
         bgra,
         orig_w: w,
         orig_h: h,
@@ -178,5 +235,53 @@ mod tests {
         assert_eq!(polls.get(), 4);
         assert!(decode_fit_png(&data, 2049, || false).is_none());
         assert!(decode_fit_png(&data[..data.len() - 5], 2, || false).is_none());
+        assert!(decode_preview_image(&data[..data.len() - 5], 2, || false).is_none());
+    }
+
+    #[test]
+    fn counterexample_jpeg_bmp_and_16bit_png_respect_fit_edge() {
+        let mut jpeg_bytes = Vec::new();
+        let rgb = image::RgbImage::from_pixel(1200, 600, image::Rgb([40, 120, 220]));
+        assert!(
+            image::DynamicImage::ImageRgb8(rgb.clone())
+                .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+                .is_ok()
+        );
+        let jpeg_fit = decode_preview_image(&jpeg_bytes, 768, || false);
+        assert!(jpeg_fit.is_some());
+        if let Some(fit) = jpeg_fit {
+            assert_eq!((fit.orig_w, fit.orig_h), (1200, 600));
+            assert_eq!((fit.out_w, fit.out_h), (768, 384));
+            assert!(fit.was_resized);
+        }
+
+        let mut bmp_bytes = Vec::new();
+        assert!(
+            image::DynamicImage::ImageRgb8(rgb)
+                .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+                .is_ok()
+        );
+        let bmp_fit = decode_preview_image(&bmp_bytes, 768, || false);
+        assert!(bmp_fit.is_some());
+        if let Some(fit) = bmp_fit {
+            assert_eq!((fit.orig_w, fit.orig_h), (1200, 600));
+            assert_eq!((fit.out_w, fit.out_h), (768, 384));
+            assert!(fit.was_resized);
+        }
+
+        // 16-bit PNG normalizes cleanly to 8-bit through the row-streamed path.
+        let mut png16_bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png16_bytes, 32, 16);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        let header_ok = encoder
+            .write_header()
+            .and_then(|mut writer| writer.write_image_data(&vec![0x80u8; 32 * 16 * 8]));
+        assert!(header_ok.is_ok());
+        let png16_fit = decode_preview_image(&png16_bytes, 16, || false);
+        assert!(png16_fit.is_some());
+        if let Some(fit) = png16_fit {
+            assert_eq!((fit.out_w, fit.out_h), (16, 8));
+        }
     }
 }
