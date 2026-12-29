@@ -54,56 +54,19 @@ fn release_and_default_builds_disable_fault_injection_hooks() {
 #[cfg(feature = "fault-injection")]
 mod real_boundary_crash_tests {
     use super::*;
-    use cbx_config::fault_point::{
-        ENV_FAULT_FILTER, ENV_FAULT_READY_FILE, ENV_FAULT_RUN_ID, ENV_FAULT_STAGE,
-    };
+    use cbx_config::fault_point::observer::{BoundaryHit, observe};
     use cbx_domain::FilterTab;
     use std::path::Path;
     use std::process::Command;
-    use std::time::{Instant, SystemTime};
+    use std::time::SystemTime;
 
     const CRASH_SCENARIO_ENV: &str = "CBX_ENGINE_CRASH_SCENARIO";
     const CRASH_DIR_ENV: &str = "CBX_ENGINE_CRASH_DIR";
-
-    struct BoundaryHit {
-        run_id: String,
-        stage: String,
-        pid: u32,
-        detail: String,
-    }
 
     fn parse_detail_field<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
         detail
             .split(';')
             .find_map(|part| part.strip_prefix(&format!("{key}=")))
-    }
-
-    fn parse_ready_marker(raw: &str) -> Result<BoundaryHit, Box<dyn std::error::Error>> {
-        let mut lines = raw.lines();
-        if lines.next() != Some("READY") {
-            return Err(format!("invalid ready marker header: {raw:?}").into());
-        }
-        let mut run_id = String::new();
-        let mut stage = String::new();
-        let mut pid = 0u32;
-        let mut detail = String::new();
-        for line in lines {
-            if let Some(v) = line.strip_prefix("run_id=") {
-                run_id = v.to_owned();
-            } else if let Some(v) = line.strip_prefix("stage=") {
-                stage = v.to_owned();
-            } else if let Some(v) = line.strip_prefix("pid=") {
-                pid = v.parse::<u32>()?;
-            } else if let Some(v) = line.strip_prefix("detail=") {
-                detail = v.to_owned();
-            }
-        }
-        Ok(BoundaryHit {
-            run_id,
-            stage,
-            pid,
-            detail,
-        })
     }
 
     fn run_child_and_kill_at_boundary(
@@ -120,62 +83,16 @@ mod real_boundary_crash_tests {
             .arg("real_boundary_crash_tests::crash_child_entrypoint")
             .arg("--nocapture")
             .env(CRASH_SCENARIO_ENV, scenario)
-            .env(CRASH_DIR_ENV, dir)
-            .env(ENV_FAULT_STAGE, stage)
-            .env(ENV_FAULT_READY_FILE, &ready_file)
-            .env(ENV_FAULT_RUN_ID, run_id);
-        if !filter.is_empty() {
-            cmd.env(ENV_FAULT_FILTER, filter);
-        }
-        let mut child = cmd.spawn()?;
-        let expected_pid = child.id();
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let hit = loop {
-            if ready_file.exists() {
-                let raw = fs::read_to_string(&ready_file)?;
-                let parsed = parse_ready_marker(&raw)?;
-                break parsed;
-            }
-            if let Some(status) = child.try_wait()? {
-                return Err(format!(
-                    "child exited prematurely before hitting boundary {stage} (status={status})"
-                )
-                .into());
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "timed out waiting for child to reach boundary {stage} (run_id={run_id})"
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-
-        assert_eq!(hit.run_id, run_id, "run_id mismatch in ready marker");
-        assert_eq!(hit.stage, stage, "stage mismatch in ready marker");
-        assert_eq!(hit.pid, expected_pid, "pid mismatch in ready marker");
-
-        // Confirm child is still parked at the boundary and has not crossed or exited early.
-        let still_running = child.try_wait()?;
-        assert!(
-            still_running.is_none(),
-            "child must remain parked at boundary {stage} until parent terminates it"
-        );
-
-        child.kill()?;
-        let killed_status = child.wait()?;
-        assert!(
-            !killed_status.success(),
-            "externally killed child must report non-success termination status"
-        );
-        println!(
-            "FAULT_BOUNDARY_HIT run_id={} stage={} child_pid={} detail={} killed_status={}",
-            hit.run_id, hit.stage, hit.pid, hit.detail, killed_status
-        );
-        let _ = fs::remove_file(&ready_file);
+            .env(CRASH_DIR_ENV, dir);
+        let hit = observe(
+            &mut cmd,
+            &ready_file,
+            run_id,
+            stage,
+            filter,
+            Duration::from_secs(20),
+            || {},
+        )?;
         Ok(hit)
     }
 

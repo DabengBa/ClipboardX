@@ -656,48 +656,11 @@ fn post_reset_lower_seq_peer_pending_push_empty_repo_and_incremental_branch() ->
 
 #[cfg(feature = "fault-injection")]
 mod crash_boundary_suite {
-    use std::fs;
     use std::process::Command;
-    use std::time::Instant;
 
-    use cbx_config::fault_point::{ENV_FAULT_READY_FILE, ENV_FAULT_RUN_ID, ENV_FAULT_STAGE};
+    use cbx_config::fault_point::observer::{BoundaryHit, observe};
 
     use super::*;
-
-    struct BoundaryHit {
-        run_id: String,
-        stage: String,
-        pid: u32,
-        detail: String,
-    }
-
-    fn parse_ready_marker(raw: &str) -> Result<BoundaryHit, Box<dyn std::error::Error>> {
-        let mut lines = raw.lines();
-        if lines.next() != Some("READY") {
-            return Err(format!("invalid ready marker header: {raw:?}").into());
-        }
-        let mut run_id = String::new();
-        let mut stage = String::new();
-        let mut pid = 0u32;
-        let mut detail = String::new();
-        for line in lines {
-            if let Some(v) = line.strip_prefix("run_id=") {
-                run_id = v.to_owned();
-            } else if let Some(v) = line.strip_prefix("stage=") {
-                stage = v.to_owned();
-            } else if let Some(v) = line.strip_prefix("pid=") {
-                pid = v.parse::<u32>()?;
-            } else if let Some(v) = line.strip_prefix("detail=") {
-                detail = v.to_owned();
-            }
-        }
-        Ok(BoundaryHit {
-            run_id,
-            stage,
-            pid,
-            detail,
-        })
-    }
 
     #[test]
     fn fault_sync_reset_child_runner() -> TestResult {
@@ -727,51 +690,18 @@ mod crash_boundary_suite {
             .arg("crash_boundary_suite::fault_sync_reset_child_runner")
             .arg("--nocapture")
             .env(CHILD_DIR_ENV, dir)
-            .env(CHILD_URL_ENV, url)
-            .env(ENV_FAULT_STAGE, stage)
-            .env(ENV_FAULT_READY_FILE, &ready_file)
-            .env(ENV_FAULT_RUN_ID, run_id);
-
-        let mut child = cmd.spawn()?;
-        let expected_pid = child.id();
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let hit = loop {
-            if ready_file.exists() {
-                let raw = fs::read_to_string(&ready_file)?;
-                if !raw.is_empty() {
-                    break parse_ready_marker(&raw)?;
-                }
-            }
-            if let Some(status) = child.try_wait()? {
-                return Err(format!(
-                    "child exited before reaching stage {stage} (run_id={run_id}, status={status})"
-                )
-                .into());
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "timed out waiting for child at stage {stage} (run_id={run_id})"
-                )
-                .into());
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-
-        assert_eq!(hit.run_id, run_id);
-        assert_eq!(hit.stage, stage);
-        assert_eq!(hit.pid, expected_pid);
-        assert!(
-            child.try_wait()?.is_none(),
-            "child must remain parked at stage {stage} until killed by parent"
-        );
-
-        child.kill()?;
-        let exit_status = child.wait()?;
-        let _ = fs::remove_file(&ready_file);
-        Ok((hit, format!("{exit_status}")))
+            .env(CHILD_URL_ENV, url);
+        let hit = observe(
+            &mut cmd,
+            &ready_file,
+            run_id,
+            stage,
+            "",
+            Duration::from_secs(20),
+            || {},
+        )?;
+        let exit = hit.status.to_string();
+        Ok((hit, exit))
     }
 
     #[test]

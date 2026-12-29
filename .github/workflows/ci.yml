@@ -69,6 +69,9 @@ jobs:
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
         run: cargo test --workspace --profile ci
 
+      - name: Verify crash boundaries and rejected receipts
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} ./tools/verify-fault-boundaries.py
+
       - name: Build binary for native startup smoke test (Windows & macOS)
         if: runner.os != 'Linux'
         run: cargo build -p cbx-app --bin clipboardx --profile ci

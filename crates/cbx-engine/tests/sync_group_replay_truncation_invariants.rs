@@ -1257,73 +1257,46 @@ mod crash_recovery {
             let marker_file = dir_victim.path().join("fault_hit.marker");
             let child_stderr_path = dir_victim.path().join("child.stderr.log");
             let child_stderr_file = std::fs::File::create(&child_stderr_path)?;
-            let mut child = std::process::Command::new(&exe)
+            let mut cmd = std::process::Command::new(&exe);
+            cmd
             .arg("--exact")
             .arg("crash_recovery::real_child_process_crash_recovery_across_replay_commit_boundaries")
             .arg("--nocapture")
             .env(CHILD_DIR_ENV, dir_victim.path())
             .env(CHILD_URL_ENV, &dav.endpoint_url)
             .env(CHILD_BUDGET_ENV, budget.to_string())
-            .env(cbx_config::fault_point::ENV_FAULT_STAGE, fault_name)
-            .env(cbx_config::fault_point::ENV_FAULT_READY_FILE, &marker_file)
-            .stderr(Stdio::from(child_stderr_file))
-            .spawn()?;
-
-            // Wait for the child to actually hit the exact fault boundary, then kill it hard.
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            let mut premature_status = None;
-            while !marker_file.exists() && std::time::Instant::now() < deadline {
-                if let Some(status) = child.try_wait()? {
-                    premature_status = Some(status);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            let reached = marker_file.exists();
-            if reached && premature_status.is_none() {
-                dav.set_allow_expected_disconnect(true);
-                let _ = child.kill();
-            }
-            let status = child.wait()?;
-            let child_exit_at_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis())
-                .unwrap_or_default();
-            let child_stderr = std::fs::read_to_string(&child_stderr_path)
-                .unwrap_or_else(|err| format!("<unable to read child stderr: {err}>"));
-            if !reached {
-                return Err(format!(
-                    "child never reached fault boundary {fault_name}, status={status}, premature_status={premature_status:?}, child_stderr={child_stderr:?}, server_diagnostics={:?}",
+            .stderr(Stdio::from(child_stderr_file));
+            let run_id = format!("replay-{}-{fault_name}", std::process::id());
+            let outcome = cbx_config::fault_point::observer::observe(
+                &mut cmd,
+                &marker_file,
+                &run_id,
+                fault_name,
+                "",
+                Duration::from_secs(15),
+                || dav.set_allow_expected_disconnect(true),
+            );
+            let child_stderr = std::fs::read_to_string(&child_stderr_path)?;
+            let hit = outcome.map_err(|error| {
+                format!(
+                    "{error}, child_stderr={child_stderr:?}, diagnostics={:?}",
                     dav.diagnostics_summary()
                 )
-                .into());
-            }
-            let marker = std::fs::read_to_string(&marker_file)?;
-            eprintln!(
-                "fault boundary={fault_name} exit={status} child_exit_at_ms={child_exit_at_ms} marker={}",
-                marker.trim()
-            );
+            })?;
             if fault_name == "sync_commit_after_batch_apply_before_watermark" {
                 assert!(
                     [(&peer_a_id, wm_a), (&peer_b_id, wm_b)]
                         .iter()
                         .any(|(peer, watermark)| {
-                            let prefix = format!("detail=peer={peer} seq=");
-                            marker
-                                .lines()
-                                .filter_map(|line| line.strip_prefix(&prefix))
-                                .any(|seq| {
-                                    seq.parse::<i64>()
-                                        .is_ok_and(|seq| (1..=*watermark).contains(&seq))
-                                })
+                            let prefix = format!("peer={peer} seq=");
+                            hit.detail.strip_prefix(&prefix).is_some_and(|seq| {
+                                seq.parse::<i64>()
+                                    .is_ok_and(|seq| (1..=*watermark).contains(&seq))
+                            })
                         }),
                     "{fault_name}: expected a batch at or below the preseeded ordinary cursor"
                 );
             }
-            assert!(
-                !status.success(),
-                "killed child at {fault_name} must exit abnormally"
-            );
             dav.wait_for_idle(Duration::from_secs(5))?;
             dav.set_allow_expected_disconnect(false);
             ensure_no_unexpected_server_errors(&dav, fault_name)?;

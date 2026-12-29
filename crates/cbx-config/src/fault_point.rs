@@ -95,3 +95,6 @@ pub fn notify_and_park_if_armed(stage: &str, detail: &str) {
 #[cfg(not(feature = "fault-injection"))]
 #[inline(always)]
 pub fn notify_and_park_if_armed(_stage: &str, _detail: &str) {}
+
+#[cfg(feature = "fault-injection")]
+pub mod observer;

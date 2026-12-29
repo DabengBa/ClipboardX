@@ -12,11 +12,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use cbx_config::fault_point::{
-    ENV_FAULT_FILTER, ENV_FAULT_READY_FILE, ENV_FAULT_RUN_ID, ENV_FAULT_STAGE,
-};
+use cbx_config::fault_point::observer::{BoundaryHit, observe};
 use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, CreateTextCommand, DeleteItemCommand,
@@ -34,13 +32,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const HOST_CRASH_SCENARIO_ENV: &str = "CBX_HOST_CRASH_SCENARIO";
 const HOST_CRASH_DIR_ENV: &str = "CBX_HOST_CRASH_DIR";
-
-struct BoundaryHit {
-    run_id: String,
-    stage: String,
-    pid: u32,
-    detail: String,
-}
 
 fn make_test_caps() -> PlatformCapabilities {
     let mut caps = PlatformCapabilities::windows_desktop();
@@ -77,34 +68,6 @@ fn parse_detail_field<'a>(detail: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|part| part.strip_prefix(&format!("{key}=")))
 }
 
-fn parse_ready_marker(raw: &str) -> Result<BoundaryHit, Box<dyn std::error::Error>> {
-    let mut lines = raw.lines();
-    if lines.next() != Some("READY") {
-        return Err(format!("invalid ready marker header: {raw:?}").into());
-    }
-    let mut run_id = String::new();
-    let mut stage = String::new();
-    let mut pid = 0u32;
-    let mut detail = String::new();
-    for line in lines {
-        if let Some(v) = line.strip_prefix("run_id=") {
-            run_id = v.to_owned();
-        } else if let Some(v) = line.strip_prefix("stage=") {
-            stage = v.to_owned();
-        } else if let Some(v) = line.strip_prefix("pid=") {
-            pid = v.parse::<u32>()?;
-        } else if let Some(v) = line.strip_prefix("detail=") {
-            detail = v.to_owned();
-        }
-    }
-    Ok(BoundaryHit {
-        run_id,
-        stage,
-        pid,
-        detail,
-    })
-}
-
 fn age_file_mtime(path: &Path, age_secs: u64) -> TestResult {
     let target = SystemTime::now()
         .checked_sub(Duration::from_secs(age_secs))
@@ -128,60 +91,16 @@ fn run_host_child_and_kill_at_boundary(
         .arg("fault_boundary_child_runner")
         .arg("--nocapture")
         .env(HOST_CRASH_SCENARIO_ENV, scenario)
-        .env(HOST_CRASH_DIR_ENV, dir)
-        .env(ENV_FAULT_STAGE, stage)
-        .env(ENV_FAULT_READY_FILE, &ready_file)
-        .env(ENV_FAULT_RUN_ID, run_id);
-    if !filter.is_empty() {
-        cmd.env(ENV_FAULT_FILTER, filter);
-    }
-
-    let mut child = cmd.spawn()?;
-    let expected_pid = child.id();
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let hit = loop {
-        if ready_file.exists() {
-            let raw = fs::read_to_string(&ready_file)?;
-            break parse_ready_marker(&raw)?;
-        }
-        if let Some(status) = child.try_wait()? {
-            return Err(format!(
-                "child exited before reaching boundary {stage} (run_id={run_id}, status={status})"
-            )
-            .into());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "timed out waiting for child at boundary {stage} (run_id={run_id})"
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-
-    assert_eq!(hit.run_id, run_id);
-    assert_eq!(hit.stage, stage);
-    assert_eq!(hit.pid, expected_pid);
-    assert!(
-        child.try_wait()?.is_none(),
-        "child must stay parked at boundary {stage} until parent terminates it"
-    );
-
-    child.kill()?;
-    let killed_status = child.wait()?;
-    assert!(!killed_status.success());
-    println!(
-        "HOST_FAULT_BOUNDARY_HIT run_id={} stage={} child_pid={} detail={} killed_status={}",
-        hit.run_id, hit.stage, hit.pid, hit.detail, killed_status
-    );
-    if let Err(err) = fs::remove_file(&ready_file)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(err.into());
-    }
+        .env(HOST_CRASH_DIR_ENV, dir);
+    let hit = observe(
+        &mut cmd,
+        &ready_file,
+        run_id,
+        stage,
+        filter,
+        Duration::from_secs(20),
+        || {},
+    )?;
     Ok(hit)
 }
 
