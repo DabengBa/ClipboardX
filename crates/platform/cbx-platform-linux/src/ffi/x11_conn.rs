@@ -838,44 +838,15 @@ impl X11Conn {
         if let Some(cached) = self.xtest_supported {
             return cached;
         }
-        let supported = match (
-            self.api.xtest_query_extension,
-            self.api.xtest_fake_key_event,
-        ) {
-            (Some(query_ext), Some(_)) => {
-                let mut event_base: c_int = 0;
-                let mut error_base: c_int = 0;
-                let mut major: c_int = 0;
-                let mut minor: c_int = 0;
-                // SAFETY: Probes server-side XTEST extension availability on `self.dpy`.
-                let ok = unsafe {
-                    query_ext(
-                        self.dpy,
-                        &mut event_base,
-                        &mut error_base,
-                        &mut major,
-                        &mut minor,
-                    )
-                };
-                ok != 0
-            }
-            _ => false,
-        };
+        // SAFETY: The shared connection stays locked and open throughout the query.
+        let supported = unsafe { super::x11::query_xtest(self.api, self.dpy) };
         self.xtest_supported = Some(supported);
         supported
     }
 
     pub(crate) fn xtest_fake_key(&self, keycode: u8, is_press: bool) -> bool {
-        let Some(fake_key) = self.api.xtest_fake_key_event else {
-            return false;
-        };
-        if keycode == 0 {
-            return false;
-        }
-        let press_flag: c_int = if is_press { 1 } else { 0 };
-        // SAFETY: Dispatches a synthetic hardware key event on `self.dpy`.
-        let status = unsafe { fake_key(self.dpy, c_uint::from(keycode), press_flag, CURRENT_TIME) };
-        status != 0
+        // SAFETY: The shared connection stays locked and open throughout the request.
+        unsafe { super::x11::send_xtest_key(self.api, self.dpy, keycode, is_press) }
     }
 }
 

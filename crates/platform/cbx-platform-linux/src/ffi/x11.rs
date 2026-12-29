@@ -7,7 +7,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_ushort, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 mod x11_loader;
 
@@ -543,7 +543,7 @@ type XDestroyImageFn = unsafe extern "C" fn(*mut XImage) -> c_int;
 pub(crate) struct X11Api {
     init_threads: unsafe extern "C" fn() -> c_int,
     open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    pub(crate) close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
     set_error_handler: unsafe extern "C" fn(Option<XErrorHandler>) -> Option<XErrorHandler>,
     pub(crate) connection_number: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub(crate) default_root_window: unsafe extern "C" fn(*mut c_void) -> c_ulong,
@@ -667,8 +667,8 @@ pub(crate) struct X11Api {
     pub(super) xrandr_events: Option<XrandrEventApi>,
     pub(crate) xfixes_query_extension: Option<XFixesQueryExtensionFn>,
     pub(crate) xfixes_select_selection_input: Option<XFixesSelectSelectionInputFn>,
-    pub(super) xtest_query_extension: Option<XTestQueryExtensionFn>,
-    pub(super) xtest_fake_key_event: Option<XTestFakeKeyEventFn>,
+    xtest_query_extension: Option<XTestQueryExtensionFn>,
+    xtest_fake_key_event: Option<XTestFakeKeyEventFn>,
     get_image: Option<XGetImageFn>,
     get_pixel: Option<XGetPixelFn>,
     destroy_image: Option<XDestroyImageFn>,
@@ -680,6 +680,9 @@ unsafe impl Send for X11Api {}
 unsafe impl Sync for X11Api {}
 
 static X11_API: OnceLock<Option<X11Api>> = OnceLock::new();
+// XInitThreads protects Xlib, but libXtst shares extension records across displays.
+// XCloseDisplay runs the removal callback even on a private probe connection.
+static XTEST_REGISTRY: Mutex<()> = Mutex::new(());
 static X11_THREADS_INIT: Once = Once::new();
 static X11_ERR_HANDLER_INIT: Once = Once::new();
 
@@ -727,6 +730,7 @@ pub(crate) unsafe fn close_x11_display(api: &X11Api, dpy: *mut c_void) {
     if !dpy.is_null() {
         // SAFETY: Caller passes an active `Display*` handle returned by `open_x11_display`.
         unsafe {
+            let _registry = XTEST_REGISTRY.lock().unwrap_or_else(|err| err.into_inner());
             let _ = (api.close_display)(dpy);
         }
         unregister_owned_x11_display(dpy);
@@ -759,21 +763,45 @@ pub(crate) fn probe_x11_and_xtest(check_xtest: bool) -> (bool, bool) {
     // SAFETY: `dpy` was opened via `open_x11_display` (after `XInitThreads`); queries XTEST
     // extension availability when requested and closes `dpy` immediately.
     unsafe {
-        let has_xtest = if check_xtest && api.xtest_fake_key_event.is_some() {
-            if let Some(query_ext) = api.xtest_query_extension {
-                let mut ev_base: c_int = 0;
-                let mut err_base: c_int = 0;
-                let mut major: c_int = 0;
-                let mut minor: c_int = 0;
-                query_ext(dpy, &mut ev_base, &mut err_base, &mut major, &mut minor) != 0
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let has_xtest = check_xtest && query_xtest(api, dpy);
         close_x11_display(api, dpy);
         (true, has_xtest)
+    }
+}
+
+/// The caller must keep the display open for the duration of the query.
+pub(super) unsafe fn query_xtest(api: &X11Api, dpy: *mut c_void) -> bool {
+    let (Some(query), Some(_)) = (api.xtest_query_extension, api.xtest_fake_key_event) else {
+        return false;
+    };
+    let (mut event, mut error, mut major, mut minor) = (0, 0, 0, 0);
+    let _registry = XTEST_REGISTRY.lock().unwrap_or_else(|err| err.into_inner());
+    // SAFETY: The caller owns the live display and each output points to a distinct integer.
+    unsafe { query(dpy, &mut event, &mut error, &mut major, &mut minor) != 0 }
+}
+
+/// The caller must own a live display for the duration of the request.
+pub(super) unsafe fn send_xtest_key(
+    api: &X11Api,
+    dpy: *mut c_void,
+    keycode: u8,
+    pressed: bool,
+) -> bool {
+    let Some(send) = api.xtest_fake_key_event else {
+        return false;
+    };
+    if keycode == 0 {
+        return false;
+    }
+    let _registry = XTEST_REGISTRY.lock().unwrap_or_else(|err| err.into_inner());
+    // SAFETY: The caller owns the live display and the keycode is nonzero.
+    unsafe {
+        send(
+            dpy,
+            c_uint::from(keycode),
+            c_int::from(pressed),
+            CURRENT_TIME,
+        ) != 0
     }
 }
 

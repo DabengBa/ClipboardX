@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn concurrent_xtest_probes_survive_display_teardown() {
+    if !has_display_env() || probe_x11_and_xtest(true) != (true, true) {
+        return;
+    }
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..128 {
+                    assert_eq!(probe_x11_and_xtest(true), (true, true));
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn counterexample_x11_error_filter_never_swallows_foreign_displays_or_bad_length() {
     let fake_owned = std::ptr::without_provenance_mut::<c_void>(0xCB10_0001);
     let fake_foreign = std::ptr::without_provenance_mut::<c_void>(0x9999_0002);
