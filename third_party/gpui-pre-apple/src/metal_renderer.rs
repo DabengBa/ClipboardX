@@ -698,13 +698,6 @@ impl MetalRendererBackend {
         self.layer.as_deref()
     }
 
-    pub fn layer_ptr(&self) -> *mut CAMetalLayer {
-        self.layer
-            .as_ref()
-            .map(|layer| Retained::as_ptr(layer).cast_mut())
-            .unwrap_or(ptr::null_mut())
-    }
-
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
     }
