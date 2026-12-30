@@ -10,7 +10,7 @@ use cbx_domain::{
     ClipboardPayload,
 };
 
-use super::gate::{CaptureGate, SelfWriteSuppressor};
+use super::gate::{CaptureGate, CapturePermit, SelfWriteSuppressor};
 use super::image_io::{ClipboardReadOutcome, secondary_payload_fingerprint};
 use super::privacy_markers::{has_delay_saving_format, is_private_browser_window_title};
 use super::{
@@ -188,9 +188,9 @@ impl NativeChangeProcessor {
     where
         P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
     {
-        if self.gate.is_paused() {
+        let Some(permit) = self.gate.begin_capture() else {
             return (ClipboardCaptureOutcome::SkippedByPolicy, None);
-        }
+        };
 
         let entry_seq = self.backend.sequence_number();
         if self.suppressor.should_ignore_sequence(entry_seq) {
@@ -214,7 +214,7 @@ impl NativeChangeProcessor {
         }
 
         let win_info = (self.foreground_probe)();
-        if self.gate.should_skip_capture_with_os_marker(
+        if permit.policy.skips(
             win_info.app_name.as_deref(),
             win_info.app_id.as_deref(),
             win_info.window_title.as_deref(),
@@ -250,12 +250,12 @@ impl NativeChangeProcessor {
 
         let mut delay_saving_backed_off =
             app_backoff_ms > 0 || pre_coalesced_ms >= DELAY_SAVING_BACKOFF_MS;
-        let check_confidential = self.gate.ignores_confidential();
+        let check_confidential = permit.policy.ignore_confidential;
         let mut last_format_count = 0usize;
         let mut superseded_mid_backoff = false;
 
         let captured = retry_clipboard_op(|| {
-            if self.gate.is_paused() {
+            if !self.gate.accepts(&permit) {
                 return Ok(None);
             }
             match probe_fn(
@@ -291,13 +291,9 @@ impl NativeChangeProcessor {
                         }
                         return Err("delay-saving clipboard format backoff".to_owned());
                     }
-                    if self.gate.should_skip_capture_with_os_marker(
-                        win_info.app_name.as_deref(),
-                        win_info.app_id.as_deref(),
-                        win_info.window_title.as_deref(),
-                        &formats,
-                        check_confidential && os_confidential,
-                    ) {
+                    if !self.gate.accepts(&permit)
+                        || permit.policy.skips_marker(&formats, os_confidential)
+                    {
                         tracing::debug!(
                             seq = ?entry_seq,
                             format_count = formats.len(),
@@ -309,7 +305,7 @@ impl NativeChangeProcessor {
                         ClipboardReadOutcome::Captured(payload, hash) => {
                             if let ClipboardPayload::Files { ref paths } = payload
                                 && should_skip_file_list_capture(
-                                    self.gate.captures_file_manager_files(),
+                                    permit.policy.capture_file_manager_files,
                                     paths.len(),
                                     win_info.app_name.as_deref(),
                                     win_info.app_id.as_deref(),
@@ -370,7 +366,14 @@ impl NativeChangeProcessor {
             }
         };
 
-        self.finish_captured_clipboard_event(payload, native_formats, hash, entry_seq, win_info)
+        self.finish_captured_clipboard_event(
+            payload,
+            native_formats,
+            hash,
+            entry_seq,
+            win_info,
+            &permit,
+        )
     }
     /// Re-checks pause/self-write state, filters private window titles, and dispatches the event.
     fn finish_captured_clipboard_event(
@@ -380,6 +383,7 @@ impl NativeChangeProcessor {
         hash: String,
         entry_seq: Option<u64>,
         win_info: ActiveWindowInfo,
+        permit: &CapturePermit,
     ) -> (ClipboardCaptureOutcome, Option<u64>) {
         if self.gate.is_paused()
             || self
@@ -419,6 +423,9 @@ impl NativeChangeProcessor {
             !(private_by_name || private_by_id || private_generic)
         });
 
+        if !self.gate.accepts(permit) {
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+        }
         (self.on_event)(CapturedClipboardEvent {
             payload,
             native_formats,

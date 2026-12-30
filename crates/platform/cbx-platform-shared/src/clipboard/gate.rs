@@ -219,11 +219,7 @@ impl std::fmt::Debug for ReadBackoffHook {
 #[derive(Debug, Clone)]
 pub struct CaptureGate {
     paused_until: Arc<Mutex<Option<PausedState>>>,
-    blacklist: Arc<Mutex<Vec<String>>>,
-    ignore_confidential: Arc<Mutex<bool>>,
-    ignore_private_browsing: Arc<Mutex<bool>>,
-    capture_file_manager_files: Arc<AtomicBool>,
-    ignored_window_titles: Arc<Mutex<Vec<String>>>,
+    policy: Arc<Mutex<Arc<CapturePolicy>>>,
     ignore_next_once: Arc<AtomicBool>,
     resume_baseline_epoch: Arc<AtomicU64>,
     read_backoff_hook: Arc<Mutex<ReadBackoffHook>>,
@@ -239,17 +235,7 @@ impl CaptureGate {
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
             paused_until: Arc::new(Mutex::new(None)),
-            blacklist: Arc::new(Mutex::new(config.portable.app_blacklist.clone())),
-            ignore_confidential: Arc::new(Mutex::new(
-                config.portable.ignore_confidential_clipboard,
-            )),
-            ignore_private_browsing: Arc::new(Mutex::new(config.portable.ignore_private_browsing)),
-            capture_file_manager_files: Arc::new(AtomicBool::new(
-                config.portable.capture_file_manager_files,
-            )),
-            ignored_window_titles: Arc::new(Mutex::new(
-                config.portable.ignored_window_titles.clone(),
-            )),
+            policy: Arc::new(Mutex::new(Arc::new(CapturePolicy::new(config)))),
             ignore_next_once: Arc::new(AtomicBool::new(false)),
             resume_baseline_epoch: Arc::new(AtomicU64::new(0)),
             read_backoff_hook: Arc::new(Mutex::new(ReadBackoffHook::default())),
@@ -274,28 +260,30 @@ impl CaptureGate {
     }
 
     pub fn update_from_config(&self, config: &AppConfig) {
-        if let Ok(mut bl) = self.blacklist.lock() {
-            *bl = config.portable.app_blacklist.clone();
-        }
-        if let Ok(mut ic) = self.ignore_confidential.lock() {
-            *ic = config.portable.ignore_confidential_clipboard;
-        }
-        if let Ok(mut ipb) = self.ignore_private_browsing.lock() {
-            *ipb = config.portable.ignore_private_browsing;
-        }
-        self.capture_file_manager_files.store(
-            config.portable.capture_file_manager_files,
-            Ordering::Release,
-        );
-        if let Ok(mut titles) = self.ignored_window_titles.lock() {
-            *titles = config.portable.ignored_window_titles.clone();
+        if let Ok(mut current) = self.policy.lock()
+            && !current.matches(config)
+        {
+            *current = Arc::new(CapturePolicy::new(config));
         }
     }
 
-    /// Returns whether file lists copied inside OS file managers (Explorer / Finder / Nautilus)
-    /// should be recorded into clipboard history.
-    pub fn captures_file_manager_files(&self) -> bool {
-        self.capture_file_manager_files.load(Ordering::Acquire)
+    pub(super) fn begin_capture(&self) -> Option<CapturePermit> {
+        if self.is_paused() {
+            return None;
+        }
+        Some(CapturePermit {
+            baseline: self.resume_baseline_epoch(),
+            policy: Arc::clone(&*self.policy.lock().ok()?),
+        })
+    }
+
+    pub(super) fn accepts(&self, permit: &CapturePermit) -> bool {
+        !self.is_paused()
+            && self.resume_baseline_epoch() == permit.baseline
+            && self
+                .policy
+                .lock()
+                .is_ok_and(|current| Arc::ptr_eq(&current, &permit.policy))
     }
 
     /// Arms a one-shot bypass that skips the next external clipboard change and automatically
@@ -357,7 +345,7 @@ impl CaptureGate {
 
     pub fn is_paused(&self) -> bool {
         let Ok(mut guard) = self.paused_until.lock() else {
-            return false;
+            return true;
         };
         match *guard {
             None => false,
@@ -380,7 +368,10 @@ impl CaptureGate {
     /// `ExcludeClipboardContentFromMonitorProcessing`), OS marker probing can be short-circuited
     /// while `app_blacklist` password-manager protection remains active.
     pub fn ignores_confidential(&self) -> bool {
-        self.ignore_confidential.lock().map(|g| *g).unwrap_or(true)
+        self.policy
+            .lock()
+            .map(|policy| policy.ignore_confidential)
+            .unwrap_or(true)
     }
 
     /// Evaluates whether capture should be skipped due to pause, OS confidentiality,
@@ -393,13 +384,56 @@ impl CaptureGate {
         formats: &[String],
         os_confidential: bool,
     ) -> bool {
-        if self.is_paused() {
-            return true;
+        self.begin_capture().is_none_or(|permit| {
+            permit.policy.skips(
+                source_app_name,
+                source_app_id,
+                window_title,
+                formats,
+                os_confidential,
+            )
+        })
+    }
+}
+
+/// A policy replacement invalidates in-flight reads even when the old settings return.
+pub(super) struct CapturePermit {
+    baseline: u64,
+    pub(super) policy: Arc<CapturePolicy>,
+}
+
+#[derive(Debug)]
+pub(super) struct CapturePolicy {
+    blacklist: Vec<String>,
+    pub(super) ignore_confidential: bool,
+    ignore_private_browsing: bool,
+    pub(super) capture_file_manager_files: bool,
+    ignored_window_titles: Vec<String>,
+}
+
+impl CapturePolicy {
+    fn new(config: &AppConfig) -> Self {
+        let cfg = &config.portable;
+        Self {
+            blacklist: cfg.app_blacklist.clone(),
+            ignore_confidential: cfg.ignore_confidential_clipboard,
+            ignore_private_browsing: cfg.ignore_private_browsing,
+            capture_file_manager_files: cfg.capture_file_manager_files,
+            ignored_window_titles: cfg.ignored_window_titles.clone(),
         }
+    }
 
-        let check_confidential = self.ignores_confidential();
+    fn matches(&self, config: &AppConfig) -> bool {
+        let cfg = &config.portable;
+        self.ignore_confidential == cfg.ignore_confidential_clipboard
+            && self.ignore_private_browsing == cfg.ignore_private_browsing
+            && self.capture_file_manager_files == cfg.capture_file_manager_files
+            && self.blacklist == cfg.app_blacklist
+            && self.ignored_window_titles == cfg.ignored_window_titles
+    }
 
-        if check_confidential {
+    pub(super) fn skips_marker(&self, formats: &[String], os_confidential: bool) -> bool {
+        if self.ignore_confidential {
             if os_confidential {
                 return true;
             }
@@ -428,12 +462,24 @@ impl CaptureGate {
             }
         }
 
-        let check_private_browsing = self
-            .ignore_private_browsing
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(true);
-        if check_private_browsing && let Some(title) = window_title {
+        false
+    }
+
+    pub(super) fn skips(
+        &self,
+        source_app_name: Option<&str>,
+        source_app_id: Option<&str>,
+        window_title: Option<&str>,
+        formats: &[String],
+        os_confidential: bool,
+    ) -> bool {
+        if self.skips_marker(formats, os_confidential) {
+            return true;
+        }
+
+        if self.ignore_private_browsing
+            && let Some(title) = window_title
+        {
             let matched_private = match (source_app_name, source_app_id) {
                 (Some(name), Some(id)) => {
                     is_private_browser_window_title(name, Some(title))
@@ -449,11 +495,10 @@ impl CaptureGate {
         }
 
         if let Some(title) = window_title
-            && let Ok(ignored_titles) = self.ignored_window_titles.lock()
-            && !ignored_titles.is_empty()
+            && !self.ignored_window_titles.is_empty()
         {
             let title_lower = title.to_lowercase();
-            for pattern in ignored_titles.iter() {
+            for pattern in &self.ignored_window_titles {
                 let p_low = pattern.trim().to_lowercase();
                 if !p_low.is_empty() && title_lower.contains(&p_low) {
                     return true;
@@ -461,22 +506,20 @@ impl CaptureGate {
             }
         }
 
-        if let Ok(bl) = self.blacklist.lock() {
-            for blocked in bl.iter() {
-                let b_low = blocked.trim().to_ascii_lowercase();
-                if b_low.is_empty() {
-                    continue;
-                }
-                if let Some(name) = source_app_name
-                    && name.to_ascii_lowercase().contains(&b_low)
-                {
-                    return true;
-                }
-                if let Some(id) = source_app_id
-                    && id.to_ascii_lowercase().contains(&b_low)
-                {
-                    return true;
-                }
+        for blocked in &self.blacklist {
+            let b_low = blocked.trim().to_ascii_lowercase();
+            if b_low.is_empty() {
+                continue;
+            }
+            if let Some(name) = source_app_name
+                && name.to_ascii_lowercase().contains(&b_low)
+            {
+                return true;
+            }
+            if let Some(id) = source_app_id
+                && id.to_ascii_lowercase().contains(&b_low)
+            {
+                return true;
             }
         }
 

@@ -13,6 +13,7 @@
    - `cbx-domain` 仅保留便携领域类型（含 `WindowRole` 与 `WAYLAND_DESKTOP_APP_ID`）；OS 原生窗口句柄 `NativeWindowHandle`、按键注入来源分类 `KeyInjectionKind` 与 Wayland `app_id` 解析策略 `wayland_window_app_id()` 归属 `cbx-platform-shared::window_identity`。
    - `CapabilitySet` 记录凭据注入能力的运行时状态与来源。独立的 `ShellPolicy` 只允许具有当前支持证据与目标令牌的凭据填充，并按用户设置安排剪贴板恢复。其他状态停止填充。手动复制由单独的保险箱操作发起。
 2. **跨端共享层（`crates/platform/cbx-platform-shared`）**
+   - 原生剪贴板读取按同一份隐私规则快照判定。应用黑名单、忽略标题、保密标记、隐私浏览或文件管理器规则变化，以及暂停后恢复，均使尚未交付的旧读取失效。重复保存相同规则不取消读取。允许记录隐私浏览内容时，仍不记录隐私窗口标题。
    - 承载 8 大正交能力 Trait 与跨端共享算法：`window_frame`、`window_identity`、`window_focus`、`display`、`clipboard`、`input`、`drag`、`desktop`、`system` & `audio_cue`。
    - 窗口过渡统一通过 `WindowFrameBackend` 的开始与结束方法调用。不支持时默认返回 false，守卫只对已开启的过渡结束一次。Win+V 接管仍由 `WinVTakeover` 扩展提供。
    - 托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（模板）统一提供：macOS 菜单栏用模板图标，Windows/Linux 托盘与 macOS 小胶囊用彩色图标。

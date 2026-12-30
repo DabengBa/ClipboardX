@@ -443,47 +443,47 @@ fn property_suppressed_write_batch_covers_primary_and_staged_file_representation
     }
 }
 
+struct NoopClip;
+impl ClipboardBackend for NoopClip {
+    fn sequence_number(&self) -> Option<u64> {
+        Some(100)
+    }
+    fn has_confidential_marker(&self) -> bool {
+        false
+    }
+    fn native_png_format_name(&self) -> &'static str {
+        "PNG"
+    }
+    fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        Ok(None)
+    }
+    fn write_payload(
+        &self,
+        _payload: &ClipboardPayload,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn start_watcher(
+        &self,
+        _gate: CaptureGate,
+        _suppressor: SelfWriteSuppressor,
+        _foreground_probe: ForegroundWindowProbe,
+        _on_event: ClipboardEventHandler,
+    ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+        Err(PlatformError::unsupported("mock".to_owned()))
+    }
+}
+
 #[test]
 fn counterexample_native_change_processor_forwards_safe_window_title_and_strips_private_browsing_title()
  {
     use std::sync::Mutex;
 
     use cbx_domain::AppConfig;
-
-    struct NoopClip;
-    impl ClipboardBackend for NoopClip {
-        fn sequence_number(&self) -> Option<u64> {
-            Some(100)
-        }
-        fn has_confidential_marker(&self) -> bool {
-            false
-        }
-        fn native_png_format_name(&self) -> &'static str {
-            "PNG"
-        }
-        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
-            Ok(None)
-        }
-        fn write_payload(
-            &self,
-            _payload: &ClipboardPayload,
-            _suppressor: &SelfWriteSuppressor,
-        ) -> Result<(), PlatformError> {
-            Ok(())
-        }
-        fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
-            Ok(())
-        }
-        fn start_watcher(
-            &self,
-            _gate: CaptureGate,
-            _suppressor: SelfWriteSuppressor,
-            _foreground_probe: ForegroundWindowProbe,
-            _on_event: ClipboardEventHandler,
-        ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-            Err(PlatformError::unsupported("mock".to_owned()))
-        }
-    }
 
     for (app, raw_title, expected_forwarded) in [
         (
@@ -549,4 +549,142 @@ fn counterexample_native_change_processor_forwards_safe_window_title_and_strips_
             "unexpected forwarded window title for app={app} raw={raw_title}"
         );
     }
+}
+
+fn private_browser_capture(gate: CaptureGate, browser: &'static str) -> NativeChangeProcessor {
+    NativeChangeProcessor::new(
+        Arc::new(NoopClip),
+        gate,
+        SelfWriteSuppressor::new(),
+        Arc::new(move || ActiveWindowInfo {
+            app_name: Some(browser.to_owned()),
+            app_id: None,
+            window_title: Some("Synthetic - Incognito - InPrivate".to_owned()),
+        }),
+        Box::new(|event| assert!(event.source_window_title.is_none())),
+    )
+}
+
+fn ordinary_probe() -> NativeClipboardProbe {
+    let payload = ClipboardPayload::Text {
+        plain: "ordinary text".to_owned(),
+    };
+    let hash = payload_hash(&payload);
+    NativeClipboardProbe::Ready {
+        formats: vec!["CF_UNICODETEXT".to_owned()],
+        native_formats: Vec::new(),
+        os_confidential: false,
+        outcome: ClipboardReadOutcome::Captured(payload, hash),
+    }
+}
+
+#[test]
+fn capture_policy_change_during_probe_revokes_unchecked_payload() {
+    let mut config = cbx_domain::AppConfig::default();
+    config.portable.ignore_private_browsing = false;
+    config.portable.ignore_confidential_clipboard = false;
+    let gate = CaptureGate::from_config(&config);
+    let processor = private_browser_capture(gate.clone(), "chrome.exe");
+    let outcome = processor.process_change(0, |check, _, _| {
+        assert!(!check);
+        config.portable.ignore_confidential_clipboard = true;
+        gate.update_from_config(&config);
+        ordinary_probe()
+    });
+    assert_eq!(outcome, ClipboardCaptureOutcome::SkippedByPolicy);
+    assert_eq!(
+        processor.process_change(0, |check, _, _| {
+            assert!(check);
+            NativeClipboardProbe::ConfidentialBlocked
+        }),
+        ClipboardCaptureOutcome::SkippedByPolicy
+    );
+}
+
+#[test]
+fn capture_policy_rejects_reopened_privacy_window() {
+    let mut config = cbx_domain::AppConfig::default();
+    config.portable.ignore_private_browsing = false;
+    let gate = CaptureGate::from_config(&config);
+    let processor = private_browser_capture(gate.clone(), "msedge.exe");
+    let outcome = processor.process_change(0, |_, _, _| {
+        config.portable.ignore_private_browsing = true;
+        gate.update_from_config(&config);
+        config.portable.ignore_private_browsing = false;
+        gate.update_from_config(&config);
+        ordinary_probe()
+    });
+    assert_eq!(outcome, ClipboardCaptureOutcome::SkippedByPolicy);
+}
+
+#[test]
+fn capture_policy_hot_reload_respects_both_switches_and_redacts_titles() {
+    for browser in ["msedge.exe", "chrome.exe"] {
+        let mut config = cbx_domain::AppConfig::default();
+        let gate = CaptureGate::from_config(&config);
+        let processor = private_browser_capture(gate.clone(), browser);
+        for private in [true, false, true] {
+            for confidential in [true, false] {
+                config.portable.ignore_private_browsing = private;
+                config.portable.ignore_confidential_clipboard = confidential;
+                gate.update_from_config(&config);
+                for marked in [true, false] {
+                    let result = processor.process_change(0, |check, _, _| {
+                        assert!(!private);
+                        assert_eq!(check, confidential);
+                        gate.update_from_config(&config);
+                        if check && marked {
+                            NativeClipboardProbe::ConfidentialBlocked
+                        } else {
+                            ordinary_probe()
+                        }
+                    });
+                    let expected = if private || (confidential && marked) {
+                        ClipboardCaptureOutcome::SkippedByPolicy
+                    } else {
+                        ClipboardCaptureOutcome::Captured
+                    };
+                    assert_eq!(result, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn capture_policy_change_stops_busy_retries_before_reading_again() {
+    let mut config = cbx_domain::AppConfig::default();
+    config.portable.ignore_private_browsing = false;
+    let gate = CaptureGate::from_config(&config);
+    let processor = private_browser_capture(gate.clone(), "chrome.exe");
+    let mut attempts = 0;
+    let result = processor.process_change(0, |_, _, _| {
+        attempts += 1;
+        if attempts == 1 {
+            config.portable.app_blacklist.push("chrome.exe".to_owned());
+            gate.update_from_config(&config);
+            return NativeClipboardProbe::Busy("fixture".to_owned());
+        }
+        ordinary_probe()
+    });
+    assert_eq!(result, ClipboardCaptureOutcome::SkippedByPolicy);
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn capture_policy_pause_and_resume_during_probe_discards_pre_pause_result() {
+    let mut config = cbx_domain::AppConfig::default();
+    config.portable.ignore_private_browsing = false;
+    let gate = CaptureGate::from_config(&config);
+    let processor = private_browser_capture(gate.clone(), "msedge.exe");
+    let result = processor.process_change(0, |_, _, _| {
+        gate.pause_indefinitely();
+        gate.resume();
+        ordinary_probe()
+    });
+    assert_eq!(result, ClipboardCaptureOutcome::SkippedByPolicy);
+    assert_eq!(
+        processor.process_change(0, |_, _, _| ordinary_probe()),
+        ClipboardCaptureOutcome::Captured
+    );
 }
