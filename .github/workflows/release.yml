@@ -355,6 +355,14 @@ jobs:
             bash /workspace/tools/linux-build/appimage-baseline.sh verify \
             /workspace/dist/clipboardx-${{ matrix.target }}.AppImage /workspace/target/release/${{ matrix.bin }}
 
+      - name: Record release inputs for the current commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          interpreter=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then interpreter=python; fi
+          "$interpreter" -B .github/scripts/collect_release.py record dist "release-${{ matrix.target }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -384,7 +392,7 @@ jobs:
 
       - name: Check artifact origin before signing
         run: |
-          python3 .github/scripts/collect_release.py release-inputs artifacts "$GITHUB_REF_NAME"
+          python3 -B .github/scripts/collect_release.py collect release-inputs artifacts
           python3 tools/linux-build/verify-linux-assets.py --collected artifacts
 
       - name: Generate release notes

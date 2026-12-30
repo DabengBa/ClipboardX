@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
-from collect_release import collect
+from collect_release import RECEIPT, collect, record
 from verify_desktop_zip import MAC_ENTRY, MAC_ICON, MAC_INFO, MAC_SIGNATURE, WIN_ENTRY, verify_package
 
 
@@ -25,6 +25,8 @@ def executable(mac, arm):
 
 
 TAG = "v1.2.3"
+COMMIT = "a" * 40
+RUN = "831"
 INFO = {
     "CFBundleIdentifier": "dev.clipboardx.app",
     "CFBundleExecutable": "ClipboardX",
@@ -76,6 +78,7 @@ class ReleaseCollection(unittest.TestCase):
                 else:
                     path.write_bytes(member.encode())
                 self.expected[path.name] = path.read_bytes()
+            record(folder, folder.name, TAG, COMMIT, RUN)
         self.mac = self.source / "release-macos-universal/clipboardx-macos-aarch64.zip"
         self.win = self.source / "release-windows-x86_64/clipboardx-windows-x86_64-portable.zip"
         self.arm = self.source / "release-linux-aarch64/clipboardx-linux-aarch64.AppImage"
@@ -83,12 +86,64 @@ class ReleaseCollection(unittest.TestCase):
 
     def assert_rejected(self):
         with self.assertRaises(ValueError):
-            collect(self.source, self.output, TAG)
+            collect(self.source, self.output, TAG, COMMIT, RUN)
         self.assertFalse(self.output.exists())
 
     def test_preserves_exact_bytes(self):
-        collect(self.source, self.output, TAG)
+        collect(self.source, self.output, TAG, COMMIT, RUN)
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, self.expected)
+
+    def test_rejects_same_size_change_in_every_build_group(self):
+        for pattern in ("*.exe", "*.dmg", "*.AppImage", "*.tar.gz"):
+            for path in self.source.rglob(pattern):
+                with self.subTest(asset=path.name):
+                    data = path.read_bytes()
+                    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                    with self.assertRaisesRegex(ValueError, "Build receipt mismatch"):
+                        collect(self.source, self.output, TAG, COMMIT, RUN)
+                    self.assertFalse(self.output.exists())
+                    path.write_bytes(data)
+
+    def test_rejects_other_valid_executable_in_portable_package(self):
+        write_zip(self.win, False, binary=executable(False, False) + b"other")
+        with self.assertRaisesRegex(ValueError, "Build receipt mismatch"):
+            collect(self.source, self.output, TAG, COMMIT, RUN)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_stale_or_reassigned_receipt(self):
+        path = self.arm.parent / RECEIPT
+        original = path.read_bytes()
+        for old, new in ((TAG, "v1.2.4"), (COMMIT, "b" * 40), ('"831"', '"832"'),
+                         ("release-linux-aarch64", "release-linux-x86_64")):
+            with self.subTest(old=old):
+                changed = original.replace(old.encode(), new.encode())
+                self.assertNotEqual(changed, original)
+                path.write_bytes(changed)
+                self.assert_rejected()
+        path.write_bytes(original + b"!")
+        self.assert_rejected()
+        path.unlink()
+        self.assert_rejected()
+
+    def test_record_never_overwrites_a_previous_build(self):
+        folder = self.win.parent
+        with self.assertRaises(ValueError):
+            record(folder, folder.name, TAG, COMMIT, RUN)
+        collect(self.source, self.output, TAG, COMMIT, RUN)
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, self.expected)
+
+    def test_refuses_existing_output_and_cleans_partial_collection(self):
+        self.output.mkdir()
+        keep = self.output / "keep"
+        keep.write_bytes(b"existing")
+        with self.assertRaises(ValueError):
+            collect(self.source, self.output, TAG, COMMIT, RUN)
+        self.assertEqual(keep.read_bytes(), b"existing")
+        keep.unlink()
+        self.output.rmdir()
+        self.arm.write_bytes(b"wrong")
+        self.assert_rejected()
+        self.assertEqual(list(self.source.parent.iterdir()), [self.source])
 
     def test_duplicate_from_other_build(self):
         self.wrong.write_bytes(b"other build")
@@ -116,77 +171,87 @@ class ReleaseCollection(unittest.TestCase):
         name = "clipboardx-windows-aarch64-portable.zip"
         path = self.win.with_name(name)
         write_zip(path, True)
-        collect(self.source, self.output, TAG)
+        self.assert_rejected()
+        (path.parent / RECEIPT).unlink()
+        record(path.parent, path.parent.name, TAG, COMMIT, RUN)
+        collect(self.source, self.output, TAG, COMMIT, RUN)
         self.assertEqual((self.output / name).read_bytes(), path.read_bytes())
+
+    def assert_invalid_zip(self):
+        # Isolate package validation from the independent build provenance check.
+        for folder in (self.mac.parent, self.win.parent):
+            (folder / RECEIPT).unlink()
+            record(folder, folder.name, TAG, COMMIT, RUN)
+        self.assert_rejected()
 
     def test_wrong_architecture_in_correct_build_group(self):
         for path, arm in ((self.mac, False), (self.win, True)):
             with self.subTest(package=path.name):
                 write_zip(path, arm)
-                self.assert_rejected()
+                self.assert_invalid_zip()
                 path.write_bytes(self.expected[path.name])
 
     def test_rejects_missing_and_ambiguous_entry_points(self):
         with ZipFile(self.mac, "a") as archive:
             archive.writestr(MAC_ENTRY.lower(), executable(True, True))
-        self.assert_rejected()
+        self.assert_invalid_zip()
         with ZipFile(self.mac, "w") as archive:
             archive.writestr("ClipboardX", executable(True, True))
-        self.assert_rejected()
+        self.assert_invalid_zip()
 
     def test_macos_requires_complete_executable_bundle(self):
         for name in (MAC_ENTRY, MAC_INFO, MAC_ICON, MAC_SIGNATURE):
             with self.subTest(missing=name):
                 write_zip(self.mac, True, omit=name)
-                self.assert_rejected()
+                self.assert_invalid_zip()
         for mode in (0o100644, 0o120777):
             write_zip(self.mac, True, mode=mode)
-            self.assert_rejected()
+            self.assert_invalid_zip()
 
     def test_macos_checks_release_identity_and_ui_flags(self):
         for key, value in INFO.items():
             with self.subTest(field=key):
                 wrong = False if value is True else "incorrect"
                 write_zip(self.mac, True, info=plistlib.dumps({**INFO, key: wrong}))
-                self.assert_rejected()
+                self.assert_invalid_zip()
         write_zip(self.mac, True)
         with self.assertRaises(ValueError):
-            collect(self.source, self.output, "v1.2.4")
+            collect(self.source, self.output, "v1.2.4", COMMIT, RUN)
 
     def test_macos_rejects_unreadable_or_ambiguous_metadata(self):
         duplicate = plistlib.dumps(INFO).replace(
             b"</dict>", b"<key>CFBundleExecutable</key><string>ClipboardX</string></dict>")
         for data in (b"bad metadata", duplicate, b"x" * ((1 << 20) + 1)):
             write_zip(self.mac, True, info=data)
-            self.assert_rejected()
+            self.assert_invalid_zip()
         write_zip(self.mac, True)
         with ZipFile(self.mac, "a") as archive:
             archive.writestr(MAC_INFO.lower(), plistlib.dumps(INFO))
-        self.assert_rejected()
+        self.assert_invalid_zip()
 
     def test_macos_reads_resource_checksums_before_collecting(self):
         data = self.mac.read_bytes()
         self.assertEqual(data.count(b"seal"), 1)
         self.mac.write_bytes(data.replace(b"seal", b"xxxx"))
-        self.assert_rejected()
+        self.assert_invalid_zip()
 
     def test_rejects_non_regular_and_additional_windows_payloads(self):
         link = ZipInfo(WIN_ENTRY)
         link.external_attr = 0o120777 << 16
         with ZipFile(self.win, "w") as archive:
             archive.writestr(link, executable(False, False))
-        self.assert_rejected()
+        self.assert_invalid_zip()
         write_zip(self.win, False)
         with ZipFile(self.win, "a") as archive:
             archive.writestr("extra.dll", b"unexpected")
-        self.assert_rejected()
+        self.assert_invalid_zip()
 
     def test_rejects_malformed_package_and_truncated_header(self):
         self.win.write_bytes(b"invalid")
-        self.assert_rejected()
+        self.assert_invalid_zip()
         with ZipFile(self.win, "w") as archive:
             archive.writestr(WIN_ENTRY, b"MZ")
-        self.assert_rejected()
+        self.assert_invalid_zip()
 
     def test_compares_complete_executable_with_build(self):
         source = self.source.parent / "app"
