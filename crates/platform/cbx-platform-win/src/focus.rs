@@ -49,17 +49,13 @@ fn is_true_fullscreen_foreground(
 
 /// Filters raw Win32 foreground window probes so ClipboardX never captures null handles or its
 /// own process/registered windows as external paste targets (matching macOS and Linux X11).
-pub const fn should_capture_win32_foreground_token(
+pub const fn accepts_external_win32_window(
     hwnd_raw: usize,
     fg_pid: u32,
     self_pid: u32,
     is_registered_own_role: bool,
-) -> Option<ForegroundWindowToken> {
-    if hwnd_raw == 0 || fg_pid == self_pid || is_registered_own_role {
-        None
-    } else {
-        Some(ForegroundWindowToken(hwnd_raw as isize))
-    }
+) -> bool {
+    hwnd_raw != 0 && fg_pid != 0 && fg_pid != self_pid && !is_registered_own_role
 }
 
 /// Returns `true` when Win32 `style` / `exstyle` flags identify an auxiliary borderless popup or
@@ -380,27 +376,25 @@ mod foreground {
     }
 
     pub(super) fn capture_foreground_window() -> Option<ForegroundWindowToken> {
-        // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` are read-only Win32 queries.
-        let (raw, pid) = unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return None;
-            }
-            let mut fg_pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
-            (hwnd.0 as usize, fg_pid)
-        };
-        let is_own_role = global_window_roles().role_of(raw).is_some();
-        super::should_capture_win32_foreground_token(raw, pid, std::process::id(), is_own_role)
+        // SAFETY: Read the currently active window without changing desktop state.
+        let owner = crate::ffi::foreground_target::Target::read(unsafe { GetForegroundWindow() })?;
+        if !super::accepts_external_win32_window(
+            owner.raw,
+            owner.process,
+            std::process::id(),
+            global_window_roles().role_of(owner.raw).is_some(),
+        ) {
+            return None;
+        }
+        crate::ffi::foreground_target::remember(owner)
     }
 
     pub(super) fn restore_foreground_window(
         token: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
-        let hwnd = HWND(token.0 as *mut core::ffi::c_void);
-        if hwnd.0.is_null() {
-            return Err(PlatformError::window("invalid null HWND token".to_owned()));
-        }
+        let owner = crate::ffi::foreground_target::resolve(token)
+            .ok_or_else(|| PlatformError::window("foreground target expired".to_owned()))?;
+        let hwnd = owner.hwnd();
 
         // SAFETY: Validates window liveness, restores minimized windows, attempts direct foreground
         // activation first, and falls back to an RAII-guarded `AttachThreadInput` handoff if blocked
@@ -415,7 +409,9 @@ mod foreground {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
-        if force_foreground_window(hwnd) {
+        if crate::ffi::foreground_target::resolve(token) == Some(owner)
+            && force_foreground_window(hwnd)
+        {
             Ok(())
         } else {
             Err(PlatformError::window(
@@ -425,20 +421,17 @@ mod foreground {
     }
 
     pub(super) fn is_foreground_window(token: ForegroundWindowToken) -> bool {
-        if token.0 == 0 {
-            return false;
-        }
-        // SAFETY: `GetForegroundWindow` is a read-only Win32 query returning the current foreground HWND.
+        // SAFETY: Read the current foreground HWND before checking its live owner.
         let fg = unsafe { GetForegroundWindow() };
-        !fg.0.is_null() && (fg.0 as isize) == token.0
+        crate::ffi::foreground_target::resolve(token).is_some_and(|target| target.hwnd() == fg)
     }
 
     pub(super) fn is_anchor_context_foreground(token: ForegroundWindowToken) -> bool {
-        if token.0 == 0 {
+        let Some(owner) = crate::ffi::foreground_target::resolve(token) else {
             return false;
-        }
-        let anchor_raw = token.0 as usize;
-        let anchor_hwnd = HWND(anchor_raw as *mut core::ffi::c_void);
+        };
+        let anchor_raw = owner.raw;
+        let anchor_hwnd = owner.hwnd();
         // SAFETY: `IsWindow` and `GetForegroundWindow` are read-only Win32 queries.
         let (anchor_is_live, fg) = unsafe {
             let live = IsWindow(Some(anchor_hwnd)).as_bool();
@@ -607,23 +600,10 @@ mod foreground {
     }
 
     pub(super) fn is_foreground_target_elevated(token: ForegroundWindowToken) -> bool {
-        if token.0 == 0 {
+        let Some(owner) = crate::ffi::foreground_target::resolve(token) else {
             return false;
-        }
-        let hwnd = HWND(token.0 as *mut core::ffi::c_void);
-        // SAFETY: `IsWindow` and `GetWindowThreadProcessId` are read-only Win32 queries on `hwnd`.
-        let pid = unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() {
-                return false;
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            pid
         };
-        if pid == 0 || pid == std::process::id() {
-            return false;
-        }
-
+        let pid = owner.process;
         let self_elevated = current_process_is_elevated();
         if self_elevated != Some(false) {
             return false;
@@ -1227,22 +1207,11 @@ mod tests {
 
     #[test]
     fn counterexample_win32_capture_foreground_filters_own_pid_and_roles() {
-        assert_eq!(
-            should_capture_win32_foreground_token(0, 4000, 1234, false),
-            None
-        );
-        assert_eq!(
-            should_capture_win32_foreground_token(0x1024, 1234, 1234, false),
-            None
-        );
-        assert_eq!(
-            should_capture_win32_foreground_token(0x1024, 4000, 1234, true),
-            None
-        );
-        assert_eq!(
-            should_capture_win32_foreground_token(0x1024, 4000, 1234, false),
-            Some(ForegroundWindowToken(0x1024))
-        );
+        assert!(!accepts_external_win32_window(0, 4000, 1234, false));
+        assert!(!accepts_external_win32_window(0x1024, 0, 1234, false));
+        assert!(!accepts_external_win32_window(0x1024, 1234, 1234, false));
+        assert!(!accepts_external_win32_window(0x1024, 4000, 1234, true));
+        assert!(accepts_external_win32_window(0x1024, 4000, 1234, false));
     }
 
     #[test]
@@ -1265,13 +1234,9 @@ mod tests {
             };
             let is_own_role = ((seed >> 60) & 1) != 0;
 
-            let captured =
-                should_capture_win32_foreground_token(hwnd_raw, fg_pid, self_pid, is_own_role);
+            let captured = accepts_external_win32_window(hwnd_raw, fg_pid, self_pid, is_own_role);
             let should_accept = hwnd_raw != 0 && fg_pid != self_pid && !is_own_role;
-            assert_eq!(captured.is_some(), should_accept);
-            if let Some(token) = captured {
-                assert_eq!(token.0, hwnd_raw as isize);
-            }
+            assert_eq!(captured, should_accept);
         }
     }
 }

@@ -1,15 +1,14 @@
-//! Foreground-window change events through `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`, delivered
-//! out of context on a dedicated event thread that runs only while a sink is set.
-
+//! Foreground and window lifetime events share a single message loop.
 use std::sync::Mutex;
 use std::time::Instant;
 
-use cbx_domain::{ForegroundWindowToken, PlatformError};
+use cbx_domain::PlatformError;
 use cbx_platform_shared::{ForegroundChange, ForegroundChangeSink};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetWindowThreadProcessId, WINEVENT_OUTOFCONTEXT,
+    CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT,
 };
 
 use crate::ffi::event_thread::{EventThread, occurred_at};
@@ -31,7 +30,7 @@ pub(super) fn watch(sink: Option<ForegroundChangeSink>) -> bool {
         return true;
     }
     if watcher.is_none() {
-        match EventThread::start("clipboardx-foreground-watch", install, uninstall) {
+        match EventThread::start("clipboardx-foreground-watch", install, drop) {
             Ok(thread) => *watcher = Some(thread),
             Err(err) => {
                 tracing::warn!(error = %err, "foreground change events are unavailable");
@@ -42,58 +41,74 @@ pub(super) fn watch(sink: Option<ForegroundChangeSink>) -> bool {
     true
 }
 
-fn install() -> Result<HWINEVENTHOOK, PlatformError> {
-    // SAFETY: Out-of-context hook on this thread, which pumps messages until it uninstalls.
-    let hook = unsafe {
-        SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        )
-    };
-    if hook.0.is_null() {
-        return Err(PlatformError::window(
-            "SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed".to_owned(),
-        ));
-    }
-    Ok(hook)
-}
+struct Hook(HWINEVENTHOOK);
 
-fn uninstall(hook: HWINEVENTHOOK) {
-    // SAFETY: `hook` was returned by `SetWinEventHook` on this thread and is removed once.
-    unsafe {
-        let _ = UnhookWinEvent(hook);
+impl Hook {
+    fn new(event: u32) -> Result<Self, PlatformError> {
+        // SAFETY: This thread pumps events and owns the hook until shutdown.
+        let hook = unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(on_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.0.is_null() {
+            return Err(PlatformError::window(format!(
+                "SetWinEventHook({event}) failed"
+            )));
+        }
+        Ok(Self(hook))
     }
 }
 
-unsafe extern "system" fn on_foreground(
+impl Drop for Hook {
+    fn drop(&mut self) {
+        // SAFETY: The installing thread drops each handle once, including partial setup.
+        unsafe {
+            let _ = UnhookWinEvent(self.0);
+        }
+    }
+}
+
+fn install() -> Result<[Hook; 2], PlatformError> {
+    Ok([
+        Hook::new(EVENT_OBJECT_DESTROY)?,
+        Hook::new(EVENT_SYSTEM_FOREGROUND)?,
+    ])
+}
+
+fn is_window_destroy(event: u32, object: i32, child: i32) -> bool {
+    event == EVENT_OBJECT_DESTROY && object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32
+}
+
+unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
-    _object: i32,
-    _child: i32,
+    object: i32,
+    child: i32,
     _thread: u32,
     event_time_ms: u32,
 ) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        if is_window_destroy(event, object, child) && !hwnd.0.is_null() {
+            // A destroyed handle cannot be queried for its previous owner.
+            crate::ffi::foreground_target::destroyed(hwnd);
+        }
+        return;
+    }
     let Some(sink) = SINK.lock().ok().and_then(|slot| slot.clone()) else {
         return;
     };
     let now = Instant::now();
-    let (window, own_process) = if hwnd.0.is_null() {
-        (None, false)
-    } else {
-        let mut pid = 0u32;
-        // SAFETY: Read-only process query on the window the event names.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        (
-            Some(ForegroundWindowToken(hwnd.0 as isize)),
-            pid == std::process::id(),
-        )
-    };
+    let owner = crate::ffi::foreground_target::Target::read(hwnd);
+    let own_process = owner.is_some_and(|target| target.process == std::process::id());
+    let window = owner.and_then(crate::ffi::foreground_target::remember);
     sink(ForegroundChange {
         occurred_at: occurred_at(event_time_ms, now),
         window,
@@ -119,5 +134,13 @@ mod tests {
         assert!(WATCHER.lock().is_ok_and(|w| w.is_some()));
         assert!(watch(None));
         assert!(WATCHER.lock().is_ok_and(|w| w.is_none()));
+    }
+
+    #[test]
+    fn child_and_accessibility_object_changes_do_not_retire_the_window() {
+        assert!(is_window_destroy(EVENT_OBJECT_DESTROY, 0, 0));
+        assert!(!is_window_destroy(EVENT_OBJECT_DESTROY, 0, 1));
+        assert!(!is_window_destroy(EVENT_OBJECT_DESTROY, -4, 0));
+        assert!(!is_window_destroy(EVENT_SYSTEM_FOREGROUND, 0, 0));
     }
 }

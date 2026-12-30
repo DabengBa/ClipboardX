@@ -6,6 +6,8 @@ pub(crate) mod audio;
 #[cfg(target_os = "windows")]
 pub(crate) mod desktop_capabilities;
 pub(crate) mod event_thread;
+#[cfg(target_os = "windows")]
+pub(crate) mod foreground_target;
 pub(crate) mod ime_text;
 #[cfg(target_os = "windows")]
 pub(crate) mod input_access;

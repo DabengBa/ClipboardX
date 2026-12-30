@@ -1,7 +1,7 @@
 //! Read-only input desktop and integrity level verification for sensitive keyboard input.
 
 use cbx_domain::{ForegroundWindowToken, RuntimeCapabilityState};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -13,7 +13,6 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{BOOL, Error};
 
 use super::win32_hwnd::OwnedHandle;
@@ -87,12 +86,11 @@ fn error_state(error: &Error) -> RuntimeCapabilityState {
 }
 
 pub(crate) fn probe_sensitive_input(target: ForegroundWindowToken) -> RuntimeCapabilityState {
-    let mut pid = 0;
-    // SAFETY: Read-only window lookup with a writable process ID out parameter.
-    let thread = unsafe { GetWindowThreadProcessId(HWND(target.0 as *mut _), Some(&mut pid)) };
-    if thread == 0 || pid == 0 {
+    let Some(owner) = super::foreground_target::resolve(target) else {
         return RuntimeCapabilityState::TemporarilyUnavailable;
-    }
+    };
+    let pid = owner.process;
+    let thread = owner.thread;
     if pid == std::process::id() {
         return RuntimeCapabilityState::Denied;
     }
