@@ -43,6 +43,7 @@ pub(crate) struct TestWindowState {
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
+    hover_position: Point<Pixels>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
@@ -137,6 +138,7 @@ impl TestWindow {
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
+            hover_position: Point::default(),
             hover_status_change_callback: None,
             resize_callback: None,
             visual_viewport: None,
@@ -197,6 +199,20 @@ impl TestWindow {
 
     pub fn frame_scheduled(&self) -> bool {
         self.0.lock().frame_scheduled
+    }
+
+    pub(crate) fn simulate_hover_status(&self, position: Option<Point<Pixels>>) {
+        let callback = {
+            let mut state = self.0.lock();
+            if let Some(position) = position {
+                state.hover_position = position;
+            }
+            state.hover_status_change_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback(position.is_some());
+            self.0.lock().hover_status_change_callback = Some(callback);
+        }
     }
 
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
@@ -464,7 +480,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().hover_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {

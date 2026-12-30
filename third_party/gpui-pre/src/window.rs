@@ -2498,7 +2498,12 @@ impl Window {
             move |active| {
                 handle
                     .update(&mut cx, |_, window, _| {
+                        // Native tracking can report a boundary crossing without a mouse event.
                         window.hovered.set(active);
+                        window.pointer_exited = !active;
+                        if active {
+                            window.mouse_position = window.platform_window.mouse_position();
+                        }
                         window.refresh();
                     })
                     .with_context(|| {

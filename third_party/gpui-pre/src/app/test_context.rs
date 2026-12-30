@@ -1064,6 +1064,12 @@ impl VisualTestContext {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
+    /// Delivers a native hover transition without synthesizing a mouse move or exit event.
+    pub fn simulate_hover_status(&self, position: Option<Point<Pixels>>) {
+        self.test_window(self.window)
+            .simulate_hover_status(position);
+    }
+
     /// Simulates a screen reader connecting to this window.
     pub fn simulate_accessibility_activation(&mut self) {
         self.test_window(self.window)

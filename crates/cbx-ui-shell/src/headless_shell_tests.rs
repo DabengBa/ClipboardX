@@ -370,6 +370,18 @@ fn counterexample_main_exit_rechecks_preview_without_a_final_mouse_move(cx: &mut
     });
     redraw_headless(&mut vcx);
     assert_eq!(exits.get(), before + 2);
+
+    // Native hover callbacks can arrive without a separate motion or exit event.
+    let inside = point(px(150.0), px(210.0));
+    for expected in [3, 4] {
+        vcx.simulate_hover_status(Some(inside));
+        redraw_headless(&mut vcx);
+        vcx.simulate_hover_status(None);
+        redraw_headless(&mut vcx);
+        vcx.simulate_hover_status(None);
+        redraw_headless(&mut vcx);
+        assert_eq!(exits.get(), before + expected);
+    }
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
