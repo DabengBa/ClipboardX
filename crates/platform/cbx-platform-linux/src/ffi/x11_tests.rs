@@ -2,20 +2,26 @@ use super::*;
 
 #[test]
 fn concurrent_xtest_probes_survive_display_teardown() {
-    if !has_display_env() || probe_x11_and_xtest(true) != (true, true) {
+    if !has_display_env() {
         return;
     }
+    // Keep the server generation stable when the last worker drops its connection.
+    let session = ProbeDisplay::open().expect("configured X11 server");
+    let expected = session.supports_xtest();
     let start = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
                 start.wait();
                 for _ in 0..128 {
-                    assert_eq!(probe_x11_and_xtest(true), (true, true));
+                    assert_eq!(probe_x11_and_xtest(true), (true, expected));
                 }
             });
         }
     });
+    assert!(is_owned_x11_display(session.dpy));
+    assert_eq!(probe_x11_and_xtest(false), (true, false));
+    assert_eq!(probe_x11_and_xtest(true), (true, expected));
 }
 
 #[test]

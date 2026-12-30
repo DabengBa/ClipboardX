@@ -727,6 +727,8 @@ pub(crate) fn open_x11_display(api: &X11Api) -> *mut c_void {
     // connects to the active `$DISPLAY` server.
     let dpy = unsafe { (api.open_display)(null()) };
     if !dpy.is_null() {
+        // A reused address must not be published until the previous close has retired it.
+        let _registry = XTEST_REGISTRY.lock().unwrap_or_else(|err| err.into_inner());
         register_owned_x11_display(dpy);
     }
     dpy
@@ -740,8 +742,8 @@ pub(crate) unsafe fn close_x11_display(api: &X11Api, dpy: *mut c_void) {
         unsafe {
             let _registry = XTEST_REGISTRY.lock().unwrap_or_else(|err| err.into_inner());
             let _ = (api.close_display)(dpy);
+            unregister_owned_x11_display(dpy);
         }
-        unregister_owned_x11_display(dpy);
     }
 }
 
@@ -755,26 +757,43 @@ pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
         .as_ref()
 }
 
-/// Probes whether `$DISPLAY` connects to a live X11 server and (when `check_xtest` is `true`)
-/// whether `libXtst.so.6` and the server-side `XTEST` extension are available.
-pub(crate) fn probe_x11_and_xtest(check_xtest: bool) -> (bool, bool) {
-    if !has_display_env() {
-        return (false, false);
+struct ProbeDisplay {
+    api: &'static X11Api,
+    dpy: *mut c_void,
+}
+
+impl ProbeDisplay {
+    fn open() -> Option<Self> {
+        if !has_display_env() {
+            return None;
+        }
+        let api = load_x11_api()?;
+        let dpy = open_x11_display(api);
+        if dpy.is_null() {
+            return None;
+        }
+        Some(Self { api, dpy })
     }
-    let Some(api) = load_x11_api() else {
+
+    fn supports_xtest(&self) -> bool {
+        // SAFETY: This private display remains live for the entire borrow.
+        unsafe { query_xtest(self.api, self.dpy) }
+    }
+}
+
+impl Drop for ProbeDisplay {
+    fn drop(&mut self) {
+        // SAFETY: This guard uniquely owns the display returned by open_x11_display.
+        unsafe { close_x11_display(self.api, self.dpy) }
+    }
+}
+
+/// Check the live server without retaining a capability result across sessions.
+pub(crate) fn probe_x11_and_xtest(check_xtest: bool) -> (bool, bool) {
+    let Some(display) = ProbeDisplay::open() else {
         return (false, false);
     };
-    let dpy = open_x11_display(api);
-    if dpy.is_null() {
-        return (false, false);
-    }
-    // SAFETY: `dpy` was opened via `open_x11_display` (after `XInitThreads`); queries XTEST
-    // extension availability when requested and closes `dpy` immediately.
-    unsafe {
-        let has_xtest = check_xtest && query_xtest(api, dpy);
-        close_x11_display(api, dpy);
-        (true, has_xtest)
-    }
+    (true, check_xtest && display.supports_xtest())
 }
 
 /// The caller must keep the display open for the duration of the query.
