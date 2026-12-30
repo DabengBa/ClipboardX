@@ -342,7 +342,8 @@ fn lean_dependencies_and_app_zero_rusqlite() {
         );
     }
 
-    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("workspace dependency lock");
+    assert!(lock.contains("name = \"cbx-app\""));
     for forbidden_pkg in [
         "enigo",
         "syntect",

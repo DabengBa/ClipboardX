@@ -28,10 +28,10 @@ if [[ "$MODE" == "ci" ]]; then
   # Isolate containerized CI artifacts from host-built `target/ci` so no C
   # static libraries compiled against a newer host glibc can leak into links.
   TARGET_DIR_HOST="${CBX_CONTAINER_TARGET_DIR:-$REPO_ROOT/target/linux-compat}"
-  BUILD_CMDS='cargo build -p cbx-app --bin clipboardx --profile ci'
+  BUILD_CMDS='cargo build --locked -p cbx-app --bin clipboardx --profile ci'
 else
   TARGET_DIR_HOST="${CBX_CONTAINER_TARGET_DIR:-$REPO_ROOT/target}"
-  BUILD_CMDS='cargo build --release -p cbx-app --bin clipboardx'
+  BUILD_CMDS='cargo build --locked --release -p cbx-app --bin clipboardx'
 fi
 
 mkdir -p "$TARGET_DIR_HOST"

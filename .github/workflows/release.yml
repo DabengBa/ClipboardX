@@ -22,10 +22,11 @@ jobs:
 
       - name: Verify release tag against application package versions
         run: |
+          git ls-files --error-unmatch Cargo.lock
           python3 - <<'PY'
           import json, os, subprocess
           metadata = json.loads(subprocess.check_output([
-              "cargo", "metadata", "--offline", "--no-deps", "--format-version", "1",
+              "cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1",
           ]))
           versions = {p["name"]: p["version"] for p in metadata["packages"]}
           for name in ("cbx-app", "cbx-host", "cbx-ui-settings", "cbx-updater"):
@@ -110,12 +111,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v3-linux-glibc235-release-${{ matrix.target }}
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: ${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           cache-on-failure: true
 
       - name: Build Windows release binary
         if: runner.os == 'Windows'
-        run: cargo build --release -p cbx-app --bin clipboardx
+        run: cargo build --locked --release -p cbx-app --bin clipboardx
         shell: bash
 
       - name: Build Linux release binaries in GLIBC 2.35 baseline container
@@ -137,8 +138,8 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add x86_64-apple-darwin
-          cargo build --release -p cbx-app --bin clipboardx
-          cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
+          cargo build --locked --release -p cbx-app --bin clipboardx
+          cargo build --locked --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
 
       - name: Package Windows Portable ZIP & NSIS Setup Installer
         if: runner.os == 'Windows'
@@ -152,7 +153,7 @@ jobs:
           Remove-Item dist/ClipboardX.exe
 
           $ver = $env:GITHUB_REF_NAME.Substring(1)
-          cargo build --release -p cbx-host --example windows_setup
+          cargo build --locked --release -p cbx-host --example windows_setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $payload = (Resolve-Path "target/release/${{ matrix.bin }}").Path
           $worker = (Resolve-Path "target/release/examples/windows_setup.exe").Path
@@ -349,6 +350,7 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
   publish:
     needs: [check_ci, verify_fallback, build]
@@ -368,8 +370,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: artifacts
-          merge-multiple: true
+          path: release-inputs
+          merge-multiple: false
+
+      - name: Check artifact origin before signing
+        run: python3 .github/scripts/collect_release.py release-inputs artifacts
 
       - name: Generate release notes
         run: |
@@ -390,7 +395,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-publish-ci-profile
-          key: ${{ hashFiles('Cargo.toml') }}
+          key: ${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           cache-on-failure: true
 
       - name: Sign release update manifest
@@ -403,7 +408,7 @@ jobs:
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
-          cargo run --profile ci -p cbx-updater --example sign_manifest -- \
+          cargo run --locked --profile ci -p cbx-updater --example sign_manifest -- \
             "$GITHUB_REF_NAME" \
             "$GITHUB_REPOSITORY" \
             "artifacts" \

@@ -51,14 +51,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v3-linux-glibc235-ci-profile
-          key: ${{ matrix.os }}-${{ hashFiles('Cargo.toml') }}
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
           cache-on-failure: true
+
+      - name: Verify the workspace dependency lock is tracked
+        run: git ls-files --error-unmatch Cargo.lock
+
+      - name: Verify release collection before flattening build outputs
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -B .github/scripts/test_collect_release.py
 
       - name: Format gate
         run: cargo fmt --all -- --check
 
       - name: Clippy zero-warning and all-targets compile gate
-        run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
 
 
       - name: Verify macOS software rendering, surface reclamation and font detection
@@ -69,14 +76,14 @@ jobs:
         run: cargo test -p cbx-updater --locked --no-default-features --profile ci
 
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
-        run: cargo test --workspace --profile ci
+        run: cargo test --locked --workspace --profile ci
 
       - name: Verify crash boundaries and rejected receipts
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} ./tools/verify-fault-boundaries.py
 
       - name: Build binary for native startup smoke test (Windows & macOS)
         if: runner.os != 'Linux'
-        run: cargo build -p cbx-app --bin clipboardx --profile ci
+        run: cargo build --locked -p cbx-app --bin clipboardx --profile ci
 
 
       - name: Build Linux smoke binaries in GLIBC 2.35 baseline container
