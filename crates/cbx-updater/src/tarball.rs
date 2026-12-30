@@ -2,17 +2,18 @@
 //! tarball installations.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use cbx_domain::UpdaterError;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 
 use crate::installer::{
     MAX_EXTRACTED_BINARY_BYTES, ensure_executable_permissions, next_temp_id, sanitize_tag,
 };
 
 const TAR_BLOCK_SIZE: usize = 512;
+const MAX_END_BLOCKS: usize = 1024 * 1024 / TAR_BLOCK_SIZE;
 const MAX_TAR_ENTRIES: usize = 256;
 const MAX_TAR_METADATA_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = MAX_EXTRACTED_BINARY_BYTES.saturating_mul(2);
@@ -52,8 +53,7 @@ fn stage_tarball_binary_with_limit(
     let (pid, seq) = next_temp_id();
     let staging_root =
         staging_dir.join(format!("staged-tar-{}-{pid}-{seq}", sanitize_tag(version)));
-    let _ = fs::remove_dir_all(&staging_root);
-    fs::create_dir_all(&staging_root).map_err(|err| UpdaterError::install(err.to_string()))?;
+    fs::create_dir(&staging_root).map_err(|err| UpdaterError::install(err.to_string()))?;
 
     let binary_dest = staging_root.join(binary_name);
     let staged =
@@ -83,7 +83,7 @@ fn extract_binary_from_tar_gz(
     max_single_bytes: u64,
 ) -> Result<(), UpdaterError> {
     let file = File::open(archive_path).map_err(|err| UpdaterError::install(err.to_string()))?;
-    let mut reader = GzDecoder::new(file);
+    let mut reader = GzDecoder::new(BufReader::new(file));
 
     let mut found = false;
     let mut total_extracted: u64 = 0;
@@ -93,9 +93,13 @@ fn extract_binary_from_tar_gz(
 
     loop {
         if !read_tar_header_block(&mut reader, &mut header)? {
-            break;
+            return Err(UpdaterError::install("missing tar end marker".to_owned()));
         }
         if header.iter().all(|&b| b == 0) {
+            if pending_long_name.is_some() {
+                return Err(UpdaterError::install("missing named tar entry".to_owned()));
+            }
+            verify_archive_end(reader)?;
             break;
         }
         entries_seen = entries_seen.saturating_add(1);
@@ -186,9 +190,15 @@ fn extract_binary_from_tar_gz(
                 )));
             }
             copy_exact_to_file(&mut reader, dest, size)?;
-            let pad = padded_size.saturating_sub(size);
-            if pad > 0 {
-                discard_exact(&mut reader, pad)?;
+            let mut padding = [0; TAR_BLOCK_SIZE];
+            let pad = (padded_size - size) as usize;
+            reader
+                .read_exact(&mut padding[..pad])
+                .map_err(|err| UpdaterError::install(err.to_string()))?;
+            if padding.iter().any(|&b| b != 0) {
+                return Err(UpdaterError::install(
+                    "invalid executable padding".to_owned(),
+                ));
             }
         } else {
             discard_exact(&mut reader, padded_size)?;
@@ -199,6 +209,28 @@ fn extract_binary_from_tar_gz(
         return Err(UpdaterError::install(format!(
             "release tarball is missing `{binary_name}`"
         )));
+    }
+    Ok(())
+}
+
+/// Consume aligned zero padding through the gzip checksum before publishing any file.
+fn verify_archive_end<R: BufRead>(mut reader: GzDecoder<R>) -> Result<(), UpdaterError> {
+    let mut block = [0; TAR_BLOCK_SIZE];
+    let mut blocks = 1;
+    while read_tar_header_block(&mut reader, &mut block)? {
+        blocks += 1;
+        if blocks > MAX_END_BLOCKS || block.iter().any(|&byte| byte != 0) {
+            return Err(UpdaterError::install("invalid tar end padding".to_owned()));
+        }
+    }
+    let mut source = reader.into_inner();
+    let trailing = source
+        .fill_buf()
+        .map_err(|err| UpdaterError::install(err.to_string()))?;
+    if blocks < 2 || !trailing.is_empty() {
+        return Err(UpdaterError::install(
+            "invalid release archive ending".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -356,7 +388,7 @@ fn validate_safe_tar_path(raw: &str) -> Result<String, UpdaterError> {
 }
 
 fn copy_exact_to_file<R: Read>(reader: &mut R, dest: &Path, size: u64) -> Result<(), UpdaterError> {
-    let mut out = File::create(dest).map_err(|err| UpdaterError::install(err.to_string()))?;
+    let mut out = File::create_new(dest).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut remaining = size;
     let mut buf = [0u8; 32 * 1024];
     while remaining > 0 {
@@ -456,6 +488,49 @@ mod tests {
         let mut enc = GzEncoder::new(file, Compression::fast());
         assert!(enc.write_all(&raw_tar).is_ok());
         assert!(enc.finish().is_ok());
+    }
+
+    #[test]
+    fn tarball_requires_complete_single_stream_before_staging() -> std::io::Result<()> {
+        let root = make_tar_test_dir("stream");
+        let staging = root.join("updates");
+        let path = root.join("release.tar.gz");
+        let mut raw = Vec::new();
+        append_tar_entry(&mut raw, "clipboardx", b'0', b"ELF");
+        let encode = |padding| -> std::io::Result<Vec<u8>> {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&raw)?;
+            encoder.write_all(&vec![0; padding])?;
+            encoder.finish()
+        };
+        let valid = encode(2 * TAR_BLOCK_SIZE)?;
+        let mut bad_padding = raw.clone();
+        bad_padding[TAR_BLOCK_SIZE + 3] = 1;
+        bad_padding.resize(raw.len() + 2 * TAR_BLOCK_SIZE, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&bad_padding)?;
+        let mut corrupt = valid.clone();
+        let footer = corrupt.len() - 8;
+        corrupt[footer] ^= 1;
+        for (label, data) in [
+            ("file padding", encoder.finish()?),
+            ("footer", valid[..footer].to_vec()),
+            ("checksum", corrupt),
+            ("trailing", [valid.as_slice(), b"extra"].concat()),
+            ("multiple", valid.repeat(2)),
+            ("missing end", encode(0)?),
+            ("short end", encode(TAR_BLOCK_SIZE)?),
+            ("partial block", encode(2 * TAR_BLOCK_SIZE + 1)?),
+            ("excess padding", encode(1024 * 1024 + TAR_BLOCK_SIZE)?),
+        ] {
+            fs::write(&path, data)?;
+            let result = stage_tarball_binary(&path, &staging, "1.0.0", "clipboardx");
+            assert!(result.is_err(), "{label}");
+            assert!(fs::read_dir(&staging)?.next().is_none(), "{label}");
+        }
+        fs::write(&path, encode(18 * TAR_BLOCK_SIZE)?)?;
+        assert!(stage_tarball_binary(&path, &staging, "1.0.0", "clipboardx").is_ok());
+        fs::remove_dir_all(root)
     }
 
     #[test]

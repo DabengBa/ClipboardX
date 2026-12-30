@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import tarfile
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -32,25 +33,70 @@ def digest(stream):
     return result.hexdigest()
 
 
+def check_tarball(source, tar, arch, binary):
+    """Read one gzip member, including its trailer, without buffering the executable."""
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+
+    def read_chunk(size):
+        while not decoder.eof:
+            data = decoder.unconsumed_tail or source.read(64 * 1024)
+            if not data:
+                raise ValueError(f"{tar}: truncated gzip stream")
+            chunk = decoder.decompress(data, size)
+            if chunk:
+                return chunk
+        if decoder.unused_data or source.read(1):
+            raise ValueError(f"{tar}: unexpected bytes after gzip stream")
+        return b""
+
+    def read_exact(size):
+        result = bytearray()
+        while len(result) < size:
+            chunk = read_chunk(size - len(result))
+            if not chunk:
+                raise ValueError(f"{tar}: truncated tar entry")
+            result.extend(chunk)
+        return bytes(result)
+
+    entry = tarfile.TarInfo.frombuf(read_exact(512), "utf-8", "strict")
+    if (entry.name != "clipboardx" or entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+            or not entry.mode & 0o111 or not 64 <= entry.size <= 256 * 1024 * 1024
+            or (binary is not None and entry.size != binary.stat().st_size)):
+        raise ValueError(f"{tar}: invalid executable in tarball")
+    header = read_exact(64)
+    check_header(header, tar, arch)
+    actual = hashlib.sha256(header)
+    remaining = entry.size - len(header)
+    while remaining:
+        chunk = read_chunk(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise ValueError(f"{tar}: incomplete executable")
+        actual.update(chunk)
+        remaining -= len(chunk)
+    if binary is not None:
+        with binary.open("rb") as original:
+            if actual.hexdigest() != digest(original):
+                raise ValueError(f"{tar}: tarball binary differs from release build")
+    if any(read_exact(-entry.size % 512)):
+        raise ValueError(f"{tar}: invalid entry padding")
+    padding = 0
+    while chunk := read_chunk(16384):
+        padding += len(chunk)
+        if padding > 1024 * 1024 or any(chunk):
+            raise ValueError(f"{tar}: invalid end padding or additional entry")
+    if padding < 1024 or padding % 512:
+        raise ValueError(f"{tar}: incomplete tar end marker")
+
+
 def check_dist(directory, arch, binary=None):
     stem = f"clipboardx-linux-{arch}"
     check_elf(directory / f"{stem}.AppImage", arch, appimage=True)
     tar = directory / f"{stem}.tar.gz"
-    with tarfile.open(tar, "r|gz") as archive:
-        entry = archive.next()
-        if (entry is None or entry.name != "clipboardx" or not entry.isfile()
-                or not entry.mode & 0o111
-                or (binary is not None and entry.size != binary.stat().st_size)):
-            raise ValueError(f"{stem}: invalid executable in tarball")
-        with archive.extractfile(entry) as payload:
-            if binary is None:
-                check_header(payload.read(64), tar, arch)
-            else:
-                with binary.open("rb") as source:
-                    if digest(payload) != digest(source):
-                        raise ValueError(f"{stem}: tarball binary differs from release build")
-        if archive.next() is not None:
-            raise ValueError(f"{stem}: unexpected extra tarball member")
+    try:
+        with tar.open("rb") as source:
+            check_tarball(source, tar, arch, binary)
+    except (tarfile.TarError, zlib.error) as error:
+        raise ValueError(f"{tar}: invalid release archive") from error
 
 
 def check_collected(directory):
@@ -102,12 +148,20 @@ def self_test():
             header[8:11] = b"AI\x02"
             image.write_bytes(header)
             tar = root / f"{stem}.tar.gz"
-            with tarfile.open(tar, "w:gz") as archive:
+            with tarfile.open(tar, "w:gz", format=tarfile.GNU_FORMAT) as archive:
                 entry = archive.gettarinfo(str(binary), arcname="clipboardx")
                 entry.mode = 0o755
                 with binary.open("rb") as source:
                     archive.addfile(entry, source)
             check_dist(root, arch, binary)
+            original = tar.read_bytes()
+            damaged = bytearray(original)
+            damaged[-8] ^= 1
+            for bad in (original[:-8], damaged, original + b"x", original * 2):
+                tar.write_bytes(bad)
+                must_reject(check_dist, root, arch, binary)
+                must_reject(check_dist, root, arch)
+            tar.write_bytes(original)
             binary.write_bytes(header)
             must_reject(check_dist, root, arch, binary)
             for suffix, file in [("", image), ("-tarball", tar)]:
