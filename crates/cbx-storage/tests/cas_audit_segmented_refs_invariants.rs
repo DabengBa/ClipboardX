@@ -432,9 +432,90 @@ fn reference_byte_limit_resumes_the_unread_row_and_aborts_before_gc_if_it_cannot
     Ok(())
 }
 
-/// Verifies tight 16-entry / 128 KiB / 50 ms / 20 ms lock budgets from the very first slice
-/// across 17, 10,000, and 100,000 reference tiers including duplicate and NULL rows, confirming
-/// scanned row counts are never reduced by deduplication.
+#[test]
+fn invalid_reference_at_zero_prevents_orphan_collection() -> TestResult {
+    let dir = TempDirGuard::new("invalid_zero")?;
+    let db = dir.path().join("history.db");
+    let blobs = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs)?;
+    let store = HistoryStore::open(&db, Arc::new(BlobStore::new(blobs.clone())?))?;
+    Connection::open(&db)?.execute(
+        "INSERT INTO clip_items (id, content_hash, kind, preview_text, search_text, thumb_ref, created_at, updated_at)
+         VALUES (0, 'zero', 'image', '', '', X'FF', 1, 1)",
+        [],
+    )?;
+    let (_, orphan) = write_aged_orphan_blob(&blobs, "aa", 17, 900)?;
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs,
+        canon.clone(),
+        Duration::ZERO,
+        tight_budget(),
+        CasAuditCancelHandle::new(canon),
+    );
+    for _ in 0..100 {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Failed(report) => {
+                assert!(!report.references_complete);
+                assert!(report.cas_report.skipped_unprotected_orphan_scan);
+                assert!(orphan.exists());
+                return Ok(());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    Err("reference scan did not reject an invalid row".into())
+}
+
+#[test]
+fn reference_scan_includes_signed_rowid_boundaries_once_across_both_tables() -> TestResult {
+    let dir = TempDirGuard::new("signed_ids")?;
+    let db = dir.path().join("history.db");
+    let blobs = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs)?;
+    let store = HistoryStore::open(&db, Arc::new(BlobStore::new(blobs.clone())?))?;
+    let conn = Connection::open(&db)?;
+    let ids = [i64::MIN, -1, 0, 1, i64::MAX];
+    for (i, id) in ids.into_iter().enumerate() {
+        conn.execute(
+            "INSERT INTO clip_items (id, content_hash, kind, preview_text, search_text, thumb_ref, created_at, updated_at)
+             VALUES (?1, ?2, 'image', '', '', ?3, 1, 1)",
+            params![id, format!("item-{i}"), format!("{i:064x}")],
+        )?;
+        conn.execute(
+            "INSERT INTO item_formats (id, item_id, tier, format_name, blob_hash)
+             VALUES (?1, ?1, 'canonical', 'image/png', ?2)",
+            params![id, format!("{:064x}", i + 10)],
+        )?;
+    }
+    drop(conn);
+    let mut budget = tight_budget();
+    budget.max_entries_per_slice = 1;
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs,
+        canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(canon),
+    );
+    for _ in 0..100 {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { slice_entries, .. } => assert!(slice_entries <= 1),
+            CasAuditStepOutcome::Completed(report) => {
+                assert!(report.references_complete);
+                assert_eq!(report.scanned_ref_rows, ids.len() * 2);
+                assert_eq!(report.cas_report.referenced_blobs, ids.len() * 2);
+                return Ok(());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    Err("reference cursor did not terminate".into())
+}
+
+/// Count raw rows including duplicates and NULLs while enforcing all four slice budgets.
 #[test]
 fn segmented_reference_scan_enforces_four_budgets_across_17_10k_and_100k_rows() -> TestResult {
     let tiers = [
@@ -491,7 +572,7 @@ fn segmented_reference_scan_enforces_four_budgets_across_17_10k_and_100k_rows() 
                     );
                     assert!(
                         slice_duration_ms <= budget.max_slice_duration.as_millis() as u64,
-                        "{label} slice {observed_slices}: duration {slice_duration_ms}ms > 50ms"
+                        "{label} slice {observed_slices}: duration {slice_duration_ms}ms > 50ms, lock {lock_hold_ms}ms, entries {slice_entries}, bytes {slice_bytes}"
                     );
                     assert!(
                         lock_hold_ms <= budget.max_lock_hold.as_millis() as u64,

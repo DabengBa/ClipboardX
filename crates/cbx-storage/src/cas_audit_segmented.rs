@@ -44,14 +44,24 @@ const SLICE_TIME_RESERVE: Duration = Duration::from_millis(5);
 const REF_ROW_BASE_BYTES: u64 = 16;
 
 /// Stable primary-key cursor state across paginated `clip_items` and `item_formats` reference scans.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct RefScanCursor {
-    clip_cursor_id: i64,
-    format_cursor_id: i64,
-    clip_done: bool,
-    format_done: bool,
+    next_clip_id: Option<i64>,
+    next_format_id: Option<i64>,
     scanned_rows_total: usize,
     non_empty_refs_seen: usize,
+}
+
+impl Default for RefScanCursor {
+    fn default() -> Self {
+        // SQLite accepts explicit nonpositive rowids even on AUTOINCREMENT tables.
+        Self {
+            next_clip_id: Some(i64::MIN),
+            next_format_id: Some(i64::MIN),
+            scanned_rows_total: 0,
+            non_empty_refs_seen: 0,
+        }
+    }
 }
 
 /// Pre-registered resource budgets governing each background CAS audit slice.
@@ -722,23 +732,20 @@ impl SegmentedCasAuditJob {
                 || slice_time_exhausted(slice_start, max_dur)
                 || scan_start.elapsed() >= max_lock
         };
-        while (!self.ref_cursor.clip_done || !self.ref_cursor.format_done)
-            && *slice_entries < max_entries
-            && *slice_bytes < max_bytes
-            && !exhausted()
-        {
-            let (sql, cursor, done) = if !self.ref_cursor.clip_done {
+        while *slice_entries < max_entries && *slice_bytes < max_bytes && !exhausted() {
+            let (sql, cursor) = if self.ref_cursor.next_clip_id.is_some() {
                 (
-                    "SELECT id, thumb_ref FROM clip_items WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
-                    &mut self.ref_cursor.clip_cursor_id,
-                    &mut self.ref_cursor.clip_done,
+                    "SELECT id, thumb_ref FROM clip_items WHERE id >= ?1 ORDER BY id ASC LIMIT ?2",
+                    &mut self.ref_cursor.next_clip_id,
                 )
             } else {
                 (
-                    "SELECT id, blob_hash FROM item_formats WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
-                    &mut self.ref_cursor.format_cursor_id,
-                    &mut self.ref_cursor.format_done,
+                    "SELECT id, blob_hash FROM item_formats WHERE id >= ?1 ORDER BY id ASC LIMIT ?2",
+                    &mut self.ref_cursor.next_format_id,
                 )
+            };
+            let Some(lower_bound) = *cursor else {
+                break;
             };
             let limit = (max_entries - *slice_entries).min(BATCH);
             let mut byte_limit_reached = false;
@@ -755,17 +762,20 @@ impl SegmentedCasAuditJob {
                 };
                 let mut stmt = conn.prepare_cached(sql).map_err(db_error)?;
                 let mut rows = stmt
-                    .query(params![*cursor, i64::try_from(limit).unwrap_or(i64::MAX)])
+                    .query(params![
+                        lower_bound,
+                        i64::try_from(limit).unwrap_or(i64::MAX)
+                    ])
                     .map_err(db_error)?;
                 for slot in &mut batch[..limit] {
                     if *slice_bytes >= max_bytes || exhausted() {
                         break;
                     }
                     let Some(row) = rows.next().map_err(db_error)? else {
-                        *done = true;
+                        *cursor = None;
                         break;
                     };
-                    let id = row.get(0).map_err(db_error)?;
+                    let id: i64 = row.get(0).map_err(db_error)?;
                     let hash = match row.get_ref(1).map_err(db_error)? {
                         rusqlite::types::ValueRef::Null => None,
                         rusqlite::types::ValueRef::Text(bytes) => {
@@ -793,7 +803,7 @@ impl SegmentedCasAuditJob {
                         break;
                     }
                     *slot = hash.filter(|s| !s.is_empty()).map(ReferenceKey::capture);
-                    *cursor = id;
+                    *cursor = id.checked_add(1);
                     self.ref_cursor.scanned_rows_total += 1;
                     *slice_entries += 1;
                     *slice_bytes += bytes;
@@ -807,7 +817,7 @@ impl SegmentedCasAuditJob {
                 break;
             }
         }
-        Ok(self.ref_cursor.clip_done && self.ref_cursor.format_done)
+        Ok(self.ref_cursor.next_clip_id.is_none() && self.ref_cursor.next_format_id.is_none())
     }
 
     /// Resolves whether `hash` is currently referenced by SQLite using the fixed-size Bloom filter
