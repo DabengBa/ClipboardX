@@ -904,12 +904,13 @@ impl HistoryPanel {
     /// input for explicit user actions and accepted text, and keeps focus on the panel
     /// root handle for every automatic summon, restore, hotkey release, or submodal dismissal.
     pub fn focus_for_trigger(
-        &self,
+        &mut self,
         trigger: SearchFocusTrigger,
         window: &mut Window,
         cx: &mut App,
     ) {
         if should_focus_search_input(trigger, allows_search_focus()) {
+            self.pending_activation = None;
             focus_text_input(&self.search_input, None, window, cx);
         } else {
             focus_raw_handle(&self.focus_handle, window, cx);
@@ -917,8 +918,9 @@ impl HistoryPanel {
     }
 
     /// Keep literal passive typing subject to the summon-key guard without activating the OS window.
-    pub fn focus_search_in_place(&self, window: &mut Window, cx: &mut App) {
+    pub fn focus_search_in_place(&mut self, window: &mut Window, cx: &mut App) {
         if should_focus_search_input(SearchFocusTrigger::TypedCharacter, allows_search_focus()) {
+            self.pending_activation = None;
             focus_text_input_in_place(&self.search_input, window, cx);
         } else {
             focus_raw_handle(&self.focus_handle, window, cx);
@@ -932,7 +934,11 @@ impl HistoryPanel {
 
     /// Ensures focus stays on the panel root once the summon hotkey is physically released
     /// without disturbing an active inline subform or an explicitly focused search input.
-    pub fn restore_root_focus_if_unlocked(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub fn restore_root_focus_if_unlocked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if !self.is_subform_focused(window, cx) && !self.is_search_focused(window, cx) {
             self.focus_for_trigger(SearchFocusTrigger::HotkeyPhysicalRelease, window, cx);
         }

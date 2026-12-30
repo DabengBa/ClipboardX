@@ -168,6 +168,12 @@ impl HistoryPanel {
             .flex()
             .items_center()
             .gap(px(search_gap))
+            // The input shield consumes clicks before they bubble to the search box.
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    this.pending_activation = None;
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

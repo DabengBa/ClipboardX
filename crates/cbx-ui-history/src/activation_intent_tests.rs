@@ -541,11 +541,16 @@ mod tests {
             "timeout",
             "moved",
             "overlay",
+            "passive-search",
+            "slot-handoff",
+            #[cfg(debug_assertions)]
+            "pointer-search",
+            "ime-cancel",
             "valid",
             "superseded",
         ] {
             *target.lock().expect("target") = Some(ForegroundWindowToken(1001));
-            vcx.update(|_, cx| {
+            let (query, expected) = vcx.update(|window, cx| {
                 panel.update(cx, |p, cx| {
                     p.test_set_search_query("", cx);
                     let epochs = p.ports.query().live_epochs();
@@ -571,7 +576,9 @@ mod tests {
                     if slot {
                         p.activate_slot(2, cx);
                     } else {
-                        assert!(p.defer_first_screen_activation(crate::FirstScreenTarget::Selection));
+                        assert!(
+                            p.defer_first_screen_activation(crate::FirstScreenTarget::Selection)
+                        );
                     }
                     assert!(checked_calls.lock().expect("trace").is_empty());
                     match case {
@@ -583,10 +590,43 @@ mod tests {
                             *target.lock().expect("target") = Some(ForegroundWindowToken(1002))
                         }
                         "timeout" | "slot-timeout" => {
-                            p.pending_activation.as_mut().expect("activation").started -= Duration::from_secs(1)
+                            p.pending_activation.as_mut().expect("activation").started -=
+                                Duration::from_secs(1)
                         }
                         "moved" => p.select_index(1, cx),
                         "overlay" => p.confirm_clear_open = true,
+                        "passive-search" => {
+                            assert!(p.dispatch_shortcut_action(
+                                ShortcutAction::FocusSearch,
+                                false,
+                                true,
+                                window,
+                                cx,
+                            ));
+                            assert!(p.is_search_focused(window, cx));
+                        }
+                        "slot-handoff" => p.focus_search_for_typing(window, cx),
+                        "ime-cancel" => {
+                            use gpui_kit::EntityInputHandler;
+                            p.search_input.update(cx, |s, cx| {
+                                EntityInputHandler::replace_and_mark_text_in_range(
+                                    s,
+                                    None,
+                                    "ni",
+                                    Some(2..2),
+                                    window,
+                                    cx,
+                                );
+                            });
+                            p.sync_ime_composition(cx);
+                            assert!(p.ime_composing);
+                            assert!(p.pending_activation.is_none());
+                            p.search_input.update(cx, |s, cx| {
+                                EntityInputHandler::replace_text_in_range(s, None, "", window, cx);
+                            });
+                            p.sync_ime_composition(cx);
+                            assert!(!p.ime_composing);
+                        }
                         "valid" | "superseded" => {
                             let mut refresh = p.current_view_filter();
                             if case == "superseded" {
@@ -597,6 +637,19 @@ mod tests {
                         }
                         _ => {}
                     }
+                    (query, expected)
+                })
+            });
+            #[cfg(debug_assertions)]
+            if case == "pointer-search" {
+                use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
+                redraw_headless(&mut vcx);
+                assert!(vcx.read(|cx| panel.read(cx).pending_activation.is_some()));
+                click_debug_selector(&mut vcx, "topbar-search-box", gpui_kit::Modifiers::none());
+                assert!(vcx.read(|cx| panel.read(cx).pending_activation.is_none()));
+            }
+            vcx.update(|_, cx| {
+                panel.update(cx, |p, cx| {
                     let gen_id = query.query_gen;
                     let response = p.ports.query().execute_query(query);
                     p.finish_query_dispatch(gen_id, response, true, None, false, cx);

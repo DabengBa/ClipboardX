@@ -191,7 +191,7 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
             cx,
         );
         let view = cx.new(|cx| {
-            let p = crate::headless_harness_tests::test_history_panel(
+            let mut p = crate::headless_harness_tests::test_history_panel(
                 &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,

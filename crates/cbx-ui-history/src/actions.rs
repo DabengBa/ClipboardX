@@ -670,6 +670,8 @@ impl HistoryPanel {
     pub(super) fn sync_ime_composition(&mut self, cx: &App) {
         let composing = self.has_active_ime_composition(cx);
         if composing {
+            // Even a cancelled composition supersedes a deferred paste.
+            self.pending_activation = None;
             self.focused_search_first_key = None;
         }
         if composing != self.ime_composing {
@@ -1082,6 +1084,7 @@ impl HistoryPanel {
     /// window itself.
     pub fn focus_search_for_typing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         // The hook already accepted this key. The session owns OS activation.
+        self.pending_activation = None;
         super::focus_text_input_in_place(&self.search_input, window, cx);
     }
 }

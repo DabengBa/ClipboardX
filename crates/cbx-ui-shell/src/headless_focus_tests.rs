@@ -376,7 +376,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
             cx,
         );
         let view = cx.new(|cx| {
-            let p = crate::headless_harness_tests::test_history_panel(
+            let mut p = crate::headless_harness_tests::test_history_panel(
                 &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,
@@ -1087,7 +1087,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
             cx,
         );
         let view = cx.new(|cx| {
-            let p = crate::headless_harness_tests::test_history_panel(
+            let mut p = crate::headless_harness_tests::test_history_panel(
                 &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,
