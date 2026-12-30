@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-app"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-platform",
  "cbx-ui-shell",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-client"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-ipc",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-config"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "proptest",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-content"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "image",
@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-domain"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-config",
  "proptest",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-engine"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-host"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "arc-swap",
  "cbx-config",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ipc"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-config",
  "cbx-domain",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ocr"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "ed25519-dalek",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-platform"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-platform-linux",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-platform-linux"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-platform-shared",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-platform-macos"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-platform-shared",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-platform-shared"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "auto-launch",
  "cbx-domain",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-platform-win"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-platform-shared",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-shell-fsm"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "proptest",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-storage"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "argon2",
  "cbx-config",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-sync"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "argon2",
  "cbx-config",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-core"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-config",
  "cbx-content",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-history"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-client",
  "cbx-config",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-primitives"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "gpui-kit",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-settings"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-client",
  "cbx-config",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-shell"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-client",
  "cbx-config",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-ui-vault"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-config",
  "cbx-content",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "cbx-updater"
-version = "0.8.25"
+version = "0.8.26"
 dependencies = [
  "cbx-domain",
  "cbx-platform-shared",
