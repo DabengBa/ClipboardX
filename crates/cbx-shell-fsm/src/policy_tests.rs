@@ -104,28 +104,41 @@ fn property_hover_popup_shadow_margin_matches_surface_strategy_invariants() {
 }
 
 #[test]
-fn focus_policies_follow_strict_os_foreground_focus_capability() {
-    let strict = PlatformCapabilities::windows_desktop();
-    let merged_mac = PlatformCapabilities::macos_cocoa(true);
-    let merged_linux = PlatformCapabilities::linux_x11();
-
-    assert!(!is_panel_initially_focused_for(&strict, false, false));
-    assert!(is_panel_initially_focused_for(&merged_linux, false, false));
-    assert!(!is_panel_initially_focused_for(&merged_linux, false, true));
-    assert!(is_panel_initially_focused_for(&merged_mac, false, false));
+fn active_panels_wait_for_positive_focus_evidence() {
+    for caps in [
+        PlatformCapabilities::windows_desktop(),
+        PlatformCapabilities::macos_cocoa(true),
+        PlatformCapabilities::linux_x11(),
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable),
+    ] {
+        for foreground in [false, true] {
+            assert_eq!(
+                panel_focus_on_open(&caps, PanelFocusMode::ActiveInput, false, || foreground),
+                foreground
+            );
+        }
+        assert!(!panel_focus_on_open(
+            &caps,
+            PanelFocusMode::PassiveOverlay,
+            true,
+            || true
+        ));
+        assert_eq!(
+            panel_focus_on_open(&caps, PanelFocusMode::PassiveOverlay, false, || false),
+            caps.supports_non_activating_panel_summon()
+        );
+    }
 }
 
 #[test]
 fn custom_capability_toggles_drive_policy_independently_of_os_family() {
     let mut synthetic = PlatformCapabilities::linux_x11();
-    synthetic.strict_os_foreground_focus = true;
     synthetic.primary_modifier_is_command = true;
     synthetic.remember_window_on_launch = true;
 
     assert_eq!(primary_shortcut_modifier_label_for(&synthetic), "Cmd");
     assert_eq!(platform_meta_key_label_for(&synthetic), "Cmd");
     assert!(should_remember_window_on_launch_for(&synthetic));
-    assert!(!is_panel_initially_focused_for(&synthetic, false, false));
 }
 
 #[test]

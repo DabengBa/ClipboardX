@@ -75,16 +75,17 @@ pub const fn should_remember_window_on_launch_for(caps: &PlatformCapabilities) -
     caps.remember_window_on_launch
 }
 
-/// Evaluates whether the floating panel should be treated as focused immediately after opening.
-///
-/// On sessions without strict OS foreground tracking where native visual rect introspection is
-/// unavailable (such as Wayland), a freshly shown panel is trusted to avoid immediate auto-hide.
-pub const fn is_panel_initially_focused_for(
+/// Only a confirmed foreground or a native non-activating presentation starts focused.
+/// A missing window rectangle says nothing about asynchronous compositor activation.
+pub fn panel_focus_on_open(
     caps: &PlatformCapabilities,
-    os_fg: bool,
-    has_visual_rect: bool,
+    mode: PanelFocusMode,
+    passive_key_hook: bool,
+    is_foreground: impl FnOnce() -> bool,
 ) -> bool {
-    os_fg || (!caps.strict_os_foreground_focus && !has_visual_rect)
+    !passive_key_hook
+        && ((mode == PanelFocusMode::PassiveOverlay && caps.supports_non_activating_panel_summon())
+            || is_foreground())
 }
 
 /// Resolves the `app_id` for the main ClipboardX panel based on the active compositor name,

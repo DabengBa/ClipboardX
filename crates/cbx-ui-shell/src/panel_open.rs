@@ -30,9 +30,8 @@ use crate::effect_executor::{
 use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
 use crate::{AppWorkspaceView, ShellController, build_main_window_placement};
 use cbx_ui_core::platform_bridge::{
-    bind_gpui_frame_window_role, effective_blur_behavior, is_panel_initially_focused,
-    mount_borderless_window_root, static_capabilities, window_options_for_role,
-    window_shadow_margin,
+    bind_gpui_frame_window_role, effective_blur_behavior, mount_borderless_window_root,
+    static_capabilities, window_options_for_role, window_shadow_margin,
 };
 
 /// Call-site parameters describing which panel state the summon requested.
@@ -737,19 +736,10 @@ impl ShellController {
         passive_key_hook: bool,
         focus_mode: PanelFocusMode,
     ) {
-        let platform = Arc::clone(&self.ports.platform);
-        let focused = if passive_key_hook {
-            false
-        } else if focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_non_activating_panel_summon()
-        {
-            true
-        } else {
-            is_panel_initially_focused(
-                platform.window_focus.is_own_process_foreground(),
-                platform.window_frame.main_window_visual_rect().is_some(),
-            )
-        };
+        let focused =
+            cbx_shell_fsm::panel_focus_on_open(caps, focus_mode, passive_key_hook, || {
+                self.ports.platform.window_focus.is_own_process_foreground()
+            });
         self.awaiting_initial_focus = !focused && !passive_key_hook;
         self.queue_focus(FocusInput::PanelOpened {
             mode: focus_mode,

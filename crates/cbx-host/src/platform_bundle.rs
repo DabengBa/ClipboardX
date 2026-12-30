@@ -8,8 +8,8 @@ use cbx_domain::{AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowRole
 pub use cbx_platform::{PlatformBundle, global_platform_bundle};
 use cbx_platform_shared::wayland_window_app_id;
 use cbx_shell_fsm::{
-    hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
-    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
+    hover_popup_canvas_size_for, hover_popup_shadow_margin_for, platform_meta_key_label_for,
+    primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
     should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
     uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
 };
@@ -311,11 +311,6 @@ pub fn should_remember_window_on_launch() -> bool {
 /// (native Wayland) rather than `WindowFrameBackend::begin_native_window_drag()` (Win/macOS/X11).
 pub fn uses_toolkit_window_move_for_blind_drag() -> bool {
     should_use_toolkit_window_move_for_blind_drag(static_capabilities())
-}
-
-/// Evaluates whether the floating panel should be treated as focused immediately after opening.
-pub fn is_panel_initially_focused(os_fg: bool, has_visual_rect: bool) -> bool {
-    is_panel_initially_focused_for(static_capabilities(), os_fg, has_visual_rect)
 }
 
 /// Returns whether the platform relies strictly on OS foreground process state for focus checks.

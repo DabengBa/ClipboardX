@@ -1012,3 +1012,44 @@ fn counterexample_shorter_blur_suppression_never_shortens_active_window() {
         "shorter suppression window must not overwrite a longer active suppression window"
     );
 }
+
+#[test]
+fn delayed_first_activation_does_not_replay_a_fictitious_blur() {
+    let clock = Clock::new();
+    let mut p = policy(TOOLKIT_UNHOOKED, &clock);
+    let caps = cbx_domain::PlatformCapabilities::linux_wayland(
+        false,
+        cbx_domain::ClipboardWatchMode::Unavailable,
+    );
+    p.step(
+        clock.at(0),
+        FocusInput::PanelOpened {
+            mode: PanelFocusMode::ActiveInput,
+            has_anchor: false,
+            focused: crate::panel_focus_on_open(&caps, PanelFocusMode::ActiveInput, false, || {
+                false
+            }),
+        },
+    );
+    let received = p.step(
+        clock.at(190),
+        FocusInput::SurfaceActivation {
+            surface: FocusSurface::MainPanel,
+            active: true,
+        },
+    );
+    assert_eq!(without_wake(&received), vec![FocusEffect::PanelFocused]);
+    let lost = p.step(
+        clock.at(300),
+        FocusInput::SurfaceActivation {
+            surface: FocusSurface::MainPanel,
+            active: false,
+        },
+    );
+    let deadline = clock.at(300 + BLUR_DEBOUNCE_MS);
+    assert!(lost.contains(&FocusEffect::WakeAt(deadline)));
+    assert_eq!(
+        p.step(deadline, FocusInput::Tick),
+        vec![FocusEffect::DismissPanel]
+    );
+}

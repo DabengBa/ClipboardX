@@ -12,10 +12,10 @@ use cbx_domain::{
 pub use cbx_platform::{PlatformBundle, global_platform_bundle};
 use cbx_platform_shared::{NativeWindowHandle, wayland_window_app_id};
 use cbx_shell_fsm::{
-    hover_popup_canvas_size_for, is_panel_initially_focused_for, platform_meta_key_label_for,
-    primary_shortcut_modifier_label_for, should_remember_window_on_launch_for,
-    should_use_toolkit_window_move_for_blind_drag, uses_custom_hover_popup_shadow_for,
-    uses_fixed_hover_popup_canvas_for, uses_wayland_client_decorations,
+    hover_popup_canvas_size_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
+    should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
+    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
+    uses_wayland_client_decorations,
 };
 use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
 use gpui_kit::{
@@ -112,11 +112,6 @@ pub fn should_remember_window_on_launch() -> bool {
 /// Returns `true` when blind-drag fallback should invoke GPUI's `Window::start_window_move()`.
 pub fn uses_toolkit_window_move_for_blind_drag() -> bool {
     should_use_toolkit_window_move_for_blind_drag(static_capabilities())
-}
-
-/// Evaluates whether the floating panel should be treated as focused immediately after opening.
-pub fn is_panel_initially_focused(os_fg: bool, has_visual_rect: bool) -> bool {
-    is_panel_initially_focused_for(static_capabilities(), os_fg, has_visual_rect)
 }
 
 /// Returns whether the platform relies strictly on OS foreground process state for focus checks.
