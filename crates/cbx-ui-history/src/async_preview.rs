@@ -88,7 +88,7 @@ fn load_preview_image_off_thread(
     } else if item.summary.subtype == SmartSubtype::Base64 {
         let target_edge = tier.max_edge();
         match load_data_uri_image(item.full_text.trim(), target_edge) {
-            Some(decoded) => DecodedPreviewImage::DataUri {
+            Some((decoded, _, _)) => DecodedPreviewImage::DataUri {
                 image: decoded,
                 is_full_res: want_full,
             },

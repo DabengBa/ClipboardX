@@ -5,7 +5,6 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_content::{decode_base64_bytes, parse_data_image_uri};
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipboardPayload, DatasetEpoch, LayoutSpec,
     OVERLAY_CARD_SHADOW_MARGIN, PrivacyEpoch, SmartSubtype,
@@ -17,15 +16,13 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Hsla, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
-    ScrollEvent, SharedString, Window, div, point, px, size,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta, ScrollEvent,
+    SharedString, Window, div, point, px, size,
 };
 
 use cbx_config::t;
 use cbx_ui_core::focus_driver::focus_raw_handle;
-use cbx_ui_core::image_registry::{
-    CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
-};
+use cbx_ui_core::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, release_gpu_image};
 use cbx_ui_core::platform_bridge::start_sticker_window_drag;
 use cbx_ui_core::view_ports::PinStickerPort;
 use cbx_ui_history::preview::PreparedPreview;
@@ -484,24 +481,7 @@ pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(CachedGp
     } else {
         item.full_text.trim()
     };
-    let (mime_sub, b64_body) = parse_data_image_uri(raw)?;
-    let bytes = decode_base64_bytes(b64_body)?;
-    let format = match mime_sub {
-        "png" => ImageFormat::Png,
-        "jpeg" | "jpg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::Webp,
-        "gif" => ImageFormat::Gif,
-        _ => return None,
-    };
-    if format != ImageFormat::Gif
-        && let Some(bounded) = cbx_content::decode_image_to_bgra_for_gpu(&bytes, FULL_GPU_MAX_EDGE)
-        && let Some(img) =
-            CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
-    {
-        return Some((img, bounded.orig_w, bounded.orig_h));
-    }
-    let (w, h) = png_dimensions(&bytes).unwrap_or((360, 240));
-    Some((CachedGpuImage::from_encoded_bytes(format, bytes), w, h))
+    cbx_ui_history::preview_cache::load_data_uri_image(raw, FULL_GPU_MAX_EDGE)
 }
 
 /// Payload snapshot pinned onto the desktop in an independent always-on-top borderless window.

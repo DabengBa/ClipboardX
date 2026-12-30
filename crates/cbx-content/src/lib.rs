@@ -15,10 +15,7 @@ pub mod semantic;
 pub mod text_hygiene;
 pub mod text_transforms;
 pub mod word_segmenter;
-pub use image_codec::{
-    BoundedBgraImage, BoundedPreviewImage, decode_image_to_bgra_for_gpu,
-    downscale_image_for_gpu_budget,
-};
+pub use image_codec::{BoundedBgraImage, decode_image_to_bgra_for_gpu};
 pub use inspector::{
     INSPECT_PREFIX_WINDOW_BYTES, InspectionResult, inspect_text, parse_data_image_uri,
     parse_hex_color_normalized, strip_tracking_params,

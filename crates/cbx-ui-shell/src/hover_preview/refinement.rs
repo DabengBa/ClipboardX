@@ -54,6 +54,7 @@ impl HoverPreviewPopupView {
                         text,
                         cbx_ui_core::image_registry::PREVIEW_FIT_MAX_EDGE,
                     )
+                    .map(|(image, _, _)| image)
                 },
                 |view, image| view.pending_thumbnail = Some(image),
             ));

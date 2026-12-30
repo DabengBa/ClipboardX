@@ -594,24 +594,23 @@ pub fn is_embedded_image_preview(item: &ClipItem) -> bool {
             .any(|text| text.trim_start().starts_with("data:image/"))
 }
 
-pub fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuImage> {
+pub fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<(CachedGpuImage, u32, u32)> {
     if raw.len() > MAX_DATA_URI_IMAGE_CHARS {
         return None;
     }
     let (mime_sub, b64) = parse_data_image_uri(raw)?;
     let bytes = decode_base64_bytes(b64)?;
-    let fmt = match mime_sub {
-        "png" => ImageFormat::Png,
-        "jpeg" | "jpg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::Webp,
-        "gif" => ImageFormat::Gif,
-        _ => return None,
-    };
-    let bounded = decode_image_to_bgra_for_gpu(&bytes, max_edge)?;
-    if fmt == ImageFormat::Gif && !bounded.was_resized {
-        return Some(CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes));
+    let gif = matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a"));
+    if !matches!(mime_sub, "png" | "jpeg" | "jpg" | "webp" | "gif") || gif != (mime_sub == "gif") {
+        return None;
     }
-    CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
+    let bounded = decode_image_to_bgra_for_gpu(&bytes, max_edge)?;
+    let image = if gif && !bounded.was_resized {
+        CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes)
+    } else {
+        CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)?
+    };
+    Some((image, bounded.orig_w, bounded.orig_h))
 }
 
 /// Returns the localized top search input placeholder string matching `tab`.
@@ -639,13 +638,15 @@ mod tests {
         let raw = "data:image/gif;base64,R0lGODlhAgABAIAAAAAAAP///ywAAAAAAgABAAACAkQKADs=";
         assert!(matches!(
             load_data_uri_image(raw, 2),
-            Some(CachedGpuImage::Encoded(_))
+            Some((CachedGpuImage::Encoded(_), 2, 1))
         ));
-        let Some(CachedGpuImage::Render(image)) = load_data_uri_image(raw, 1) else {
+        let Some((CachedGpuImage::Render(image), 2, 1)) = load_data_uri_image(raw, 1) else {
             panic!("expected a bounded static frame");
         };
         assert_eq!(image.size(0).width.0, 1);
         assert!(load_data_uri_image(raw, 0).is_none());
+        assert!(load_data_uri_image(&raw.replace("gif", "png"), 2).is_none());
+        assert!(load_data_uri_image("data:image/png;base64,iVBORw0KGgo=", 768).is_none());
     }
 
     #[test]

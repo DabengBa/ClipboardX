@@ -569,19 +569,19 @@ impl ImageRegistry {
         fallback_h: u32,
         max_edge: u32,
         is_full_res: bool,
-    ) -> CachedImageThumb {
-        let ready = crate::image_decode::decode_gpu_bounded_png_off_thread(
+    ) -> Option<CachedImageThumb> {
+        let ready = crate::image_decode::decode_static_texture(
             raw_bytes,
             fallback_w,
             fallback_h,
             max_edge,
             is_full_res,
             self.desktop.as_ref(),
-        );
+        )?;
         if ready.needs_deferred_trim {
             self.mark_deferred_allocator_trim();
         }
-        ready.entry
+        Some(ready.entry)
     }
 
     /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache, immediately
@@ -640,7 +640,8 @@ impl ImageRegistry {
             .thumb_ref
             .as_deref()
             .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())?;
-        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
+        let entry =
+            self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false)?;
         self.insert_image_cache(summary.id, entry.clone());
         Some(entry)
     }
@@ -666,7 +667,8 @@ impl ImageRegistry {
             .thumb_ref
             .as_deref()
             .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())?;
-        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
+        let entry =
+            self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false)?;
         self.insert_image_cache(id, entry.clone());
         Some(entry)
     }
@@ -713,7 +715,7 @@ impl ImageRegistry {
             orig_h,
             max_edge,
             resolved.is_full_res,
-        );
+        )?;
         if entry.is_full_res {
             self.insert_full_image_cache(id, entry.clone());
         }

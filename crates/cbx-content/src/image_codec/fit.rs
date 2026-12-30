@@ -51,10 +51,10 @@ pub fn decode_preview_image(
     {
         return None;
     }
-    super::decode_image_to_bgra_for_gpu(bytes, edge)
+    super::decode_frame(bytes, edge)
 }
 
-enum PngStreamOutcome {
+pub(super) enum PngStreamOutcome {
     Decoded(BoundedBgraImage),
     Fallback,
     Rejected,
@@ -72,7 +72,17 @@ fn decode_fit_png(
     }
 }
 
-fn decode_fit_png_outcome(
+fn bgra_pixel(p: &[u8]) -> Option<[u8; 4]> {
+    Some(match p {
+        [r, g, b, a] => [*b, *g, *r, *a],
+        [r, g, b] => [*b, *g, *r, 255],
+        [v, a] => [*v, *v, *v, *a],
+        [v] => [*v, *v, *v, 255],
+        _ => return None,
+    })
+}
+
+pub(super) fn decode_fit_png_outcome(
     bytes: &[u8],
     edge: u32,
     cancelled: &impl Fn() -> bool,
@@ -108,7 +118,11 @@ fn decode_fit_png_outcome(
     }
     let channels = color.samples();
     let mut bgra = Vec::with_capacity((dw * dh * 4) as usize);
-    let mut sums = vec![[0u64; 4]; dw as usize];
+    let mut sums = if (w, h) == (dw, dh) {
+        Vec::new()
+    } else {
+        vec![[0u64; 4]; dw as usize]
+    };
     let area = u64::from(w) * u64::from(h);
     // Work in integer subpixels. A source pixel spans at most two cells per axis.
     for y in 0..h {
@@ -122,17 +136,22 @@ fn decode_fit_png_outcome(
         if data.len() != w as usize * channels {
             return PngStreamOutcome::Rejected;
         }
+        if (w, h) == (dw, dh) {
+            for pixel in data.chunks_exact(channels) {
+                let Some(value) = bgra_pixel(pixel) else {
+                    return PngStreamOutcome::Rejected;
+                };
+                bgra.extend_from_slice(&value);
+            }
+            continue;
+        }
         let bottom = (y + 1) * dh;
         for dy in y * dh / h..=(bottom - 1) / h {
             let boundary = (dy + 1) * h;
             let wy = bottom.min(boundary) - (y * dh).max(dy * h);
             for (x, p) in data.chunks_exact(channels).enumerate() {
-                let [b, g, r, a] = match p {
-                    [r, g, b, a] => [*b, *g, *r, *a],
-                    [r, g, b] => [*b, *g, *r, 255],
-                    [v, a] => [*v, *v, *v, *a],
-                    [v] => [*v, *v, *v, 255],
-                    _ => return PngStreamOutcome::Rejected,
+                let Some([b, g, r, a]) = bgra_pixel(p) else {
+                    return PngStreamOutcome::Rejected;
                 };
                 let left = x as u32 * dw;
                 let right = left + dw;
@@ -212,6 +231,12 @@ mod tests {
             let fit = decode_fit_png(&data, 2, || false).unwrap();
             assert_eq!(fit.bgra, [170, 170, 170, 255].repeat(2));
         }
+    }
+    #[test]
+    fn native_size_preserves_transparent_rgb_without_filtering() {
+        let data = png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 0]);
+        let pixels = super::super::decode_image_to_bgra_for_gpu(&data, 256).unwrap();
+        assert_eq!(pixels.bgra, [0, 0, 255, 255, 255, 0, 0, 0]);
     }
     #[test]
     fn transparent_pixels_do_not_bleed_into_edges() {

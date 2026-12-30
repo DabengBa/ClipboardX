@@ -1,5 +1,5 @@
 //! Untrusted preview image bounds.
-use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
+use cbx_content::decode_image_to_bgra_for_gpu;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 
@@ -15,5 +15,5 @@ fn counterexample_image_decode_rejects_dimensions_above_limit() {
             .is_ok()
     );
     assert!(decode_image_to_bgra_for_gpu(&png, 256).is_none());
-    assert!(downscale_image_for_gpu_budget(&png, 256).is_none());
+    assert!(cbx_content::image_codec::decode_preview_image(&png, 768, || false).is_none());
 }
