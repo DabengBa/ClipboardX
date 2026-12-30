@@ -637,7 +637,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let (target_width, target_height) = target_size;
-        self.geom_gen = self.geom_gen.wrapping_add(1);
+        self.geom_gen = Self::next_geometry_generation();
         let geom_token = self.geom_gen;
         self.pending_stage_transition = true;
         self.locked_shell_rect = Some((morph.to_x, morph.to_y, target_width, target_height));

@@ -218,7 +218,7 @@ impl AppWorkspaceView {
             drag_velocity: DragVelocityTracker::new(),
             window_geom_task: None,
             hover_open_task: None,
-            geom_gen: 0,
+            geom_gen: Self::next_geometry_generation(),
             render_count: 0,
             pending_stage_transition: false,
             capsule_placement_in_flight: None,
@@ -519,9 +519,16 @@ impl AppWorkspaceView {
             .unwrap_or(false)
     }
 
+    // Queued callbacks can outlive their window, so generations must span workspaces.
+    pub(super) fn next_geometry_generation() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Cancels any in-flight async geometry, morph, or hover tasks and returns a fresh generation token.
     pub(super) fn cancel_pending_geometry(&mut self) -> u64 {
-        self.geom_gen = self.geom_gen.wrapping_add(1);
+        self.geom_gen = Self::next_geometry_generation();
         self.window_geom_task = None;
         self.hover_open_task = None;
         self.pending_stage_transition = false;

@@ -93,6 +93,7 @@ impl AppWorkspaceView {
         if summon {
             // The window never left the screen: bind summon and immediate visibility atomically.
             (self.on_action)(ShellAction::ExpandSummonImmediate(
+                self.geom_gen,
                 self.panel_policy
                     .summon(self.page == ActivePage::Settings, from_hover),
             ));

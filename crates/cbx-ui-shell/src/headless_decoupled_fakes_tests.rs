@@ -673,6 +673,22 @@ fn queued_input_from_previous_summon_cannot_mutate_reused_panel(cx: &mut TestApp
             assert!(shell.action_tx.send(current).is_ok());
             shell.drain_pending_actions(cx);
             assert_eq!(shell.input.phase(), expected);
+            if composing {
+                for delayed in [
+                    ShellAction::Panel(
+                        Arc::downgrade(&lifetime),
+                        a,
+                        PanelRequest::ImeComposition(false),
+                    ),
+                    ShellAction::HideInput(a),
+                    ShellAction::OwnFocusChanged(a, false),
+                ] {
+                    assert!(shell.action_tx.send(delayed).is_ok());
+                }
+                shell.drain_pending_actions(cx);
+                assert_eq!(shell.input.phase(), expected);
+                assert_eq!(fake.trace.foreground_restores.get(), 1);
+            }
         }
     });
 }
@@ -1070,5 +1086,64 @@ fn old_focus_receipts_cannot_consume_another_sessions_editor_request(cx: &mut Te
         shell.on_own_focus_changed(current, false, cx);
         shell.on_activation_settled(current, cx);
         assert!(take_active_input_promotion_request());
+    });
+}
+
+#[gpui_kit::test]
+fn capsule_callbacks_belong_to_the_live_window_and_geometry(cx: &mut TestAppContext) {
+    use crate::ShellAction;
+    use cbx_shell_fsm::SummonKind;
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (_, _, ports) = build_fake_bundles(Vec::new());
+    let open = |cx: &mut TestAppContext| {
+        let slot = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&slot);
+        let workspace = ports.workspace.clone();
+        let platform = Arc::clone(&ports.platform);
+        let handle = cx.open_window(size(px(796.0), px(540.0)), move |window, cx| {
+            let view = cx.new(|cx| {
+                AppWorkspaceView::new_standalone_with_ports(workspace, platform, window, cx)
+            });
+            *capture.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted workspace");
+        (handle, view)
+    };
+    let (_, previous) = open(cx);
+    let (handle, current) = open(cx);
+    cx.update(|cx| {
+        let controller = ShellController::build_with_ports(ports, cx);
+        let mut shell = controller.borrow_mut();
+        let stale = previous.update(cx, |ws, _| ws.cancel_pending_geometry());
+        let live = current.update(cx, |ws, _| ws.cancel_pending_geometry());
+        assert_ne!(stale, live);
+        shell.active_window = Some((handle.into(), current.clone()));
+        let session = shell.input.current_session();
+        let send = |shell: &mut ShellController, action, cx: &mut gpui_kit::App| {
+            assert!(shell.action_tx.send(action).is_ok());
+            shell.drain_pending_actions(cx);
+        };
+        let start = |geom_token| ShellAction::CapsuleExpandStarted {
+            summon_kind: None,
+            geom_token,
+        };
+        send(&mut shell, start(live), cx);
+        for action in [
+            ShellAction::CapsuleExpandShown(stale),
+            start(stale),
+            ShellAction::ExpandSummonImmediate(stale, SummonKind::Active),
+            ShellAction::CapsuleExpandFull(stale),
+        ] {
+            send(&mut shell, action, cx);
+            assert_eq!(shell.pending_capsule_expand, Some((live, session)));
+            assert_eq!(shell.input.current_session(), session);
+        }
+        send(&mut shell, ShellAction::CapsuleExpandShown(live), cx);
+        assert_eq!(shell.pending_capsule_expand, None);
+        current.update(cx, |ws, _| ws.cancel_pending_geometry());
+        send(&mut shell, start(live), cx);
+        assert_eq!(shell.pending_capsule_expand, None);
     });
 }

@@ -137,7 +137,7 @@ pub(crate) struct HotkeyReleaseWatchBinding {
 pub(crate) enum ShellAction {
     Panel(std::sync::Weak<()>, cbx_shell_fsm::SessionId, PanelRequest),
     AfterPaste(std::sync::Weak<()>, PasteHandoff),
-    CapsuleExpandFull,
+    CapsuleExpandFull(u64),
     WakeStandby,
     ContextPopupAction(u64, cbx_ui_history::ContextMenuAction),
     ContextPopupCardResized(u64, cbx_shell_fsm::HoverCardRect),
@@ -146,7 +146,7 @@ pub(crate) enum ShellAction {
     TrayMenuDismissed(u64),
     ColorLoupeFinished(crate::color_loupe::ColorLoupeOutcome),
     /// The view expanded the panel immediately from a still-visible collapsing morph.
-    ExpandSummonImmediate(cbx_shell_fsm::SummonKind),
+    ExpandSummonImmediate(u64, cbx_shell_fsm::SummonKind),
     /// The view started an asynchronous expand from capsule standby with geometry generation `geom_token`.
     CapsuleExpandStarted {
         summon_kind: Option<cbx_shell_fsm::SummonKind>,
@@ -461,6 +461,19 @@ impl ShellController {
 
         while let Ok(act) = self.action_rx.try_recv() {
             match &act {
+                ShellAction::CapsuleExpandFull(token)
+                | ShellAction::ExpandSummonImmediate(token, _)
+                | ShellAction::CapsuleExpandStarted {
+                    geom_token: token, ..
+                }
+                | ShellAction::CapsuleExpandShown(token)
+                    if !self
+                        .active_window
+                        .as_ref()
+                        .is_some_and(|(_, view)| view.read(cx).geom_gen == *token) =>
+                {
+                    continue;
+                }
                 ShellAction::TrayMenuCommand(generation, _)
                 | ShellAction::TrayMenuDismissed(generation)
                     if *generation != self.tray_menu_gen.get() =>
@@ -616,7 +629,7 @@ impl ShellController {
                 ShellAction::ColorLoupeFinished(outcome) => {
                     self.handle_color_loupe_finished(outcome, cx);
                 }
-                ShellAction::CapsuleExpandFull => {
+                ShellAction::CapsuleExpandFull(_) => {
                     self.close_hover_preview(cx);
                     self.show_panel(cx);
                 }
@@ -625,7 +638,7 @@ impl ShellController {
                         self.quiet_idle_since = None;
                     }
                 }
-                ShellAction::ExpandSummonImmediate(kind) => {
+                ShellAction::ExpandSummonImmediate(_, kind) => {
                     self.pending_capsule_expand = None;
                     self.queue_focus(FocusInput::PanelExpanded);
                     self.summon_input(kind, cx);

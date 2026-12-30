@@ -368,6 +368,7 @@ impl AppWorkspaceView {
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
+                let generation = self.geom_gen;
                 let queue_snap = self.ports.paste().paste_queue_snapshot();
                 render_idle_mini_capsule(
                     self.capsule_placement.is_horizontal(),
@@ -376,7 +377,7 @@ impl AppWorkspaceView {
                     motion.capsule_pulse_strength,
                     queue_snap,
                     &palette,
-                    Rc::new(move || act(ShellAction::CapsuleExpandFull)),
+                    Rc::new(move || act(ShellAction::CapsuleExpandFull(generation))),
                 )
             }
             FloatingStage::FullPanel => {
@@ -447,6 +448,7 @@ impl AppWorkspaceView {
                 };
                 if motion.capsule_glass_blend > 0.01 {
                     let act = Rc::clone(&self.on_action);
+                    let generation = self.geom_gen;
                     let queue_snap = self.ports.paste().paste_queue_snapshot();
                     let capsule_overlay = render_idle_mini_capsule(
                         self.capsule_placement.is_horizontal(),
@@ -455,7 +457,7 @@ impl AppWorkspaceView {
                         0.0,
                         queue_snap,
                         &palette,
-                        Rc::new(move || act(ShellAction::CapsuleExpandFull)),
+                        Rc::new(move || act(ShellAction::CapsuleExpandFull(generation))),
                     );
                     div()
                         .relative()
