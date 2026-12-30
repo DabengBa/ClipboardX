@@ -1493,6 +1493,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    pointer_exited: bool,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2697,6 +2698,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pointer_exited: false,
             modifiers,
             capslock,
             scale_factor,
@@ -4455,7 +4457,8 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        // A repaint after native exit must not resurrect hover from the last in-window point.
+        self.mouse_hit_test = self.pointer_hit_test(&self.next_frame);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6895,8 +6898,19 @@ impl Window {
         });
     }
 
+    fn pointer_hit_test(&self, frame: &Frame) -> HitTest {
+        if self.pointer_exited {
+            HitTest::default()
+        } else {
+            frame.hit_test(self.mouse_position)
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        if !event.is::<crate::MousePressureEvent>() && !event.is::<FileDropEvent>() {
+            self.pointer_exited = event.is::<crate::MouseExitEvent>();
+        }
+        self.mouse_hit_test = self.pointer_hit_test(&self.rendered_frame);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {

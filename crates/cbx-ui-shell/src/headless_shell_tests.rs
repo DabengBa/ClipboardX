@@ -354,6 +354,22 @@ fn counterexample_main_exit_rechecks_preview_without_a_final_mouse_move(cx: &mut
     });
     redraw_headless(&mut vcx);
     assert_eq!(exits.get(), before + 1);
+    vcx.simulate_event(MouseExitEvent {
+        position: point(px(150.0), px(210.0)),
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(exits.get(), before + 1);
+    vcx.simulate_mouse_move(point(px(150.0), px(210.0)), None, Modifiers::none());
+    redraw_headless(&mut vcx);
+    vcx.simulate_event(MouseExitEvent {
+        position: point(px(-80.0), px(480.0)),
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(exits.get(), before + 2);
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
