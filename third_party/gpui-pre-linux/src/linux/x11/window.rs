@@ -317,6 +317,7 @@ impl X11WindowState {
 
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
+    activate_on_map: bool,
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
@@ -966,6 +967,7 @@ impl X11Window {
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
+            activate_on_map: params.show && params.focus && params.kind == WindowKind::Floating,
             state: Rc::new(RefCell::new(X11WindowState::new(
                 handle,
                 client,
@@ -1687,6 +1689,10 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
+        // Request focus through the window manager before building the first view.
+        if self.0.activate_on_map {
+            self.activate();
+        }
         Ok(())
     }
 

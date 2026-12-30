@@ -30,65 +30,18 @@ use crate::cas_audit_directory::{
 };
 #[path = "cas_audit_metrics.rs"]
 mod cas_audit_metrics;
+#[path = "cas_audit_references.rs"]
+mod cas_audit_references;
 use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::HistoryStore;
 use crate::pending_blob_gc::StorageFaultStage;
 use cas_audit_metrics::{AuditMetrics, SliceLocks};
+use cas_audit_references::{FixedRefBloomFilter, ReferenceKey};
 
 const DEFAULT_AUDIT_PENDING_GRACE: Duration = Duration::from_secs(600);
 const SLICE_TIME_RESERVE: Duration = Duration::from_millis(5);
-const REF_BLOOM_WORDS: usize = 8_192; // Fixed 64 KiB bitset (524,288 bits) independent of DB row count.
-const REF_BLOOM_BITS: usize = REF_BLOOM_WORDS * 64;
 const REF_ROW_BASE_BYTES: u64 = 16;
-
-/// Fixed-size O(1) memory Bloom filter accelerating live-reference checks without retaining an
-/// unbounded in-memory `HashSet<String>` across 100k+ reference rows.
-///
-/// False negatives are impossible for hashes inserted during the completed cursor scan; rare false
-/// positives are resolved deterministically against the indexed `GC_BLOB_REFERENCED_EXISTS_SQL`.
-struct FixedRefBloomFilter {
-    words: Box<[u64; REF_BLOOM_WORDS]>,
-}
-
-impl FixedRefBloomFilter {
-    fn new() -> Self {
-        Self {
-            words: Box::new([0u64; REF_BLOOM_WORDS]),
-        }
-    }
-
-    fn hashes(key: &str) -> [usize; 3] {
-        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-        for &b in key.as_bytes() {
-            let lb = b.to_ascii_lowercase() as u64;
-            h1 ^= lb;
-            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 = h2
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .wrapping_add(lb ^ 0x55);
-        }
-        let h3 = h1.wrapping_add(h2.rotate_left(17));
-        [
-            (h1 as usize) % REF_BLOOM_BITS,
-            (h2 as usize) % REF_BLOOM_BITS,
-            (h3 as usize) % REF_BLOOM_BITS,
-        ]
-    }
-
-    fn insert(&mut self, key: &str) {
-        for bit in Self::hashes(key) {
-            self.words[bit >> 6] |= 1u64 << (bit & 63);
-        }
-    }
-
-    fn might_contain(&self, key: &str) -> bool {
-        Self::hashes(key)
-            .into_iter()
-            .all(|bit| (self.words[bit >> 6] & (1u64 << (bit & 63))) != 0)
-    }
-}
 
 /// Stable primary-key cursor state across paginated `clip_items` and `item_formats` reference scans.
 #[derive(Debug, Default, Clone, Copy)]
@@ -766,7 +719,7 @@ impl SegmentedCasAuditJob {
             };
             let limit = (max_entries - *slice_entries).min(BATCH);
             let mut byte_limit_reached = false;
-            let mut batch: [Option<String>; BATCH] = std::array::from_fn(|_| None);
+            let mut batch: [Option<ReferenceKey>; BATCH] = std::array::from_fn(|_| None);
             {
                 let Some(conn) = locks.measure(|| self.store.try_lock_conn())? else {
                     break;
@@ -816,14 +769,14 @@ impl SegmentedCasAuditJob {
                         byte_limit_reached = true;
                         break;
                     }
-                    *slot = hash.map(str::to_owned);
+                    *slot = hash.filter(|s| !s.is_empty()).map(ReferenceKey::capture);
                     *cursor = id;
                     self.ref_cursor.scanned_rows_total += 1;
                     *slice_entries += 1;
                     *slice_bytes += bytes;
                 }
             }
-            for hash in batch.iter().flatten().filter(|hash| !hash.is_empty()) {
+            for hash in batch.iter().flatten() {
                 self.ref_bloom.insert(hash);
                 self.ref_cursor.non_empty_refs_seen += 1;
             }
