@@ -1,12 +1,13 @@
 """Exercise release collection with synthetic, platform-specific assets."""
 
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
 from collect_release import collect
-from verify_desktop_zip import MAC_ENTRY, WIN_ENTRY, verify_package
+from verify_desktop_zip import MAC_ENTRY, MAC_ICON, MAC_INFO, MAC_SIGNATURE, WIN_ENTRY, verify_package
 
 
 def executable(mac, arm):
@@ -23,12 +24,33 @@ def executable(mac, arm):
     return bytes(data)
 
 
-def write_zip(path, arm):
+TAG = "v1.2.3"
+INFO = {
+    "CFBundleIdentifier": "dev.clipboardx.app",
+    "CFBundleExecutable": "ClipboardX",
+    "CFBundleShortVersionString": "1.2.3",
+    "CFBundleVersion": "1.2.3",
+    "CFBundlePackageType": "APPL",
+    "CFBundleIconFile": "AppIcon",
+    "LSUIElement": True,
+    "NSHighResolutionCapable": True,
+}
+
+
+def write_zip(path, arm, *, binary=None, info=None, omit=None, mode=0o100755):
     mac = "macos" in path.name
     with ZipFile(path, "w") as archive:
-        archive.writestr(MAC_ENTRY if mac else WIN_ENTRY, executable(mac, arm))
-        if mac:
-            archive.writestr("ClipboardX.app/Contents/Info.plist", b"metadata")
+        payload = binary if binary is not None else executable(mac, arm)
+        if not mac:
+            archive.writestr(WIN_ENTRY, payload)
+            return
+        for name, data in ((MAC_ENTRY, payload), (MAC_ICON, b"icon"),
+                           (MAC_SIGNATURE, b"seal"), (MAC_INFO, info or plistlib.dumps(INFO))):
+            if name != omit:
+                member = ZipInfo(name)
+                member.create_system = 3
+                member.external_attr = (mode if name == MAC_ENTRY else 0o100644) << 16
+                archive.writestr(member, data)
 
 
 class ReleaseCollection(unittest.TestCase):
@@ -61,11 +83,11 @@ class ReleaseCollection(unittest.TestCase):
 
     def assert_rejected(self):
         with self.assertRaises(ValueError):
-            collect(self.source, self.output)
+            collect(self.source, self.output, TAG)
         self.assertFalse(self.output.exists())
 
     def test_preserves_exact_bytes(self):
-        collect(self.source, self.output)
+        collect(self.source, self.output, TAG)
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, self.expected)
 
     def test_duplicate_from_other_build(self):
@@ -94,7 +116,7 @@ class ReleaseCollection(unittest.TestCase):
         name = "clipboardx-windows-aarch64-portable.zip"
         path = self.win.with_name(name)
         write_zip(path, True)
-        collect(self.source, self.output)
+        collect(self.source, self.output, TAG)
         self.assertEqual((self.output / name).read_bytes(), path.read_bytes())
 
     def test_wrong_architecture_in_correct_build_group(self):
@@ -110,6 +132,42 @@ class ReleaseCollection(unittest.TestCase):
         self.assert_rejected()
         with ZipFile(self.mac, "w") as archive:
             archive.writestr("ClipboardX", executable(True, True))
+        self.assert_rejected()
+
+    def test_macos_requires_complete_executable_bundle(self):
+        for name in (MAC_ENTRY, MAC_INFO, MAC_ICON, MAC_SIGNATURE):
+            with self.subTest(missing=name):
+                write_zip(self.mac, True, omit=name)
+                self.assert_rejected()
+        for mode in (0o100644, 0o120777):
+            write_zip(self.mac, True, mode=mode)
+            self.assert_rejected()
+
+    def test_macos_checks_release_identity_and_ui_flags(self):
+        for key, value in INFO.items():
+            with self.subTest(field=key):
+                wrong = False if value is True else "incorrect"
+                write_zip(self.mac, True, info=plistlib.dumps({**INFO, key: wrong}))
+                self.assert_rejected()
+        write_zip(self.mac, True)
+        with self.assertRaises(ValueError):
+            collect(self.source, self.output, "v1.2.4")
+
+    def test_macos_rejects_unreadable_or_ambiguous_metadata(self):
+        duplicate = plistlib.dumps(INFO).replace(
+            b"</dict>", b"<key>CFBundleExecutable</key><string>ClipboardX</string></dict>")
+        for data in (b"bad metadata", duplicate, b"x" * ((1 << 20) + 1)):
+            write_zip(self.mac, True, info=data)
+            self.assert_rejected()
+        write_zip(self.mac, True)
+        with ZipFile(self.mac, "a") as archive:
+            archive.writestr(MAC_INFO.lower(), plistlib.dumps(INFO))
+        self.assert_rejected()
+
+    def test_macos_reads_resource_checksums_before_collecting(self):
+        data = self.mac.read_bytes()
+        self.assertEqual(data.count(b"seal"), 1)
+        self.mac.write_bytes(data.replace(b"seal", b"xxxx"))
         self.assert_rejected()
 
     def test_rejects_non_regular_and_additional_windows_payloads(self):
@@ -132,15 +190,14 @@ class ReleaseCollection(unittest.TestCase):
 
     def test_compares_complete_executable_with_build(self):
         source = self.source.parent / "app"
-        for path, entry in ((self.mac, MAC_ENTRY), (self.win, WIN_ENTRY)):
+        for path in (self.mac, self.win):
             data = executable(path == self.mac, path == self.mac) + bytes(70000)
-            with ZipFile(path, "w") as archive:
-                archive.writestr(entry, data)
+            write_zip(path, path == self.mac, binary=data)
             source.write_bytes(data)
-            verify_package(path, source)
+            verify_package(path, TAG, source)
             source.write_bytes(data[:-1] + b"x")
             with self.assertRaisesRegex(ValueError, "differs from build"):
-                verify_package(path, source)
+                verify_package(path, TAG, source)
 
 
 if __name__ == "__main__":

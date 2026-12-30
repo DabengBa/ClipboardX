@@ -7,7 +7,7 @@ from pathlib import Path
 from verify_desktop_zip import verify_package
 
 
-def inventory(source: Path) -> list[Path]:
+def inventory(source: Path, tag: str) -> list[Path]:
     packages = {
         "release-windows-x86_64": {
             "clipboardx-windows-x86_64-portable.zip",
@@ -42,14 +42,14 @@ def inventory(source: Path) -> list[Path]:
             if name in names or asset.is_symlink() or not asset.is_file() or not asset.stat().st_size:
                 raise ValueError(f"Invalid release asset: {name}")
             if asset.suffix == ".zip":
-                verify_package(asset)
+                verify_package(asset, tag)
             names.add(name)
             files.append(asset)
     return files
 
 
-def collect(source: Path, output: Path) -> None:
-    files = inventory(source)
+def collect(source: Path, output: Path, tag: str) -> None:
+    files = inventory(source, tag)
     output.mkdir()
     for asset in files:
         with asset.open("rb") as src, (output / asset.name).open("xb") as dst:
@@ -57,4 +57,4 @@ def collect(source: Path, output: Path) -> None:
 
 
 if __name__ == "__main__":
-    collect(Path(sys.argv[1]), Path(sys.argv[2]))
+    collect(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
