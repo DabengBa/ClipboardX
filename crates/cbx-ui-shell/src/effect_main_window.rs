@@ -25,6 +25,28 @@ pub(crate) struct MainWindowPlacement {
     pub(crate) restore_min_visual_size: Option<(f32, f32)>,
 }
 
+impl MainWindowPlacement {
+    /// Keep the panel floor stable on inline wake. A smaller target still needs
+    /// the capsule floor until placement and any bounds reconciliation finish.
+    fn minimum_before_move(self, inline: bool) -> (f32, f32) {
+        if inline
+            && let Some((scale, _)) = self.shadow_scale_and_radius
+            && scale.is_finite()
+            && scale >= 0.5
+            && let Some((w, h)) = self.restore_min_visual_size
+            && w.is_finite()
+            && w > 0.0
+            && h.is_finite()
+            && h > 0.0
+            && self.phys_w >= cbx_domain::WindowSpec::physical_length(w, scale)
+            && self.phys_h >= cbx_domain::WindowSpec::physical_length(h, scale)
+        {
+            return (w, h);
+        }
+        (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+    }
+}
+
 /// Evaluates which halves of a deferred main-window effect task remain current under decoupled
 /// geometry (`bounds_gen`) and focus/z-order (`focus_gen`) generation tokens.
 pub(crate) const fn evaluate_placement_task_steps(
@@ -168,9 +190,16 @@ fn apply_scheduled_placement(
     let platform = global_platform_bundle();
     let mut applied_before_show = false;
     if run_placement && let Some(spec) = placement {
+        let (min_w, min_h) = spec.minimum_before_move(
+            run_action
+                && matches!(
+                    action,
+                    Some(MainWindowShowAction::ActivateResidentInline { .. })
+                ),
+        );
         platform
             .window_frame
-            .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
+            .set_main_window_min_visual_size(min_w, min_h);
         if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
             sync_native_shadow_region_scaled(target_scale, visual_radius);
         }
@@ -245,6 +274,56 @@ fn apply_scheduled_placement(
             platform
                 .window_frame
                 .set_main_window_min_visual_size(min_w, min_h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_wake_keeps_only_a_known_minimum_that_fits_both_physical_axes() {
+        let floor = (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
+        let minimum = (400.0, 300.0);
+        let panel = MainWindowPlacement {
+            x: 0,
+            y: 0,
+            phys_w: 600,
+            phys_h: 450,
+            shadow_scale_and_radius: Some((1.5, 8.0)),
+            keep_topmost: false,
+            restore_min_visual_size: Some(minimum),
+        };
+        assert_eq!(panel.minimum_before_move(true), minimum);
+        assert_eq!(panel.minimum_before_move(false), floor);
+        for invalid in [
+            MainWindowPlacement {
+                phys_w: 599,
+                ..panel
+            },
+            MainWindowPlacement {
+                phys_h: 449,
+                ..panel
+            },
+            MainWindowPlacement {
+                restore_min_visual_size: None,
+                ..panel
+            },
+            MainWindowPlacement {
+                shadow_scale_and_radius: None,
+                ..panel
+            },
+            MainWindowPlacement {
+                shadow_scale_and_radius: Some((f32::NAN, 8.0)),
+                ..panel
+            },
+            MainWindowPlacement {
+                restore_min_visual_size: Some((0.0, 300.0)),
+                ..panel
+            },
+        ] {
+            assert_eq!(invalid.minimum_before_move(true), floor);
         }
     }
 }
