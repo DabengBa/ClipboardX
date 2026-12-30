@@ -236,6 +236,7 @@ pub struct SegmentedCasAuditJob {
     root_entries: Option<AuditDirectory>,
     current_shard: Option<OpenAuditDirectory>,
     orphan_retry: Option<OrphanRetry>,
+    detached_blob: Option<PathBuf>,
     logical_file_bytes: u64,
     max_deferred_path_bytes: u64,
     scanned_pending_entries: usize,
@@ -293,6 +294,7 @@ impl SegmentedCasAuditJob {
             root_entries: None,
             current_shard: None,
             orphan_retry: None,
+            detached_blob: None,
             logical_file_bytes: 0,
             max_deferred_path_bytes: 0,
             scanned_pending_entries: 0,
@@ -497,6 +499,7 @@ impl SegmentedCasAuditJob {
         self.pending_identity = None;
         self.root_entries = None;
         self.current_shard = None;
+        self.detached_blob = None;
         self.orphan_retry = None;
         self.stage = AuditStage::Done;
     }
@@ -579,7 +582,27 @@ impl SegmentedCasAuditJob {
             if !shard.is_unchanged(&self.blobs_canon) {
                 self.report.skipped_redirected_entries += 1;
                 self.orphan_retry = None;
+                self.detached_blob = None;
                 return Some(false);
+            }
+            if let Some(detached) = self.detached_blob.take() {
+                // Finish a committed removal without retaining either foreground lock.
+                *slice_bytes += directory_path_bytes(&detached);
+                self.slice_candidates = 1;
+                let started = Instant::now();
+                match verify_real_child_file(&detached, &shard.canon) {
+                    Ok(_) => match fs::remove_file(&detached) {
+                        Ok(()) => self.report.removed_orphan_blobs += 1,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => self.report.io_errors += 1,
+                    },
+                    Err(PathOwnershipError::NotFound) => {}
+                    Err(PathOwnershipError::IoError) => self.report.io_errors += 1,
+                    Err(_) => self.report.skipped_redirected_entries += 1,
+                }
+                self.metrics.record_candidate_unlink(started.elapsed());
+                self.current_shard = Some(shard);
+                return Some(true);
             }
             if let Some(retry) = self.orphan_retry.take() {
                 // A retry begins a new slice and revalidates the candidate under a fresh lease.
@@ -1129,6 +1152,13 @@ impl SegmentedCasAuditJob {
             return true;
         }
 
+        // Reuse the shard temp grammar so interrupted removals are swept on restart.
+        let detached = cbx_config::unique_temp_path(path, "orphan");
+        let cost = directory_path_bytes(&detached);
+        if cost > self.budget.max_bytes_per_slice {
+            self.report.skipped_unknown_entries += 1;
+            return false;
+        }
         let lock_t0 = Instant::now();
         let allowance = cas_audit_metrics::recheck_allowance(
             self.budget
@@ -1205,7 +1235,7 @@ impl SegmentedCasAuditJob {
             return retry;
         }
 
-        let unlink = (|| -> Result<bool, StorageError> {
+        let detach = (|| -> Result<bool, StorageError> {
             let Some(conn) = locks.measure(|| self.store.try_lock_conn())? else {
                 return Ok(true);
             };
@@ -1228,18 +1258,26 @@ impl SegmentedCasAuditJob {
             if out_of_time() {
                 return Ok(true);
             }
-            let unlink_started = Instant::now();
-            match fs::remove_file(path) {
-                Ok(()) => self.report.removed_orphan_blobs += 1,
+            // Never replace an earlier process's temporary file after PID reuse.
+            if !matches!(fs::symlink_metadata(&detached), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(true);
+            }
+            if out_of_time() || self.cancel.is_cancelled() {
+                return Ok(true);
+            }
+            match fs::rename(path, &detached) {
+                Ok(()) => {
+                    self.max_deferred_path_bytes = self.max_deferred_path_bytes.max(cost);
+                    self.detached_blob = Some(detached);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => self.report.io_errors += 1,
             }
-            self.metrics
-                .record_candidate_unlink(unlink_started.elapsed());
             Ok(false)
         })();
         drop(shard_ex_lease);
-        match unlink {
+        match detach {
             Ok(retry) => retry,
             Err(_) => {
                 self.report.io_errors += 1;

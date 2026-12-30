@@ -107,12 +107,16 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
         fs::write(pending_dir.join(format!("ba{i:062x}.pending")), b"1")?;
         fs::write(shard_dir.join(format!("bc{i:062x}.blob")), b"1")?;
     }
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     if count == 17 {
+        let calls = Arc::clone(&attempts);
         let delay_once = AtomicBool::new(true);
         store.set_fault_hook(Some(Arc::new(move |stage| {
-            if stage == StorageFaultStage::BeforeGcUnlink
-                && delay_once.swap(false, Ordering::AcqRel)
-            {
+            if stage != StorageFaultStage::BeforeGcUnlink {
+                return Ok(());
+            }
+            calls.fetch_add(1, Ordering::Relaxed);
+            if delay_once.swap(false, Ordering::AcqRel) {
                 // Bound the timer coalescing interval while still charging the entire
                 // wall-clock stall to this slice, including any scheduler overshoot.
                 let start = Instant::now();
@@ -180,6 +184,7 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert!(report.max_lock_hold_ms <= 20);
     if count == 17 {
         assert!(report.max_candidate_prepare_ms >= 25);
+        assert!(attempts.load(Ordering::Relaxed) > count);
         assert!(
             report.max_deferred_path_bytes > 0,
             "the over-budget unlink must retry in another slice"
@@ -870,4 +875,82 @@ fn shorter_slice_than_lock_limit_still_reclaims_an_aged_orphan() -> TestResult {
         }
     }
     Err("orphan reclamation did not converge".into())
+}
+
+#[test]
+fn detached_orphan_cleanup_preserves_same_hash_republication() -> TestResult {
+    exercise_detached_orphan(false)
+}
+
+#[test]
+fn interrupted_orphan_cleanup_recovers_only_the_detached_file() -> TestResult {
+    exercise_detached_orphan(true)
+}
+
+fn exercise_detached_orphan(restart: bool) -> TestResult {
+    let dir = TempDirGuard::new(if restart {
+        "restart_detach"
+    } else {
+        "replace_detach"
+    })?;
+    let root = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &root)?;
+    let blobs = Arc::new(BlobStore::new(root.clone())?);
+    let db = dir.path().join("history.db");
+    let payload = b"same hash after audit";
+    let hash = cbx_storage::sha256_hex(payload);
+    let shard = root.join(&hash[..2]);
+    fs::create_dir_all(&shard)?;
+    let live = shard.join(format!("{hash}.blob"));
+    fs::write(&live, payload)?;
+    let open = || -> Result<_, cbx_domain::StorageError> {
+        let store = HistoryStore::open(&db, blobs.clone())?;
+        Ok(SegmentedCasAuditJob::with_defaults(
+            store,
+            root.clone(),
+            canon.clone(),
+            Duration::ZERO,
+            tight_budget(),
+            CasAuditCancelHandle::new(canon.clone()),
+        ))
+    };
+    let mut job = open()?;
+    for _ in 0..128 {
+        assert!(matches!(
+            job.step_slice(),
+            CasAuditStepOutcome::Continue { .. }
+        ));
+        if !live.try_exists()? {
+            break;
+        }
+    }
+    assert!(!live.try_exists()?);
+    let temp = fs::read_dir(&shard)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(temp.len(), 1);
+    let retired = temp[0].path();
+    assert_eq!(fs::read(&retired)?, payload);
+    assert_eq!(blobs.put_bytes(payload)?, hash);
+    assert_eq!(fs::read(&live)?, payload);
+    if restart {
+        drop(job);
+        job = open()?;
+    }
+    for _ in 0..128 {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(report) => {
+                assert_eq!(report.cas_report.io_errors, 0);
+                assert_eq!(report.cas_report.removed_temp_files, usize::from(restart));
+                assert_eq!(
+                    report.cas_report.removed_orphan_blobs,
+                    usize::from(!restart)
+                );
+                assert!(!retired.try_exists()?);
+                assert_eq!(blobs.get_bytes(&hash)?, payload);
+                return Ok(());
+            }
+            other => return Err(format!("unexpected audit outcome: {other:?}").into()),
+        }
+    }
+    Err("detached cleanup did not converge".into())
 }
