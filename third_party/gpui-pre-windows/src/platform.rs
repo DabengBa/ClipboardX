@@ -55,7 +55,7 @@ impl TrackedWindow {
 }
 
 enum WindowsTextSystem {
-    WindowCapable(Arc<DirectWriteTextSystem>),
+    WindowCapable(Arc<DeferredDirectWrite>),
     Headless(Arc<gpui::NoopTextSystem>),
 }
 
@@ -69,11 +69,9 @@ pub struct WindowsPlatform {
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
-    icon: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: WindowsTextSystem,
-    drop_target_helper: Option<IDropTargetHelper>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -192,12 +190,9 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
-        // A platform that can become windowed needs the real text system from the start: the app
-        // keeps the one it's created with.
+        // GPUI retains this identity across windowing sessions.
         let text_system = if !headless {
-            WindowsTextSystem::WindowCapable(Arc::new(
-                DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?,
-            ))
+            WindowsTextSystem::WindowCapable(Arc::default())
         } else {
             WindowsTextSystem::Headless(Arc::new(gpui::NoopTextSystem::new()))
         };
@@ -262,20 +257,6 @@ impl WindowsPlatform {
         let foreground_executor = ForegroundExecutor::new(dispatcher);
         let system_notifications = SystemNotificationState::new(&foreground_executor);
 
-        let drop_target_helper: Option<IDropTargetHelper> = if !headless {
-            Some(unsafe {
-                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
-                    .context("Error creating drop target helper.")?
-            })
-        } else {
-            None
-        };
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
-        } else {
-            HICON::default()
-        };
-
         Ok(Self {
             inner,
             handle,
@@ -283,7 +264,6 @@ impl WindowsPlatform {
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
             headless,
-            icon,
             background_executor,
             foreground_executor,
             text_system,
@@ -292,7 +272,6 @@ impl WindowsPlatform {
             disable_direct_composition,
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
-            drop_target_helper,
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
         })
@@ -320,15 +299,23 @@ impl WindowsPlatform {
             .borrow()
             .clone()
             .context("cannot open windows while headless")?;
+        let WindowsTextSystem::WindowCapable(fonts) = &self.text_system else {
+            return Err(anyhow!("cannot create a window on a headless platform"));
+        };
+        fonts
+            .ensure_ready()
+            .context("Error creating DirectWriteTextSystem")?;
+        // SAFETY: The platform initialized OLE on this thread. The window owns the COM reference.
+        let drop_target_helper = unsafe {
+            CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
+                .context("Error creating drop target helper.")?
+        };
         Ok(WindowCreationInfo {
-            icon: self.icon,
+            icon: load_icon().unwrap_or_default(),
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
-            drop_target_helper: self
-                .drop_target_helper
-                .clone()
-                .context("Windows drag-and-drop helper is unavailable")?,
+            drop_target_helper,
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,

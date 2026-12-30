@@ -24,6 +24,9 @@ use windows_numerics::Vector2;
 
 use gpui::*;
 
+mod deferred;
+pub(crate) use deferred::DeferredDirectWrite;
+
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
@@ -131,7 +134,6 @@ impl DirectWriteTextSystem {
         // Windows 10 Creators Update, which consequently requires the entire
         // `DirectWriteTextSystem` to run on `win10 1703`+.
         let in_memory_loader = unsafe { factory.CreateInMemoryFontFileLoader()? };
-        unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
         let builder = unsafe { factory.CreateFontSetBuilder()? };
         let mut locale = [0u16; LOCALE_NAME_MAX_LENGTH as usize];
         unsafe { GetUserDefaultLocaleName(&mut locale) };
@@ -140,6 +142,8 @@ impl DirectWriteTextSystem {
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
+        // SAFETY: Both objects belong to this factory. The owner below unregisters on drop.
+        unsafe { factory.RegisterFontFileLoader(&in_memory_loader)? };
         let components = DirectWriteComponents {
             locale,
             factory,
