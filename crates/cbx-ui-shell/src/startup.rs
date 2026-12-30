@@ -188,10 +188,41 @@ impl ShellController {
         start_minimized: bool,
         initial_settings_tab: Option<SettingsTab>,
         cx: &mut App,
+        complete: impl FnOnce(bool) + 'static,
     ) {
         Self::spawn_wakeup_pump(controller, cx);
+        Self::start_surface(
+            controller,
+            start_minimized,
+            initial_settings_tab,
+            cx,
+            complete,
+        );
+    }
+
+    pub(crate) fn start_surface(
+        controller: &Rc<RefCell<Self>>,
+        start_minimized: bool,
+        initial_settings_tab: Option<SettingsTab>,
+        cx: &mut App,
+        complete: impl FnOnce(bool) + 'static,
+    ) {
         Self::open_initial_surface(controller, start_minimized, initial_settings_tab, cx);
-        controller.borrow_mut().drain_and_reconcile(cx);
+        let mut shell = controller.borrow_mut();
+        // A tray-only launch has no window task. All other launches need a mounted workspace.
+        let tray_only = start_minimized
+            && initial_settings_tab.is_none()
+            && effective_blur_behavior(&shell.ports.config().snapshot_config())
+                != WindowBlurBehavior::DockRightCapsule;
+        let pending = shell.main_window_opening;
+        shell.drain_and_reconcile(cx);
+        if pending {
+            shell.initial_window_result = Some(Box::new(complete));
+        } else {
+            let ready = tray_only || shell.active_window.is_some();
+            drop(shell);
+            complete(ready);
+        }
     }
 
     /// Test helper creating a controller from a concrete runtime via the startup projection.
@@ -215,6 +246,7 @@ impl ShellController {
             main_native_handle: None,
             main_window_hidden: false,
             main_window_opening: false,
+            initial_window_result: None,
             pending_open_target: (None, None),
             pending_open_standby: false,
             tray_menu_window: None,
@@ -552,9 +584,8 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         }
     };
 
-    let recovery_notice = startup_guard.take_recovery_notice();
-    let startup_guard = std::rc::Rc::new(std::cell::RefCell::new(Some(startup_guard)));
-    let startup_guard_for_run = std::rc::Rc::clone(&startup_guard);
+    let startup_guard = Rc::new(RefCell::new(startup_guard));
+    let startup_guard_for_run = Rc::downgrade(&startup_guard);
     let runtime_for_shutdown = std::rc::Rc::clone(&runtime);
 
     tracing::info!(
@@ -589,10 +620,23 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         runtime.emit_startup_migration_toast_if_any();
         let controller =
             ShellController::build_with_ports(project_runtime_to_shell_ports(runtime), cx);
-        ShellController::start(&controller, start_minimized, initial_settings_tab, cx);
-        if let Some(guard) = startup_guard_for_run.borrow_mut().as_mut() {
-            launch::confirm_startup(guard, &platform.system, recovery_notice);
-        }
+        ShellController::start(
+            &controller,
+            start_minimized,
+            initial_settings_tab,
+            cx,
+            move |ready| {
+                if let Some(owner) = startup_guard_for_run.upgrade() {
+                    let mut guard = owner.borrow_mut();
+                    if ready {
+                        let recovery_notice = guard.take_recovery_notice();
+                        launch::confirm_startup(&mut guard, &platform.system, recovery_notice);
+                    } else {
+                        guard.mark_startup_failed("initial window could not be opened");
+                    }
+                }
+            },
+        );
     });
 
     // Stop background workers and the single-writer engine BEFORE releasing the update session

@@ -564,7 +564,8 @@ impl ShellController {
                 let should_standby = shell.pending_open_standby;
                 shell.pending_open_standby = false;
 
-                match (opened, built_view) {
+                let complete = shell.initial_window_result.take();
+                let ready = match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
                         let any_handle: AnyWindowHandle = handle.into();
                         shell.settle_opened_window(
@@ -578,32 +579,35 @@ impl ShellController {
                             },
                             &opened_env,
                             cx,
-                        );
+                        )
                     }
                     (Err(err), _) => {
-                        if let Some(h) = opened_native {
-                            opened_env
-                                .platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::Main, Some(h));
-                        }
-                        let session = shell.input.current_session();
-                        shell.run_input(InputEvent::ShowFailed { session }, cx);
                         tracing::error!(error = %err, "failed to open ClipboardX floating panel");
+                        false
                     }
-                    (Ok(_), None) => {
-                        if let Some(h) = opened_native {
-                            opened_env
-                                .platform
-                                .window_frame
-                                .unbind_window_role(WindowRole::Main, Some(h));
-                        }
-                        let session = shell.input.current_session();
-                        shell.run_input(InputEvent::ShowFailed { session }, cx);
+                    (Ok(handle), None) => {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| window.remove_window());
                         tracing::error!(
                             "floating panel opened without constructing workspace view"
                         );
+                        false
                     }
+                };
+                if !ready {
+                    if let Some(h) = opened_native {
+                        opened_env
+                            .platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::Main, Some(h));
+                    }
+                    shell.main_native_handle = None;
+                    let session = shell.input.current_session();
+                    shell.run_input(InputEvent::ShowFailed { session }, cx);
+                }
+                drop(shell);
+                if let Some(complete) = complete {
+                    complete(ready);
                 }
             });
         })
@@ -611,7 +615,12 @@ impl ShellController {
     }
 
     /// Binds the freshly opened window, applies deferred settings focus, and schedules placement.
-    fn settle_opened_window(&mut self, opened: OpenedWindow, env: &OpenedWindowEnv, cx: &mut App) {
+    fn settle_opened_window(
+        &mut self,
+        opened: OpenedWindow,
+        env: &OpenedWindowEnv,
+        cx: &mut App,
+    ) -> bool {
         let OpenedWindow {
             handle: any_handle,
             view,
@@ -638,7 +647,7 @@ impl ShellController {
             .set_main_window_no_activate_click(settled_passive_key_hook);
         let settled_epoch = self.passive_epoch;
         let mut scale = 1.0_f32;
-        let _ = any_handle.update(cx, |_, window, cx| {
+        if let Err(err) = any_handle.update(cx, |_, window, cx| {
             scale = window.scale_factor().max(0.5);
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             if should_standby {
@@ -659,7 +668,10 @@ impl ShellController {
                     ws.update_history(cx, |h, cx| h.focus_panel_host(window, cx));
                 });
             }
-        });
+        }) {
+            tracing::error!(error = %err, "initial workspace could not be mounted");
+            return false;
+        }
         self.active_window = Some((any_handle, view));
         self.main_window_hidden = false;
 
@@ -669,7 +681,7 @@ impl ShellController {
             } else {
                 self.hide_panel(cx);
             }
-            return;
+            return true;
         }
 
         let effective_w = if latest_settings.is_some() || !latest_cfg.window.is_compact_mode {
@@ -723,6 +735,7 @@ impl ShellController {
         self.note_panel_opened(caps, settled_passive_key_hook, settled_focus_mode);
         self.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
         self.ports.control.trigger_mark_shown();
+        true
     }
 }
 

@@ -199,6 +199,7 @@ pub struct ShellController {
     pub(crate) main_native_handle: Option<NativeWindowHandle>,
     pub(crate) main_window_hidden: bool,
     pub(crate) main_window_opening: bool,
+    initial_window_result: Option<Box<dyn FnOnce(bool)>>,
     pending_open_target: (Option<SettingsOpenTarget>, Option<(i32, i32)>),
     pub(crate) pending_open_standby: bool,
     pub(crate) tray_menu_window: Option<(AnyWindowHandle, Instant)>,

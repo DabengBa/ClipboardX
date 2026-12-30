@@ -385,3 +385,50 @@ fn counterexample_main_exit_rechecks_preview_without_a_final_mouse_move(cx: &mut
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
+
+#[gpui_kit::test]
+fn startup_confirmation_waits_for_workspace_and_never_confirms_failed_open(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("initial_surface_receipt");
+    let runtime = build_test_runtime(&dir).expect("isolated runtime");
+    runtime
+        .config()
+        .update_config(|c| c.portable.blur_behavior = WindowBlurBehavior::AutoHide);
+    cx.update(gpui_kit::init);
+    for (minimized, reject) in [(true, false), (false, true), (false, false)] {
+        let ctrl = cx.update(|cx| ShellController::build(Rc::clone(&runtime), cx));
+        let receipts = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&receipts);
+        cx.update(|cx| {
+            if reject {
+                cx.set_global(crate::window_session::RejectNextOpen);
+            }
+            ShellController::start_surface(&ctrl, minimized, None, cx, move |ready| {
+                sink.borrow_mut().push(ready);
+            });
+            if !minimized {
+                assert!(
+                    receipts.borrow().is_empty(),
+                    "confirmed before the window task completed"
+                );
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(*receipts.borrow(), vec![!reject]);
+        if reject {
+            cx.update(|cx| ctrl.borrow_mut().show_panel(cx));
+            cx.run_until_parked();
+            assert!(ctrl.borrow().active_window.is_some());
+            assert_eq!(*receipts.borrow(), vec![false]);
+        }
+        let window = ctrl.borrow_mut().active_window.take();
+        if let Some((handle, _)) = window {
+            cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()))
+                .expect("close test window");
+        }
+    }
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

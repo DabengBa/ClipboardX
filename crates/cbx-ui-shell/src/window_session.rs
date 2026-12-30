@@ -160,12 +160,25 @@ impl Drop for Opening {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct RejectNextOpen;
+
+#[cfg(test)]
+impl Global for RejectNextOpen {}
+
 /// Opens a production window after its platform graphics session is ready.
 pub(crate) fn open_window<V: 'static + Render>(
     cx: &mut App,
     options: WindowOptions,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> Task<gpui_kit::Result<WindowHandle<V>>> {
+    #[cfg(test)]
+    if cx.has_global::<RejectNextOpen>() {
+        cx.remove_global::<RejectNextOpen>();
+        return Task::ready(Err(
+            std::io::Error::other("synthetic window rejection").into()
+        ));
+    }
     struct ComponentsReady;
     impl Global for ComponentsReady {}
     if !cx.has_global::<ComponentsReady>() {
