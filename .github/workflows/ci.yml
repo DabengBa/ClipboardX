@@ -70,6 +70,12 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
 
 
+      - name: Verify X11 repeat classification across input method forwarding
+        if: runner.os == 'Linux'
+        run: |
+          rustc --edition 2024 --test third_party/gpui-pre-linux/src/linux/x11/key_repeat.rs -o "$RUNNER_TEMP/x11-repeat"
+          "$RUNNER_TEMP/x11-repeat"
+
       - name: Verify macOS software rendering, surface reclamation and font detection
         if: runner.os == 'macOS'
         run: cargo test --locked --profile ci -p gpui-pre-apple --lib -- software_renderer color_glyph_support_is_detected_from_tables --test-threads=1
