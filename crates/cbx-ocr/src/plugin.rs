@@ -786,23 +786,13 @@ fn send_rapidocr_json_request(
     worker.last_used = Instant::now();
     let code = resp["code"].as_i64().unwrap_or(-1);
     match code {
-        100 => {
-            let mut lines = Vec::new();
-            if let Some(items) = resp["data"].as_array() {
-                for entry in items {
-                    if let Some(t) = entry["text"].as_str() {
-                        let clean = t.trim();
-                        if !clean.is_empty() {
-                            lines.push(clean);
-                        }
-                    }
-                }
-            }
-            Ok(OcrOutput {
-                full_text: lines.join("\n"),
-                provider_id: plugin_id.to_owned(),
-            })
-        }
+        100 => Ok(OcrOutput {
+            full_text: resp["data"]
+                .as_array()
+                .map(|items| reading_order::assemble(items))
+                .unwrap_or_default(),
+            provider_id: plugin_id.to_owned(),
+        }),
         101 => Ok(OcrOutput {
             full_text: String::new(),
             provider_id: plugin_id.to_owned(),
@@ -816,6 +806,8 @@ fn send_rapidocr_json_request(
         }
     }
 }
+
+mod reading_order;
 
 #[cfg(test)]
 mod tests;
