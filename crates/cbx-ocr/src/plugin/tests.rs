@@ -114,7 +114,7 @@ fn temp_png_guard_generates_unique_paths_and_cleans_up() {
 }
 
 #[test]
-fn json_rpc_provider_reuses_warm_worker_invokes_hook_and_reclaims_idle() {
+fn json_rpc_provider_reuses_warm_worker_invokes_hook_and_reclaims_idle() -> Result<(), OcrError> {
     let dir = make_test_dir("cbx_rpc_test");
 
     #[cfg(windows)]
@@ -129,7 +129,15 @@ fn json_rpc_provider_reuses_warm_worker_invokes_hook_and_reclaims_idle() {
     #[cfg(not(windows))]
     let (exe_name, args) = {
         let script = dir.join("mock_ocr.sh");
-        let code = "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(echo \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  echo \"{\\\"id\\\":$id,\\\"result\\\":{\\\"text\\\":\\\"hello-ocr-$id\\\"}}\"\ndone\n";
+        // Extract the numeric request id without spawning a pipeline per request.
+        let code = r#"#!/bin/sh
+while IFS= read -r line; do
+  tail=${line#*'"id":'}
+  n=${tail%%[!0-9]*}
+  test -n "$n" || exit 1
+  printf '{"id":%s,"result":{"text":"hello-ocr-%s"}}\n' "$n" "$n"
+done
+"#;
         assert!(fs::write(&script, code).is_ok());
         make_executable(&script);
         ("mock_ocr.sh".to_owned(), Vec::new())
@@ -151,36 +159,30 @@ fn json_rpc_provider_reuses_warm_worker_invokes_hook_and_reclaims_idle() {
     let provider = JsonRpcOcrProvider::new(manifest, dir.clone()).with_command_configurator(
         Arc::new(move |cmd| {
             cmd.env("CBX_OCR_HOOK_ACTIVE", "1");
+            #[cfg(unix)]
+            cmd.env("PATH", "/no-external-commands");
             counter_clone.fetch_add(1, Ordering::Relaxed);
         }),
     );
     assert!(provider.is_available());
 
     let first = provider.recognize_png(b"fake-png", Some("en"));
-    assert_eq!(
-        first.as_ref().ok().map(|o| o.full_text.as_str()),
-        Some("hello-ocr-1")
-    );
+    assert_eq!(first?.full_text, "hello-ocr-1");
     assert_eq!(spawn_hook_calls.load(Ordering::Relaxed), 1);
 
     let second = provider.recognize_png(b"fake-png", None);
-    assert_eq!(
-        second.as_ref().ok().map(|o| o.full_text.as_str()),
-        Some("hello-ocr-2")
-    );
+    assert_eq!(second?.full_text, "hello-ocr-2");
     assert_eq!(spawn_hook_calls.load(Ordering::Relaxed), 1);
 
     provider.reclaim_if_idle(Duration::ZERO);
     let third = provider.recognize_png(b"fake-png", None);
     // After reclaiming idle worker, sequence restarts cleanly at id 1.
-    assert_eq!(
-        third.as_ref().ok().map(|o| o.full_text.as_str()),
-        Some("hello-ocr-1")
-    );
+    assert_eq!(third?.full_text, "hello-ocr-1");
     assert_eq!(spawn_hook_calls.load(Ordering::Relaxed), 2);
 
     drop(provider);
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[test]
