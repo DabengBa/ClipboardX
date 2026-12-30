@@ -8,15 +8,15 @@
 FROM rust:1.100.1-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
+COPY install-session-deps.sh /tmp/install-session-deps.sh
+RUN bash /tmp/install-session-deps.sh \
       pkg-config clang cmake \
       libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-      libvulkan-dev libfontconfig1-dev libssl-dev mesa-vulkan-drivers \
-      xvfb xauth x11-utils xdotool xclip dbus-x11 libglib2.0-bin \
-      weston sway xwayland wl-clipboard wtype \
+      libvulkan-dev libfontconfig1-dev libssl-dev \
+      x11-utils xclip sway xwayland wl-clipboard wtype \
       fcitx5 fcitx5-chinese-addons \
-      python3 python3-psutil procps ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+      python3-psutil procps ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /tmp/install-session-deps.sh
 RUN rustup component add clippy rustfmt
 # sway refuses to run as root; run Wayland sessions as this user (runuser -u cbx -- ...).
 RUN useradd -m -u 1000 cbx

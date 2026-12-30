@@ -1002,8 +1002,57 @@ fn platform_crates_enforce_safety_comments_xinitthreads_zero_dbus_send_and_clean
 #[test]
 fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
     let root = workspace_root();
+    let installer = "tools/linux-sandbox/install-session-deps.sh";
+    for workflow in ["ci", "platform-probe", "release"] {
+        let path = root.join(format!(".github/workflows/{workflow}.yml"));
+        let content = fs::read_to_string(path).unwrap_or_default();
+        let setup = content.find(&format!("sudo bash {installer}"));
+        let probe = content.find("tools/linux-sandbox/verify-linux-sessions.sh");
+        assert!(
+            matches!((setup, probe), (Some(before), Some(after)) if before < after),
+            "{workflow} must install the shared Linux session dependencies before verification"
+        );
+    }
+    let packages = fs::read_to_string(root.join(installer)).unwrap_or_default();
+    let install_args = packages
+        .split_once("apt-get install -y --no-install-recommends")
+        .map(|(_, args)| args.replace("\\\n", " "))
+        .unwrap_or_default();
+    let install_line = install_args.lines().next().unwrap_or_default();
+    for package in [
+        "xvfb",
+        "xauth",
+        "dbus-x11",
+        "weston",
+        "python3",
+        "xdotool",
+        "libglib2.0-bin",
+        "libxkbcommon-x11-0",
+        "libxkbcommon0",
+        "libxcb1",
+        "libwayland-client0",
+        "libxtst6",
+        "libfontconfig1",
+        "libfreetype6",
+        "x11-xkb-utils",
+        "mesa-vulkan-drivers",
+        "libgl1-mesa-dri",
+        "libx11-6",
+        "libx11-xcb1",
+    ] {
+        assert!(
+            install_line.split_whitespace().any(|word| word == package),
+            "missing Linux session dependency: {package}"
+        );
+    }
+    let image = fs::read_to_string(root.join("tools/linux-sandbox/Dockerfile")).unwrap_or_default();
+    assert!(image.contains("RUN bash /tmp/install-session-deps.sh"));
     let script_path = root.join("tools/linux-sandbox/verify-linux-sessions.sh");
     let script = fs::read_to_string(&script_path).unwrap_or_default();
+    assert!(
+        script.contains("verify-tray.py")
+            && root.join("tools/linux-sandbox/verify-tray.py").is_file()
+    );
     assert!(
         !script.is_empty(),
         "Linux dual-session verification script must exist at {:?}",
@@ -1100,9 +1149,8 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
             && release_yml.contains("CBX_HOST_LD_LIBRARY_PATH")
             && release_yml.contains("CBX_HOST_LD_LIBRARY_PATH_SET")
             && release_yml.contains("CBX_APPIMAGE_LIB_DIR")
-            && release_yml.contains("libxkbcommon-x11-0")
-            && release_yml.contains("libxkbcommon0")
-            && release_yml.contains("libxcb1"),
+            && release_yml
+                .contains("sudo bash tools/linux-sandbox/install-session-deps.sh binutils file"),
         "Linux CI, Platform Probe, and Release workflows must build in ubuntu:22.04, enforce GLIBC <= 2.35, preserve pre-AppImage host LD_LIBRARY_PATH, and install host smoke runtime libs"
     );
     assert!(
