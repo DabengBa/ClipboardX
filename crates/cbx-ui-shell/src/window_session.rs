@@ -13,7 +13,8 @@ use gpui_kit::{
     WindowHandle, WindowId, WindowOptions, WindowingRequest,
 };
 
-const NATIVE_CLOSE_RETRY_MS: [u64; 7] = [0, 16, 34, 50, 150, 250, 500];
+// Allow slow native destruction without polling during normal standby.
+const NATIVE_CLOSE_RETRY_MS: [u64; 10] = [0, 16, 34, 50, 150, 250, 500, 1000, 3000, 5000];
 
 #[derive(Clone, Copy)]
 struct TrackedWindow {
@@ -55,8 +56,12 @@ impl WindowLifecycle {
     }
 
     fn close(&mut self, id: WindowId) {
-        if let Some(window) = self.windows.get_mut(&id) {
+        if let Some(window) = self.windows.get_mut(&id)
+            && !window.closed
+        {
             window.closed = true;
+            // A later close needs its own full observation interval.
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -65,13 +70,7 @@ impl WindowLifecycle {
             if !window.closed {
                 return true;
             }
-            match is_alive(window.native) {
-                Some(alive) => alive,
-                None => {
-                    self.unknown_native_window = true;
-                    false
-                }
-            }
+            is_alive(window.native) != Some(false)
         });
     }
 
@@ -271,7 +270,7 @@ fn schedule_retirement(cx: &App, session: &Rc<WindowSession>) {
             };
             let check = cx.update(|cx| {
                 let mut lifecycle = active.lifecycle.borrow_mut();
-                if lifecycle.scheduled != Some(generation) {
+                if lifecycle.generation != generation || lifecycle.scheduled != Some(generation) {
                     return RetireCheck::Complete;
                 }
                 lifecycle.forget_native_exits(|native| active.frame.is_native_window_alive(native));
@@ -342,27 +341,53 @@ mod tests {
     }
 
     #[test]
-    fn late_native_exit_must_be_confirmed_and_unknowns_pin_only_once() {
+    fn delayed_native_exit_requires_positive_confirmation() {
         let mut lifecycle = WindowLifecycle::default();
         let closing = WindowId::from(1);
         let known = native(1);
         lifecycle.track(closing, Some(known));
         lifecycle.close(closing);
         let sweep = lifecycle.schedule(false).expect("closing-window sweep");
-        for _ in NATIVE_CLOSE_RETRY_MS {
-            lifecycle.forget_native_exits(|_| Some(true));
+        let mut elapsed = 0;
+        for delay in NATIVE_CLOSE_RETRY_MS {
+            elapsed += delay;
+            lifecycle.forget_native_exits(|_| Some(elapsed < 1500));
+            if elapsed >= 1500 {
+                break;
+            }
             assert!(!lifecycle.can_detach(sweep, false));
         }
-        lifecycle.forget_native_exits(|_| Some(false));
         assert!(lifecycle.can_detach(sweep, false));
 
         lifecycle.track(WindowId::from(2), None);
-        lifecycle.track(WindowId::from(3), Some(native(3)));
-        lifecycle.close(WindowId::from(3));
-        lifecycle.forget_native_exits(|_| None);
-        assert!(lifecycle.windows.is_empty());
         assert!(lifecycle.unknown_native_window);
         assert!(!lifecycle.can_detach(sweep, false));
+    }
+
+    #[test]
+    fn a_later_close_gets_a_fresh_sweep_and_transient_unknowns_are_rechecked() {
+        let mut lifecycle = WindowLifecycle::default();
+        let first = WindowId::from(1);
+        let second = WindowId::from(3);
+        lifecycle.track(first, Some(native(1)));
+        lifecycle.track(second, Some(native(3)));
+        lifecycle.close(first);
+        let old = lifecycle.schedule(true).expect("first close");
+        lifecycle.forget_native_exits(|_| Some(true));
+        lifecycle.close(second);
+        let latest = lifecycle.schedule(false).expect("second close");
+        assert_ne!(old, latest);
+        lifecycle.close(second);
+        assert_eq!(lifecycle.generation, latest);
+        assert!(lifecycle.schedule(false).is_none());
+        lifecycle.forget_native_exits(|handle| (handle == native(1)).then_some(false));
+        assert_eq!(lifecycle.windows.len(), 1);
+        assert!(!lifecycle.can_detach(latest, false));
+        lifecycle.forget_native_exits(|_| None);
+        assert!(!lifecycle.can_detach(latest, false));
+        lifecycle.forget_native_exits(|_| Some(false));
+        assert!(!lifecycle.can_detach(old, false));
+        assert!(lifecycle.can_detach(latest, false));
     }
 
     #[test]

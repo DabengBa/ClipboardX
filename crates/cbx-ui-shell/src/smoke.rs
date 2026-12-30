@@ -95,7 +95,7 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     let completion_in_app = Rc::clone(&completion);
     let completed_in_app = Arc::clone(&completed);
 
-    build_gpui_application().run(move |cx| {
+    build_gpui_application(false).run(move |cx| {
         init_gpui_kit_with_fonts(cx);
 
         let active_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));

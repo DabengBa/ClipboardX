@@ -26,6 +26,7 @@ pub(crate) mod options {
         CTray,
         CBoth,
         D,
+        DMinimized,
         E,
         F,
         FSearch,
@@ -54,6 +55,7 @@ pub(crate) mod options {
                 "c-tray" => Self::CTray,
                 "c-both" => Self::CBoth,
                 "d" => Self::D,
+                "d-minimized" => Self::DMinimized,
                 "e" => Self::E,
                 "f" => Self::F,
                 "f-search" => Self::FSearch,
@@ -83,6 +85,7 @@ pub(crate) mod options {
                 Self::CTray => "C-tray",
                 Self::CBoth => "C-both",
                 Self::D => "D",
+                Self::DMinimized => "D-minimized",
                 Self::E => "E",
                 Self::F => "F",
                 Self::FSearch => "F-search",
@@ -199,7 +202,7 @@ mod tests {
                 dir.clone().into_os_string(),
             ]
         };
-        for stage in ["B-storage", "B-index", "F-wake"] {
+        for stage in ["B-storage", "B-index", "D", "D-minimized", "F-wake"] {
             let parsed = Options::parse(&base(stage)).expect("isolated stage");
             assert_eq!(parsed.stage.name(), stage);
             assert!(!parsed.stage.listener());

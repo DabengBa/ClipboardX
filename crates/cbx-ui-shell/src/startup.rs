@@ -155,7 +155,8 @@ pub(crate) fn bootstrap_probe_host(
         | Stage::CListener
         | Stage::CTray
         | Stage::CBoth
-        | Stage::D => (None, None),
+        | Stage::D
+        | Stage::DMinimized => (None, None),
     };
     Ok(crate::perf_probe::ProbeHost {
         platform: Arc::clone(&runtime.platform),
@@ -451,11 +452,15 @@ pub(crate) fn should_preinit_logging_for_cli(args: &[String]) -> bool {
     })
 }
 
-pub(crate) fn build_gpui_application() -> gpui_kit::Application {
+pub(crate) fn build_gpui_application(start_minimized: bool) -> gpui_kit::Application {
     let app = gpui_kit::application()
         .with_assets(cbx_ui_primitives::AppAssets)
         .with_quit_mode(gpui_kit::QuitMode::Explicit);
-    if cbx_ui_core::platform_bridge::should_remember_window_on_launch() {
+    if cbx_ui_core::platform_bridge::should_remember_window_on_launch()
+        || (start_minimized
+            && cbx_ui_core::platform_bridge::static_capabilities()
+                .supports_windowless_graphics_session())
+    {
         app.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {
         app
@@ -595,13 +600,8 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         cbx_domain::RenderPreference::Gpu => Some(true),
     };
     let display = Arc::clone(&runtime.platform.display);
-    let application = build_gpui_application()
+    let application = build_gpui_application(start_minimized && initial_settings_tab.is_none())
         .with_renderer_preference(preference, move || display.max_monitor_scale_factor());
-    let application = if manages_graphics && start_minimized && initial_settings_tab.is_none() {
-        application.with_windowing(gpui_kit::WindowingRequest::Headless)
-    } else {
-        application
-    };
     application.run(move |cx| {
         if manages_graphics {
             crate::window_session::manage_windowless_session(

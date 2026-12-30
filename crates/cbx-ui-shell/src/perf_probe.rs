@@ -157,10 +157,11 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
     let shutdown_inside_app = Rc::clone(&shutdown_outside_app);
     runtime.shutdown = Box::new(|| {});
     let events_in_app = Rc::clone(&events);
-    let managed = options.stage == Stage::FWake
+    let minimized = matches!(options.stage, Stage::FWake | Stage::DMinimized);
+    let managed = minimized
         && cbx_ui_core::platform_bridge::static_capabilities()
             .supports_windowless_graphics_session();
-    let app = build_gpui_application();
+    let app = build_gpui_application(minimized);
     let app = match std::env::var("CBX_PERF_RENDERER").as_deref() {
         Ok("cpu") => app.with_renderer_preference(Some(false), || None),
         Ok("gpu") => app.with_renderer_preference(Some(true), || None),
@@ -169,11 +170,6 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
             app.with_renderer_preference(None, move || display.max_monitor_scale_factor())
         }
         _ => app,
-    };
-    let app = if managed {
-        app.with_windowing(gpui_kit::WindowingRequest::Headless)
-    } else {
-        app
     };
     app.run(move |cx| {
         if managed {
@@ -236,7 +232,24 @@ async fn run_gui(
     cx: &mut AsyncApp,
 ) -> ProbeResult<()> {
     events.write("gpui_ready", "")?;
-    if options.stage == Stage::D {
+    if matches!(options.stage, Stage::D | Stage::DMinimized) {
+        if options.stage == Stage::DMinimized {
+            let managed = cbx_ui_core::platform_bridge::static_capabilities()
+                .supports_windowless_graphics_session();
+            let (empty, detached) = cx.update(|cx| {
+                (
+                    cx.windows().is_empty(),
+                    cx.graphical_environment().is_none(),
+                )
+            });
+            if !empty || (managed && !detached) {
+                return Err("minimized startup unexpectedly created a window or session".into());
+            }
+            events.write(
+                "minimized",
+                &format!("managed={managed};session_detached={}", managed && detached),
+            )?;
+        }
         events.write("ready", "host=true;gpui=true;window=false")?;
         cx.background_executor().timer(options.hold).await;
         return Ok(());
