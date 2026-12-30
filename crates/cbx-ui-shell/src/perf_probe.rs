@@ -157,7 +157,10 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
     let shutdown_inside_app = Rc::clone(&shutdown_outside_app);
     runtime.shutdown = Box::new(|| {});
     let events_in_app = Rc::clone(&events);
-    let minimized = matches!(options.stage, Stage::FWake | Stage::DMinimized);
+    let minimized = matches!(
+        options.stage,
+        Stage::FWake | Stage::FCycle | Stage::DMinimized
+    );
     let managed = minimized
         && cbx_ui_core::platform_bridge::static_capabilities()
             .supports_windowless_graphics_session();

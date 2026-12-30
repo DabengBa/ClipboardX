@@ -139,6 +139,7 @@ pub(crate) fn bootstrap_probe_host(
         | Stage::F
         | Stage::FSearch
         | Stage::FWake
+        | Stage::FCycle
         | Stage::GGlyph
         | Stage::GImageBaseline
         | Stage::GImage

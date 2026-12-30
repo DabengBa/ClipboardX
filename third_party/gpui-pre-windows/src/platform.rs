@@ -1,4 +1,6 @@
 // Modified for ClipboardX: allow a windowed session without the D3D11 feature.
+mod frame_monitor;
+use frame_monitor::{FrameSession, FrameWaiter};
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
@@ -64,8 +66,8 @@ pub struct WindowsPlatform {
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
-    /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
-    vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// Dropped on detach even if the display is not refreshing.
+    vsync_session: RefCell<Option<FrameSession<anyhow::Error>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -262,7 +264,7 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
-            vsync_stop: RefCell::new(None),
+            vsync_session: RefCell::new(None),
             headless,
             background_executor,
             foreground_executor,
@@ -418,7 +420,12 @@ impl WindowsPlatform {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
+        let lifetime = Arc::new(());
+        let session = Arc::downgrade(&lifetime);
         let device_monitor = graphics.device_monitor(move |recovered| {
+            if session.strong_count() == 0 {
+                return;
+            }
             // The UI thread must finish installing this borrowed snapshot before the
             // monitor resumes. Posting the pointer instead would outlive the borrow.
             unsafe {
@@ -430,6 +437,9 @@ impl WindowsPlatform {
                 );
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
+            if session.strong_count() == 0 {
+                return;
+            }
             unsafe {
                 SendMessageW(
                     platform_window.as_raw(),
@@ -439,27 +449,23 @@ impl WindowsPlatform {
                 );
             }
         });
+        let session = FrameSession::new(lifetime, device_monitor);
+        self.begin_vsync_thread(session.waiter())?;
         *self.inner.state.graphics.borrow_mut() = Some(graphics);
-        self.begin_vsync_thread(device_monitor);
+        *self.vsync_session.borrow_mut() = Some(session);
         Ok(())
     }
 
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
-            stop.store(true, Ordering::Release);
-        }
+        self.vsync_session.borrow_mut().take();
         self.inner.state.graphics.borrow_mut().take();
         if let WindowsTextSystem::WindowCapable(fonts) = &self.text_system {
             fonts.release_layout_buffers();
         }
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let stop = Arc::new(AtomicBool::new(false));
-        *self.vsync_stop.borrow_mut() = Some(stop.clone());
+    fn begin_vsync_thread(&self, mut waiter: FrameWaiter<anyhow::Error>) -> Result<()> {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
 
@@ -467,14 +473,16 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                loop {
+                while waiter.active() {
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
+                    match waiter.poll() {
+                        Some(Ok(())) => {}
+                        Some(Err(error)) => {
+                            log::error!("Device recovery failed: {error:#}");
+                            break;
+                        }
+                        None => break,
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
@@ -509,7 +517,8 @@ impl WindowsPlatform {
                     }
                 }
             })
-            .unwrap();
+            .context("Failed to start display refresh thread")?;
+        Ok(())
     }
 }
 
@@ -1508,9 +1517,7 @@ unsafe fn power_saving_status(lparam: LPARAM) -> Option<bool> {
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            stop.store(true, Ordering::Release);
-        }
+        self.vsync_session.borrow_mut().take();
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.

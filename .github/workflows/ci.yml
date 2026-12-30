@@ -70,6 +70,14 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
 
 
+      - name: Verify Windows display monitor retirement
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test third_party/gpui-pre-windows/src/platform/frame_monitor.rs -o "$env:RUNNER_TEMP/frame-monitor.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/frame-monitor.exe"
+
       - name: Verify X11 repeat classification across input method forwarding
         if: runner.os == 'Linux'
         run: |

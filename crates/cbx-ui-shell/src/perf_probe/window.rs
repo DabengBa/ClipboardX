@@ -280,6 +280,7 @@ async fn remove(
 
 async fn close_and_verify(
     probe: ProbeWindow,
+    exercise_auxiliary_views: bool,
     runtime: &ProbeHost,
     events: &Events,
     cx: &mut AsyncApp,
@@ -294,7 +295,7 @@ async fn close_and_verify(
                     if view.settings_view().is_some() {
                         return None;
                     }
-                    let extra = if generation == 2 {
+                    let extra = if exercise_auxiliary_views {
                         let settings = view.ensure_settings_view(window, cx).downgrade();
                         let vault = history
                             .update(cx, |panel, cx| panel.probe_vault_lifetime(window, cx))?;
@@ -367,18 +368,8 @@ fn sample_frame(window: &mut Window, samples: Rc<std::cell::RefCell<Vec<Instant>
     window.refresh();
 }
 
-async fn measure_cadence(
-    first: &ProbeWindow,
-    events: &Events,
-    cx: &mut AsyncApp,
-) -> ProbeResult<()> {
-    let samples = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let specs = cx.update(|cx| {
-        first.handle.update(cx, |_, window, _| {
-            sample_frame(window, Rc::clone(&samples));
-            window.gpu_specs()
-        })
-    })?;
+fn record_renderer(first: &ProbeWindow, events: &Events, cx: &mut AsyncApp) -> ProbeResult<()> {
+    let specs = cx.update(|cx| first.handle.update(cx, |_, window, _| window.gpu_specs()))?;
     if let Some(specs) = specs {
         events.write(
             "renderer",
@@ -397,6 +388,21 @@ async fn measure_cadence(
         });
         events.write("renderer", &backend)?;
     }
+    Ok(())
+}
+
+async fn measure_cadence(
+    first: &ProbeWindow,
+    events: &Events,
+    cx: &mut AsyncApp,
+) -> ProbeResult<()> {
+    record_renderer(first, events, cx)?;
+    let samples = Rc::new(std::cell::RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        first.handle.update(cx, |_, window, _| {
+            sample_frame(window, Rc::clone(&samples));
+        })
+    })?;
     cx.background_executor()
         .timer(Duration::from_millis(2400))
         .await;
@@ -435,6 +441,25 @@ pub(super) async fn run(
     }
     events.write("ready", "generation=1")?;
     match stage {
+        Stage::FCycle => {
+            // Keep every generation on the same history-only workload.
+            let mut current = first;
+            loop {
+                let generation = current.generation;
+                record_renderer(&current, events, cx)?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                close_and_verify(current, false, runtime, events, cx).await?;
+                cx.background_executor().timer(options.hold).await;
+                if generation == 12 {
+                    break;
+                }
+                let next = generation + 1;
+                events.write("rebuild_requested", &format!("generation={next}"))?;
+                current = create(stage, next, runtime, events, cx).await?;
+            }
+        }
         Stage::FWake => {
             if std::env::var_os("CBX_PERF_CADENCE").is_some() {
                 measure_cadence(&first, events, cx).await?;
@@ -474,14 +499,14 @@ pub(super) async fn run(
                     .timer(Duration::from_millis(300))
                     .await;
             }
-            close_and_verify(first, runtime, events, cx).await?;
+            close_and_verify(first, false, runtime, events, cx).await?;
             cx.background_executor().timer(options.hold).await;
             events.write("rebuild_requested", "generation=2")?;
             let rebuilt = create(stage, 2, runtime, events, cx).await?;
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
-            close_and_verify(rebuilt, runtime, events, cx).await?;
+            close_and_verify(rebuilt, true, runtime, events, cx).await?;
             cx.background_executor().timer(options.hold).await;
         }
         Stage::HRetain | Stage::HDestroy | Stage::HRebuild => {
