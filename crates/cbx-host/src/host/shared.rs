@@ -90,12 +90,6 @@ pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig)
     false
 }
 
-/// Returns `true` only when no native event-driven single-instance wakeup listener is active and
-/// the host must fall back to polling `data_dir/wakeup.signal`.
-pub const fn should_poll_wakeup_fallback(has_native_wakeup_listener: bool) -> bool {
-    !has_native_wakeup_listener
-}
-
 pub fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
     if let Some(cfg_parent) = paths.config_path.parent() {
         std::fs::create_dir_all(cfg_parent).map_err(|err| {

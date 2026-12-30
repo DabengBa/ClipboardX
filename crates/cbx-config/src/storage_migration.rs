@@ -32,6 +32,7 @@ const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     "paste_staging",
     "editor_scratch",
     "wakeup.signal",
+    "wakeup_queue",
     "clipboardx-instance.lock",
     "update-session.lock",
     "update-msi-handoff.lock",

@@ -124,6 +124,8 @@ fn full_migration_moves_persistent_data_keeps_pointer_and_restores_default() -> 
         bootstrap.join("paste_staging").join("temp.png"),
         b"TRANSIENT",
     )?;
+    fs::create_dir_all(bootstrap.join("wakeup_queue"))?;
+    fs::write(bootstrap.join("wakeup_queue/stale.cmd"), b"paste-slot:1")?;
     fs::write(bootstrap.join("wakeup.signal"), b"toggle")?;
 
     let default_paths = AppPaths::from_root_with_meta(
@@ -180,6 +182,7 @@ fn full_migration_moves_persistent_data_keeps_pointer_and_restores_default() -> 
     assert!(!custom_d.join("logs").exists());
     assert!(!custom_d.join("updates").exists());
     assert!(!custom_d.join("paste_staging").exists());
+    assert!(!custom_d.join("wakeup_queue").exists());
     assert!(!custom_d.join("wakeup.signal").exists());
 
     // C drive old heavy files and disposable transient caches were cleaned, leaving only `storage-location.toml`.

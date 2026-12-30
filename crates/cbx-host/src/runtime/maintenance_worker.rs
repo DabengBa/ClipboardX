@@ -16,15 +16,12 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use cbx_domain::{AppConfig, SingleInstanceWakeup};
 use cbx_engine::CoreEngineActor;
-use cbx_platform::{
-    PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
-};
+use cbx_platform::{FileWakeupInbox, PlatformBundle};
 
 use crate::host::UPDATE_CHECK_STARTUP_DELAY;
 use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::host::retention::{RetentionPruneReason, RetentionPruneTracker};
-use crate::host::shared::should_poll_wakeup_fallback;
 use crate::runtime::update_worker::{
     UpdateWork, next_periodic_update_delay, trigger_periodic_update_check_once,
 };
@@ -48,7 +45,7 @@ pub enum MaintenanceSignal {
 /// Snapshot of active timer deadlines passed into [`compute_maintenance_wait`].
 #[derive(Debug, Clone, Copy)]
 pub struct MaintenanceWaitInputs {
-    pub has_native_wakeup_listener: bool,
+    pub poll_file_inbox: bool,
     pub next_retention_in: Duration,
     pub next_scrubber_in: Option<Duration>,
     pub next_vault_sweep_in: Option<Duration>,
@@ -59,7 +56,7 @@ pub struct MaintenanceWaitInputs {
 /// Computes the shortest safe sleep interval before the next maintenance action becomes due.
 pub fn compute_maintenance_wait(inputs: MaintenanceWaitInputs) -> Duration {
     let mut wait = inputs.next_retention_in;
-    if should_poll_wakeup_fallback(inputs.has_native_wakeup_listener) {
+    if inputs.poll_file_inbox {
         wait = wait.min(WAKEUP_SIGNAL_FALLBACK_POLL);
     }
     if let Some(d) = inputs.next_scrubber_in {
@@ -86,7 +83,7 @@ pub struct MaintenanceDeps {
     pub clipboard_only: bool,
     pub update_status: Arc<UpdateWork>,
     pub data_dir: PathBuf,
-    pub has_native_wakeup_listener: bool,
+    pub file_inbox: Option<std::sync::Weak<FileWakeupInbox>>,
     pub writes_since_prune: Arc<AtomicUsize>,
     pub ui_tx: Sender<UiEvent>,
     pub ui_wakeup: UiWakeupSlot,
@@ -104,7 +101,7 @@ impl Clone for MaintenanceDeps {
             clipboard_only: self.clipboard_only,
             update_status: Arc::clone(&self.update_status),
             data_dir: self.data_dir.clone(),
-            has_native_wakeup_listener: self.has_native_wakeup_listener,
+            file_inbox: self.file_inbox.clone(),
             writes_since_prune: Arc::clone(&self.writes_since_prune),
             ui_tx: self.ui_tx.clone(),
             ui_wakeup: Arc::clone(&self.ui_wakeup),
@@ -251,7 +248,7 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
         clipboard_only,
         update_status,
         data_dir,
-        has_native_wakeup_listener,
+        file_inbox,
         writes_since_prune,
         ui_tx,
         ui_wakeup,
@@ -282,7 +279,6 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
             }
         }
     }
-    clear_stale_single_instance_wakeup(&data_dir);
     let start = Instant::now();
     let mut last_vault_sweep = start
         .checked_sub(VAULT_TIMEOUT_SWEEP_INTERVAL)
@@ -316,7 +312,7 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
             .flatten()
             .map(|at| at.saturating_duration_since(now_wait));
         let wait = compute_maintenance_wait(MaintenanceWaitInputs {
-            has_native_wakeup_listener,
+            poll_file_inbox: file_inbox.is_some(),
             next_retention_in: state
                 .retention_tracker
                 .next_due_in(now_wait, max_items_enabled),
@@ -338,8 +334,8 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
         }
 
         let now = Instant::now();
-        if should_poll_wakeup_fallback(has_native_wakeup_listener)
-            && let Some(signal) = poll_single_instance_wakeup(&data_dir)
+        if let Some(inbox) = file_inbox.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(signal) = inbox.poll()
         {
             let ev = match signal {
                 SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
@@ -485,7 +481,7 @@ mod tests {
     #[test]
     fn compute_maintenance_wait_sleeps_full_retention_interval_when_idle_with_native_wakeup() {
         let wait = compute_maintenance_wait(MaintenanceWaitInputs {
-            has_native_wakeup_listener: true,
+            poll_file_inbox: false,
             next_retention_in: Duration::from_secs(60),
             next_scrubber_in: None,
             next_vault_sweep_in: None,
@@ -498,7 +494,7 @@ mod tests {
     #[test]
     fn compute_maintenance_wait_picks_earliest_active_deadline_and_caps_fallback_poll() {
         let fallback = compute_maintenance_wait(MaintenanceWaitInputs {
-            has_native_wakeup_listener: false,
+            poll_file_inbox: true,
             next_retention_in: Duration::from_secs(60),
             next_scrubber_in: Some(Duration::from_secs(10)),
             next_vault_sweep_in: None,
@@ -508,7 +504,7 @@ mod tests {
         assert_eq!(fallback, WAKEUP_SIGNAL_FALLBACK_POLL);
 
         let scrubber = compute_maintenance_wait(MaintenanceWaitInputs {
-            has_native_wakeup_listener: true,
+            poll_file_inbox: false,
             next_retention_in: Duration::from_secs(60),
             next_scrubber_in: Some(Duration::from_secs(3)),
             next_vault_sweep_in: Some(Duration::from_secs(2)),
@@ -518,7 +514,7 @@ mod tests {
         assert_eq!(scrubber, Duration::from_secs(2));
 
         let update_due = compute_maintenance_wait(MaintenanceWaitInputs {
-            has_native_wakeup_listener: true,
+            poll_file_inbox: false,
             next_retention_in: Duration::from_secs(60),
             next_scrubber_in: None,
             next_vault_sweep_in: None,
@@ -529,14 +525,14 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_maintenance_handle_respawns_on_scrubber_armed_after_initial_spawn_failure() {
+    fn counterexample_maintenance_handle_respawns_on_scrubber_armed_after_initial_spawn_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::test_support::acquire_headless_ui_test_lock();
         let dir = crate::test_support::IsolatedTestDir::new("maint_respawn_scrubber");
-        let Ok(rt) = crate::runtime::AppRuntime::new_for_headless_ui_test(dir.path()) else {
-            return;
-        };
+        let rt = crate::runtime::AppRuntime::new_for_headless_ui_test(dir.path())?;
+        let inbox = Arc::new(FileWakeupInbox::open(&rt.paths.data_dir)?);
         let scrubber = ConfidentialClipboardScrubber::new();
-        let (ui_tx, _ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
         let deps = MaintenanceDeps {
             platform: Arc::clone(&rt.platform),
             engine: rt.engine.clone(),
@@ -546,7 +542,7 @@ mod tests {
             clipboard_only: false,
             update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
-            has_native_wakeup_listener: true,
+            file_inbox: Some(Arc::downgrade(&inbox)),
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
             ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
@@ -564,6 +560,10 @@ mod tests {
         assert!(!handle.actor.is_running());
         assert!(handle.needs_respawn());
 
+        cbx_platform::send_single_instance_wakeup(
+            &rt.paths.data_dir,
+            SingleInstanceWakeup::Toggle,
+        )?;
         // 2. Subsequent ScrubberArmed signal self-heals and spawns the real maintenance thread.
         assert!(
             scrubber
@@ -582,8 +582,15 @@ mod tests {
         assert!(handle.actor.is_running());
         assert!(!handle.needs_respawn());
 
+        assert!(matches!(
+            ui_rx.recv_timeout(Duration::from_secs(4))?,
+            UiEvent::TogglePanelFromCli
+        ));
+        assert_eq!(inbox.poll(), None);
+        drop(handle);
         rt.shutdown_gracefully();
         rt.engine.shutdown();
+        Ok(())
     }
 
     #[test]
@@ -625,7 +632,7 @@ mod tests {
             clipboard_only: false,
             update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
-            has_native_wakeup_listener: true,
+            file_inbox: None,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
             ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
@@ -689,7 +696,7 @@ mod tests {
             clipboard_only: false,
             update_status: Arc::new(UpdateWork::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
-            has_native_wakeup_listener: true,
+            file_inbox: None,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
             ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),

@@ -328,12 +328,46 @@ pub fn acquire_or_wake(
         Err(err) => return SingleInstanceAttempt::SignalFailed(err.to_string()),
     };
     let sig = wakeup_signal_kind(toggle_requested, paste_slot);
-    if platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
-        return SingleInstanceAttempt::SignaledExisting;
-    }
-    match send_single_instance_wakeup(&paths.data_dir, sig) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    match deliver_wakeup(
+        &paths.data_dir,
+        sig,
+        || platform.desktop.send_wakeup_fast(&paths.data_dir, sig),
+        || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            true
+        },
+    ) {
         Ok(()) => SingleInstanceAttempt::SignaledExisting,
         Err(err) => SingleInstanceAttempt::SignalFailed(err.to_string()),
+    }
+}
+
+/// Retry only before a transport has accepted the command.
+fn deliver_wakeup(
+    dir: &Path,
+    signal: SingleInstanceWakeup,
+    mut native: impl FnMut() -> bool,
+    mut retry: impl FnMut() -> bool,
+) -> std::io::Result<()> {
+    loop {
+        if native() {
+            return Ok(());
+        }
+        match send_single_instance_wakeup(dir, signal) {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotConnected
+                    && !matches!(signal, SingleInstanceWakeup::PasteSlot(_))
+                    && retry() =>
+            {
+                continue;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -453,6 +487,65 @@ mod relaunch_tests {
     use cbx_platform::PlatformBundle;
 
     use super::*;
+
+    #[test]
+    fn cold_launch_waits_for_receiver_and_never_enqueues_twice() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx-cold-wakeup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(std::io::Error::other)?
+                .as_nanos()
+        ));
+        let signal = SingleInstanceWakeup::Toggle;
+        assert!(deliver_wakeup(&dir, signal, || false, || false).is_err());
+        let mut retries = 0;
+        assert!(
+            deliver_wakeup(
+                &dir,
+                SingleInstanceWakeup::PasteSlot(1),
+                || false,
+                || {
+                    retries += 1;
+                    false
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(retries, 0);
+        let mut attempts = 0;
+        deliver_wakeup(
+            &dir,
+            signal,
+            || {
+                attempts += 1;
+                attempts == 2
+            },
+            || true,
+        )?;
+        assert_eq!(attempts, 2);
+        assert!(!dir.exists());
+        let mut inbox = None;
+        deliver_wakeup(
+            &dir,
+            signal,
+            || false,
+            || {
+                if inbox.is_some() {
+                    return false;
+                }
+                inbox = cbx_platform::FileWakeupInbox::open(&dir).ok();
+                inbox.is_some()
+            },
+        )?;
+        let inbox = inbox.ok_or_else(|| std::io::Error::other("missing inbox"))?;
+        deliver_wakeup(&dir, signal, || true, || false)?;
+        assert_eq!(inbox.poll(), Some(signal));
+        assert_eq!(inbox.poll(), None);
+        drop(inbox);
+        std::fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn held_update_lock_preserves_the_pending_storage_migration()

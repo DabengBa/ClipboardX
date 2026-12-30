@@ -22,7 +22,6 @@ pub const BRAND_TRAY_TEMPLATE_PNG: &[u8] =
 pub const TRAY_ICON_ID: &str = "clipboardx";
 pub const TRAY_APP_TITLE: &str = "ClipboardX";
 
-const WAKEUP_SIGNAL_FILE_NAME: &str = "wakeup.signal";
 const WAKEUP_QUEUE_DIR_NAME: &str = "wakeup_queue";
 /// Canonical single-instance lock filename when anchored inside a stable per-user directory.
 pub const SINGLE_INSTANCE_LOCK_FILE_NAME: &str = "clipboardx-instance.lock";
@@ -651,12 +650,150 @@ impl Drop for FileSingleInstanceLock {
     }
 }
 
-fn wakeup_signal_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(WAKEUP_SIGNAL_FILE_NAME)
+/// One owner per desktop session. Worker restarts reuse the same inbox.
+pub struct FileWakeupInbox {
+    queue_dir: PathBuf,
+    prefix: String,
+    _lease: File,
 }
 
-fn wakeup_queue_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join(WAKEUP_QUEUE_DIR_NAME)
+impl FileWakeupInbox {
+    pub fn open(data_dir: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let queue_dir = data_dir.join(WAKEUP_QUEUE_DIR_NAME);
+        fs::create_dir_all(&queue_dir)?;
+        if active_wakeup_prefix(&queue_dir)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "file wakeup receiver already active",
+            ));
+        }
+        // The process already owns the desktop instance lock. Never replay a past session.
+        for entry in fs::read_dir(&queue_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let stem = name
+                .trim_start_matches('.')
+                .split('.')
+                .next()
+                .unwrap_or_default();
+            if !stem.contains('-') || !stem.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                continue;
+            }
+            if name.ends_with(".cmd")
+                || name.ends_with(".ready")
+                || name.ends_with(".cmd.claim")
+                || name.ends_with(".cmd.tmp")
+                || name.ends_with(".ready.tmp")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let prefix = format!(
+            "{nanos}-{}-{}-",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp = queue_dir.join(format!("{prefix}.ready.tmp"));
+        let lease = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&tmp)?;
+        lease.try_lock().map_err(io::Error::from)?;
+        fs::rename(tmp, queue_dir.join(format!("{prefix}.ready")))?;
+        Ok(Self {
+            queue_dir,
+            prefix,
+            _lease: lease,
+        })
+    }
+
+    pub fn poll(&self) -> Option<SingleInstanceWakeup> {
+        let queue_dir = &self.queue_dir;
+        if let Ok(entries) = fs::read_dir(queue_dir) {
+            let mut pending: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    if name.starts_with(&self.prefix) && name.ends_with(".cmd") {
+                        Some((name, entry.path()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            pending.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, entry_path) in pending {
+                if let Some(raw) = claim_wakeup(&entry_path) {
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(signal) = parse_wakeup_payload(&text) {
+                        return Some(signal);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+// Only the receiver holds an exclusive lock. Concurrent senders never imply readiness.
+fn active_wakeup_prefix(dir: &Path) -> io::Result<Option<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(prefix) = name.to_str().and_then(|s| s.strip_suffix(".ready")) else {
+            continue;
+        };
+        if !prefix.ends_with('-')
+            || !prefix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let file = match File::open(entry.path()) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => continue,
+            Err(fs::TryLockError::WouldBlock) => return Ok(Some(prefix.to_owned())),
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+fn claim_wakeup(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let claim = path.with_extension("cmd.claim");
+    fs::rename(path, &claim).ok()?;
+    let result = (|| {
+        if !fs::symlink_metadata(&claim).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        File::open(&claim)
+            .ok()?
+            .take(65)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= 64).then_some(bytes)
+    })();
+    let _ = fs::remove_file(claim);
+    result
 }
 
 fn parse_wakeup_payload(raw: &str) -> Option<SingleInstanceWakeup> {
@@ -672,7 +809,9 @@ fn parse_wakeup_payload(raw: &str) -> Option<SingleInstanceWakeup> {
     {
         return parse_quick_paste_slot(rest).map(SingleInstanceWakeup::PasteSlot);
     }
-    Some(SingleInstanceWakeup::Wake)
+    normalized
+        .eq_ignore_ascii_case("wake")
+        .then_some(SingleInstanceWakeup::Wake)
 }
 
 pub fn send_single_instance_wakeup(
@@ -680,8 +819,13 @@ pub fn send_single_instance_wakeup(
     signal: SingleInstanceWakeup,
 ) -> io::Result<()> {
     static WAKEUP_ENQUEUE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let queue_dir = wakeup_queue_dir(data_dir);
-    fs::create_dir_all(&queue_dir)?;
+    let queue_dir = data_dir.join(WAKEUP_QUEUE_DIR_NAME);
+    let prefix = active_wakeup_prefix(&queue_dir)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "no active file wakeup receiver",
+        )
+    })?;
     let payload: String = match signal {
         SingleInstanceWakeup::Wake => "wake".to_owned(),
         SingleInstanceWakeup::Toggle => "toggle".to_owned(),
@@ -701,7 +845,7 @@ pub fn send_single_instance_wakeup(
         .unwrap_or(0);
     let pid = std::process::id();
     let seq = WAKEUP_ENQUEUE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let entry_name = format!("{nanos:024}-{pid:010}-{seq:010}.cmd");
+    let entry_name = format!("{prefix}{nanos:024}-{pid:010}-{seq:010}.cmd");
     let target = queue_dir.join(&entry_name);
     let tmp = queue_dir.join(format!(".{entry_name}.tmp"));
     if let Err(err) = fs::write(&tmp, payload) {
@@ -713,68 +857,6 @@ pub fn send_single_instance_wakeup(
         return Err(rename_err);
     }
     Ok(())
-}
-
-pub fn clear_stale_single_instance_wakeup(data_dir: &Path) {
-    let _ = fs::remove_file(wakeup_signal_path(data_dir));
-    let queue_dir = wakeup_queue_dir(data_dir);
-    if let Ok(entries) = fs::read_dir(&queue_dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-fn claim_and_read_wakeup_file(claim_dir: &Path, path: &Path, claim_tag: &str) -> Option<Vec<u8>> {
-    static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let claim = claim_dir.join(format!(".{claim_tag}.claim.{}.{seq}", std::process::id()));
-    if fs::rename(path, &claim).is_ok() {
-        let bytes = fs::read(&claim).ok();
-        let _ = fs::remove_file(&claim);
-        bytes
-    } else if path.exists() {
-        let bytes = fs::read(path).ok();
-        let _ = fs::remove_file(path);
-        bytes
-    } else {
-        None
-    }
-}
-
-pub fn poll_single_instance_wakeup(data_dir: &Path) -> Option<SingleInstanceWakeup> {
-    let queue_dir = wakeup_queue_dir(data_dir);
-    if let Ok(entries) = fs::read_dir(&queue_dir) {
-        let mut pending: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                if !name.starts_with('.') && name.ends_with(".cmd") {
-                    Some((name, entry.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        pending.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, entry_path) in pending {
-            if let Some(raw) = claim_and_read_wakeup_file(&queue_dir, &entry_path, "wakeup-cmd") {
-                let text = String::from_utf8_lossy(&raw);
-                if let Some(signal) = parse_wakeup_payload(&text) {
-                    return Some(signal);
-                }
-            }
-        }
-    }
-
-    // Legacy single-file fallback for older CLI invocations still writing `wakeup.signal`.
-    let legacy_path = wakeup_signal_path(data_dir);
-    if !legacy_path.exists() {
-        return None;
-    }
-    let raw = claim_and_read_wakeup_file(data_dir, &legacy_path, WAKEUP_SIGNAL_FILE_NAME)?;
-    let text = String::from_utf8_lossy(&raw);
-    parse_wakeup_payload(&text)
 }
 
 /// Resolves the persistent executable path registered for OS launch-at-startup: the running

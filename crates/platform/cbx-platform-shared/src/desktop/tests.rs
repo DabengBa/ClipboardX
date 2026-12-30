@@ -21,12 +21,11 @@ fn single_instance_lock_and_wakeup_roundtrip() -> io::Result<()> {
     drop(first);
     assert!(FileSingleInstanceLock::try_acquire_at(&lock_path)?.is_some());
 
+    let inbox = FileWakeupInbox::open(&dir)?;
     send_single_instance_wakeup(&dir, SingleInstanceWakeup::Toggle)?;
-    assert_eq!(
-        poll_single_instance_wakeup(&dir),
-        Some(SingleInstanceWakeup::Toggle)
-    );
-    assert_eq!(poll_single_instance_wakeup(&dir), None);
+    assert_eq!(inbox.poll(), Some(SingleInstanceWakeup::Toggle));
+    assert_eq!(inbox.poll(), None);
+    drop(inbox);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -39,19 +38,18 @@ fn counterexample_wakeup_file_queue_preserves_back_to_back_paste_slots() -> io::
         .unwrap_or(0);
     let dir =
         std::env::temp_dir().join(format!("cbx-wakeup-fifo-ce-{}-{nanos}", std::process::id()));
+    let inbox = FileWakeupInbox::open(&dir)?;
     send_single_instance_wakeup(&dir, SingleInstanceWakeup::PasteSlot(1))?;
     send_single_instance_wakeup(&dir, SingleInstanceWakeup::PasteSlot(2))?;
 
     assert_eq!(
-        poll_single_instance_wakeup(&dir),
+        inbox.poll(),
         Some(SingleInstanceWakeup::PasteSlot(1)),
         "first queued paste-slot must not be clobbered by a second write before polling"
     );
-    assert_eq!(
-        poll_single_instance_wakeup(&dir),
-        Some(SingleInstanceWakeup::PasteSlot(2))
-    );
-    assert_eq!(poll_single_instance_wakeup(&dir), None);
+    assert_eq!(inbox.poll(), Some(SingleInstanceWakeup::PasteSlot(2)));
+    assert_eq!(inbox.poll(), None);
+    drop(inbox);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -83,12 +81,12 @@ fn property_wakeup_file_queue_delivers_arbitrary_sequences_in_fifo_order() -> io
         ],
     ];
     for seq in sequences {
-        clear_stale_single_instance_wakeup(&dir);
+        let inbox = FileWakeupInbox::open(&dir)?;
         for &sig in *seq {
             send_single_instance_wakeup(&dir, sig)?;
         }
         let mut drained = Vec::new();
-        while let Some(sig) = poll_single_instance_wakeup(&dir) {
+        while let Some(sig) = inbox.poll() {
             drained.push(sig);
         }
         assert_eq!(drained.as_slice(), *seq);
@@ -735,4 +733,45 @@ proptest! {
         prop_assert_eq!(h_plain, data_dir_instance_hash(OsKind::Windows, &forward));
         prop_assert_eq!(h_plain, data_dir_instance_hash(OsKind::Windows, &extended));
     }
+}
+
+#[test]
+fn wakeup_receiver_rejects_stale_paste_and_corrupt_commands() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "cbx-receiver-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos()
+    ));
+    let first = FileWakeupInbox::open(&dir)?;
+    assert!(FileWakeupInbox::open(&dir).is_err());
+    send_single_instance_wakeup(&dir, SingleInstanceWakeup::PasteSlot(3))?;
+    let stale = first.queue_dir.join(format!("{}late.cmd", first.prefix));
+    drop(first);
+    assert!(
+        matches!(send_single_instance_wakeup(&dir,SingleInstanceWakeup::Toggle),Err(e) if e.kind()==io::ErrorKind::NotConnected)
+    );
+    let current = FileWakeupInbox::open(&dir)?;
+    fs::write(stale, "paste-slot:2")?;
+    for payload in [
+        "paste-slot:0",
+        "paste-slot:10",
+        "paste-slot:abc",
+        "paste-slot:",
+        "tog",
+        "bad",
+        &format!("{}toggle", " ".repeat(1000)),
+    ] {
+        fs::write(
+            current.queue_dir.join(format!("{}bad.cmd", current.prefix)),
+            payload,
+        )?;
+        assert_eq!(current.poll(), None);
+    }
+    send_single_instance_wakeup(&dir, SingleInstanceWakeup::Wake)?;
+    assert_eq!(current.poll(), Some(SingleInstanceWakeup::Wake));
+    drop(current);
+    fs::remove_dir_all(dir)
 }

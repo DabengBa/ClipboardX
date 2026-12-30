@@ -7,9 +7,9 @@ use cbx_domain::{
     AppConfig, HotkeyEventKind, PlatformError, QuickPasteHotkeyPrefix, SingleInstanceWakeup,
 };
 use cbx_platform_shared::{
-    GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
-    plan_and_register_global_hotkeys, poll_single_instance_wakeup, resolve_hotkey_event,
-    send_single_instance_wakeup, validate_global_hotkey_slots,
+    FileWakeupInbox, GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
+    plan_and_register_global_hotkeys, resolve_hotkey_event, send_single_instance_wakeup,
+    validate_global_hotkey_slots,
 };
 
 fn noop_issue_cb() -> HotkeyRegistrationIssueCallback {
@@ -145,41 +145,28 @@ fn counterexample_quick_paste_slot_duplicate_or_os_occupation_never_blocks_prima
 }
 
 #[test]
-fn property_and_counterexample_wakeup_signal_file_roundtrips_paste_slots_and_rejects_invalid() {
+fn property_and_counterexample_wakeup_signal_file_roundtrips_paste_slots_and_rejects_invalid()
+-> std::io::Result<()> {
     let base = std::env::temp_dir().join(format!(
         "clipboardx-wakeup-slot-test-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&base);
 
+    let inbox = FileWakeupInbox::open(&base)?;
     for slot in 1u8..=9 {
         let res = send_single_instance_wakeup(&base, SingleInstanceWakeup::PasteSlot(slot));
         assert!(res.is_ok());
-        assert_eq!(
-            poll_single_instance_wakeup(&base),
-            Some(SingleInstanceWakeup::PasteSlot(slot))
-        );
-        assert_eq!(poll_single_instance_wakeup(&base), None);
+        assert_eq!(inbox.poll(), Some(SingleInstanceWakeup::PasteSlot(slot)));
+        assert_eq!(inbox.poll(), None);
     }
 
-    // Counterexamples: out-of-range slots must be rejected on send and corrupt payloads must never
-    // fall back to popping open the UI as `Wake`.
     for invalid_slot in [0u8, 10, 255] {
         assert!(
             send_single_instance_wakeup(&base, SingleInstanceWakeup::PasteSlot(invalid_slot))
                 .is_err()
         );
     }
-    let signal_file = base.join("wakeup.signal");
-    for corrupt in [
-        "paste-slot:0",
-        "paste-slot:10",
-        "paste-slot:abc",
-        "paste-slot:",
-    ] {
-        let _ = std::fs::write(&signal_file, corrupt);
-        assert_eq!(poll_single_instance_wakeup(&base), None);
-    }
-
-    let _ = std::fs::remove_dir_all(&base);
+    drop(inbox);
+    std::fs::remove_dir_all(base)
 }

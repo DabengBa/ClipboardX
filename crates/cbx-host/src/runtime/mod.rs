@@ -1165,7 +1165,18 @@ fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>
             )
         })
         .flatten();
-    let has_native_wakeup_listener = guard.is_some();
+    let mut guard = guard;
+    let mut file_inbox = None;
+    if ctx.start_background_workers && ctx.maintenance_worker.is_some() && guard.is_none() {
+        match cbx_platform::FileWakeupInbox::open(&ctx.paths.data_dir) {
+            Ok(inbox) => {
+                let inbox = Arc::new(inbox);
+                file_inbox = Some(Arc::downgrade(&inbox));
+                guard = Some(Box::new(inbox));
+            }
+            Err(err) => tracing::warn!(error = %err, "file wakeup receiver unavailable"),
+        }
+    }
 
     if let Some(worker) = ctx.auto_sync_worker {
         worker.attach_and_start(PeriodicWebDavSyncDeps {
@@ -1191,7 +1202,7 @@ fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>
             clipboard_only: !ctx.start_background_workers,
             update_status: Arc::clone(ctx.update_status),
             data_dir: ctx.paths.data_dir.clone(),
-            has_native_wakeup_listener,
+            file_inbox,
             writes_since_prune: Arc::clone(&ctx.writes_since_prune),
             ui_tx: ctx.ui_tx.clone(),
             ui_wakeup: Arc::clone(ctx.ui_wakeup),
