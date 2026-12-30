@@ -428,7 +428,7 @@ impl SegmentedCasAuditJob {
         let slice_start = Instant::now();
         let mut slice_entries = 0usize;
         let mut slice_bytes = 0u64;
-        let locks = SliceLocks::default();
+        let locks = SliceLocks::new(slice_start);
         if self.cancel.is_cancelled() {
             self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             self.finish_directory_scan();
@@ -1177,6 +1177,16 @@ impl SegmentedCasAuditJob {
         }
 
         let lock_t0 = Instant::now();
+        let allowance = cas_audit_metrics::recheck_allowance(
+            self.budget
+                .max_lock_hold
+                .min(self.budget.max_slice_duration),
+            locks.remaining(self.budget.max_slice_duration),
+        );
+        if allowance.is_zero() {
+            return true;
+        }
+        let out_of_time = || lock_t0.elapsed() >= allowance;
         let shard_ex_lease =
             match locks.measure(|| self.store.blobs().try_lock_shard_exclusive(hash)) {
                 Ok(Some(lease)) => lease,
@@ -1189,11 +1199,6 @@ impl SegmentedCasAuditJob {
                     return false;
                 }
             };
-        // Reserve a third of the lock window for the final SQL read, unlink and
-        // release. Each retry starts from the original path under a fresh lease.
-        let window = self.budget.max_lock_hold;
-        let deadline = window.saturating_sub(window / 3);
-        let out_of_time = || lock_t0.elapsed() >= deadline;
         let recheck_started = Instant::now();
         let recheck = (|| {
             if out_of_time() {
@@ -1205,7 +1210,13 @@ impl SegmentedCasAuditJob {
             if out_of_time() {
                 return Some(true);
             }
-            if !shard.is_unchanged(&self.blobs_canon) || !self.pending_unchanged() {
+            if !shard.is_unchanged(&self.blobs_canon) {
+                return Some(false);
+            }
+            if out_of_time() {
+                return Some(true);
+            }
+            if !self.pending_unchanged() {
                 return Some(false);
             }
             if out_of_time() {
@@ -1216,7 +1227,13 @@ impl SegmentedCasAuditJob {
                     evaluate_entry_age(&live, self.now, self.min_age),
                     EntryAgeStatus::Expired
                 )
-            }) || self
+            }) {
+                return Some(false);
+            }
+            if out_of_time() {
+                return Some(true);
+            }
+            if self
                 .store
                 .blobs()
                 .is_blob_pending_with_grace(hash, self.pending_grace)
@@ -1239,9 +1256,15 @@ impl SegmentedCasAuditJob {
             let Some(conn) = locks.measure(|| self.store.try_lock_conn())? else {
                 return Ok(true);
             };
+            if out_of_time() {
+                return Ok(true);
+            }
             let mut stmt = conn
                 .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
                 .map_err(|err| StorageError::database(format!("segmented recheck: {err}")))?;
+            if out_of_time() {
+                return Ok(true);
+            }
             if stmt
                 .query_row(params![hash], |r| r.get::<_, bool>(0))
                 .map_err(|err| StorageError::database(format!("segmented recheck row: {err}")))?

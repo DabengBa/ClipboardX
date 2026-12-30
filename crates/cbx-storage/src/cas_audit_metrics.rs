@@ -2,14 +2,32 @@ use std::cell::Cell;
 use std::ops::Deref;
 use std::time::{Duration, Instant};
 
+/// Keep the non-interruptible unlink and guard release inside both budgets.
+pub(super) fn recheck_allowance(window: Duration, remaining: Duration) -> Duration {
+    let reserve = window.saturating_sub(window / 3);
+    window.min(remaining).saturating_sub(reserve)
+}
+
 /// Per-slice peaks. Overlapping SQLite and shard guards are not added together.
-#[derive(Default)]
 pub(super) struct SliceLocks {
+    started: Instant,
     acquire: Cell<Duration>,
     hold: Cell<Duration>,
 }
 
 impl SliceLocks {
+    pub(super) fn new(started: Instant) -> Self {
+        Self {
+            started,
+            acquire: Cell::default(),
+            hold: Cell::default(),
+        }
+    }
+
+    pub(super) fn remaining(&self, budget: Duration) -> Duration {
+        budget.saturating_sub(self.started.elapsed())
+    }
+
     pub(super) fn hold_ms(&self) -> u64 {
         u64::try_from(self.hold.get().as_millis()).unwrap_or(u64::MAX)
     }
@@ -102,8 +120,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn orphan_recheck_leaves_time_for_a_slow_unlink_and_release() {
+        let window = Duration::from_millis(20);
+        let allowance = recheck_allowance(window, Duration::from_millis(50));
+        assert!(!allowance.is_zero());
+        assert!(allowance + Duration::from_millis(12) < window);
+    }
+
+    #[test]
+    fn orphan_recheck_respects_the_remaining_slice_before_taking_a_lease() {
+        let window = Duration::from_millis(15);
+        assert_eq!(
+            recheck_allowance(window, Duration::from_millis(10)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            recheck_allowance(window, Duration::from_millis(12)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            recheck_allowance(window, Duration::from_millis(20)),
+            Duration::from_millis(5)
+        );
+    }
+
+    #[test]
     fn failed_acquisition_counts_against_slice_without_inventing_a_hold() {
-        let locks = SliceLocks::default();
+        let locks = SliceLocks::new(Instant::now());
         let start = Instant::now();
         let busy = locks.measure(|| {
             std::thread::sleep(Duration::from_millis(2));
@@ -120,7 +163,7 @@ mod tests {
 
     #[test]
     fn successful_acquisition_starts_hold_only_after_the_guard_is_returned() {
-        let locks = SliceLocks::default();
+        let locks = SliceLocks::new(Instant::now());
         let start = Instant::now();
         let guard = locks
             .measure(|| {
@@ -149,7 +192,7 @@ mod tests {
             let _guard = locks.measure(|| Ok(Some(SlowDrop)))?;
             Err(())
         }
-        let locks = SliceLocks::default();
+        let locks = SliceLocks::new(Instant::now());
         assert!(fail(&locks).is_err());
         let peak = locks.hold_ms();
         assert!(peak >= 2);

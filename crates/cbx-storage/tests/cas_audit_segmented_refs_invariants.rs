@@ -813,3 +813,38 @@ fn incomplete_cancel_sql_fault_root_switch_never_delete_and_120_orphans_reclaim_
     assert_eq!(rep_idem.cas_report.status, CasRecoveryStatus::Complete);
     Ok(())
 }
+
+#[test]
+fn shorter_slice_than_lock_limit_still_reclaims_an_aged_orphan() -> TestResult {
+    let dir = TempDirGuard::new("shorter_slice")?;
+    let blobs_dir = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let (_, path) = write_aged_orphan_blob(&blobs_dir, "bb", 0xbb0001, 3600)?;
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir,
+        canon.clone(),
+        Duration::from_secs(600),
+        CasAuditBudget {
+            max_slice_duration: Duration::from_millis(30),
+            max_lock_hold: Duration::from_millis(90),
+            ..tight_budget()
+        },
+        CasAuditCancelHandle::new(canon),
+    );
+    for _ in 0..128 {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => continue,
+            CasAuditStepOutcome::Completed(report) => {
+                assert_eq!(report.orphan_candidates_retry_exhausted, 0);
+                assert_eq!(report.cas_report.removed_orphan_blobs, 1);
+                assert!(!path.exists());
+                return Ok(());
+            }
+            other => return Err(format!("unexpected outcome: {other:?}").into()),
+        }
+    }
+    Err("orphan reclamation did not converge".into())
+}
