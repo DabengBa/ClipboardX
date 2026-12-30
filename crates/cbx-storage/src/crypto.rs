@@ -8,9 +8,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cbx_content::image_codec::{
-    compute_downscaled_dimensions, decode_image_bounded, encode_fast_png,
-};
+use crate::image_ingest::{decode_image_bounded, encode_thumbnail_png};
+use cbx_domain::image_budget::compute_downscaled_dimensions;
 use cbx_domain::{BlobLifecycleLease, BlobStorePort, StorageError};
 use image::ImageFormat;
 use image::imageops::FilterType;
@@ -463,7 +462,7 @@ impl BlobStore {
             } else {
                 img
             };
-            let encoded = encode_fast_png(&thumb).ok()?;
+            let encoded = encode_thumbnail_png(thumb).ok()?;
             self.put_bytes(&encoded).ok()
         });
 
@@ -505,7 +504,7 @@ impl BlobStore {
         } else {
             decoded
         };
-        let encoded = encode_fast_png(&thumb)
+        let encoded = encode_thumbnail_png(thumb)
             .map_err(|err| StorageError::blob_io(format!("encode fast png failed: {err}")))?;
         self.put_bytes(&encoded)
     }
@@ -804,9 +803,7 @@ impl BlobStorePort for BlobStore {
 
 #[cfg(test)]
 mod tests {
-    use cbx_content::image_codec::{
-        MAX_DECODE_IMAGE_EDGE, decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget,
-    };
+    use cbx_domain::image_budget::MAX_DECODE_IMAGE_EDGE;
     use std::sync::{Arc, Barrier};
 
     use super::*;
@@ -974,69 +971,16 @@ mod tests {
     }
 
     #[test]
-    fn property_compute_downscaled_dimensions_bounds_both_axes_and_never_upscales() {
-        for &max_edge in &[64_u32, 256, 1024, 2048] {
-            for &(w, h) in &[
-                (1, 1),
-                (32, 32),
-                (256, 256),
-                (1920, 1080),
-                (3840, 2160),
-                (7680, 4320),
-                (100, 6000),
-                (6000, 100),
-                (1280, 720),
-            ] {
-                let (ow, oh) = compute_downscaled_dimensions(w, h, max_edge);
-                assert!(ow >= 1 && oh >= 1);
-                assert!(ow <= max_edge && oh <= max_edge);
-                assert!(ow <= w && oh <= h);
-                if w <= max_edge && h <= max_edge {
-                    assert_eq!((ow, oh), (w, h));
-                } else {
-                    assert_eq!(ow.max(oh), max_edge);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn counterexample_downscale_image_for_gpu_budget_bounds_large_png_and_passthroughs_small()
-    -> TestResult {
+    fn single_decode_ingest_preserves_full_payload_and_bounds_thumbnail() -> TestResult {
         let dir = TempDirGuard::new("downscale_gpu_budget")?;
         let store = BlobStore::new(dir.path().to_path_buf())?;
 
-        // Build a 1600x900 PNG and verify thumb/preview downscaling + single-decode ingest.
+        // Build a 1600x900 PNG and verify single-decode ingest.
         let large_img =
             image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(1600, 900, |x, y| {
                 image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255])
             }));
-        let large_png = encode_fast_png(&large_img)?;
-
-        let thumb = downscale_image_for_gpu_budget(&large_png, 256)
-            .ok_or("expected thumb downscale result")?;
-        assert!(thumb.was_resized);
-        assert_eq!((thumb.orig_w, thumb.orig_h), (1600, 900));
-        assert!(thumb.out_w <= 256 && thumb.out_h <= 256);
-        assert_eq!(thumb.out_w.max(thumb.out_h), 256);
-
-        let preview = downscale_image_for_gpu_budget(&large_png, 1024)
-            .ok_or("expected preview downscale result")?;
-        assert!(preview.was_resized);
-        assert_eq!((preview.orig_w, preview.orig_h), (1600, 900));
-        assert!(preview.out_w <= 1024 && preview.out_h <= 1024);
-
-        // Small PNG must pass through untouched without re-encoding.
-        let small_img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            120,
-            80,
-            image::Rgba([1, 2, 3, 255]),
-        ));
-        let small_png = encode_fast_png(&small_img)?;
-        let passthrough =
-            downscale_image_for_gpu_budget(&small_png, 256).ok_or("expected passthrough result")?;
-        assert!(!passthrough.was_resized);
-        assert_eq!(passthrough.bytes, small_png);
+        let large_png = encode_thumbnail_png(large_img)?;
 
         // Single-decode ingest stores lossless full payload plus bounded thumbnail.
         let (blob_hash, stored_size, _tag, thumb_hash) =
@@ -1059,33 +1003,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_image_to_bgra_for_gpu_downscales_swaps_rb_and_avoids_overcapacity() -> TestResult {
-        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            400,
-            200,
-            image::Rgba([0x12, 0x34, 0x56, 0xFF]),
-        ));
-        let png = encode_fast_png(&img)?;
-
-        let bounded =
-            decode_image_to_bgra_for_gpu(&png, 100).ok_or("expected bounded BGRA output")?;
-        assert!(bounded.was_resized);
-        assert_eq!((bounded.orig_w, bounded.orig_h), (400, 200));
-        assert_eq!((bounded.out_w, bounded.out_h), (100, 50));
-        assert_eq!(bounded.bgra.len(), 100 * 50 * 4);
-        assert_eq!(bounded.bgra.capacity(), bounded.bgra.len());
-        // RGBA [0x12, 0x34, 0x56, 0xFF] must become BGRA [0x56, 0x34, 0x12, 0xFF].
-        assert_eq!(&bounded.bgra[0..4], &[0x56, 0x34, 0x12, 0xFF]);
-
-        let passthrough =
-            decode_image_to_bgra_for_gpu(&png, 800).ok_or("expected unresized BGRA output")?;
-        assert!(!passthrough.was_resized);
-        assert_eq!((passthrough.out_w, passthrough.out_h), (400, 200));
-        assert_eq!(&passthrough.bgra[0..4], &[0x56, 0x34, 0x12, 0xFF]);
-        Ok(())
-    }
-
-    #[test]
     fn counterexample_oversized_image_is_never_decoded_by_optimize_or_thumbnail_paths() -> TestResult
     {
         // Valid PNG whose width exceeds MAX_DECODE_IMAGE_EDGE (16384). Default image limits would
@@ -1096,7 +1013,7 @@ mod tests {
             4,
             image::Rgba([0x10, 0x20, 0x30, 0xFF]),
         ));
-        let png = encode_fast_png(&img)?;
+        let png = encode_thumbnail_png(img)?;
         assert!(decode_image_bounded(&png).is_none());
 
         let dir = TempDirGuard::new("blob_oversized")?;

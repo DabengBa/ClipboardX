@@ -721,14 +721,11 @@ impl ClipRepo<'_> {
     pub fn query_regex_candidates(
         &self,
         spec: ColdSearchQuery<'_>,
-        pattern: &str,
+        matches: impl Fn(&str) -> bool + Send + std::panic::UnwindSafe + 'static,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
         if spec.tab == FilterTab::Accounts || spec.limit == 0 {
             return Ok(Vec::new());
         }
-        let Some(regex) = cbx_content::compile_safe_regex(pattern) else {
-            return Ok(Vec::new());
-        };
         let mut filters = PreparedStructuralFilters::from_spec(spec);
         filters.clauses.push(format!(
             "{REGEX_SEARCH_FUNCTION}(c.alias, c.preview_text, c.ocr_text, c.search_text, c.derived_text)"
@@ -741,9 +738,7 @@ impl ClipRepo<'_> {
                 search_function_flags(),
                 move |ctx| {
                     for index in 0..ctx.len() {
-                        if optional_search_text(ctx, index)?
-                            .is_some_and(|text| regex.is_match(text))
-                        {
+                        if optional_search_text(ctx, index)?.is_some_and(&matches) {
                             return Ok(true);
                         }
                     }

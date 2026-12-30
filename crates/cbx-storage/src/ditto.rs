@@ -605,9 +605,8 @@ fn decode_cf_hdrop(bytes: &[u8]) -> Vec<String> {
 
 fn decode_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-        reader.limits(cbx_content::image_codec::bounded_decode_limits());
-        let img = reader.decode().ok()?;
+        let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        let img = crate::image_ingest::decode_reader(reader)?;
         if img.width() == 0 || img.height() == 0 {
             return None;
         }
@@ -668,11 +667,7 @@ fn convert_dib_to_png_inner(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     bmp.extend_from_slice(&pixel_offset.to_le_bytes());
     bmp.extend_from_slice(dib);
 
-    let mut reader = image::ImageReader::new(Cursor::new(&bmp))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(cbx_content::image_codec::bounded_decode_limits());
-    let img = reader.decode().ok()?;
+    let img = crate::image_ingest::decode_image_bounded(&bmp)?;
     let width = img.width();
     let height = img.height();
     let mut png_out = Vec::new();

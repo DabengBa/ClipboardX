@@ -1266,7 +1266,6 @@ version = "0.8.25"
 dependencies = [
  "argon2",
  "cbx-config",
- "cbx-content",
  "cbx-domain",
  "cc",
  "chacha20poly1305",

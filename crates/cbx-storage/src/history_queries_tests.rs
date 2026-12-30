@@ -391,17 +391,22 @@ fn regex_query_preserves_fields_order_and_case_and_removes_cancelled_matcher() -
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        ids(store.clips().query_regex_candidates(spec, "^Needle$")?),
+        ids(store
+            .clips()
+            .query_regex_candidates(spec, |text| text == "Needle")?),
         [1, 5, 4, 3, 2]
     );
     assert_eq!(
-        ids(store.clips().query_regex_candidates(spec, "^needle$")?),
+        ids(store
+            .clips()
+            .query_regex_candidates(spec, |text| text == "needle")?),
         [6]
     );
     assert_eq!(
         ids(store
             .clips()
-            .query_regex_candidates(ColdSearchQuery { limit: 2, ..spec }, "(?i)^needle$")?),
+            .query_regex_candidates(ColdSearchQuery { limit: 2, ..spec }, |text| text
+                .eq_ignore_ascii_case("needle"))?),
         [1, 6]
     );
 
@@ -412,7 +417,7 @@ fn regex_query_preserves_fields_order_and_case_and_removes_cancelled_matcher() -
         store
             .clips()
             .with_search_progress(&progress)
-            .query_regex_candidates(spec, "no-such-value"),
+            .query_regex_candidates(spec, |text| text == "no-such-value"),
         Err(StorageError::QueryInterrupted)
     ));
     assert!(
@@ -422,10 +427,17 @@ fn regex_query_preserves_fields_order_and_case_and_removes_cancelled_matcher() -
             .is_err()
     );
     assert_eq!(
-        ids(store.clips().query_regex_candidates(spec, "^needle$")?),
+        ids(store
+            .clips()
+            .query_regex_candidates(spec, |text| text == "needle")?),
         [6]
     );
-    assert!(store.clips().query_regex_candidates(spec, "[")?.is_empty());
+    assert!(
+        store
+            .clips()
+            .query_regex_candidates(spec, |_| false)?
+            .is_empty()
+    );
     Ok(())
 }
 

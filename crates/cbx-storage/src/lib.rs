@@ -25,6 +25,7 @@ pub mod history_repo;
 pub mod history_sync;
 mod history_sync_apply;
 mod history_sync_export;
+mod image_ingest;
 pub mod keyring;
 pub mod migrations;
 pub mod pending_blob_gc;

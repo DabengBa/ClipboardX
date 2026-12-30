@@ -17,6 +17,7 @@ pub mod error;
 pub mod events;
 pub mod hotkey_capture;
 pub mod html_text;
+pub mod image_budget;
 pub mod interaction;
 pub mod lan_drop;
 pub mod native_drag;

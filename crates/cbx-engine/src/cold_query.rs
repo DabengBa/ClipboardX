@@ -117,12 +117,15 @@ pub(crate) fn query_summaries_using_repo(
         limit: usize::MAX / 2,
     };
     let candidates = if let Some(ref pat) = parsed.regex_pattern {
+        let Some(regex) = cbx_content::compile_safe_regex(pat) else {
+            return Ok(Vec::new());
+        };
         clips.query_regex_candidates(
             ColdSearchQuery {
                 limit: if type_conflict { spec.limit } else { limit },
                 ..spec
             },
-            pat,
+            move |text| regex.is_match(text),
         )?
     } else if parsed.free_text.is_empty() {
         clips.query_direct_candidates(ColdSearchQuery {

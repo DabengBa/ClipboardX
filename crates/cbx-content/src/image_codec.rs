@@ -1,5 +1,7 @@
-//! Bounded image decoding, downscaling and fast PNG encoding shared by blob storage thumbnails
-//! and UI previews. Decode limits cap width, height and allocation for untrusted payloads.
+//! Bounded decoding and scaling for UI previews.
+use cbx_domain::image_budget::{
+    MAX_DECODE_IMAGE_ALLOC_BYTES, MAX_DECODE_IMAGE_EDGE, compute_downscaled_dimensions,
+};
 use std::io::Cursor;
 mod fit;
 pub use fit::decode_preview_image;
@@ -8,16 +10,14 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::imageops::FilterType;
 use image::{ImageDecoder, ImageEncoder, ImageReader};
 
-pub const MAX_DECODE_IMAGE_EDGE: u32 = 16_384;
-pub const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
-pub fn bounded_decode_limits() -> image::Limits {
+fn bounded_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_IMAGE_EDGE);
     limits.max_image_height = Some(MAX_DECODE_IMAGE_EDGE);
     limits.max_alloc = Some(MAX_DECODE_IMAGE_ALLOC_BYTES);
     limits
 }
-pub fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -45,25 +45,8 @@ pub struct BoundedBgraImage {
     pub out_h: u32,
     pub was_resized: bool,
 }
-/// Computes aspect-preserving target dimensions bounded by `max_edge` without ever upscaling.
-pub fn compute_downscaled_dimensions(orig_w: u32, orig_h: u32, max_edge: u32) -> (u32, u32) {
-    if orig_w == 0 || orig_h == 0 || max_edge == 0 {
-        return (orig_w, orig_h);
-    }
-    let longest = orig_w.max(orig_h);
-    if longest <= max_edge {
-        return (orig_w, orig_h);
-    }
-    let scaled_w = ((u64::from(orig_w) * u64::from(max_edge) + u64::from(longest) / 2)
-        / u64::from(longest))
-    .clamp(1, u64::from(max_edge)) as u32;
-    let scaled_h = ((u64::from(orig_h) * u64::from(max_edge) + u64::from(longest) / 2)
-        / u64::from(longest))
-    .clamp(1, u64::from(max_edge)) as u32;
-    (scaled_w, scaled_h)
-}
-pub fn encode_fast_png(img: &image::DynamicImage) -> Result<Vec<u8>, image::ImageError> {
-    let rgba = img.to_rgba8();
+fn encode_fast_png(img: image::DynamicImage) -> Result<Vec<u8>, image::ImageError> {
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut out = Vec::new();
     let encoder =
@@ -154,7 +137,7 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
         };
         let out_w = resized.width();
         let out_h = resized.height();
-        let encoded = encode_fast_png(&resized).ok()?;
+        let encoded = encode_fast_png(resized).ok()?;
         return Some(BoundedPreviewImage {
             bytes: encoded,
             orig_w,
@@ -176,7 +159,7 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
     };
     let out_w = resized.width();
     let out_h = resized.height();
-    let encoded = encode_fast_png(&resized).ok()?;
+    let encoded = encode_fast_png(resized).ok()?;
     Some(BoundedPreviewImage {
         bytes: encoded,
         orig_w,
@@ -185,4 +168,74 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
         out_h,
         was_resized: out_w < orig_w || out_h < orig_h,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    #[test]
+    fn counterexample_downscale_image_for_gpu_budget_bounds_large_png_and_passthroughs_small()
+    -> TestResult {
+        // Build a 1600x900 PNG and verify thumb/preview downscaling.
+        let large_img =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(1600, 900, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255])
+            }));
+        let large_png = encode_fast_png(large_img)?;
+
+        let thumb = downscale_image_for_gpu_budget(&large_png, 256)
+            .ok_or("expected thumb downscale result")?;
+        assert!(thumb.was_resized);
+        assert_eq!((thumb.orig_w, thumb.orig_h), (1600, 900));
+        assert!(thumb.out_w <= 256 && thumb.out_h <= 256);
+        assert_eq!(thumb.out_w.max(thumb.out_h), 256);
+
+        let preview = downscale_image_for_gpu_budget(&large_png, 1024)
+            .ok_or("expected preview downscale result")?;
+        assert!(preview.was_resized);
+        assert_eq!((preview.orig_w, preview.orig_h), (1600, 900));
+        assert!(preview.out_w <= 1024 && preview.out_h <= 1024);
+
+        // Small PNG must pass through untouched without re-encoding.
+        let small_img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            120,
+            80,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        let small_png = encode_fast_png(small_img)?;
+        let passthrough =
+            downscale_image_for_gpu_budget(&small_png, 256).ok_or("expected passthrough result")?;
+        assert!(!passthrough.was_resized);
+        assert_eq!(passthrough.bytes, small_png);
+
+        Ok(())
+    }
+
+    #[test]
+    fn decode_image_to_bgra_for_gpu_downscales_swaps_rb_and_avoids_overcapacity() -> TestResult {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            400,
+            200,
+            image::Rgba([0x12, 0x34, 0x56, 0xFF]),
+        ));
+        let png = encode_fast_png(img)?;
+
+        let bounded =
+            decode_image_to_bgra_for_gpu(&png, 100).ok_or("expected bounded BGRA output")?;
+        assert!(bounded.was_resized);
+        assert_eq!((bounded.orig_w, bounded.orig_h), (400, 200));
+        assert_eq!((bounded.out_w, bounded.out_h), (100, 50));
+        assert_eq!(bounded.bgra.len(), 100 * 50 * 4);
+        assert_eq!(bounded.bgra.capacity(), bounded.bgra.len());
+        // RGBA [0x12, 0x34, 0x56, 0xFF] must become BGRA [0x56, 0x34, 0x12, 0xFF].
+        assert_eq!(&bounded.bgra[0..4], &[0x56, 0x34, 0x12, 0xFF]);
+
+        let passthrough =
+            decode_image_to_bgra_for_gpu(&png, 800).ok_or("expected unresized BGRA output")?;
+        assert!(!passthrough.was_resized);
+        assert_eq!((passthrough.out_w, passthrough.out_h), (400, 200));
+        assert_eq!(&passthrough.bgra[0..4], &[0x56, 0x34, 0x12, 0xFF]);
+        Ok(())
+    }
 }

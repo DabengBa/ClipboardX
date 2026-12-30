@@ -181,7 +181,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-config" | "cbx-content" | "cbx-ocr" | "cbx-shell-fsm"
                 | "cbx-ui-primitives" => BTreeSet::from(["cbx-domain"]),
                 "cbx-ipc" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-shell-fsm"]),
-                "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-content"]),
+                "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config"]),
                 "cbx-updater" => BTreeSet::from(["cbx-domain", "cbx-platform-shared"]),
                 "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage"]),
                 "cbx-engine" => BTreeSet::from([
