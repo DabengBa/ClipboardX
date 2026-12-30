@@ -1022,6 +1022,7 @@ fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
     for package in [
         "xvfb",
         "xauth",
+        "x11-utils",
         "dbus-x11",
         "weston",
         "python3",

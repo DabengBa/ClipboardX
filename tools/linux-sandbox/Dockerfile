@@ -13,7 +13,7 @@ RUN bash /tmp/install-session-deps.sh \
       pkg-config clang cmake \
       libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
       libvulkan-dev libfontconfig1-dev libssl-dev \
-      x11-utils xclip sway xwayland wl-clipboard wtype \
+      xclip sway xwayland wl-clipboard wtype \
       fcitx5 fcitx5-chinese-addons \
       python3-psutil procps ca-certificates \
     && rm -rf /var/lib/apt/lists/* /tmp/install-session-deps.sh

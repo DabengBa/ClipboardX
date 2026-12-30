@@ -19,9 +19,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Short-lived display probes can disconnect before GPUI or Weston opens its connection.
+# Verify that two independent clients see the same server generation across that gap.
+run_session() {
+  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -noreset" bash -ec '
+    xprop -root -f _CBX_SESSION 8s -set _CBX_SESSION stable
+    if ! xprop -root -notype _CBX_SESSION | grep -Fxq "_CBX_SESSION = \"stable\""; then
+      echo "error: Xvfb reset between independent display clients" >&2
+      exit 1
+    fi
+    xprop -root -remove _CBX_SESSION
+    exec "$@"
+  ' _ "$@"
+}
+
 echo "[1/2] Running X11 smoke test (Xvfb + D-Bus + native 2D MIT-SHM, zero Vulkan)..."
 X11_DATA="$WORK_ROOT/x11-data"
-dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
+run_session env \
   GPUI_WGPU_BACKENDS=vulkan \
   VK_DRIVER_FILES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
   VK_ICD_FILENAMES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
@@ -29,7 +43,7 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
   XDG_SESSION_TYPE=x11 \
   "$BIN_PATH" --smoke-test --data-dir "$X11_DATA"
 test -f "$X11_DATA/history.db"
-dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
+run_session env \
   -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 \
   python3 "$TRAY_PROBE" "$BIN_PATH"
 echo "X11 smoke test passed."
@@ -46,7 +60,7 @@ if command -v weston >/dev/null 2>&1; then
   # so the compositor exposes a real `wl_seat` (keyboard + pointer) and `xdg_wm_base` without GPU
   # hardware or seatd/logind permissions, then strip `DISPLAY` from ClipboardX so GPUI connects
   # strictly as a pure native Wayland client.
-  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+  run_session bash -c '
     set -euo pipefail
     export XDG_RUNTIME_DIR="$1"
     BIN="$2"
