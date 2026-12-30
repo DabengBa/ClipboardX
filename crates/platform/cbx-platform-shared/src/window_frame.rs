@@ -150,7 +150,7 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Forces an immediate synchronous paint of the main window when supported by the OS.
     fn flush_main_window_paint(&self) {}
 
-    /// Begins a zero-tear atomic window reposition/resize transition (e.g. DWM cloak + freeze curtain).
+    /// Returns the identity of the acquired transition, or none when no curtain is active.
     fn begin_atomic_window_transition(
         &self,
         _phys_vis_x: i32,
@@ -158,18 +158,18 @@ pub trait WindowFrameBackend: Send + Sync {
         _phys_vis_w: i32,
         _phys_vis_h: i32,
         _flush_before_capture: bool,
-    ) -> bool {
-        false
+    ) -> Option<u64> {
+        None
     }
 
     /// Finishes a successfully acquired transition.
-    fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
+    fn finish_atomic_window_transition(&self, _token: u64, _wait_vsync: bool) {}
 }
 
 /// RAII guard guaranteeing that an active atomic window transition always uncloaks on drop.
 pub struct AtomicWindowTransitionGuard {
     backend: Arc<dyn WindowFrameBackend>,
-    active: bool,
+    token: Option<u64>,
 }
 
 impl AtomicWindowTransitionGuard {
@@ -181,33 +181,31 @@ impl AtomicWindowTransitionGuard {
         phys_vis_h: i32,
         flush_before_capture: bool,
     ) -> Self {
-        let active = backend.begin_atomic_window_transition(
+        let token = backend.begin_atomic_window_transition(
             phys_vis_x,
             phys_vis_y,
             phys_vis_w,
             phys_vis_h,
             flush_before_capture,
         );
-        Self { backend, active }
+        Self { backend, token }
     }
 
     pub const fn is_active(&self) -> bool {
-        self.active
+        self.token.is_some()
     }
 
     pub fn finish_after_paint(mut self) {
-        if self.active {
-            self.active = false;
-            self.backend.finish_atomic_window_transition(true);
+        if let Some(token) = self.token.take() {
+            self.backend.finish_atomic_window_transition(token, true);
         }
     }
 }
 
 impl Drop for AtomicWindowTransitionGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            self.backend.finish_atomic_window_transition(false);
+        if let Some(token) = self.token.take() {
+            self.backend.finish_atomic_window_transition(token, false);
         }
     }
 }
@@ -224,10 +222,18 @@ mod tests {
     }
 
     impl WindowFrameBackend for MockFrame {
-        fn begin_atomic_window_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
-            true
+        fn begin_atomic_window_transition(
+            &self,
+            _: i32,
+            _: i32,
+            _: i32,
+            _: i32,
+            _: bool,
+        ) -> Option<u64> {
+            Some(7)
         }
-        fn finish_atomic_window_transition(&self, wait_vsync: bool) {
+        fn finish_atomic_window_transition(&self, token: u64, wait_vsync: bool) {
+            assert_eq!(token, 7);
             if wait_vsync {
                 self.finish_vsync.fetch_add(1, Ordering::AcqRel);
             } else {
@@ -243,7 +249,7 @@ mod tests {
     fn unsupported_transition_never_finishes() {
         struct Unsupported;
         impl WindowFrameBackend for Unsupported {
-            fn finish_atomic_window_transition(&self, _: bool) {
+            fn finish_atomic_window_transition(&self, _: u64, _: bool) {
                 panic!("inactive transition must not be released");
             }
         }

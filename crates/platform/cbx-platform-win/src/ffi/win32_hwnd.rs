@@ -277,6 +277,9 @@ pub(crate) fn bind_main_hwnd(raw: usize) {
     if raw == 0 {
         return;
     }
+    if global_window_roles().get(WindowRole::Main) != raw {
+        super::layered_curtain::cancel_transition();
+    }
     global_window_roles().register(WindowRole::Main, raw);
     if is_hwnd_live(raw) {
         let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -516,6 +519,9 @@ pub(crate) unsafe fn forward_to_original_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     let hwnd_raw = hwnd.0 as usize;
+    if msg == WM_NCDESTROY {
+        super::layered_curtain::retire_destroyed_window(hwnd_raw);
+    }
     let table = global_subclass_chain_table();
     let result = if let Some(orig_ptr) = table.lookup(hwnd_raw) {
         // SAFETY: `orig_ptr` was captured from `GWLP_WNDPROC` for this exact `hwnd` and remains

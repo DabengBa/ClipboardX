@@ -1,7 +1,7 @@
 //! Windows zero-tear atomic window transitions using DWM Cloak (`DWMWA_CLOAK`) paired with a
 //! click-through layered freeze-frame curtain (`UpdateLayeredWindow`).
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use cbx_domain::WindowRole;
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
@@ -224,26 +224,114 @@ fn show_curtain_directly_above_main(curtain_hwnd: HWND, main_hwnd: HWND) -> bool
     }
 }
 
+#[derive(Default)]
+struct CurtainOwner {
+    generation: u64,
+    window: Option<usize>,
+}
+
+impl CurtainOwner {
+    fn acquire(&mut self, raw: usize) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.window = Some(raw);
+        self.generation
+    }
+
+    fn take(&mut self, token: u64) -> Option<usize> {
+        if self.generation != token {
+            return None;
+        }
+        self.window.take()
+    }
+
+    fn retire(&mut self, raw: usize) -> bool {
+        if self.window != Some(raw) {
+            return false;
+        }
+        self.window = None;
+        true
+    }
+}
+
+static OWNER: Mutex<CurtainOwner> = Mutex::new(CurtainOwner {
+    generation: 0,
+    window: None,
+});
+
+fn owner() -> std::sync::MutexGuard<'static, CurtainOwner> {
+    OWNER.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+pub(crate) fn retire_destroyed_window(raw: usize) {
+    let retired = owner().retire(raw);
+    if retired {
+        hide_freeze_curtain();
+    }
+}
+
+pub(crate) fn cancel_transition() {
+    let token = owner().generation;
+    finish_atomic_window_transition(token, false);
+}
+
 pub(crate) fn begin_atomic_window_transition(
     phys_vis_x: i32,
     phys_vis_y: i32,
     phys_vis_w: i32,
     phys_vis_h: i32,
     flush_before_capture: bool,
-) -> bool {
-    const MAX_CURTAIN_DIM: i32 = 4096;
-    let Some(main_hwnd) = resolve_main_hwnd() else {
-        return false;
-    };
+) -> Option<u64> {
+    let main_hwnd = resolve_main_hwnd()?;
     let shadow_pad = shadow_margin_for_hwnd(main_hwnd);
-    let cap_x = phys_vis_x - shadow_pad;
-    let cap_y = phys_vis_y - shadow_pad;
-    let cap_w = phys_vis_w.max(24) + shadow_pad * 2;
-    let cap_h = phys_vis_h.max(24) + shadow_pad * 2;
-    if cap_w <= 0 || cap_h <= 0 || cap_w > MAX_CURTAIN_DIM || cap_h > MAX_CURTAIN_DIM {
-        return false;
+    let cap_x = phys_vis_x.checked_sub(shadow_pad)?;
+    let cap_y = phys_vis_y.checked_sub(shadow_pad)?;
+    let padding = shadow_pad.checked_mul(2)?;
+    let cap_w = phys_vis_w.max(24).checked_add(padding)?;
+    let cap_h = phys_vis_h.max(24).checked_add(padding)?;
+    if !(1..=4096).contains(&cap_w) || !(1..=4096).contains(&cap_h) {
+        return None;
     }
+    cancel_transition();
+    if resolve_main_hwnd() != Some(main_hwnd) {
+        return None;
+    }
+    let token = {
+        let mut state = owner();
+        if state.window.is_some() {
+            return None;
+        }
+        state.acquire(main_hwnd.0 as usize)
+    };
+    if !capture_curtain(
+        token,
+        main_hwnd,
+        cap_x,
+        cap_y,
+        cap_w,
+        cap_h,
+        flush_before_capture,
+    ) {
+        let _ = owner().take(token);
+        return None;
+    }
+    let state = owner();
+    (state.generation == token && state.window.is_some()).then_some(token)
+}
 
+fn owns_curtain(token: u64, hwnd: HWND) -> bool {
+    let state = owner();
+    state.generation == token && state.window == Some(hwnd.0 as usize)
+}
+
+fn capture_curtain(
+    token: u64,
+    main_hwnd: HWND,
+    cap_x: i32,
+    cap_y: i32,
+    cap_w: i32,
+    cap_h: i32,
+    flush_before_capture: bool,
+) -> bool {
     // SAFETY: Validates `main_hwnd` visibility, ensures no stale curtain obscures the screen,
     // optionally flushes DWM so a just-presented frame is composed, snapshots its screen pixels
     // into a temporary 32bpp DIB, presents them synchronously onto the click-through layered
@@ -354,7 +442,9 @@ pub(crate) fn begin_atomic_window_transition(
             return false;
         }
 
-        if !show_curtain_directly_above_main(curtain_hwnd, main_hwnd) {
+        if !owns_curtain(token, main_hwnd)
+            || !show_curtain_directly_above_main(curtain_hwnd, main_hwnd)
+        {
             return false;
         }
 
@@ -362,6 +452,9 @@ pub(crate) fn begin_atomic_window_transition(
         // `main_hwnd`, preventing a single-frame empty cutout at VSync boundaries.
         let _ = DwmFlush();
 
+        if !owns_curtain(token, main_hwnd) {
+            return false;
+        }
         if !set_window_cloaked(main_hwnd, true) {
             hide_freeze_curtain();
             return false;
@@ -370,20 +463,22 @@ pub(crate) fn begin_atomic_window_transition(
     }
 }
 
-pub(crate) fn finish_atomic_window_transition(wait_vsync: bool) {
-    // SAFETY: Uncloaks `main_hwnd` underneath the matching freeze curtain, then waits one DWM
-    // VSync cycle so both the freshly rendered swapchain and the uncloak state latch together
-    // atomically before hiding the curtain.
-    if let Some(main_hwnd) = resolve_main_hwnd() {
-        let _ = set_window_cloaked(main_hwnd, false);
+pub(crate) fn finish_atomic_window_transition(token: u64, wait_vsync: bool) {
+    // Never hold the ownership lock across a reentrant window operation.
+    let window = owner().take(token);
+    let Some(raw) = window else { return };
+    if is_hwnd_live(raw) {
+        let _ = set_window_cloaked(HWND(raw as *mut core::ffi::c_void), false);
     }
     if wait_vsync {
-        // SAFETY: `DwmFlush` waits for the next DWM composition cycle without mutating memory.
+        // SAFETY: DwmFlush waits for composition without accessing caller memory.
         unsafe {
             let _ = DwmFlush();
         }
     }
-    hide_freeze_curtain();
+    if owner().generation == token {
+        hide_freeze_curtain();
+    }
 }
 
 #[cfg(test)]
@@ -391,18 +486,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_or_superseded_curtain_cannot_release_a_reused_handle() {
+        let mut state = CurtainOwner::default();
+        let first = state.acquire(11);
+        assert!(!state.retire(22));
+        assert!(state.retire(11));
+        let second = state.acquire(11);
+        assert_eq!(state.take(first), None);
+        let third = state.acquire(22);
+        assert_eq!(state.take(second), None);
+        assert!(!state.retire(11));
+        assert_eq!(state.take(third), Some(22));
+        assert_eq!(state.take(third), None);
+    }
+
+    #[test]
     fn atomic_window_transition_degrades_safely_without_main_window_or_oversized_bounds() {
         hide_freeze_curtain();
         global_window_roles().unregister(WindowRole::Main);
-        assert!(!begin_atomic_window_transition(100, 100, 328, 420, false));
-        assert!(!begin_atomic_window_transition(0, 0, 8192, 420, true));
-        finish_atomic_window_transition(false);
+        assert!(begin_atomic_window_transition(100, 100, 328, 420, false).is_none());
+        assert!(begin_atomic_window_transition(0, 0, 8192, 420, true).is_none());
+        cancel_transition();
         hide_freeze_curtain();
     }
 
     #[test]
     fn freeze_curtain_window_supports_layered_dib_and_dwm_cloak_roundtrip() {
         let Some(curtain) = ensure_freeze_curtain_hwnd() else {
+            eprintln!("SKIP: native curtain handle unavailable");
             return;
         };
         assert_eq!(
@@ -481,5 +592,6 @@ mod tests {
         assert!(!is_topmost_after_demote);
 
         hide_freeze_curtain();
+        eprintln!("Native curtain DIB and cloak verified");
     }
 }

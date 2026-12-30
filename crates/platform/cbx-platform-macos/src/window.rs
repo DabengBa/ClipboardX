@@ -969,28 +969,6 @@ mod macos_impl {
         fn flush_main_window_paint(&self) {
             flush_ca_transaction();
         }
-
-        fn begin_atomic_window_transition(
-            &self,
-            phys_vis_x: i32,
-            phys_vis_y: i32,
-            phys_vis_w: i32,
-            phys_vis_h: i32,
-            flush_before_capture: bool,
-        ) -> bool {
-            let _ = (
-                phys_vis_x,
-                phys_vis_y,
-                phys_vis_w,
-                phys_vis_h,
-                flush_before_capture,
-            );
-            false
-        }
-
-        fn finish_atomic_window_transition(&self, wait_vsync: bool) {
-            let _ = wait_vsync;
-        }
     }
 }
 
@@ -1078,19 +1056,6 @@ impl WindowFrameBackend for MacosWindowFrameBackend {
     }
 
     fn flush_main_window_paint(&self) {}
-
-    fn begin_atomic_window_transition(
-        &self,
-        _phys_vis_x: i32,
-        _phys_vis_y: i32,
-        _phys_vis_w: i32,
-        _phys_vis_h: i32,
-        _flush_before_capture: bool,
-    ) -> bool {
-        false
-    }
-
-    fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
 }
 
 #[cfg(test)]

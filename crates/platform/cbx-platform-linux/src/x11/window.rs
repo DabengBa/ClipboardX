@@ -649,28 +649,6 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
         #[cfg(target_os = "linux")]
         imp::flush_main_window_paint();
     }
-
-    fn begin_atomic_window_transition(
-        &self,
-        phys_vis_x: i32,
-        phys_vis_y: i32,
-        phys_vis_w: i32,
-        phys_vis_h: i32,
-        flush_before_capture: bool,
-    ) -> bool {
-        let _ = (
-            phys_vis_x,
-            phys_vis_y,
-            phys_vis_w,
-            phys_vis_h,
-            flush_before_capture,
-        );
-        false
-    }
-
-    fn finish_atomic_window_transition(&self, wait_vsync: bool) {
-        let _ = wait_vsync;
-    }
 }
 
 #[cfg(test)]
@@ -721,7 +699,11 @@ mod tests {
         assert_eq!(global_window_chrome().main_corner_radius_phys(BASE_DPI), 14);
         assert!(!backend.set_main_window_capture_protection(true));
         assert!(global_window_chrome().desired_capture_protection());
-        assert!(!backend.begin_atomic_window_transition(0, 0, 400, 500, false));
+        assert!(
+            backend
+                .begin_atomic_window_transition(0, 0, 400, 500, false)
+                .is_none()
+        );
 
         if let Some(h) = NativeWindowHandle::from_x11_window(0xABCD) {
             backend.bind_window_role(WindowRole::Main, h);

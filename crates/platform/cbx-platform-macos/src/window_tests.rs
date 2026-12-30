@@ -60,7 +60,11 @@ fn space_collection_behavior_toggles_cleanly_between_hidden_and_visible_states()
     );
 
     let backend = MacosWindowFrameBackend::new();
-    assert!(!backend.begin_atomic_window_transition(0, 0, 320, 480, false));
+    assert!(
+        backend
+            .begin_atomic_window_transition(0, 0, 320, 480, false)
+            .is_none()
+    );
 }
 
 #[test]

@@ -245,70 +245,121 @@ mod tests {
 
     #[gpui_kit::test]
     fn lost_queue_receipt_stops_held_presses_in_every_panel_state(cx: &mut TestAppContext) {
+        check_queue_states(
+            cx,
+            &[crate::headless_decoupled_fakes_support::paste::QueueCase::LostReceipt],
+        );
+    }
+
+    #[gpui_kit::test]
+    fn queue_outcomes_have_one_owner_in_every_panel_state(cx: &mut TestAppContext) {
+        use crate::headless_decoupled_fakes_support::paste::QueueCase::*;
+        check_queue_states(
+            cx,
+            &[
+                Empty,
+                Load,
+                Write,
+                Permission,
+                Send,
+                Unavailable,
+                Clear,
+                Replace,
+                Success,
+            ],
+        );
+    }
+
+    fn check_queue_states(
+        cx: &mut TestAppContext,
+        cases: &[crate::headless_decoupled_fakes_support::paste::QueueCase],
+    ) {
         use crate::AppWorkspaceView;
+        use crate::headless_decoupled_fakes_support::paste::QueueCase::*;
         use cbx_domain::ClipItemId;
         use gpui_kit::{prelude::*, px, size};
         let _lock = acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);
-        for (hidden, pinned) in [(true, false), (false, false), (false, true)] {
-            let (fake, _, mut ports) =
-                crate::headless_decoupled_fakes_support::build_fake_bundles(Vec::new());
-            let state = MockInputState::new();
-            let platform = Arc::make_mut(&mut ports.platform);
-            platform.input = Arc::new(ControllableInputBackend {
-                state: Arc::clone(&state),
-            });
-            platform.window_focus = Arc::new(QueueFocus(AtomicUsize::new(41)));
-            let platform = Arc::clone(&ports.platform);
-            let workspace = ports.workspace.clone();
-            let slot = Rc::new(RefCell::new(None));
-            let capture = Rc::clone(&slot);
-            let handle = cx.open_window(size(px(796.0), px(540.0)), move |window, cx| {
-                let view = cx.new(|cx| {
-                    AppWorkspaceView::new_standalone_with_ports(workspace, platform, window, cx)
+        for &case in cases {
+            for (hidden, pinned) in [(true, false), (false, false), (false, true)] {
+                let (fake, _, mut ports) =
+                    crate::headless_decoupled_fakes_support::build_fake_bundles(Vec::new());
+                let state = MockInputState::new();
+                let platform = Arc::make_mut(&mut ports.platform);
+                platform.input = Arc::new(ControllableInputBackend {
+                    state: Arc::clone(&state),
                 });
-                view.update(cx, |ws, cx| ws.set_window_pinned(pinned, cx));
-                *capture.borrow_mut() = Some(view.clone());
-                gpui_kit::base::Root::new(view, window, cx)
-            });
-            let view = slot.borrow_mut().take().expect("mounted panel");
-            let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
-            let ids = [ClipItemId(7), ClipItemId(27), ClipItemId(38)];
-            fake.trace.queue.borrow_mut().load_batch(ids);
-            fake.trace.drop_queue_receipt.set(true);
-            cx.update(|cx| {
-                let mut shell = controller.borrow_mut();
-                shell.active_window = Some((handle.into(), view.clone()));
-                shell.main_window_hidden = hidden;
-                assert_eq!(shell.is_full_panel_visible(cx), !hidden);
-                for _ in 0..3 {
-                    shell.trigger_advance_paste_queue(cx);
+                platform.window_focus = Arc::new(QueueFocus(AtomicUsize::new(41)));
+                let platform = Arc::clone(&ports.platform);
+                let workspace = ports.workspace.clone();
+                let slot = Rc::new(RefCell::new(None));
+                let capture = Rc::clone(&slot);
+                let handle = cx.open_window(size(px(796.0), px(540.0)), move |window, cx| {
+                    let view = cx.new(|cx| {
+                        AppWorkspaceView::new_standalone_with_ports(workspace, platform, window, cx)
+                    });
+                    view.update(cx, |ws, cx| ws.set_window_pinned(pinned, cx));
+                    *capture.borrow_mut() = Some(view.clone());
+                    gpui_kit::base::Root::new(view, window, cx)
+                });
+                let view = slot.borrow_mut().take().expect("mounted panel");
+                let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+                let ids = [ClipItemId(7), ClipItemId(27), ClipItemId(38)];
+                if case != Empty {
+                    let count = if case == Success { 1 } else { ids.len() };
+                    fake.trace
+                        .queue
+                        .borrow_mut()
+                        .load_batch(ids[..count].iter().copied());
                 }
-            });
-            cx.run_until_parked();
-            assert!(fake.trace.deliveries.borrow().is_empty());
-            state.mod_held.store(false, Ordering::Release);
-            for _ in 0..5 {
-                cx.executor().advance_clock(Duration::from_millis(60));
+                fake.trace.queue_case.set(Some(case));
+                cx.update(|cx| {
+                    let mut shell = controller.borrow_mut();
+                    shell.active_window = Some((handle.into(), view.clone()));
+                    shell.main_window_hidden = hidden;
+                    assert_eq!(shell.is_full_panel_visible(cx), !hidden);
+                    for _ in 0..if case == Empty { 1 } else { 3 } {
+                        shell.trigger_advance_paste_queue(cx);
+                    }
+                });
                 cx.run_until_parked();
-            }
-            cx.update(|cx| {
-                let mut shell = controller.borrow_mut();
-                assert!(shell.queue_release.is_none());
-                assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..1]);
-                assert_eq!(fake.trace.queue.borrow().peek(), Some(ids[0]));
-                // Rendering may already have consumed the notification.
-                while shell.ports.shell().take_pending_toast().is_some() {}
-                assert_eq!(
-                    fake.trace.consumed_toasts.borrow().as_slice(),
-                    &[cbx_config::t!("queue.unconfirmed_toast").into_owned()]
-                );
-                assert_eq!(view.read(cx).is_window_pinned(), pinned);
-                if hidden || pinned {
-                    assert_eq!(shell.is_full_panel_visible(cx), pinned);
+                assert!(fake.trace.deliveries.borrow().is_empty());
+                state.mod_held.store(false, Ordering::Release);
+                for _ in 0..5 {
+                    cx.executor().advance_clock(Duration::from_millis(60));
+                    cx.run_until_parked();
                 }
-                shell.destroy_main_window(cx);
-            });
+                cx.update(|cx| {
+                    let mut shell = controller.borrow_mut();
+                    assert!(shell.queue_release.is_none());
+                    assert_eq!(fake.trace.queue_attempts.get(), 1, "{case:?}");
+                    let sent = usize::from(matches!(case, Success | LostReceipt));
+                    assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..sent]);
+                    let head = match case {
+                        Clear | Empty | Success => None,
+                        Replace => Some(ClipItemId(99)),
+                        _ => Some(ids[0]),
+                    };
+                    assert_eq!(fake.trace.queue.borrow().peek(), head, "{case:?}");
+                    // Rendering may already have consumed the notification.
+                    while shell.ports.shell().take_pending_toast().is_some() {}
+                    assert_eq!(
+                        fake.trace.consumed_toasts.borrow().as_slice(),
+                        &[if case == LostReceipt {
+                            cbx_config::t!("queue.unconfirmed_toast").into_owned()
+                        } else {
+                            format!("host receipt {case:?}")
+                        }]
+                    );
+                    assert_eq!(view.read(cx).is_window_pinned(), pinned);
+                    if case == Empty {
+                        assert!(shell.is_full_panel_visible(cx) || shell.main_window_opening);
+                    } else if hidden || pinned {
+                        assert_eq!(shell.is_full_panel_visible(cx), pinned);
+                    }
+                    shell.destroy_main_window(cx);
+                });
+            }
         }
     }
 

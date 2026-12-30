@@ -267,7 +267,7 @@ mod frame {
         if removed && role == WindowRole::Main {
             set_no_activate_click_mode(false);
             global_window_chrome().set_main_os_size_move_active(false);
-            layered_curtain::hide_freeze_curtain();
+            layered_curtain::cancel_transition();
         }
     }
 
@@ -708,7 +708,7 @@ mod frame {
 
     pub(super) fn set_main_window_visible(visible: bool) -> bool {
         if !visible {
-            layered_curtain::hide_freeze_curtain();
+            layered_curtain::cancel_transition();
         }
         let Some(hwnd) = resolve_main_hwnd() else {
             return false;
@@ -1109,7 +1109,7 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         phys_vis_w: i32,
         phys_vis_h: i32,
         flush_before_capture: bool,
-    ) -> bool {
+    ) -> Option<u64> {
         crate::ffi::layered_curtain::begin_atomic_window_transition(
             phys_vis_x,
             phys_vis_y,
@@ -1119,8 +1119,8 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         )
     }
 
-    fn finish_atomic_window_transition(&self, wait_vsync: bool) {
-        crate::ffi::layered_curtain::finish_atomic_window_transition(wait_vsync);
+    fn finish_atomic_window_transition(&self, token: u64, wait_vsync: bool) {
+        crate::ffi::layered_curtain::finish_atomic_window_transition(token, wait_vsync);
     }
 }
 

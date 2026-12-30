@@ -741,3 +741,36 @@ pub(crate) fn extract_balanced_fn_body<'a>(
 pub(crate) fn is_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
+
+/// UI callers must retain a guard rather than release a global curtain directly.
+#[test]
+fn ui_window_transitions_use_the_guarded_platform_entry() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    let mut scanned_shell = false;
+    for member in parse_workspace_members(&root) {
+        if !member.starts_with("crates/cbx-ui-") {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(&member).join("src"), &mut files);
+        scanned_shell |= member == "crates/cbx-ui-shell" && !files.is_empty();
+        for file in files {
+            let source = fs::read_to_string(&file).expect("read UI source");
+            let code = strip_rust_comments_and_strings(&source);
+            if code.split(|ch: char| !is_ident_char(ch)).any(|word| {
+                matches!(
+                    word,
+                    "begin_atomic_window_transition" | "finish_atomic_window_transition"
+                )
+            }) {
+                violations.push(file);
+            }
+        }
+    }
+    assert!(scanned_shell, "shell sources missing");
+    assert!(
+        violations.is_empty(),
+        "unguarded transition calls: {violations:?}"
+    );
+}

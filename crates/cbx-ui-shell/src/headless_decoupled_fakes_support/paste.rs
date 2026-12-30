@@ -6,6 +6,71 @@ use super::{
     PlatformError, QueueAdvanceOutcome, QuickPasteTargetOverride, VaultEntryId,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueCase {
+    Empty,
+    Load,
+    Write,
+    Permission,
+    Send,
+    Unavailable,
+    Clear,
+    Replace,
+    LostReceipt,
+    Success,
+}
+
+impl FakePortsImpl {
+    fn simulate_queue_result(
+        &self,
+        case: QueueCase,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        use QueueCase::*;
+        let mut queue = self.trace.queue.borrow_mut();
+        let result = match case {
+            Empty => Ok(QueueAdvanceOutcome::Empty),
+            Success => {
+                self.trace
+                    .deliveries
+                    .borrow_mut()
+                    .push(queue.peek().expect("queued item"));
+                Ok(queue.advance())
+            }
+            Load => Err(ClipboardXError::validation("load failed")),
+            Write => Err(ClipboardXError::validation("write failed")),
+            Permission => Err(ClipboardXError::Platform(
+                PlatformError::AccessibilityPermissionDenied,
+            )),
+            Send => Err(ClipboardXError::Platform(PlatformError::PasteKeyNotSent)),
+            Unavailable => Err(ClipboardXError::validation("queue unavailable")),
+            Clear => {
+                queue.clear();
+                Err(ClipboardXError::validation("queue cleared"))
+            }
+            Replace => {
+                queue.load_batch([ClipItemId(99)]);
+                Err(ClipboardXError::validation("queue replaced"))
+            }
+            LostReceipt => {
+                self.trace
+                    .deliveries
+                    .borrow_mut()
+                    .push(queue.peek().expect("pending delivery"));
+                self.trace
+                    .paste_handoff
+                    .set(self.trace.paste_handoff.get().next_write());
+                Err(ClipboardXError::validation("confirmation lost"))
+            }
+        };
+        let message = match case {
+            LostReceipt => cbx_config::t!("queue.unconfirmed_toast").into_owned(),
+            _ => format!("host receipt {case:?}"),
+        };
+        self.trace.toasts.borrow_mut().push(message);
+        result
+    }
+}
+
 impl PastePort for FakePortsImpl {
     fn execute_checked_activation(
         &self,
@@ -94,17 +159,11 @@ impl PastePort for FakePortsImpl {
                 .push("synthetic queue failure".into());
             return Err(ClipboardXError::validation("queue unavailable"));
         }
-        if self.trace.drop_queue_receipt.get() {
-            let id = self.trace.queue.borrow().peek().expect("pending delivery");
-            self.trace.deliveries.borrow_mut().push(id);
+        if let Some(case) = self.trace.queue_case.get() {
             self.trace
-                .paste_handoff
-                .set(self.trace.paste_handoff.get().next_write());
-            self.trace
-                .toasts
-                .borrow_mut()
-                .push(cbx_config::t!("queue.unconfirmed_toast").into_owned());
-            return Err(ClipboardXError::validation("confirmation lost"));
+                .queue_attempts
+                .set(self.trace.queue_attempts.get() + 1);
+            return self.simulate_queue_result(case);
         }
         let outcome = self.trace.queue.borrow_mut().advance();
         if let QueueAdvanceOutcome::Advanced { item_id, .. }

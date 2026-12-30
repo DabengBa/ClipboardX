@@ -155,7 +155,11 @@ mod tests {
             frame.resize_main_window_clamped(400, 500, Some((50, 50)), 8),
             None
         );
-        assert!(!frame.begin_atomic_window_transition(0, 0, 400, 500, true));
+        assert!(
+            frame
+                .begin_atomic_window_transition(0, 0, 400, 500, true)
+                .is_none()
+        );
     }
 
     #[test]

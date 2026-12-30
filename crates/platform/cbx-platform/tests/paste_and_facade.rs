@@ -118,10 +118,6 @@ impl WindowFrameBackend for MockAll {
         None
     }
     fn flush_main_window_paint(&self) {}
-    fn begin_atomic_window_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
-        false
-    }
-    fn finish_atomic_window_transition(&self, _: bool) {}
 }
 
 impl WindowFocusBackend for MockAll {
@@ -838,4 +834,62 @@ fn counterexample_modifier_aware_backend_pastes_immediately_with_ctrl_held_and_h
         assert_eq!(result, Err(PlatformError::ModifiersHeld));
     }
     assert_eq!(state.paste_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn facade_releases_only_the_acquired_transition_on_paint_cancel_and_early_return() {
+    #[derive(Default)]
+    struct Frame {
+        starts: AtomicUsize,
+        finishes: Mutex<Vec<(u64, bool)>>,
+    }
+    impl WindowFrameBackend for Frame {
+        fn begin_atomic_window_transition(
+            &self,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flush: bool,
+        ) -> Option<u64> {
+            assert_eq!((x, y, width, height), (20, 30, 640, 480));
+            let id = self.starts.fetch_add(1, Ordering::SeqCst) as u64;
+            flush.then_some(id)
+        }
+        fn finish_atomic_window_transition(&self, token: u64, painted: bool) {
+            self.finishes
+                .lock()
+                .expect("finish log")
+                .push((token, painted));
+        }
+    }
+    let mut bundle = make_bundle(SharedMockState::new(
+        PlatformCapabilities::windows_desktop(),
+        [true; 3],
+    ));
+    let enter = |bundle: &PlatformBundle, flush| {
+        bundle.enter_atomic_window_transition(20, 30, 640, 480, flush)
+    };
+    assert!(!enter(&bundle, true).is_active());
+    let frame = Arc::new(Frame::default());
+    bundle.window_frame = frame.clone();
+    enter(&bundle, false).finish_after_paint();
+    let cancelled = enter(&bundle, true);
+    let painted = enter(&bundle, true);
+    assert!(painted.is_active());
+    drop(cancelled);
+    painted.finish_after_paint();
+    let stop = || -> Option<()> {
+        let _guard = enter(&bundle, true);
+        None
+    };
+    assert_eq!(stop(), None);
+    let last = enter(&bundle, true);
+    drop(bundle);
+    drop(last);
+    assert_eq!(frame.starts.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        *frame.finishes.lock().expect("finish log"),
+        [(1, false), (2, true), (3, false), (4, false)]
+    );
 }

@@ -116,10 +116,6 @@ impl WindowFrameBackend for MockBackend {
         None
     }
     fn flush_main_window_paint(&self) {}
-    fn begin_atomic_window_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
-        false
-    }
-    fn finish_atomic_window_transition(&self, _: bool) {}
 }
 
 impl WindowFocusBackend for MockBackend {

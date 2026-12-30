@@ -117,7 +117,8 @@ pub(crate) struct FakeTrace {
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
     pub(crate) fail_queue: Cell<bool>,
-    pub(crate) drop_queue_receipt: Cell<bool>,
+    pub(crate) queue_case: Cell<Option<paste::QueueCase>>,
+    pub(crate) queue_attempts: Cell<usize>,
     pub(crate) quick_slots: RefCell<Vec<u8>>,
     pub(crate) queue_guard: Cell<Option<cbx_ipc::host::QueuePasteGuard>>,
     pub(crate) queue: RefCell<cbx_shell_fsm::SequentialPasteQueue>,
@@ -226,7 +227,7 @@ impl PreviewCopyPort for FakePortsImpl {
     }
 }
 
-mod paste;
+pub(crate) mod paste;
 
 impl HotkeyPort for FakePortsImpl {
     fn update_hotkey(&self, _slot: HotkeySlot, _new_spec: String) -> Result<(), String> {
