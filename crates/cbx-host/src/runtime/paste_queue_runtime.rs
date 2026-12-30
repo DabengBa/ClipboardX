@@ -184,25 +184,21 @@ impl AppRuntime {
         };
         let token = if cfg.portable.paste_mode == PasteActionMode::CopyOnly {
             None
-        } else if !self.platform.window_focus.is_own_process_foreground() {
-            let live_tok = self.platform.window_focus.capture_foreground_window();
-            if expected.is_some_and(|guard| guard.target != live_tok) {
+        } else {
+            let observed = self.platform.window_focus.observe_foreground();
+            let live = match observed {
+                super::ForegroundObservation::Own => self.current_foreground_target(),
+                super::ForegroundObservation::External(target) => Some(target),
+                super::ForegroundObservation::Unavailable => None,
+            };
+            if expected.is_some_and(|guard| guard.target != live) {
                 return Err(cancelled());
             }
-            if live_tok.is_some()
-                && let Ok(mut guard) = self.last_foreground.lock()
-            {
-                *guard = live_tok;
+            self.remember_observation(observed);
+            if self.current_foreground_target() != live {
+                return Err(cancelled());
             }
-            let app_info = self.platform.window_focus.query_active_window_info();
-            if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty())
-                && let Ok(mut guard) = self.last_foreground_app.lock()
-            {
-                *guard = Some(app_name);
-            }
-            live_tok
-        } else {
-            self.current_foreground_target()
+            live
         };
         if expected.is_some_and(|guard| guard.target != token) {
             return Err(cancelled());

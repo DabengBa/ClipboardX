@@ -123,6 +123,23 @@ mod imp {
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
+    pub(super) fn observed_app_name(observed: ForegroundObservation) -> Option<String> {
+        let ForegroundObservation::External(token) = observed else {
+            return None;
+        };
+        let win = usize_to_ulong(validate_x11_restore_token(token).ok()?);
+        with_x11(|conn| {
+            // Resolve the captured XID directly. Titles and application IDs are not needed.
+            let atom = conn.atom("WM_CLASS");
+            let (instance, class) = parse_wm_class_bytes(&conn.read_bytes_prop(win, atom));
+            let name = class
+                .or_else(|| conn.window_pid(win).and_then(read_proc_comm))
+                .or(instance)?;
+            (conn.active_window() == Some(win)).then_some(name)
+        })
+        .flatten()
+    }
+
     pub(super) fn query_active_window_info() -> ActiveWindowInfo {
         with_x11(|conn| {
             let Some(win) = conn.active_window() else {
@@ -541,6 +558,11 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
             let _ = sink;
             false
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observed_app_name(&self, observed: ForegroundObservation) -> Option<String> {
+        imp::observed_app_name(observed)
     }
 
     fn query_active_window_info(&self) -> ActiveWindowInfo {

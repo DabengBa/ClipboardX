@@ -80,6 +80,15 @@ pub trait WindowFocusBackend: Send + Sync {
         ActiveWindowInfo::default()
     }
 
+    /// Return metadata only while it still belongs to the observed foreground.
+    fn observed_app_name(&self, observed: ForegroundObservation) -> Option<String> {
+        if observed == ForegroundObservation::Own {
+            return None;
+        }
+        let name = self.query_active_window_info().app_name?;
+        (self.observe_foreground() == observed).then_some(name)
+    }
+
     /// Captures an opaque token representing the currently focused external OS window.
     fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
         None
@@ -275,6 +284,31 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn app_name_does_not_follow_a_foreground_switch_during_lookup() {
+        struct Desktop;
+        impl WindowFocusBackend for Desktop {
+            fn query_active_window_info(&self) -> ActiveWindowInfo {
+                ActiveWindowInfo {
+                    app_name: Some("Editor".into()),
+                    ..ActiveWindowInfo::default()
+                }
+            }
+            fn observe_foreground(&self) -> ForegroundObservation {
+                ForegroundObservation::External(ForegroundWindowToken(7))
+            }
+        }
+        let observed = ForegroundObservation::External(ForegroundWindowToken(6));
+        assert_eq!(Desktop.observed_app_name(observed), None);
+        assert_eq!(Desktop.observed_app_name(ForegroundObservation::Own), None);
+        assert_eq!(
+            Desktop
+                .observed_app_name(Desktop.observe_foreground())
+                .as_deref(),
+            Some("Editor")
+        );
+    }
 
     #[test]
     fn foreground_observation_never_captures_a_target_while_own_window_is_active() {

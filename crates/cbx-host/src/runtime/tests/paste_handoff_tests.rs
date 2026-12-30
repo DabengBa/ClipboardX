@@ -41,6 +41,13 @@ struct TestDesktop {
 }
 
 impl WindowFocusBackend for TestDesktop {
+    fn query_active_window_info(&self) -> cbx_domain::ActiveWindowInfo {
+        cbx_domain::ActiveWindowInfo {
+            app_name: (self.target.load(Ordering::Acquire) == 1).then(|| "Editor".into()),
+            ..Default::default()
+        }
+    }
+
     fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
         Some(ForegroundWindowToken(self.target.load(Ordering::Acquire)))
     }
@@ -147,12 +154,10 @@ fn flush(runtime: &AppRuntime) {
         .expect("paste worker finished");
 }
 
-#[test]
-fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
-    let _lock = acquire_headless_ui_test_lock();
-    let directory = IsolatedTestDir::new("paste_handoff_target");
-    let alpha = ForegroundWindowToken(1);
-    let beta = ForegroundWindowToken(2);
+fn isolated_target_runtime(
+    directory: &IsolatedTestDir,
+    alpha: ForegroundWindowToken,
+) -> (std::rc::Rc<AppRuntime>, Arc<TestDesktop>) {
     let desktop = Arc::new(TestDesktop {
         target: AtomicIsize::new(alpha.0),
         trusted: AtomicBool::new(true),
@@ -172,7 +177,65 @@ fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
     )
     .expect("isolated paste runtime");
     runtime.publish_input_session(1);
-    *runtime.last_foreground.lock().expect("target snapshot") = Some(alpha);
+    (runtime, desktop)
+}
+
+#[test]
+fn queue_switch_drops_the_previous_app_before_the_clipboard_write() {
+    let _lock = acquire_headless_ui_test_lock();
+    let directory = IsolatedTestDir::new("queue_target_metadata");
+    let alpha = ForegroundWindowToken(1);
+    let beta = ForegroundWindowToken(2);
+    let (runtime, desktop) = isolated_target_runtime(&directory, alpha);
+    runtime.update_config(|cfg| cfg.portable.paste_mode = cbx_domain::PasteActionMode::AutoPaste);
+    runtime.remember_foreground_window();
+    assert_eq!(
+        runtime.last_foreground_app_name().as_deref(),
+        Some("Editor")
+    );
+    crate::test_support::ingest_text(
+        &runtime,
+        "queue target fixture",
+        "Editor",
+        1_700_000_101_000,
+    );
+    let id = runtime.render_snapshot().clips[0].id;
+    runtime.enqueue_sequential_paste(vec![id]);
+    desktop.target.store(beta.0, Ordering::Release);
+    let outcome = runtime
+        .advance_sequential_paste_queue_with_ops(
+            None,
+            |batch| {
+                assert_eq!(runtime.current_foreground_target(), Some(beta));
+                assert_eq!(runtime.last_foreground_app_name(), None);
+                runtime.write_clipboard_batch_checked(batch)
+            },
+            |target, _, current| {
+                assert!(current());
+                assert_eq!(target, Some(beta));
+                Ok(())
+            },
+        )
+        .expect("isolated queue");
+    assert!(
+        matches!(outcome, cbx_shell_fsm::QueueAdvanceOutcome::Completed { item_id, .. } if item_id == id)
+    );
+    runtime.shutdown_gracefully();
+}
+
+#[test]
+fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
+    let _lock = acquire_headless_ui_test_lock();
+    let directory = IsolatedTestDir::new("paste_handoff_target");
+    let alpha = ForegroundWindowToken(1);
+    let beta = ForegroundWindowToken(2);
+    let (runtime, desktop) = isolated_target_runtime(&directory, alpha);
+    runtime.remember_foreground_window();
+    assert_eq!(runtime.current_foreground_target(), Some(alpha));
+    assert_eq!(
+        runtime.last_foreground_app_name().as_deref(),
+        Some("Editor")
+    );
     let old_empty = runtime.pending_paste_handoff();
     let prepare = || {
         runtime
@@ -273,8 +336,10 @@ fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
     assert!(!vault_guard.still_current("vault fixture"));
 
     let first_request = prepare();
-    *runtime.last_foreground.lock().expect("target snapshot") = Some(beta);
     desktop.target.store(beta.0, Ordering::Release);
+    runtime.remember_foreground_window();
+    assert_eq!(runtime.current_foreground_target(), Some(beta));
+    assert_eq!(runtime.last_foreground_app_name(), None);
     let second_request = prepare();
     runtime.discard_pending_auto_paste(first_request);
     runtime.dispatch_pending_auto_paste(first_request, Some(alpha));
@@ -362,7 +427,8 @@ fn isolated_stage_one_and_stage_two_reject_stale_wrong_or_revoked_targets() {
 
     desktop.trusted.store(true, Ordering::Release);
     desktop.foreground_capture.store(false, Ordering::Release);
-    *runtime.last_foreground.lock().expect("target snapshot") = None;
+    runtime.remember_observation(cbx_platform_shared::ForegroundObservation::Unavailable);
+    assert_eq!(runtime.current_foreground_target(), None);
     runtime.dispatch_pending_auto_paste(prepare(), None);
     flush(&runtime);
     assert_eq!(

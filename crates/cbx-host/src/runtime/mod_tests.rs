@@ -87,7 +87,7 @@ fn counterexample_and_property_foreground_metadata_refresh_invariants() {
             for has_cached_app in [false, true] {
                 let expected = match next {
                     Some(n) => prev != Some(n) || !has_cached_app,
-                    None => !has_cached_app,
+                    None => true,
                 };
                 assert_eq!(
                     should_refresh_foreground_app_metadata(prev, next, has_cached_app),

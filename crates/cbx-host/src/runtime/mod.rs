@@ -7,6 +7,7 @@ mod components;
 mod config_methods;
 pub mod config_persister;
 pub mod external_editor;
+mod foreground;
 mod host_ports;
 mod host_ports_shell;
 mod lan_drop;
@@ -191,8 +192,7 @@ pub struct AppRuntime {
     last_hotkey_issue: Arc<Mutex<Option<String>>>,
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
     tray: Mutex<Option<Box<dyn TrayController>>>,
-    pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
-    pub last_foreground_app: Mutex<Option<String>>,
+    foreground: Mutex<foreground::ForegroundSnapshot>,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Mutex<Option<Box<dyn Send>>>,
     lifecycle_guards: RuntimeLifecycleGuards,
@@ -585,8 +585,7 @@ impl AppRuntime {
             hotkey_sub: Mutex::new(early_hotkeys),
             trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
             tray: Mutex::new(None),
-            last_foreground: Mutex::new(None),
-            last_foreground_app: Mutex::new(None),
+            foreground: Mutex::default(),
             _watcher: Mutex::new(ocr_bundle.watcher),
             _wakeup_guard: Mutex::new(wakeup_guard),
             lifecycle_guards: RuntimeLifecycleGuards {
@@ -772,50 +771,6 @@ impl AppRuntime {
     /// Returns `true` while a verified staged update is awaiting user restart confirmation.
     pub fn has_ready_update(&self) -> bool {
         matches!(self.update_status(), UpdateState::ReadyToRestart { .. })
-    }
-
-    pub fn remember_foreground_window(&self) {
-        let token = match self.platform.window_focus.observe_foreground() {
-            ForegroundObservation::Own => return,
-            ForegroundObservation::External(token) => Some(token),
-            ForegroundObservation::Unavailable => None,
-        };
-        let prev_token = if let Ok(mut guard) = self.last_foreground.lock() {
-            let prev = *guard;
-            if token.is_some() {
-                *guard = token;
-            }
-            prev
-        } else {
-            None
-        };
-        let has_cached_app = self
-            .last_foreground_app
-            .lock()
-            .is_ok_and(|guard| guard.is_some());
-        if !should_refresh_foreground_app_metadata(prev_token, token, has_cached_app) {
-            return;
-        }
-        let app_info = self.platform.window_focus.query_active_window_info();
-        if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty()) {
-            if let Ok(mut guard) = self.last_foreground_app.lock() {
-                *guard = Some(app_name.clone());
-            }
-            let _ = self.engine.set_active_app(Some(app_name));
-        }
-    }
-
-    /// Returns the last captured external foreground application name for contextual Frecency.
-    pub fn last_foreground_app_name(&self) -> Option<String> {
-        self.last_foreground_app
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    /// Returns the last captured external OS foreground window token.
-    pub fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
-        self.last_foreground.lock().ok().and_then(|guard| *guard)
     }
 
     /// Consumes and translates global hotkey state transitions cleanly, reconciling
@@ -1022,7 +977,7 @@ pub fn should_refresh_foreground_app_metadata(
 ) -> bool {
     match next_token {
         Some(next) => prev_token != Some(next) || !has_cached_app,
-        None => !has_cached_app,
+        None => true,
     }
 }
 
