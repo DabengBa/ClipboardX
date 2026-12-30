@@ -25,13 +25,8 @@ mod managed {
     pub(super) const NORMAL: u64 = 1;
     pub(super) const ICONIC: u64 = 3;
 
-    pub(super) fn eligible(
-        state: &[u64],
-        can_minimize: bool,
-        skip_taskbar: bool,
-        skip_pager: bool,
-    ) -> bool {
-        matches!(state, [NORMAL, _]) && can_minimize && skip_taskbar && skip_pager
+    pub(super) fn eligible(state: &[u64], can_minimize: bool, skipped: bool) -> bool {
+        matches!(state, [NORMAL, _]) && can_minimize && skipped
     }
 
     pub(super) fn confirmed(state: &[u64], hidden: bool) -> bool {
@@ -208,8 +203,7 @@ mod imp {
                 &current,
                 conn.read_u64_prop(win, actions, XA_ATOM)
                     .contains(&ulong_to_u64(minimize)),
-                conn.window_has_net_wm_state(win, "_NET_WM_STATE_SKIP_TASKBAR"),
-                conn.window_has_net_wm_state(win, "_NET_WM_STATE_SKIP_PAGER"),
+                conn.panel_state(win).skipped,
             ) {
                 return None;
             }
@@ -240,10 +234,7 @@ mod imp {
                 return false;
             };
             if visible {
-                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
-                conn.pre_map_net_wm_state(win, false);
-                conn.map_raised(win);
-                conn.set_window_skip_taskbar_and_pager(win);
+                conn.show_panel(win, motif_borderless_hints(), None, false);
             } else {
                 conn.unmap_window(win);
             }
@@ -255,12 +246,7 @@ mod imp {
     pub(super) fn bring_main_window_to_front(keep_topmost: bool) {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.resolve_main_window() {
-                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
-                conn.pre_map_net_wm_state(win, keep_topmost);
-                // Activation already maps and raises the window before requesting focus.
-                conn.activate_window(win);
-                conn.set_window_skip_taskbar_and_pager(win);
-                conn.set_window_above(win, keep_topmost);
+                conn.show_panel(win, motif_borderless_hints(), Some(keep_topmost), true);
             }
         });
     }
@@ -268,11 +254,7 @@ mod imp {
     pub(super) fn show_main_window_no_activate(keep_topmost: bool) {
         let _ = with_x11(|conn| {
             if let Some(win) = conn.resolve_main_window() {
-                conn.set_window_borderless_motif_hints(win, motif_borderless_hints());
-                conn.pre_map_net_wm_state(win, keep_topmost);
-                conn.map_raised(win);
-                conn.set_window_skip_taskbar_and_pager(win);
-                conn.set_window_above(win, keep_topmost);
+                conn.show_panel(win, motif_borderless_hints(), Some(keep_topmost), false);
             }
         });
     }
@@ -697,14 +679,14 @@ mod tests {
 
     #[test]
     fn managed_hide_requires_a_skipped_minimizable_client_and_both_hidden_receipts() {
-        for mask in 0..8 {
+        for mask in 0..4 {
             assert_eq!(
-                managed::eligible(&[1, 0], mask & 1 != 0, mask & 2 != 0, mask & 4 != 0),
-                mask == 7
+                managed::eligible(&[1, 0], mask & 1 != 0, mask & 2 != 0),
+                mask == 3
             );
         }
         for state in [&[][..], &[1], &[0, 0], &[1, 0, 0], &[3, 0]] {
-            assert!(!managed::eligible(state, true, true, true));
+            assert!(!managed::eligible(state, true, true));
         }
         assert!(managed::confirmed(&[3, 0], true));
         assert!(!managed::confirmed(&[3, 0], false));

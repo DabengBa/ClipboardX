@@ -122,6 +122,22 @@ fn update_size_hints_minimum(hints: &mut [c_long; 18], min_w: i32, min_h: i32) -
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelState {
+    pub(crate) hidden: bool,
+    pub(crate) skipped: bool,
+}
+
+impl PanelState {
+    fn read(atoms: &[u64], hidden: c_ulong, taskbar: c_ulong, pager: c_ulong) -> Self {
+        let has = |atom| atom != NONE && atoms.contains(&ulong_to_u64(atom));
+        Self {
+            hidden: has(hidden),
+            skipped: has(taskbar) && has(pager),
+        }
+    }
+}
+
 impl X11Conn {
     pub(crate) fn root(&self) -> c_ulong {
         // SAFETY: `self.dpy` is an active X11 Display connection.
@@ -352,20 +368,31 @@ impl X11Conn {
         None
     }
 
+    fn net_wm_state(&mut self, win: c_ulong) -> Vec<u64> {
+        let wm_state = self.atom("_NET_WM_STATE");
+        if wm_state == NONE {
+            Vec::new()
+        } else {
+            self.read_u64_prop(win, wm_state, XA_ATOM)
+        }
+    }
+
     pub(crate) fn window_has_net_wm_state(
         &mut self,
         win: c_ulong,
         state_name: &'static str,
     ) -> bool {
-        let wm_state = self.atom("_NET_WM_STATE");
-        let target_atom = self.atom(state_name);
-        if wm_state == NONE || target_atom == NONE {
-            return false;
-        }
-        let target_u64 = ulong_to_u64(target_atom);
-        self.read_u64_prop(win, wm_state, XA_ATOM)
-            .into_iter()
-            .any(|atom| atom == target_u64)
+        let atom = self.atom(state_name);
+        atom != NONE && self.net_wm_state(win).contains(&ulong_to_u64(atom))
+    }
+
+    pub(crate) fn panel_state(&mut self, win: c_ulong) -> PanelState {
+        PanelState::read(
+            &self.net_wm_state(win),
+            self.atom("_NET_WM_STATE_HIDDEN"),
+            self.atom("_NET_WM_STATE_SKIP_TASKBAR"),
+            self.atom("_NET_WM_STATE_SKIP_PAGER"),
+        )
     }
 
     pub(crate) fn window_rect(&self, win: c_ulong) -> Option<ScreenRect> {
@@ -524,11 +551,7 @@ impl X11Conn {
     /// Pre-populates `_NET_WM_STATE` directly via `XChangeProperty` before mapping or remapping
     /// `win` so EWMH window managers apply `SKIP_TASKBAR`, `SKIP_PAGER`, and optional `ABOVE`
     /// atomically on first frame without flashing a taskbar entry.
-    pub(crate) fn pre_map_net_wm_state(&mut self, win: c_ulong, above: bool) {
-        // A minimized client is still managed. Keep the manager's state until it restores us.
-        if self.window_has_net_wm_state(win, "_NET_WM_STATE_HIDDEN") {
-            return;
-        }
+    fn pre_map_net_wm_state(&mut self, win: c_ulong, above: bool) {
         let wm_state = self.atom("_NET_WM_STATE");
         let skip_taskbar = self.atom("_NET_WM_STATE_SKIP_TASKBAR");
         let skip_pager = self.atom("_NET_WM_STATE_SKIP_PAGER");
@@ -646,8 +669,37 @@ impl X11Conn {
     pub(crate) fn apply_borderless_floating_chrome(&mut self, win: c_ulong, motif_hints: [u32; 5]) {
         self.set_window_borderless_motif_hints(win, motif_hints);
         self.set_window_type_utility(win);
-        self.pre_map_net_wm_state(win, false);
+        if !self.window_has_net_wm_state(win, "_NET_WM_STATE_HIDDEN") {
+            self.pre_map_net_wm_state(win, false);
+        }
         self.set_window_skip_taskbar_and_pager(win);
+    }
+
+    pub(crate) fn show_panel(
+        &mut self,
+        win: c_ulong,
+        hints: [u32; 5],
+        above: Option<bool>,
+        activate: bool,
+    ) {
+        let state = self.panel_state(win);
+        // A minimized client retains its decorations and manager-owned state.
+        // Avoid a redundant reconfigure ahead of the keyboard focus request.
+        if !state.hidden {
+            self.set_window_borderless_motif_hints(win, hints);
+            self.pre_map_net_wm_state(win, above.unwrap_or(false));
+        }
+        if activate {
+            self.activate_window(win);
+        } else {
+            self.map_raised(win);
+        }
+        if !state.hidden || !state.skipped {
+            self.set_window_skip_taskbar_and_pager(win);
+        }
+        if let Some(above) = above {
+            self.set_window_above(win, above);
+        }
     }
 
     pub(crate) fn activate_window(&mut self, win: c_ulong) {
@@ -923,6 +975,18 @@ impl X11Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_flags_require_both_skip_atoms_in_the_same_snapshot() {
+        for mask in 0..8 {
+            let atoms: Vec<_> = [1, 2, 4].into_iter().filter(|a| mask & a != 0).collect();
+            let state = PanelState::read(&atoms, 1, 2, 4);
+            assert_eq!(state.hidden, mask & 1 != 0);
+            assert_eq!(state.skipped, mask & 6 == 6);
+        }
+        let missing = PanelState::read(&[0, 2, 2], NONE, 2, NONE);
+        assert!(!missing.hidden && !missing.skipped);
+    }
 
     #[test]
     fn changes_only_the_stage_minimum_and_skips_an_identical_update() {
