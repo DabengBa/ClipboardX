@@ -107,6 +107,10 @@ impl Render for AppWorkspaceView {
 
         shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
             this.handle_shell_hover(*hovered, window, cx);
+            // A pointer warp can leave the window without another raw motion event.
+            if !*hovered && this.stage == FloatingStage::FullPanel {
+                (this.on_action)(ShellAction::MainPointerExited);
+            }
         }));
 
         let scale = window.scale_factor().max(0.5);

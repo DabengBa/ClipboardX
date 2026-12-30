@@ -311,3 +311,49 @@ fn minimized_start_keeps_workspace_unmounted_until_explicit_summon(cx: &mut Test
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_main_exit_rechecks_preview_without_a_final_mouse_move(cx: &mut TestAppContext) {
+    use cbx_ui_core::test_support::redraw_headless;
+    use gpui_kit::{AppContext, Modifiers, MouseExitEvent, VisualTestContext, point, px, size};
+    use std::cell::Cell;
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("main_exit_preview");
+    let runtime = build_test_runtime(&dir).expect("isolated runtime");
+    runtime.config().update_config(|cfg| {
+        cfg.window.is_compact_mode = true;
+        cfg.portable.smooth_collapse_animation = false;
+    });
+    cx.update(gpui_kit::init);
+    let exits = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&exits);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(300.0), px(440.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = crate::AppWorkspaceView::new_standalone(rt, window, cx);
+            view.stage = FloatingStage::FullPanel;
+            view.on_action = Rc::new(move |action| {
+                if matches!(action, crate::ShellAction::MainPointerExited) {
+                    observed.set(observed.get() + 1);
+                }
+            });
+            view
+        });
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    vcx.simulate_mouse_move(point(px(150.0), px(210.0)), None, Modifiers::none());
+    redraw_headless(&mut vcx);
+    let before = exits.get();
+    vcx.simulate_event(MouseExitEvent {
+        position: point(px(-80.0), px(480.0)),
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    redraw_headless(&mut vcx);
+    assert_eq!(exits.get(), before + 1);
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

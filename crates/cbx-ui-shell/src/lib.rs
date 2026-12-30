@@ -173,6 +173,8 @@ pub(crate) enum ShellAction {
     PointerMoved(cbx_domain::ScreenPoint),
     /// The pointer entered or left the hover preview popup card.
     HoverPreviewPointerChanged(bool),
+    /// Recheck the preview bridge when the main surface loses pointer coverage.
+    MainPointerExited,
     /// An on-demand hotkey release transition tagged with the subscription token that registered it.
     HotkeyRelease {
         watch_token: u64,
@@ -652,6 +654,11 @@ impl ShellController {
                 ShellAction::FullscreenChanged(change) => self.on_fullscreen_changed(change, cx),
                 ShellAction::PointerButton(event) => self.on_pointer_button(event, cx),
                 ShellAction::PointerMoved(pos) => self.on_pointer_moved(pos, cx),
+                ShellAction::MainPointerExited => {
+                    if self.hover_preview_visible {
+                        self.evaluate_hover_preview_lifecycle(None, Instant::now(), cx);
+                    }
+                }
                 ShellAction::HoverPreviewPointerChanged(inside) => {
                     self.on_hover_preview_pointer_changed(inside, cx);
                 }
