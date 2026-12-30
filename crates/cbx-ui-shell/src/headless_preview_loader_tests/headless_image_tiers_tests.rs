@@ -423,6 +423,63 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         1
     );
 
+    // A summary alone cannot decode the embedded PNG. Only a stable target may publish it.
+    let embedded_id = runtime.history().ingest_event(CapturedClipboardEvent {
+        payload: ClipboardPayload::Text { plain: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAA8AAAAACCAIAAAAYfCLuAAAAJUlEQVR4nO3OQQkAAAgEMKNfc63gT4TBAqwqDQAAbN0PAAAgbwzcnDkm5Ecu3gAAAABJRU5ErkJggg==".to_owned() },
+        native_formats: Vec::new(),
+        source_app_name: None,
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: 1_700_010_002_000,
+    }).unwrap().unwrap();
+    runtime.history().sync_barrier().unwrap();
+    let mut embedded = runtime.history().load_cold_clip(embedded_id).unwrap();
+    assert_eq!(embedded.summary.subtype, cbx_domain::SmartSubtype::Base64);
+    embedded.full_text.truncate(26);
+    let content = cbx_ui_history::HoverPreviewContent::Clip {
+        prepared: Rc::new(cbx_ui_history::preview::PreparedPreview::from_item(
+            &embedded,
+        )),
+        item: Rc::new(embedded),
+        image: None,
+        image_orig_dims: (0, 0),
+    };
+    for cancel in [true, false] {
+        vcx.update(|window, cx| {
+            popup.update(cx, |v, cx| {
+                v.update_spec(
+                    crate::hover_preview::HoverPreviewSpec {
+                        content: content.clone(),
+                        geometry: crate::hover_preview::compute_spec_geometry(&content),
+                        opened_on_left: false,
+                        anchor_row_center_y: 200,
+                    },
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(vcx.read(|cx| popup.read(cx).test_texture_width()), None);
+        if cancel {
+            vcx.update(|window, cx| {
+                popup.update(cx, |v, cx| {
+                    let _ = v.clear_for_standby_or_lock(window, cx);
+                })
+            });
+        }
+        vcx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        vcx.run_until_parked();
+        redraw_headless(&mut vcx);
+        assert_eq!(
+            vcx.read(|cx| popup.read(cx).test_texture_width()),
+            (!cancel).then_some(768)
+        );
+    }
+
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

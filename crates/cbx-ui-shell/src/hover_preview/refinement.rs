@@ -26,12 +26,37 @@ impl HoverPreviewPopupView {
         else {
             return;
         };
+        let embedded_ready =
+            self.pending_thumbnail.is_some() && item.summary.subtype == SmartSubtype::Base64;
         if let Some(next) = self.pending_thumbnail.take()
             && let Some(previous) = image.replace(next)
         {
             release_gpu_image(previous, Some(window), cx);
         }
         if self.refinement.is_some() {
+            if embedded_ready {
+                self.spec.geometry = compute_spec_geometry_for_scale(
+                    &self.spec.content,
+                    self.port.snapshot_config().ui_scale_factor(),
+                    self.zoom_steps,
+                );
+                self.sync_popup_hitbox(window, cx);
+            }
+            return;
+        }
+        if cbx_ui_history::preview_cache::is_embedded_image_preview(item) {
+            self.refinement = Some(FitPreview::schedule_embedded(
+                &item.summary,
+                query.clone(),
+                cx,
+                |text| {
+                    cbx_ui_history::preview_cache::load_data_uri_image(
+                        text,
+                        cbx_ui_core::image_registry::PREVIEW_FIT_MAX_EDGE,
+                    )
+                },
+                |view, image| view.pending_thumbnail = Some(image),
+            ));
             return;
         }
         self.refinement = FitPreview::schedule(

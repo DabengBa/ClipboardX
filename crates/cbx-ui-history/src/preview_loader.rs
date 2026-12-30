@@ -13,13 +13,12 @@ use gpui_kit::{Context, ListOffset, Window, px};
 
 use crate::preview::PreparedPreview;
 use cbx_ui_core::image_registry::{
-    CachedGpuImage, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE, release_gpu_image,
-    resolve_image_preview_load_tier,
+    CachedGpuImage, ImagePreviewLoadTier, release_gpu_image, resolve_image_preview_load_tier,
 };
 
 pub(crate) use super::preview_cache::{
     MAX_SINGLE_CACHED_ITEM_BYTES, compute_centered_scroll_top_index,
-    compute_timeline_jump_fetch_limit, is_timeline_jump_within_fetch_ceiling, load_data_uri_image,
+    compute_timeline_jump_fetch_limit, is_timeline_jump_within_fetch_ceiling,
     resolve_timeline_jump_target,
 };
 use super::{
@@ -451,16 +450,15 @@ impl HistoryPanel {
                             (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
                         )
                     }
-                } else if item.summary.subtype == SmartSubtype::Base64 {
-                    (
-                        load_data_uri_image(item.full_text.trim(), THUMB_GPU_MAX_EDGE),
-                        (0, 0),
-                    )
                 } else {
                     (None, (0, 0))
                 };
 
-                if need_hydration && let Some(summary) = summary_hint {
+                // The popup owns delayed hydration of embedded images.
+                if need_hydration
+                    && !crate::preview_cache::is_embedded_image_preview(&item)
+                    && let Some(summary) = summary_hint
+                {
                     self.schedule_async_hover_hydration(summary, cx);
                 }
 

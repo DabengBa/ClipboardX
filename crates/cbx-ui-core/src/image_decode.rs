@@ -46,74 +46,19 @@ impl FitPreview {
         if summary.kind != ClipKind::Image || !should_refine_for_fit(orig_dims.0, orig_dims.1) {
             return None;
         }
-        let reference = summary.content_hash.clone();
-        let hash = reference.clone();
-        let lifetime = Arc::new(());
-        let active = Arc::downgrade(&lifetime);
         let id = summary.id;
-        let (ds, _, privacy) = query.live_epochs();
-        let task = cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(90))
-                .await;
-            let worker = query.clone();
-            let ticket = active.clone();
-            let ready = cx
-                .background_executor()
-                .spawn(async move {
-                    if ticket.strong_count() == 0 || !worker.authorize_clip_access(id, ds, privacy)
-                    {
-                        return None;
-                    }
-                    let bytes = worker.load_preview_source(id, hash).ok()??;
-                    let raw_len = bytes.len();
-                    let pixels = cbx_content::image_codec::decode_preview_image(
-                        &bytes,
-                        crate::image_registry::PREVIEW_FIT_MAX_EDGE,
-                        || ticket.strong_count() == 0,
-                    )?;
-                    drop(bytes);
-                    if let Some(desktop) = desktop.as_deref()
-                        && should_trim_allocator_after_image_decode(
-                            raw_len,
-                            pixels.orig_w,
-                            pixels.orig_h,
-                            pixels.was_resized,
-                        )
-                    {
-                        desktop.trim_allocator_caches();
-                    }
-                    Some(CachedImageThumb {
-                        estimated_bytes: pixels.bgra.len(),
-                        orig_w: pixels.orig_w,
-                        orig_h: pixels.orig_h,
-                        is_full_res: false,
-                        image: CachedGpuImage::from_bgra_image(
-                            pixels.out_w,
-                            pixels.out_h,
-                            pixels.bgra,
-                        )?,
-                    })
-                })
-                .await;
-            let Some(image) = ready else { return };
-            let _ = weak.update(cx, |view, cx| {
-                let (live, _, policy) = query.live_epochs();
-                if active.strong_count() > 0
-                    && (live, policy) == (ds, privacy)
-                    && query.authorize_clip_access(id, ds, privacy)
-                {
-                    apply(view, image);
-                    cx.notify();
-                }
-            });
-        });
-        Some(Self {
-            _lifetime: lifetime,
+        let hash = summary.content_hash.clone();
+        Some(Self::defer(
             id,
-            reference,
-            _task: task,
-        })
+            hash.clone(),
+            query,
+            cx,
+            move |worker, cancelled| {
+                let bytes = worker.load_preview_source(id, hash).ok()??;
+                Self::decode_fit(bytes, desktop, cancelled)
+            },
+            apply,
+        ))
     }
 
     /// Schedules delayed fit-tier refinement (`PREVIEW_FIT_MAX_EDGE`) for a single previewable
@@ -133,6 +78,89 @@ impl FitPreview {
         }
         let reference = file.viewport_key();
         let path = file.path.clone();
+        Some(Self::defer(
+            id,
+            reference,
+            query,
+            cx,
+            move |_, cancelled| {
+                let bytes = read_bounded_image_file_bytes(&path)?;
+                let (format, w, h) = probe_encoded_image_header(&bytes)?;
+                if format == cbx_platform_shared::EncodedImageFormat::Gif
+                    || !should_refine_for_fit(w, h)
+                {
+                    return None;
+                }
+                Self::decode_fit(bytes, desktop, cancelled)
+            },
+            apply,
+        ))
+    }
+
+    fn decode_fit(
+        bytes: Vec<u8>,
+        desktop: Option<Arc<dyn DesktopPort>>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<CachedImageThumb> {
+        let raw_len = bytes.len();
+        let pixels = cbx_content::image_codec::decode_preview_image(
+            &bytes,
+            crate::image_registry::PREVIEW_FIT_MAX_EDGE,
+            cancelled,
+        )?;
+        drop(bytes);
+        if let Some(desktop) = desktop.as_deref()
+            && should_trim_allocator_after_image_decode(
+                raw_len,
+                pixels.orig_w,
+                pixels.orig_h,
+                pixels.was_resized,
+            )
+        {
+            desktop.trim_allocator_caches();
+        }
+        Some(CachedImageThumb {
+            estimated_bytes: pixels.bgra.len(),
+            orig_w: pixels.orig_w,
+            orig_h: pixels.orig_h,
+            is_full_res: false,
+            image: CachedGpuImage::from_bgra_image(pixels.out_w, pixels.out_h, pixels.bgra)?,
+        })
+    }
+
+    /// Hydrate a cold text clip only while its original preview is still visible.
+    pub fn schedule_embedded<V: 'static>(
+        summary: &ClipSummary,
+        query: Arc<dyn HistoryQueryPort>,
+        cx: &mut gpui_kit::Context<'_, V>,
+        decode: impl FnOnce(&str) -> Option<CachedGpuImage> + Send + 'static,
+        apply: impl FnOnce(&mut V, CachedGpuImage) + 'static,
+    ) -> Self {
+        let expected = summary.clone();
+        Self::defer(
+            summary.id,
+            summary.content_hash.clone(),
+            query,
+            cx,
+            move |worker, cancelled| {
+                let item = worker.load_cold_clip(expected.id).ok()?;
+                if cancelled() || !item.summary.same_persisted_state(&expected) {
+                    return None;
+                }
+                decode(item.full_text.trim())
+            },
+            apply,
+        )
+    }
+
+    fn defer<V: 'static, T: Send + 'static>(
+        id: cbx_domain::ClipItemId,
+        reference: String,
+        query: Arc<dyn HistoryQueryPort>,
+        cx: &mut gpui_kit::Context<'_, V>,
+        decode: impl FnOnce(&dyn HistoryQueryPort, &dyn Fn() -> bool) -> Option<T> + Send + 'static,
+        apply: impl FnOnce(&mut V, T) + 'static,
+    ) -> Self {
         let lifetime = Arc::new(());
         let active = Arc::downgrade(&lifetime);
         let (ds, _, privacy) = query.live_epochs();
@@ -149,41 +177,7 @@ impl FitPreview {
                     {
                         return None;
                     }
-                    let bytes = read_bounded_image_file_bytes(&path)?;
-                    let (actual_format, actual_w, actual_h) = probe_encoded_image_header(&bytes)?;
-                    if actual_format == cbx_platform_shared::EncodedImageFormat::Gif
-                        || !should_refine_for_fit(actual_w, actual_h)
-                    {
-                        return None;
-                    }
-                    let raw_len = bytes.len();
-                    let pixels = cbx_content::image_codec::decode_preview_image(
-                        &bytes,
-                        crate::image_registry::PREVIEW_FIT_MAX_EDGE,
-                        || ticket.strong_count() == 0,
-                    )?;
-                    drop(bytes);
-                    if let Some(desktop) = desktop.as_deref()
-                        && should_trim_allocator_after_image_decode(
-                            raw_len,
-                            pixels.orig_w,
-                            pixels.orig_h,
-                            pixels.was_resized,
-                        )
-                    {
-                        desktop.trim_allocator_caches();
-                    }
-                    Some(CachedImageThumb {
-                        estimated_bytes: pixels.bgra.len(),
-                        orig_w: pixels.orig_w,
-                        orig_h: pixels.orig_h,
-                        is_full_res: false,
-                        image: CachedGpuImage::from_bgra_image(
-                            pixels.out_w,
-                            pixels.out_h,
-                            pixels.bgra,
-                        )?,
-                    })
+                    decode(worker.as_ref(), &|| ticket.strong_count() == 0)
                 })
                 .await;
             let Some(image) = ready else { return };
@@ -198,12 +192,12 @@ impl FitPreview {
                 }
             });
         });
-        Some(Self {
+        Self {
             _lifetime: lifetime,
             id,
             reference,
             _task: task,
-        })
+        }
     }
 }
 

@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use cbx_content::decode_image_to_bgra_for_gpu;
 use cbx_content::parse_data_image_uri;
 use cbx_content::parse_query;
-use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
@@ -587,6 +587,13 @@ pub fn filter_vault_rows_for_all_tab(
         .collect()
 }
 
+pub fn is_embedded_image_preview(item: &ClipItem) -> bool {
+    item.summary.subtype == SmartSubtype::Base64
+        && [&item.summary.preview_text, &item.full_text]
+            .iter()
+            .any(|text| text.trim_start().starts_with("data:image/"))
+}
+
 pub fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuImage> {
     if raw.len() > MAX_DATA_URI_IMAGE_CHARS {
         return None;
@@ -600,13 +607,10 @@ pub fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuImage> {
         "gif" => ImageFormat::Gif,
         _ => return None,
     };
-    if fmt == ImageFormat::Gif {
-        let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
-        if !bounded.was_resized {
-            return Some(CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes));
-        }
-    }
     let bounded = decode_image_to_bgra_for_gpu(&bytes, max_edge)?;
+    if fmt == ImageFormat::Gif && !bounded.was_resized {
+        return Some(CachedGpuImage::from_encoded_bytes(ImageFormat::Gif, bytes));
+    }
     CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
 }
 
@@ -629,6 +633,20 @@ mod tests {
     use cbx_domain::{ClipKind, ClipSummary, SmartSubtype, VaultCategory, VaultEntryId};
 
     use super::*;
+
+    #[test]
+    fn embedded_gif_keeps_animation_only_inside_the_pixel_budget() {
+        let raw = "data:image/gif;base64,R0lGODlhAgABAIAAAAAAAP///ywAAAAAAgABAAACAkQKADs=";
+        assert!(matches!(
+            load_data_uri_image(raw, 2),
+            Some(CachedGpuImage::Encoded(_))
+        ));
+        let Some(CachedGpuImage::Render(image)) = load_data_uri_image(raw, 1) else {
+            panic!("expected a bounded static frame");
+        };
+        assert_eq!(image.size(0).width.0, 1);
+        assert!(load_data_uri_image(raw, 0).is_none());
+    }
 
     #[test]
     fn anchored_active_index_tracks_clip_id_across_move_to_top_reorder() {
