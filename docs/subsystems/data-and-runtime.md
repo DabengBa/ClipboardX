@@ -43,6 +43,7 @@
 ## 3. 声明式 CLI、单进程宿主与配置落盘
 
 - **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，CLI 解析与启动辅助位于 [daemon/mod.rs](../../crates/cbx-host/src/cli.rs) 与 [launch.rs](../../crates/cbx-host/src/launch.rs)，GPUI 启动位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)；三端只构建一个 `clipboardx` 二进制，`cbx-app/src` 仅保留 `main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-host/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
+- **历史条目激活**：列表、双栏粘贴与仅复制快捷键绑定已显示的条目及查询代际。视图校验选中行版本，宿主在同一个 SQLite 读事务中核对条目身份、类型、原始内容哈希与编辑正文并取出格式。使用记录导致的排序时间变化不改变载荷，未移顶的正文编辑也会使旧载荷失效。写入失败或取消时不触发粘贴后关闭。
 - **单进程宿主**：三端都只运行一个进程，没有守护进程、UI 子进程或管道协议；[cbx-ipc](../../crates/cbx-ipc/src/host/mod.rs) 只定义进程内端口 trait，剪贴板写入、自动粘贴与保险箱代填统一经 [clipboard_dispatch.rs](../../crates/cbx-host/src/runtime/clipboard_dispatch.rs) 在串行粘贴执行器上完成，保险箱 DEK 不离开宿主。
 - **局域网分享与退出**：[宿主管理会话](../../crates/cbx-host/src/runtime/lan_drop.rs)只在用户打开分享时创建一个活动会话。同一会话的取消、超时和应用退出关闭监听器与所有已接连接，关闭界面不等待已接收的存储回调。应用正常退出时先停止接收，并在引擎仍可处理已接受请求时等待回调结束。关闭期间拒绝新会话。WebDAV 自动同步仅在启用并设置端点时启动，退出时阻止新的同步和网络请求，已发出的同步请求按其超时预算结束。
 - **更新与存储迁移**：第二实例仍优先转发命令。首实例在迁移写入前核验更新交接并持有现有数据目录与迁移端点的更新会话锁，随后将有效数据目录的锁交给启动守卫。更新交接启动暂缓待处理的数据目录迁移。迁移不会复制或删除仍可能被其他进程使用的锁文件。迁移计划必须指向当前数据源。启动及 CLI 在会话锁创建目录前检查待迁移源，锁定两端后再次检查。源不可用时保留原指针和计划，恢复后重试。接入已有数据集时禁止将消失的目标重建为空库。

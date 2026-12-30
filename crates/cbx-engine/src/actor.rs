@@ -836,6 +836,15 @@ impl CoreEngineActor {
         self.exec_query(128, move |e| e.load_paste_payload(id, plain_text_only))
     }
 
+    pub fn load_versioned_write_batch(
+        &self,
+        version: cbx_domain::ClipVersionFingerprint,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<Option<ClipboardWriteBatch>, ClipboardXError> {
+        self.exec(move |e| e.load_versioned_write_batch(version, force_plain, target_os))
+    }
+
     pub fn load_write_batch(
         &self,
         id: ClipItemId,

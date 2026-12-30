@@ -400,11 +400,23 @@ pub const MIN_LEGACY_AEAD_PASSPHRASE_BYTES: usize = 4;
 
 /// Persisted clip identity and version fingerprint preventing cross-dataset ID reuse or
 /// stale-version activation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClipVersionFingerprint {
     pub id: ClipItemId,
     pub updated_at_ms: i64,
     pub content_hash: String,
+    sync_uuid: String,
+    kind: crate::ClipKind,
+    derived_text: Option<std::sync::Arc<str>>,
+}
+
+impl std::fmt::Debug for ClipVersionFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipVersionFingerprint")
+            .field("id", &self.id)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClipVersionFingerprint {
@@ -414,14 +426,35 @@ impl ClipVersionFingerprint {
             id: summary.id,
             updated_at_ms: summary.updated_at_ms,
             content_hash: summary.content_hash.clone(),
+            sync_uuid: summary.sync_uuid.clone(),
+            kind: summary.kind,
+            derived_text: summary.derived_text.as_deref().map(std::sync::Arc::from),
         }
     }
 
-    /// Returns `true` when `summary` carries the exact same persisted identity and version.
     pub fn matches_summary(&self, summary: &ClipSummary) -> bool {
         self.id == summary.id
             && self.updated_at_ms == summary.updated_at_ms
-            && self.content_hash == summary.content_hash
+            && self.matches_payload(
+                &summary.content_hash,
+                &summary.sync_uuid,
+                summary.kind,
+                summary.derived_text.as_deref(),
+            )
+    }
+
+    /// Usage can promote a row without changing its payload. An edit can do the opposite.
+    pub fn matches_payload(
+        &self,
+        content_hash: &str,
+        sync_uuid: &str,
+        kind: crate::ClipKind,
+        derived_text: Option<&str>,
+    ) -> bool {
+        self.content_hash == content_hash
+            && self.sync_uuid == sync_uuid
+            && self.kind == kind
+            && self.derived_text.as_deref() == derived_text
     }
 }
 

@@ -66,13 +66,6 @@ pub trait PastePort: PreviewCopyPort {
         shift_held: bool,
         copy_only: bool,
     ) -> Result<(), ClipboardXError>;
-    /// Pastes `id` with an explicit plain-text decision, or only copies it.
-    fn execute_paste_with_mode(
-        &self,
-        id: ClipItemId,
-        effective_plain: bool,
-        copy_only: bool,
-    ) -> Result<(), ClipboardXError>;
     /// Pastes text that is not a history item.
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError>;
     /// Writes a secret through the confidential clipboard channel.

@@ -244,108 +244,59 @@ impl HistoryPanel {
                 }
                 true
             }
-            ShortcutAction::CopyOnly => {
+            ShortcutAction::CopyOnly | ShortcutAction::CopyOnlyAndDismiss => {
+                let dismiss = action == ShortcutAction::CopyOnlyAndDismiss;
+                if dismiss {
+                    self.flush_pending_search(cx);
+                }
                 if !self.is_query_settled_for_activation() {
                     return true;
                 }
-                let (applied_ds, applied_vault, _applied_priv) =
-                    self.query_coordinator.applied_epochs();
-                if let Some(idx) = self.active_index {
-                    match self.rows.get(idx).cloned() {
-                        Some(RowEntry::Clip(summary)) => {
-                            if let Some(intent) = self.capture_clip_intent_for_id(summary.id) {
-                                let _ = self.activate_captured_clip_intent(
-                                    intent,
-                                    false,
-                                    Some(false),
-                                    true,
-                                    cx,
-                                );
-                            }
-                            return true;
-                        }
-                        Some(RowEntry::Vault(entry)) => {
-                            if !self.ports.query().authorize_vault_access(
-                                entry.id,
-                                applied_ds,
-                                applied_vault,
-                            ) {
-                                return true;
-                            }
-                            if self.copy_vault_password_by_id(entry.id, cx) {
-                                self.record_copied_feedback("vault_password".to_owned(), cx);
-                            }
-                            return true;
-                        }
-                        None => {}
-                    }
-                }
-                false
-            }
-            ShortcutAction::CopyOnlyAndDismiss => {
-                self.flush_pending_search(cx);
-                if !self.is_query_settled_for_activation() {
-                    return true;
-                }
-                if self.is_dual_batch_mode() {
+                if dismiss && self.is_dual_batch_mode() {
                     if self.multi_selection.has_selection() {
                         self.execute_multi_merge_copy_only_and_dismiss("\n", cx);
                     }
                     return true;
                 }
-                let (applied_ds, applied_vault, applied_priv) =
-                    self.query_coordinator.applied_epochs();
-                if let Some(idx) = self.active_index {
-                    match self.rows.get(idx).cloned() {
-                        Some(RowEntry::Clip(summary)) => {
-                            let id = summary.id;
-                            if !self.ports.query().authorize_clip_access(
-                                id,
-                                applied_ds,
-                                applied_priv,
-                            ) {
-                                return true;
-                            }
-                            match self.ports.paste().execute_paste_with_mode(id, false, true) {
-                                Ok(()) => {
-                                    self.record_copied_feedback("clip".to_owned(), cx);
-                                    (self.on_request)(PanelRequest::AfterPaste);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "shortcut copy-only-and-dismiss failed"
-                                    );
-                                    self.show_toast(
-                                        cbx_config::t!(
-                                            "preview.copy_failed_toast",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned(),
-                                        cx,
-                                    );
-                                }
-                            }
-                            return true;
-                        }
-                        Some(RowEntry::Vault(entry)) => {
-                            if !self.ports.query().authorize_vault_access(
-                                entry.id,
-                                applied_ds,
-                                applied_vault,
-                            ) {
-                                return true;
-                            }
-                            if self.copy_vault_password_by_id(entry.id, cx) {
-                                self.record_copied_feedback("vault_password".to_owned(), cx);
-                                (self.on_request)(PanelRequest::AfterPaste);
-                            }
-                            return true;
-                        }
-                        None => {}
+                let Some(row) = self.active_index.and_then(|i| self.rows.get(i)) else {
+                    return false;
+                };
+                let epochs = self.query_coordinator.applied_epochs();
+                let copied = match row {
+                    RowEntry::Clip(summary) => {
+                        let intent = self.bind_clip_intent(
+                            cbx_domain::ClipVersionFingerprint::from_summary(summary),
+                            epochs,
+                        );
+                        matches!(
+                            self.activate_captured_clip_intent(
+                                intent,
+                                false,
+                                Some(false),
+                                true,
+                                cx
+                            ),
+                            cbx_domain::ActivationOutcome::Executed { .. }
+                        )
                     }
+                    RowEntry::Vault(entry) => {
+                        let id = entry.id;
+                        if !self
+                            .ports
+                            .query()
+                            .authorize_vault_access(id, epochs.0, epochs.1)
+                            || !self.copy_vault_password_by_id(id, cx)
+                        {
+                            return true;
+                        }
+                        self.record_copied_feedback("vault_password".to_owned(), cx);
+                        true
+                    }
+                };
+                if copied && dismiss {
+                    (self.on_request)(PanelRequest::AfterPaste);
                 }
-                false
+                true
             }
             ShortcutAction::CopyOcrText => {
                 if !self.is_query_settled_for_activation() {

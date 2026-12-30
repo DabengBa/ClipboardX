@@ -371,6 +371,7 @@ pub struct HistoryPanel {
     pub(crate) external_context_anchor_row: Option<usize>,
     pending_context_open: Option<(u64, std::rc::Weak<[RowEntry]>)>,
     pub(crate) selected_item: Option<ClipItem>,
+    preview_version: std::cell::OnceCell<cbx_domain::ClipVersionFingerprint>,
     pub(crate) selected_item_hydrated: bool,
     pub(crate) prepared_preview: Option<PreparedPreview>,
     pub(crate) item_cache: BoundedPreviewCache,
@@ -658,6 +659,7 @@ impl HistoryPanel {
             external_context_anchor_row: None,
             pending_context_open: None,
             selected_item: None,
+            preview_version: std::cell::OnceCell::new(),
             selected_item_hydrated: false,
             prepared_preview: None,
             item_cache: BoundedPreviewCache::new(),
@@ -846,7 +848,7 @@ impl HistoryPanel {
         let Some(intent) = self.capture_clip_intent_for_id(item.summary.id) else {
             return;
         };
-        if intent.version != cbx_domain::ClipVersionFingerprint::from_summary(&item.summary) {
+        if !intent.version.matches_summary(&item.summary) {
             return;
         }
         self.close_transient_overlays_for_open();

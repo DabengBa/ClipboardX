@@ -718,7 +718,7 @@ impl HistoryPanel {
 
         // A redraw cannot rebind a paste to another item or foreground window.
         let session = self.text_clean_session.as_ref()?;
-        if session.version != cbx_domain::ClipVersionFingerprint::from_summary(&item.summary) {
+        if !session.version.matches_summary(&item.summary) {
             return None;
         }
         let action_session = session.clone();

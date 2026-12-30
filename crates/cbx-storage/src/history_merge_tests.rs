@@ -109,6 +109,71 @@ fn make_rich_rec(
 }
 
 #[test]
+fn checked_write_batch_rejects_edits_without_changing_sort_order_or_original_hash() -> TestResult {
+    let dir = TempDirGuard::new("checked_write_batch")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let clips = store.clips();
+    let original = make_plain_rec("original", Some("Notes"), 1000);
+    let id = clips
+        .ingest_record(
+            &original,
+            Some("original"),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+            false,
+        )?
+        .id;
+    let before = clips.get_item(id)?.summary;
+    let old = cbx_domain::ClipVersionFingerprint::from_summary(&before);
+    assert!(
+        clips
+            .load_versioned_write_batch(&old, false, None)?
+            .is_some()
+    );
+    clips.set_derived_text(id, Some("replacement"), 2000)?;
+    let after = clips.get_item(id)?.summary;
+    assert_eq!(before.updated_at_ms, after.updated_at_ms);
+    assert_eq!(before.content_hash, after.content_hash);
+    assert!(!old.matches_summary(&after));
+    let current = cbx_domain::ClipVersionFingerprint::from_summary(&after);
+    assert!(!format!("{current:?}").contains("replacement"));
+    for plain in [false, true] {
+        assert!(
+            clips
+                .load_versioned_write_batch(&old, plain, None)?
+                .is_none()
+        );
+        let batch = clips
+            .load_versioned_write_batch(&current, plain, None)?
+            .ok_or("missing batch")?;
+        assert_eq!(
+            batch.primary,
+            cbx_domain::ClipboardPayload::Text {
+                plain: "replacement".into()
+            }
+        );
+        assert!(batch.native_formats.is_empty());
+    }
+    assert!(clips.record_paste_usage(id, None, 2500, true)?);
+    assert_ne!(
+        after.updated_at_ms,
+        clips.get_item(id)?.summary.updated_at_ms
+    );
+    assert!(
+        clips
+            .load_versioned_write_batch(&current, false, None)?
+            .is_some()
+    );
+    clips.set_derived_text(id, None, 3000)?;
+    assert!(
+        clips
+            .load_versioned_write_batch(&current, false, None)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn disabled_promotion_preserves_order_across_format_upgrade_and_clipboard_reversion() -> TestResult
 {
     let dir = TempDirGuard::new("keep_capture_order")?;

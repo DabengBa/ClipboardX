@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 use crate::preview::media_file::{clamp_preview_image_pan, step_preview_image_zoom};
 use crate::preview::{
     AppAction, BoolAppAction, ClipWindowAction, FloatAppAction, PointAppAction, PreviewCallbacks,
-    PreviewRenderProps, SaveImageAction, SnippetCopyAction, StringAction, ToggleTopPinAction,
-    WindowAction, render_preview_card,
+    PreviewPasteAction, PreviewRenderProps, SaveImageAction, SnippetCopyAction, StringAction,
+    ToggleTopPinAction, WindowAction, render_preview_card,
 };
 use cbx_ipc::host::UiEvent;
 use cbx_ui_core::image_registry::CachedGpuImage;
@@ -58,7 +58,7 @@ pub(crate) fn estimate_preview_image_viewport(
 
 /// Clipboard and URI/file callbacks for the history preview island.
 struct PreviewClipboardCallbacks {
-    on_copy: Rc<dyn Fn(ClipItemId, bool)>,
+    on_paste: PreviewPasteAction,
     on_copy_snippet: SnippetCopyAction,
     on_open_url: StringAction,
     on_reveal_file: StringAction,
@@ -470,7 +470,7 @@ impl HistoryPanel {
         let clip_ops = self.build_preview_clip_op_callbacks(cx);
         let edits = self.build_preview_edit_callbacks(cx);
         PreviewCallbacks {
-            on_copy: clipboard.on_copy,
+            on_paste: clipboard.on_paste,
             on_copy_snippet: clipboard.on_copy_snippet,
             on_open_url: clipboard.on_open_url,
             on_reveal_file: clipboard.on_reveal_file,
@@ -497,34 +497,42 @@ impl HistoryPanel {
         }
     }
 
+    pub(super) fn preview_paste_action(&self, cx: &mut Context<'_, Self>) -> PreviewPasteAction {
+        let weak = cx.weak_entity();
+        let intent = self.selected_item.as_ref().map(|item| {
+            let version = self
+                .preview_version
+                .get_or_init(|| cbx_domain::ClipVersionFingerprint::from_summary(&item.summary));
+            self.bind_clip_intent(version.clone(), self.query_coordinator.applied_epochs())
+        });
+        Rc::new(move |id, plain, cx| {
+            let Some(intent) = intent.as_ref() else {
+                return;
+            };
+            if was_blind_drag_consumed() || id != intent.version.id {
+                return;
+            }
+            let _ = weak.update(cx, |panel, cx| {
+                if !panel.selected_item.as_ref().is_some_and(|item| intent.version.matches_summary(&item.summary))
+                    || !matches!(panel.active_index.and_then(|i| panel.rows.get(i)), Some(crate::RowEntry::Clip(row)) if row.id == id)
+                {
+                    return;
+                }
+                panel.activate_captured_clip_intent(intent.clone(), false, plain.then_some(true), false, cx);
+            });
+        })
+    }
+
     fn build_preview_clipboard_callbacks(
         &self,
         cx: &mut Context<'_, Self>,
     ) -> PreviewClipboardCallbacks {
-        let runtime_copy = self.ports.clone();
-        let on_req_copy = Rc::clone(&self.on_request);
         let runtime_snippet = self.ports.clone();
         let runtime_url = self.ports.clone();
         let runtime_reveal = self.ports.clone();
         let weak_snippet = cx.weak_entity();
         PreviewClipboardCallbacks {
-            on_copy: Rc::new(move |id, plain| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let res = if plain {
-                    runtime_copy
-                        .paste()
-                        .execute_paste_with_mode(id, true, false)
-                } else {
-                    runtime_copy.paste().execute_paste(id, false, false)
-                };
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "preview paste action failed");
-                    return;
-                }
-                (on_req_copy)(PanelRequest::AfterPaste);
-            }),
+            on_paste: self.preview_paste_action(cx),
             on_copy_snippet: Rc::new(move |key, text, cx| {
                 if was_blind_drag_consumed() {
                     return;

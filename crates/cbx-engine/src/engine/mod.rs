@@ -466,6 +466,18 @@ impl CoreEngine {
             .primary)
     }
 
+    pub fn load_versioned_write_batch(
+        &self,
+        version: cbx_domain::ClipVersionFingerprint,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<Option<ClipboardWriteBatch>, ClipboardXError> {
+        Ok(self
+            .store
+            .clips()
+            .load_versioned_write_batch(&version, force_plain, target_os)?)
+    }
+
     pub fn load_write_batch(
         &self,
         id: ClipItemId,

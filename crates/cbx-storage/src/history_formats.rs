@@ -651,32 +651,87 @@ impl ClipRepo<'_> {
         force_plain: bool,
         target_os: Option<OsKind>,
     ) -> Result<ClipboardWriteBatch, StorageError> {
+        self.read_write_batch(id, None, force_plain, target_os)?
+            .ok_or_else(|| StorageError::not_found(id.to_string()))
+    }
+
+    /// Returns no batch for a replaced version. A missing row remains a distinct storage error.
+    pub fn load_versioned_write_batch(
+        &self,
+        version: &cbx_domain::ClipVersionFingerprint,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<Option<ClipboardWriteBatch>, StorageError> {
+        self.read_write_batch(version.id, Some(version), force_plain, target_os)
+    }
+
+    fn read_write_batch(
+        &self,
+        id: ClipItemId,
+        version: Option<&cbx_domain::ClipVersionFingerprint>,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<Option<ClipboardWriteBatch>, StorageError> {
         let (row, formats) = {
-            let conn = self.lock_conn()?;
-            let row: Option<WriteBatchItemRow> = conn
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|err| StorageError::database(format!("write batch snapshot: {err}")))?;
+            let row = tx
                 .query_row(
-                    "SELECT kind, derived_text, meta_json, search_text
-                     FROM clip_items
-                     WHERE id = ?1 AND lifecycle_state = 'active'",
+                    "SELECT kind, derived_text, meta_json, search_text, content_hash,
+                        COALESCE(sync_uuid, '')
+                 FROM clip_items WHERE id = ?1 AND lifecycle_state = 'active'",
                     params![id.0],
                     |r| {
-                        Ok(WriteBatchItemRow {
-                            kind_raw: r.get(0)?,
-                            derived_text: r.get(1)?,
+                        let kind_raw: String = r.get(0)?;
+                        let derived_text: Option<String> = r.get(1)?;
+                        if let Some(expected) = version {
+                            let Some(kind) = ClipKind::parse(&kind_raw) else {
+                                return Ok(None);
+                            };
+                            if !expected.matches_payload(
+                                &r.get::<_, String>(4)?,
+                                &r.get::<_, String>(5)?,
+                                kind,
+                                derived_text.as_deref(),
+                            ) {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(WriteBatchItemRow {
+                            kind_raw,
+                            derived_text,
                             meta_json: r.get(2)?,
                             search_text: r.get(3)?,
-                        })
+                        }))
                     },
                 )
                 .optional()
-                .map_err(|err| StorageError::database(format!("load_write_batch lookup: {err}")))?;
-
-            let Some(row) = row else {
-                return Err(StorageError::not_found(id.to_string()));
+                .map_err(|err| StorageError::database(format!("load_write_batch lookup: {err}")))?
+                .ok_or_else(|| StorageError::not_found(id.to_string()))?;
+            let Some(row) = row else { return Ok(None) };
+            let formats = if row.derived_text.is_some() {
+                Vec::new()
+            } else {
+                load_stored_format_rows_conn(&tx, id.0)?
             };
-            let formats = load_stored_format_rows_conn(&conn, id.0)?;
+            tx.commit().map_err(|err| {
+                StorageError::database(format!("end write batch snapshot: {err}"))
+            })?;
             (row, formats)
         };
+        self.assemble_write_batch(row, formats, force_plain, target_os)
+            .map(Some)
+    }
+
+    fn assemble_write_batch(
+        &self,
+        row: WriteBatchItemRow,
+        formats: Vec<StoredFormatRow>,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<ClipboardWriteBatch, StorageError> {
         let WriteBatchItemRow {
             kind_raw,
             derived_text,

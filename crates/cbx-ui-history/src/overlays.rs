@@ -186,10 +186,7 @@ impl HistoryPanel {
                 let selected_full_text = self
                     .selected_item
                     .as_ref()
-                    .filter(|item| {
-                        cbx_domain::ClipVersionFingerprint::from_summary(&item.summary)
-                            == intent.version
-                    })
+                    .filter(|item| intent.version.matches_summary(&item.summary))
                     .map(|item| item.full_text.as_str());
                 Some(build_clip_context_menu(
                     summary,

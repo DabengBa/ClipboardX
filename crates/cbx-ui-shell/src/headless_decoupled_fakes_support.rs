@@ -242,14 +242,6 @@ impl PastePort for FakePortsImpl {
     ) -> Result<(), ClipboardXError> {
         Ok(())
     }
-    fn execute_paste_with_mode(
-        &self,
-        _id: ClipItemId,
-        _effective_plain: bool,
-        _copy_only: bool,
-    ) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
     fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
         Ok(())
     }

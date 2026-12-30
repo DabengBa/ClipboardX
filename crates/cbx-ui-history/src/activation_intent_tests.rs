@@ -97,17 +97,6 @@ mod tests {
             }
             Ok(())
         }
-        fn execute_paste_with_mode(
-            &self,
-            id: ClipItemId,
-            effective_plain: bool,
-            copy_only: bool,
-        ) -> Result<(), ClipboardXError> {
-            if let Ok(mut g) = self.legacy_clip_pastes.lock() {
-                g.push((id, effective_plain, copy_only));
-            }
-            Ok(())
-        }
         fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
             Ok(())
         }
@@ -1455,4 +1444,5 @@ mod tests {
     }
 
     mod menu;
+    mod preview_copy;
 }

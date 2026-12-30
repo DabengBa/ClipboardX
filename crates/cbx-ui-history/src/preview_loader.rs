@@ -233,6 +233,7 @@ impl HistoryPanel {
             .is_some_and(|it| it.full_text.len() >= MAX_SINGLE_CACHED_ITEM_BYTES)
             && self.selected_item.as_ref().map(|it| it.summary.id)
                 != next.as_ref().map(|it| it.summary.id);
+        self.preview_version.take();
         self.selected_item = next;
         self.selected_item_hydrated = hydrated && self.selected_item.is_some();
         if dropped_large {

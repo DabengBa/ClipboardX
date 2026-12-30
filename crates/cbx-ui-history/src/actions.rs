@@ -251,9 +251,25 @@ impl HistoryPanel {
         {
             return None;
         }
-        Some(crate::CapturedClipIntent {
+        Some(self.bind_clip_intent(
+            cbx_domain::ClipVersionFingerprint::from_summary(summary),
+            (applied_ds, applied_vault, applied_priv),
+        ))
+    }
+
+    /// Binds the rendered version without reloading its content or resolving a new row.
+    pub(super) fn bind_clip_intent(
+        &self,
+        version: cbx_domain::ClipVersionFingerprint,
+        (applied_ds, applied_vault, applied_priv): (
+            cbx_domain::DatasetEpoch,
+            cbx_domain::VaultEpoch,
+            cbx_domain::PrivacyEpoch,
+        ),
+    ) -> crate::CapturedClipIntent {
+        crate::CapturedClipIntent {
             transform: None,
-            version: cbx_domain::ClipVersionFingerprint::from_summary(summary),
+            version,
             view_id: self.query_coordinator.view_id(),
             query_gen: self.query_coordinator.applied_generation(),
             precondition: cbx_domain::ActivationPrecondition {
@@ -262,7 +278,7 @@ impl HistoryPanel {
                 privacy_epoch: applied_priv,
                 expected_foreground: self.ports.capture().current_foreground_target(),
             },
-        })
+        }
     }
 
     pub(super) fn validate_clip_intent(

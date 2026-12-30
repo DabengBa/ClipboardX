@@ -107,17 +107,6 @@ impl PastePort for HostProjection {
         self.0.paste().execute_paste(id, shift_held, copy_only)
     }
 
-    fn execute_paste_with_mode(
-        &self,
-        id: ClipItemId,
-        effective_plain: bool,
-        copy_only: bool,
-    ) -> Result<(), ClipboardXError> {
-        self.0
-            .paste()
-            .execute_paste_with_mode(id, effective_plain, copy_only)
-    }
-
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
         self.0.paste().execute_raw_text_paste(plain)
     }

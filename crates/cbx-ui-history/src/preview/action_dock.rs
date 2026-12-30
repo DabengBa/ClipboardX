@@ -812,7 +812,7 @@ fn append_plain_clean_actions<T: ParentElement>(
             13.0
         },
     );
-    let on_paste_plain = Rc::clone(&callbacks.on_copy);
+    let on_paste_plain = Rc::clone(&callbacks.on_paste);
     let on_toggle_clean = Rc::clone(&callbacks.on_toggle_text_clean);
     let plain_label = cbx_config::t!("footer.paste_plain").to_string();
     let plain_tip = cbx_config::t!("context_menu.paste_plain").to_string();
@@ -828,7 +828,7 @@ fn append_plain_clean_actions<T: ParentElement>(
                     false,
                     ui_scale,
                     palette,
-                    move |_, _, _| on_paste_plain(id, true),
+                    move |_, _, cx| on_paste_plain(id, true, cx),
                 ))
                 .child(action_dock_soft_btn(
                     "preview-act-clean",
@@ -850,7 +850,7 @@ fn append_plain_clean_actions<T: ParentElement>(
                     plain_tip,
                     ui_scale,
                     palette,
-                    move |_, _, _| on_paste_plain(id, true),
+                    move |_, _, cx| on_paste_plain(id, true, cx),
                 ))
                 .child(action_dock_soft_btn(
                     "preview-act-clean",
@@ -872,7 +872,7 @@ fn append_plain_clean_actions<T: ParentElement>(
                     plain_tip,
                     ui_scale,
                     palette,
-                    move |_, _, _| on_paste_plain(id, true),
+                    move |_, _, cx| on_paste_plain(id, true, cx),
                 ))
                 .child(adaptive_dock_icon_btn(
                     "preview-act-clean",
@@ -929,7 +929,7 @@ pub(super) fn render_clean_action_bar(
         is_editable_text,
     );
 
-    let on_paste = Rc::clone(&callbacks.on_copy);
+    let on_paste = Rc::clone(&callbacks.on_paste);
 
     let paste_label = cbx_config::t!("footer.key_paste").to_string();
     let mut left_group = div()
@@ -943,7 +943,7 @@ pub(super) fn render_clean_action_bar(
             &layout,
             ui_scale,
             palette,
-            move |_, _, _| on_paste(id, false),
+            move |_, _, cx| on_paste(id, false, cx),
         ));
 
     if props.selected_snippet.is_some() {

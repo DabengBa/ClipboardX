@@ -456,30 +456,28 @@ impl AppRuntime {
                         reason: ActivationCancelReason::AuthorizationRevoked,
                     };
                 }
-                let loaded = match self.engine.load_cold_clip(version.id) {
-                    Ok(item) => item,
-                    Err(_) => {
-                        return ActivationOutcome::CancelledBeforeWrite {
-                            reason: ActivationCancelReason::ItemMissingFromCurrentView,
-                        };
-                    }
-                };
-                if !version.matches_summary(&loaded.summary) {
-                    return ActivationOutcome::CancelledBeforeWrite {
-                        reason: ActivationCancelReason::ItemVersionMismatch,
-                    };
-                }
+                let clip_id = version.id;
                 let cfg = self.snapshot_config();
                 let effective_plain = transform.is_some()
                     || explicit_plain.unwrap_or_else(|| {
                         self.resolve_effective_paste_plain(&cfg, shift_held, copy_only)
                     });
-                let mut batch = match self.engine.load_write_batch(
-                    version.id,
+                let mut batch = match self.engine.load_versioned_write_batch(
+                    version,
                     effective_plain,
                     Some(self.cached_capabilities.os_kind()),
                 ) {
-                    Ok(batch) => batch,
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => {
+                        return ActivationOutcome::CancelledBeforeWrite {
+                            reason: ActivationCancelReason::ItemVersionMismatch,
+                        };
+                    }
+                    Err(ClipboardXError::Storage(cbx_domain::StorageError::NotFound(_))) => {
+                        return ActivationOutcome::CancelledBeforeWrite {
+                            reason: ActivationCancelReason::ItemMissingFromCurrentView,
+                        };
+                    }
                     Err(err) => {
                         return ActivationOutcome::FailedBeforeWrite {
                             error: err.to_string(),
@@ -506,7 +504,7 @@ impl AppRuntime {
 
                 // Final re-check immediately before external clipboard write.
                 if !gate.authorize_clip_access(
-                    version.id,
+                    clip_id,
                     precondition.dataset_epoch,
                     precondition.privacy_epoch,
                 ) {
@@ -533,7 +531,7 @@ impl AppRuntime {
 
                 // External clipboard write has now committed: record usage and enqueue Stage-2
                 // without ever auto-replaying or misreporting as cancelled.
-                self.commit_clip_usage(version.id);
+                self.commit_clip_usage(clip_id);
                 self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
                 let stage2_enqueued = if verify_foreground() {
                     self.handle_auto_paste_dispatch(
@@ -695,7 +693,7 @@ impl AppRuntime {
     /// Writes `id`'s canonical and same-OS native raw formats to the OS clipboard in a single
     /// lock acquisition with an explicit plain-text override.
     #[must_use = "surface clipboard write failure to the user before showing copied feedback"]
-    pub fn execute_paste_with_mode(
+    fn execute_paste_with_mode(
         &self,
         id: ClipItemId,
         effective_plain: bool,

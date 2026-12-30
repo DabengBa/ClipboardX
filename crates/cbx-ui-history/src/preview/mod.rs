@@ -92,6 +92,7 @@ pub type BoolAppAction = Rc<dyn Fn(bool, &mut App)>;
 pub type FloatAppAction = Rc<dyn Fn(f32, &mut App)>;
 pub type PointAppAction = Rc<dyn Fn(Point<Pixels>, &mut App)>;
 pub type StringAction = Rc<dyn Fn(String)>;
+pub type PreviewPasteAction = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
 pub type SnippetCopyAction = Rc<dyn Fn(SharedString, String, &mut App)>;
 pub type SaveImageAction = Rc<dyn Fn(ClipItemId, &mut App)>;
 pub type ToggleTopPinAction = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
@@ -99,7 +100,7 @@ pub type ToggleTopPinAction = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
 /// Actions emitted from interactive buttons inside the right preview pane.
 #[derive(Clone)]
 pub struct PreviewCallbacks {
-    pub on_copy: Rc<dyn Fn(ClipItemId, bool)>,
+    pub on_paste: PreviewPasteAction,
     pub on_copy_snippet: SnippetCopyAction,
     pub on_open_url: StringAction,
     pub on_reveal_file: StringAction,
