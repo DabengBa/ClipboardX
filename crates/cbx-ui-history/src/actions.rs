@@ -899,31 +899,30 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.focused_search_first_key = None;
-        if ev.is_held
-            && self
-                .pending_activation
-                .as_ref()
-                .is_some_and(|pending| match pending.target {
-                    crate::DeferredActivationTarget::Selection
-                    | crate::DeferredActivationTarget::CopyAndDismiss => {
-                        ev.keystroke.key == "enter"
-                    }
-                    crate::DeferredActivationTarget::Slot(index) => {
-                        ev.keystroke.key.parse::<usize>().ok() == index.checked_add(1)
-                    }
-                })
-        {
-            cx.stop_propagation();
-            return;
-        }
-        self.pending_activation = None;
         if self.has_active_ime_composition(cx) {
+            self.pending_activation = None;
             return;
         }
 
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
         let secondary = mods.secondary(cx);
+        let action = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt);
+
+        // A repeat can outlive preedit, a pending query or even the confirmation dialog.
+        // Only a fresh press may confirm another action.
+        if ev.is_held
+            && (key.eq_ignore_ascii_case("enter")
+                || key.eq_ignore_ascii_case("return")
+                || self.pending_activation.as_ref().is_some_and(|pending| {
+                    matches!(pending.target, crate::DeferredActivationTarget::Slot(index)
+                        if key.parse::<usize>().ok() == index.checked_add(1))
+                }))
+        {
+            cx.stop_propagation();
+            return;
+        }
+        self.pending_activation = None;
 
         match handle_hotkey_key_down(key) {
             HotkeyKeyDecision::SwallowRepeat => {
@@ -1018,8 +1017,23 @@ impl HistoryPanel {
             return;
         }
 
-        let action = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt);
-        if key == "enter" && !ev.is_held {
+        // Preserve native editor shortcuts, but never repeat a clipboard write or forced removal.
+        if ev.is_held
+            && let Some(
+                command @ (ShortcutAction::QuickPasteIndex(_)
+                | ShortcutAction::CopyOnly
+                | ShortcutAction::CopyOcrText
+                | ShortcutAction::PasteVaultUsername
+                | ShortcutAction::ForceDeleteItem
+                | ShortcutAction::ClearUnprotectedPrompt),
+            ) = action
+        {
+            if !(search_focused && !search_empty && command.yields_to_non_empty_focused_search()) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "enter" || key == "return" {
             let binding = match action {
                 Some(ShortcutAction::PasteOrAutofill) => {
                     Some(crate::DeferredActivationTarget::Selection)
