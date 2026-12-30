@@ -159,7 +159,7 @@ fn run_probe(args: &[OsString], started: Instant) -> ProbeResult<()> {
     let events_in_app = Rc::clone(&events);
     let minimized = matches!(
         options.stage,
-        Stage::FWake | Stage::FCycle | Stage::DMinimized
+        Stage::FWake | Stage::FFocus | Stage::FCycle | Stage::DMinimized
     );
     let managed = minimized
         && cbx_ui_core::platform_bridge::static_capabilities()

@@ -460,7 +460,8 @@ pub(super) async fn run(
                 current = create(stage, next, runtime, events, cx).await?;
             }
         }
-        Stage::FWake => {
+        Stage::FWake | Stage::FFocus => {
+            let require_focus = stage == Stage::FFocus;
             if std::env::var_os("CBX_PERF_CADENCE").is_some() {
                 measure_cadence(&first, events, cx).await?;
             }
@@ -473,8 +474,25 @@ pub(super) async fn run(
                 cx.background_executor()
                     .timer(Duration::from_millis(400))
                     .await;
+                if require_focus {
+                    if cx.update(|cx| {
+                        first
+                            .handle
+                            .update(cx, |_, window, _| window.is_window_active())
+                    })? {
+                        return Err("hidden history window still has keyboard focus".into());
+                    }
+                    events.write("focus_released", "")?;
+                }
                 events.write("wake", "")?;
-                if !runtime.platform.window_frame.set_main_window_visible(true) {
+                if require_focus {
+                    // Keep the synchronous native call outside a GPUI window borrow.
+                    runtime
+                        .platform
+                        .window_frame
+                        .bring_main_window_to_front(false);
+                    events.write("promotion_returned", "")?;
+                } else if !runtime.platform.window_frame.set_main_window_visible(true) {
                     return Err("native show failed".into());
                 }
                 let seen = Rc::new(Cell::new(false));
@@ -493,6 +511,22 @@ pub(super) async fn run(
                     cx.background_executor()
                         .timer(Duration::from_millis(1))
                         .await;
+                }
+                if require_focus {
+                    events.write("wake_frame", "")?;
+                    while !cx.update(|cx| {
+                        first
+                            .handle
+                            .update(cx, |_, window, _| window.is_window_active())
+                    })? {
+                        if start.elapsed() >= Duration::from_secs(2) {
+                            return Err("history keyboard focus timed out".into());
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(5))
+                            .await;
+                    }
+                    events.write("focus_acquired", "")?;
                 }
                 events.write("awake", "")?;
                 cx.background_executor()

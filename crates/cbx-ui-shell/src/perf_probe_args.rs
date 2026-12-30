@@ -19,6 +19,7 @@ pub(crate) mod options {
         BStorage,
         BIndex,
         FWake,
+        FFocus,
         FCycle,
         BEmpty,
         B40,
@@ -49,6 +50,7 @@ pub(crate) mod options {
                 "b-storage" => Self::BStorage,
                 "b-index" => Self::BIndex,
                 "f-wake" => Self::FWake,
+                "f-focus" => Self::FFocus,
                 "f-cycle" => Self::FCycle,
                 "b-empty" => Self::BEmpty,
                 "b-40" => Self::B40,
@@ -80,6 +82,7 @@ pub(crate) mod options {
                 Self::BStorage => "B-storage",
                 Self::BIndex => "B-index",
                 Self::FWake => "F-wake",
+                Self::FFocus => "F-focus",
                 Self::FCycle => "F-cycle",
                 Self::BEmpty => "B-empty",
                 Self::B40 => "B-40",
@@ -211,6 +214,7 @@ mod tests {
             "D",
             "D-minimized",
             "F-wake",
+            "F-focus",
             "F-cycle",
         ] {
             let parsed = Options::parse(&base(stage)).expect("isolated stage");
