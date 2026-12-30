@@ -573,18 +573,17 @@ impl X11WindowState {
         // Collect errors during setup, so that window can be destroyed on failure.
         let setup_result = maybe!({
             let pid = std::process::id();
-            check_reply(
-                || "X11 ChangeProperty for _NET_WM_PID failed.",
-                xcb.change_property32(
-                    xproto::PropMode::REPLACE,
-                    x_window,
-                    atoms._NET_WM_PID,
-                    xproto::AtomEnum::CARDINAL,
-                    &[pid],
-                ),
-            )?;
+            let pid_request = xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                x_window,
+                atoms._NET_WM_PID,
+                xproto::AtomEnum::CARDINAL,
+                &[pid],
+            );
 
-            let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
+            let geometry = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window));
+            check_reply(|| "X11 ChangeProperty for _NET_WM_PID failed.", pid_request)?;
+            let reply = geometry?;
             if reply.x == 0 && reply.y == 0 {
                 bounds.origin.x.0 += 2;
                 // Work around a bug where our rendered content appears
@@ -597,34 +596,37 @@ impl X11WindowState {
                     xcb.configure_window(x_window, &xproto::ConfigureWindowAux::new().x(x).y(y)),
                 )?;
             }
+            // A later reply fences earlier void requests without one round trip per hint.
+            let mut requests = Vec::with_capacity(6);
             if let Some(titlebar) = params.titlebar
                 && let Some(title) = titlebar.title
             {
-                check_reply(
-                    || "X11 ChangeProperty8 on WM_NAME failed.",
-                    xcb.change_property8(
-                        xproto::PropMode::REPLACE,
-                        x_window,
-                        xproto::AtomEnum::WM_NAME,
-                        xproto::AtomEnum::STRING,
-                        title.as_bytes(),
+                for (property, encoding, context) in [
+                    (
+                        u32::from(xproto::AtomEnum::WM_NAME),
+                        u32::from(xproto::AtomEnum::STRING),
+                        "X11 WM_NAME failed.",
                     ),
-                )?;
-                check_reply(
-                    || "X11 ChangeProperty8 on _NET_WM_NAME failed.",
-                    xcb.change_property8(
-                        xproto::PropMode::REPLACE,
-                        x_window,
+                    (
                         atoms._NET_WM_NAME,
                         atoms.UTF8_STRING,
-                        title.as_bytes(),
+                        "X11 _NET_WM_NAME failed.",
                     ),
-                )?;
+                ] {
+                    let request = xcb.change_property8(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        property,
+                        encoding,
+                        title.as_bytes(),
+                    );
+                    requests.push((context, request));
+                }
             }
 
             if params.kind == WindowKind::PopUp {
-                check_reply(
-                    || "X11 ChangeProperty32 setting window type for pop-up failed.",
+                requests.push((
+                    "X11 ChangeProperty32 setting window type for pop-up failed.",
                     xcb.change_property32(
                         xproto::PropMode::REPLACE,
                         x_window,
@@ -632,17 +634,14 @@ impl X11WindowState {
                         xproto::AtomEnum::ATOM,
                         &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
                     ),
-                )?;
+                ));
             }
 
             if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
-                    // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
-                    // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
-                    // place the floating window in relation to the main window.
-                    // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html
-                    check_reply(
-                        || "X11 ChangeProperty32 setting WM_TRANSIENT_FOR for floating window failed.",
+                    // Let the window manager place the dialog relative to its parent.
+                    requests.push((
+                        "X11 ChangeProperty32 setting WM_TRANSIENT_FOR for floating window failed.",
                         xcb.change_property32(
                             xproto::PropMode::REPLACE,
                             x_window,
@@ -650,25 +649,15 @@ impl X11WindowState {
                             xproto::AtomEnum::WINDOW,
                             &[parent_window],
                         ),
-                    )?;
+                    ));
                 }
             }
-
-            let parent = if params.kind == WindowKind::Dialog
-                && let Some(parent) = parent_window
-            {
-                parent.add_child(x_window);
-
-                Some(parent)
-            } else {
-                None
-            };
 
             if params.kind == WindowKind::Dialog {
                 // _NET_WM_WINDOW_TYPE_DIALOG indicates that this is a dialog (floating) window
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html
-                check_reply(
-                    || "X11 ChangeProperty32 setting window type for dialog window failed.",
+                requests.push((
+                    "X11 ChangeProperty32 setting window type for dialog window failed.",
                     xcb.change_property32(
                         xproto::PropMode::REPLACE,
                         x_window,
@@ -676,13 +665,13 @@ impl X11WindowState {
                         xproto::AtomEnum::ATOM,
                         &[atoms._NET_WM_WINDOW_TYPE_DIALOG],
                     ),
-                )?;
+                ));
 
                 // We set the modal state for dialog windows, so that the window manager
                 // can handle it appropriately (e.g., prevent interaction with the parent window
                 // while the dialog is open).
-                check_reply(
-                    || "X11 ChangeProperty32 setting modal state for dialog window failed.",
+                requests.push((
+                    "X11 ChangeProperty32 setting modal state for dialog window failed.",
                     xcb.change_property32(
                         xproto::PropMode::REPLACE,
                         x_window,
@@ -690,11 +679,11 @@ impl X11WindowState {
                         xproto::AtomEnum::ATOM,
                         &[atoms._NET_WM_STATE_MODAL],
                     ),
-                )?;
+                ));
             }
 
-            check_reply(
-                || "X11 ChangeProperty32 setting protocols failed.",
+            requests.push((
+                "X11 ChangeProperty32 setting protocols failed.",
                 xcb.change_property32(
                     xproto::PropMode::REPLACE,
                     x_window,
@@ -702,20 +691,28 @@ impl X11WindowState {
                     xproto::AtomEnum::ATOM,
                     &[atoms.WM_DELETE_WINDOW, atoms._NET_WM_SYNC_REQUEST],
                 ),
-            )?;
+            ));
 
-            get_reply(
+            let initialized = get_reply(
                 || "X11 sync protocol initialize failed.",
                 sync::initialize(xcb, 3, 1),
-            )?;
+            );
+            for (context, request) in requests.drain(..) {
+                check_reply(|| context, request)?;
+            }
+            initialized?;
+            let parent = parent_window.filter(|_| params.kind == WindowKind::Dialog);
+            if let Some(parent) = &parent {
+                parent.add_child(x_window);
+            }
             let sync_request_counter = xcb.generate_id()?;
             check_reply(
                 || "X11 sync CreateCounter failed.",
                 sync::create_counter(xcb, sync_request_counter, sync::Int64 { lo: 0, hi: 0 }),
             )?;
 
-            check_reply(
-                || "X11 ChangeProperty32 setting sync request counter failed.",
+            requests.push((
+                "X11 ChangeProperty32 setting sync request counter failed.",
                 xcb.change_property32(
                     xproto::PropMode::REPLACE,
                     x_window,
@@ -723,7 +720,7 @@ impl X11WindowState {
                     xproto::AtomEnum::CARDINAL,
                     &[sync_request_counter],
                 ),
-            )?;
+            ));
 
             let mut xi_event_mask = xinput::XIEventMask::MOTION
                 | xinput::XIEventMask::BUTTON_PRESS
@@ -739,8 +736,8 @@ impl X11WindowState {
                         | xinput::XIEventMask::from(1u32 << xinput::GESTURE_PINCH_UPDATE_EVENT)
                         | xinput::XIEventMask::from(1u32 << xinput::GESTURE_PINCH_END_EVENT);
             }
-            check_reply(
-                || "X11 XiSelectEvents failed.",
+            requests.push((
+                "X11 XiSelectEvents failed.",
                 xcb.xinput_xi_select_events(
                     x_window,
                     &[xinput::EventMask {
@@ -748,10 +745,10 @@ impl X11WindowState {
                         mask: vec![xi_event_mask],
                     }],
                 ),
-            )?;
+            ));
 
-            check_reply(
-                || "X11 XiSelectEvents for device changes failed.",
+            requests.push((
+                "X11 XiSelectEvents for device changes failed.",
                 xcb.xinput_xi_select_events(
                     x_window,
                     &[xinput::EventMask {
@@ -761,11 +758,13 @@ impl X11WindowState {
                         ],
                     }],
                 ),
-            )?;
+            ));
 
-            xcb_flush(xcb);
-
-            let render_size = query_render_extent(xcb, x_window)?;
+            let extent = query_render_extent(xcb, x_window);
+            for (context, request) in requests {
+                check_reply(|| context, request)?;
+            }
+            let render_size = extent?;
             let software = || -> anyhow::Result<X11Renderer> {
                 Ok(X11Renderer::Shm(X11ShmRenderer::new(
                     Rc::clone(xcb),
