@@ -179,12 +179,6 @@ pub(crate) fn open_window<V: 'static + Render>(
             std::io::Error::other("synthetic window rejection").into()
         ));
     }
-    struct ComponentsReady;
-    impl Global for ComponentsReady {}
-    if !cx.has_global::<ComponentsReady>() {
-        cbx_ui_primitives::init_gpui_kit_with_fonts(cx);
-        cx.set_global(ComponentsReady);
-    }
     let Some(global) = cx.try_global::<WindowSessionGlobal>() else {
         return enqueue_window(cx, None, options, build);
     };
@@ -220,6 +214,14 @@ fn enqueue_window<V: 'static + Render>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> Task<gpui_kit::Result<WindowHandle<V>>> {
     cx.open_window(options, move |window, cx| {
+        // Let the native window receive focus before font discovery blocks the first view.
+        struct ComponentsReady;
+        impl Global for ComponentsReady {}
+        if !cx.has_global::<ComponentsReady>() {
+            cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
+            cbx_ui_primitives::init_gpui_kit_with_fonts(cx);
+            cx.set_global(ComponentsReady);
+        }
         if let Some(session) = session {
             session.lifecycle.borrow_mut().track(
                 window.window_handle().window_id(),

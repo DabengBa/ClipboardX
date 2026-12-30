@@ -998,6 +998,35 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
 }
 
 #[gpui_kit::test]
+fn window_components_wait_for_native_open_and_precede_first_view(cx: &mut TestAppContext) {
+    use gpui_kit::component::Theme;
+
+    let _guard = acquire_headless_ui_test_lock();
+    let built = Rc::new(std::cell::Cell::new(false));
+    let ready = Rc::clone(&built);
+    let opening = cx.update(|cx| {
+        assert!(!cx.has_global::<Theme>());
+        let opening = crate::window_session::open_window(cx, Default::default(), move |_, cx| {
+            assert!(cx.has_global::<Theme>());
+            assert_eq!(
+                Theme::global(cx).font_family.as_ref(),
+                cbx_ui_primitives::ui_font_family()
+            );
+            ready.set(true);
+            cx.new(|_| gpui_kit::Empty)
+        });
+        assert!(
+            !cx.has_global::<Theme>(),
+            "queued opens must not initialize fonts or components"
+        );
+        opening
+    });
+    cx.run_until_parked();
+    assert!(built.get());
+    drop(opening);
+}
+
+#[gpui_kit::test]
 async fn counterexample_headless_init_gpui_kit_with_fonts_avoids_missing_mono_font_probe(
     cx: &mut TestAppContext,
 ) {

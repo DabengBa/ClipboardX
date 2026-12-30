@@ -18,7 +18,6 @@ use cbx_shell_fsm::{
     CapsulePlacement, LogicalRect, PanelFocusMode, ScreenRect, SearchFocusTrigger, ShellInput,
     compute_resting_capsule_bounds, estimate_display_scale_factor, resolve_visible_panel_topmost,
 };
-use cbx_ui_primitives::ensure_embedded_fonts_registered;
 use gpui_kit::{AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, WindowBounds, px, size};
 
 use crate::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
@@ -493,7 +492,6 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
         let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
-        ensure_embedded_fonts_registered(cx);
         let settings_target = req.settings_target;
         let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             opened_native_writer.set(bind_gpui_frame_window_role(

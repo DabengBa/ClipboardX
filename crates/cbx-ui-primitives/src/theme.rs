@@ -89,8 +89,7 @@ pub fn register_embedded_fonts(cx: &App) {
     tracing::debug!(ui_font_family = chosen, "resolved primary UI font family");
 }
 
-/// Lazily registers embedded font faces once before the first production window opens so headless
-/// tray / `--minimized` startup avoids initializing the OS font rasterizer prematurely.
+/// Registers embedded faces before the first view, keeping tray-only startup free of font work.
 pub fn ensure_embedded_fonts_registered(cx: &App) {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
     if !REGISTERED.swap(true, Ordering::AcqRel) {

@@ -251,7 +251,6 @@ impl ShellController {
         let build_query = Arc::clone(&query);
         let weak_build_ctrl = self.weak_self.clone();
 
-        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             let native = extract_native_window_handle(window);
             opened_native_writer.set(native);

@@ -240,7 +240,6 @@ impl ShellController {
         let image_query = self.ports.query();
         let vault_access = ctx.vault_access;
         let pending_vault_access = vault_access.clone();
-        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = crate::window_session::open_window(cx, options, move |window, cx| {
             if vault_access
                 .as_ref()
