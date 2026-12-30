@@ -38,7 +38,8 @@ jobs:
             pkg-config libfontconfig1-dev libfreetype-dev \
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxtst-dev \
-            mold xvfb xauth x11-xkb-utils weston mesa-vulkan-drivers dbus-x11
+            mold xvfb xauth x11-xkb-utils weston mesa-vulkan-drivers dbus-x11 \
+            xdotool libglib2.0-bin
           case "$(uname -m)" in
             x86_64) triple=X86_64 ;;
             aarch64) triple=AARCH64 ;;

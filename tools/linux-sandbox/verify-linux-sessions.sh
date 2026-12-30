@@ -13,6 +13,7 @@ fi
 
 
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cbx-linux-sessions.XXXXXX")"
+TRAY_PROBE="$(dirname "$0")/verify-tray.py"
 cleanup() {
   rm -rf "$WORK_ROOT"
 }
@@ -28,6 +29,9 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
   XDG_SESSION_TYPE=x11 \
   "$BIN_PATH" --smoke-test --data-dir "$X11_DATA"
 test -f "$X11_DATA/history.db"
+dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
+  -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 \
+  python3 "$TRAY_PROBE" "$BIN_PATH"
 echo "X11 smoke test passed."
 
 if command -v weston >/dev/null 2>&1; then
@@ -81,8 +85,11 @@ if command -v weston >/dev/null 2>&1; then
       exit 1
     fi
     test -f "$WL_DATA/history.db"
+    env -u DISPLAY WAYLAND_DISPLAY=cbx-wl-0 XDG_SESSION_TYPE=wayland \
+      python3 "$5" "$BIN"
     echo "Wayland smoke test passed."
-  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG"
+  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG" "$TRAY_PROBE"
 else
-  echo "[2/2] Weston not installed; skipping the headless Wayland session check."
+  echo "error: Weston is required for the Wayland session check" >&2
+  exit 1
 fi
