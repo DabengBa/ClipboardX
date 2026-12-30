@@ -14,7 +14,7 @@
 //! accepts that id; platform results stamped with an older id are ignored. The session keeps no clock and
 //! no modifier state: it reacts to confirmed platform facts and never retries on a timer.
 
-use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent, PlatformCapabilities};
+use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent};
 
 use crate::policy::PanelFocusMode;
 
@@ -48,25 +48,6 @@ pub enum SummonKind {
     Hover,
     /// Activate the panel right away (settings, explicit text entry).
     Active,
-}
-
-impl SummonKind {
-    /// Selects how the user's panel summon can actually receive keyboard input.
-    pub const fn for_panel(
-        caps: &PlatformCapabilities,
-        opening_settings: bool,
-        from_hover: bool,
-    ) -> Self {
-        if opening_settings {
-            Self::Active
-        } else if from_hover {
-            Self::Hover
-        } else if caps.supports_non_activating_panel_summon() {
-            Self::Passive
-        } else {
-            Self::Active
-        }
-    }
 }
 
 /// Paste flavor; sensitive pastes never fall back to an unconfirmed target.

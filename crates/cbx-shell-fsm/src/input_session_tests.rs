@@ -23,14 +23,17 @@ fn explicit_panel_summons_activate_when_the_platform_cannot_receive_passive_inpu
         (PlatformCapabilities::macos_cocoa(true), SummonKind::Passive),
     ];
     for (caps, expected) in scenarios {
-        let kind = SummonKind::for_panel(&caps, false, false);
+        let kind = crate::PanelPolicy::from_capabilities(&caps).summon(false, false);
         assert_eq!(kind, expected);
         assert_eq!(
-            SummonKind::for_panel(&caps, true, false),
+            crate::PanelPolicy::from_capabilities(&caps).summon(true, false),
             SummonKind::Active
         );
 
-        assert_eq!(SummonKind::for_panel(&caps, true, true), SummonKind::Active);
+        assert_eq!(
+            crate::PanelPolicy::from_capabilities(&caps).summon(true, true),
+            SummonKind::Active
+        );
         let mut session = InputSession::new(SessionPolicy {
             passive_capture: caps.supports_passive_overlay_key_hook(),
             foreground_window_capture: caps.foreground_window_capture,
@@ -56,7 +59,7 @@ fn explicit_panel_summons_activate_when_the_platform_cannot_receive_passive_inpu
             assert!(matches!(session.phase(), InputPhase::Editing { .. }));
         }
 
-        let kind = SummonKind::for_panel(&caps, false, true);
+        let kind = crate::PanelPolicy::from_capabilities(&caps).summon(false, true);
         assert_eq!(kind, SummonKind::Hover);
         let effects = session.step(InputEvent::Summon {
             kind,

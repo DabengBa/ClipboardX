@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use cbx_shell_fsm::{FocusInput, InputSession, SessionPolicy, ShellFocusPolicy};
+use cbx_shell_fsm::{FocusInput, InputSession, PanelPolicy, ShellFocusPolicy};
 
 use cbx_config::AppPaths;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
@@ -30,7 +30,6 @@ use cbx_ui_history::HistoryPanelPorts;
 use cbx_ui_settings::SettingsViewPorts;
 
 use super::{ShellAction, ShellController};
-use crate::focus_events::focus_policy_caps;
 use crate::host_adapters::ShellViewPorts;
 use crate::shell_ports::{ShellControllerPorts, WorkspacePorts};
 
@@ -237,6 +236,7 @@ impl ShellController {
         install_window_selection_copy_handler(&ports.copy);
         let (action_tx, action_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
+        let panel_policy = PanelPolicy::from_capabilities(&ports.shell().capabilities());
         let (dataset, vault, _) = ports.query().live_epochs();
         let controller = Rc::new(RefCell::new(Self {
             weak_self: Weak::new(),
@@ -285,7 +285,9 @@ impl ShellController {
             wake_drain: Rc::new(|| {}),
             remote_wake: None,
             capability_changes: None,
-            focus: ShellFocusPolicy::new(focus_policy_caps(), Instant::now()),
+            panel_policy,
+            input: InputSession::new(panel_policy.session()),
+            focus: ShellFocusPolicy::new(panel_policy.focus(), Instant::now()),
             focus_facts: None,
             focus_queue: VecDeque::from([(
                 Instant::now(),
@@ -305,12 +307,6 @@ impl ShellController {
             awaiting_initial_focus: false,
             deferred_editor_probe: None,
             view_session: Rc::new(Cell::new(0)),
-            input: InputSession::new(SessionPolicy {
-                passive_capture: cbx_ui_core::platform_bridge::static_capabilities()
-                    .supports_passive_overlay_key_hook(),
-                foreground_window_capture: cbx_ui_core::platform_bridge::static_capabilities()
-                    .foreground_window_capture,
-            }),
             pending_capsule_expand: None,
             passive_epoch: 0,
             paste_decision: None,

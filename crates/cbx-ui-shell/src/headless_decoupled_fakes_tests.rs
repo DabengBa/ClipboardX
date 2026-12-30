@@ -1034,3 +1034,41 @@ fn unfinished_or_retired_panel_never_dispatches_a_paste_callback(cx: &mut TestAp
         );
     }
 }
+
+#[gpui_kit::test]
+fn old_focus_receipts_cannot_consume_another_sessions_editor_request(cx: &mut TestAppContext) {
+    use cbx_shell_fsm::{InputEvent, SummonKind};
+    use cbx_ui_primitives::{request_active_input_promotion, take_active_input_promotion_request};
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    *fake.capabilities.borrow_mut() = cbx_domain::PlatformCapabilities::macos_cocoa(false);
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    cx.update(|cx| {
+        let mut shell = controller.borrow_mut();
+        assert!(!shell.panel_policy.focus().strict_os_foreground_focus);
+        assert!(!shell.panel_policy.uses_atomic_transition());
+        let summon = InputEvent::Summon {
+            kind: SummonKind::Passive,
+            anchor: None,
+        };
+        shell.input.step(summon);
+        let previous = shell.input.current_session();
+        shell.input.step(InputEvent::Hide);
+        shell.input.step(summon);
+        let current = shell.input.current_session();
+        assert_ne!(current, previous);
+        shell.input.step(InputEvent::Shown { session: current });
+        let phase = shell.input.phase();
+        request_active_input_promotion();
+        shell.on_own_focus_changed(previous, true, cx);
+        shell.on_activation_settled(previous, cx);
+        assert!(take_active_input_promotion_request());
+        assert_eq!(shell.input.phase(), phase);
+        shell.input.step(InputEvent::Hide);
+        request_active_input_promotion();
+        shell.on_own_focus_changed(current, false, cx);
+        shell.on_activation_settled(current, cx);
+        assert!(take_active_input_promotion_request());
+    });
+}

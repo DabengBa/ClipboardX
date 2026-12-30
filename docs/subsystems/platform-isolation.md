@@ -92,3 +92,7 @@
 | **L2 · 真实会话沙箱 CI** | Linux X11 (`Xvfb`)/Wayland 沙箱、macOS 15 与 Windows Runner | `clipboardx --smoke-test`、`clipboardx --diagnose`、`tools/linux-sandbox/verify-linux-sessions.sh` |
 | **L3 · GPUI 无头与规模基准** | GPUI 测试调度器实例与 50,000 条真实 SQLite + `HotIndex` 压测 | `crates/cbx-ui-shell/src/headless_ui_tests.rs`、`crates/cbx-engine/tests/scale_50k_benchmark.rs` |
 | **L4 · 纯函数属性与反例测试** | `proptest` 随机操作序列与 `counterexample_*` 回归 | `cbx-shell-fsm`、`cbx-platform-shared` 属性与反例测试套件 |
+
+## 历史面板的焦点与窗口策略
+
+宿主将窗口系统的固定能力投影为 `PanelPolicy`，同一外壳下的输入会话、焦点判定、历史窗口、胶囊展开与布局切换共享该策略。辅助功能授权、前台窗口身份和其他可变事实继续由运行时查询。激活判定只采样一次前台归属。过期或隐藏会话的回调不得取走当前会话的编辑请求。平台未提供原子切换时不申请冻结画面。

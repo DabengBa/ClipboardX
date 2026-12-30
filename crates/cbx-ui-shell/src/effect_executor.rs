@@ -41,8 +41,7 @@ use crate::focus_controller::capture_caret_context;
 use crate::layout_transition::{AtomicDrawerExpandTarget, FluidDrawerSpec, ShellMorphAnim};
 use crate::{ActivePage, AppWorkspaceView, FloatingStage, ShellController, USER_RESIZE_ARMED};
 use cbx_ui_core::platform_bridge::{
-    PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, static_capabilities,
-    window_shadow_margin,
+    PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, window_shadow_margin,
 };
 use cbx_ui_history::DrawerTransitionVisual;
 
@@ -652,7 +651,7 @@ impl AppWorkspaceView {
         let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
         let platform = Arc::clone(&self.platform);
 
-        let uses_atomic_curtain = static_capabilities().atomic_window_transition;
+        let uses_atomic_curtain = self.panel_policy.uses_atomic_transition();
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             if uses_atomic_curtain
                 && !wait_for_render_advance(
@@ -667,7 +666,7 @@ impl AppWorkspaceView {
             {
                 return;
             }
-            let transition_guard = if needs_curtain {
+            let transition_guard = if uses_atomic_curtain && needs_curtain {
                 target_origin.map(|(tx, ty)| {
                     platform.enter_atomic_window_transition(tx, ty, phys_w, phys_h, true)
                 })
@@ -839,7 +838,8 @@ impl AppWorkspaceView {
             _ => (0.0, false),
         };
         let from_x = raw_from_x.clamp(0.0, (dual_w - start_w).max(0.0));
-        let needs_curtain = origin_shifted || from_x.abs() > 0.5;
+        let needs_curtain =
+            self.panel_policy.uses_atomic_transition() && (origin_shifted || from_x.abs() > 0.5);
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             let still_valid = this

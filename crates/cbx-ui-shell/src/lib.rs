@@ -247,6 +247,7 @@ pub struct ShellController {
     pub(crate) remote_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     capability_changes: Option<capability_events::CapabilityChangeWatch>,
     /// Decides when the panel and its menus close; see [`ShellFocusPolicy`].
+    pub(crate) panel_policy: cbx_shell_fsm::PanelPolicy,
     pub(crate) focus: ShellFocusPolicy,
     /// Focus facts last sent to the policy.
     pub(crate) focus_facts: Option<focus_events::FocusFacts>,

@@ -6,12 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_shell_fsm::{FocusInput, InputEvent, OPEN_BLUR_SUPPRESS_MS, SummonKind};
+use cbx_shell_fsm::{FocusInput, InputEvent, OPEN_BLUR_SUPPRESS_MS};
 
-use cbx_domain::{
-    AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
-    WindowRole,
-};
+use cbx_domain::{AppConfig, LayoutSpec, WindowBlurBehavior, WindowPopupPosition, WindowRole};
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
@@ -30,7 +27,7 @@ use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
 use crate::{AppWorkspaceView, ShellController, build_main_window_placement};
 use cbx_ui_core::platform_bridge::{
     bind_gpui_frame_window_role, effective_blur_behavior, mount_borderless_window_root,
-    static_capabilities, window_options_for_role, window_shadow_margin,
+    window_options_for_role, window_shadow_margin,
 };
 
 /// Call-site parameters describing which panel state the summon requested.
@@ -46,7 +43,6 @@ struct PanelOpenEnv {
     cfg: Arc<AppConfig>,
     effective_popup_mode: WindowPopupPosition,
     platform: Arc<PlatformBundle>,
-    caps: &'static PlatformCapabilities,
     primary_logical: Option<(f32, f32)>,
 }
 
@@ -68,7 +64,6 @@ struct ExistingPresentation {
 /// Owned inputs carried into the async settlement of a freshly opened window.
 struct OpenedWindowEnv {
     platform: Arc<PlatformBundle>,
-    caps: &'static PlatformCapabilities,
     primary_logical: Option<(f32, f32)>,
 }
 
@@ -142,7 +137,6 @@ impl ShellController {
             cfg,
             effective_popup_mode,
             platform: Arc::clone(&self.ports.platform),
-            caps: static_capabilities(),
             primary_logical,
         };
         let request = PanelOpenRequest {
@@ -184,8 +178,7 @@ impl ShellController {
         let hide_capture = cfg.portable.hide_from_screen_capture;
         let currently_on_settings = view.read(cx).is_on_settings();
         self.summon_input(
-            SummonKind::for_panel(
-                env.caps,
+            self.panel_policy.summon(
                 req.open_settings_immediately || currently_on_settings,
                 false,
             ),
@@ -304,7 +297,6 @@ impl ShellController {
     ) {
         let cfg = &env.cfg;
         let platform = &env.platform;
-        let caps = env.caps;
         self.main_native_handle = refreshed_native;
         let target_on_settings =
             req.open_settings_immediately || presentation.currently_on_settings;
@@ -326,6 +318,7 @@ impl ShellController {
             PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
+                    self.panel_policy,
                     keep_topmost,
                     false,
                     presentation.passive_epoch,
@@ -373,17 +366,12 @@ impl ShellController {
                 cx,
             );
         }
-        self.note_panel_opened(
-            caps,
-            presentation.use_passive_key_hook,
-            presentation.focus_mode,
-        );
+        self.note_panel_opened(presentation.use_passive_key_hook, presentation.focus_mode);
         self.ports.control.trigger_mark_shown();
     }
 
     /// Opens the first borderless floating window and defers placement until the view exists.
     fn open_fresh_window(&mut self, req: &PanelOpenRequest, env: &PanelOpenEnv, cx: &mut App) {
-        let caps = env.caps;
         if self.main_window_opening {
             if !req.start_in_capsule {
                 if self.pending_open_standby {
@@ -391,7 +379,8 @@ impl ShellController {
                     self.ports.sync().notify_panel_summoned_for_sync();
                 }
                 self.summon_input(
-                    SummonKind::for_panel(caps, req.open_settings_immediately, false),
+                    self.panel_policy
+                        .summon(req.open_settings_immediately, false),
                     cx,
                 );
             }
@@ -406,7 +395,8 @@ impl ShellController {
             self.ports.engine().set_ui_visible(true);
             self.ports.sync().notify_panel_summoned_for_sync();
             self.summon_input(
-                SummonKind::for_panel(caps, req.open_settings_immediately, false),
+                self.panel_policy
+                    .summon(req.open_settings_immediately, false),
                 cx,
             );
         } else {
@@ -482,6 +472,7 @@ impl ShellController {
             px(CAPSULE_IDLE_WIDTH + pad),
         ));
 
+        let panel_policy = self.panel_policy;
         let workspace_ports = self.ports.workspace.clone();
         let view_session = Rc::clone(&self.view_session);
         let tx = self.action_tx.clone();
@@ -507,6 +498,7 @@ impl ShellController {
                 let mut ws = AppWorkspaceView::new_capsule(
                     workspace_ports,
                     plat_ws,
+                    panel_policy,
                     view_session,
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);
@@ -531,7 +523,6 @@ impl ShellController {
 
         let opened_env = OpenedWindowEnv {
             platform: Arc::clone(&platform),
-            caps,
             primary_logical: env.primary_logical,
         };
         let weak_ctrl = self.weak_self.clone();
@@ -628,7 +619,6 @@ impl ShellController {
             should_standby,
         } = opened;
         let platform = &env.platform;
-        let caps = env.caps;
         let latest_cfg = self.ports.config().snapshot_config();
         if let Some(h) = opened_native {
             platform.window_frame.bind_window_role(WindowRole::Main, h);
@@ -714,6 +704,7 @@ impl ShellController {
             PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
+                    self.panel_policy,
                     keep_topmost,
                     false,
                     settled_epoch,
@@ -730,7 +721,7 @@ impl ShellController {
         let target_bounds =
             build_main_window_placement(settled_placement, keep_topmost, restore_min);
         self.schedule_presentation(target_bounds, Some(show_act), cx);
-        self.note_panel_opened(caps, settled_passive_key_hook, settled_focus_mode);
+        self.note_panel_opened(settled_passive_key_hook, settled_focus_mode);
         self.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
         self.ports.control.trigger_mark_shown();
         true
@@ -741,14 +732,10 @@ impl ShellController {
     /// Starts a focus presentation for the panel that was just shown. A passive panel with key
     /// capture never owns focus; a non-activating summon counts as focused; otherwise the OS
     /// decides.
-    fn note_panel_opened(
-        &mut self,
-        caps: &PlatformCapabilities,
-        passive_key_hook: bool,
-        focus_mode: PanelFocusMode,
-    ) {
-        let focused =
-            cbx_shell_fsm::panel_focus_on_open(caps, focus_mode, passive_key_hook, || {
+    fn note_panel_opened(&mut self, passive_key_hook: bool, focus_mode: PanelFocusMode) {
+        let focused = self
+            .panel_policy
+            .focus_on_open(focus_mode, passive_key_hook, || {
                 self.ports.platform.window_focus.is_own_process_foreground()
             });
         self.awaiting_initial_focus = !focused && !passive_key_hook;

@@ -1026,9 +1026,11 @@ fn delayed_first_activation_does_not_replay_a_fictitious_blur() {
         FocusInput::PanelOpened {
             mode: PanelFocusMode::ActiveInput,
             has_anchor: false,
-            focused: crate::panel_focus_on_open(&caps, PanelFocusMode::ActiveInput, false, || {
-                false
-            }),
+            focused: crate::PanelPolicy::from_capabilities(&caps).focus_on_open(
+                PanelFocusMode::ActiveInput,
+                false,
+                || false,
+            ),
         },
     );
     let received = p.step(

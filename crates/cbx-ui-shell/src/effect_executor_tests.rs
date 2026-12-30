@@ -143,11 +143,15 @@ fn stage_min_visual_size_locks_slim_and_dual_while_freeing_capsule_morphs() {
 
 #[test]
 fn counterexample_passive_panel_show_action_respects_always_on_top_false() {
+    let policy = cbx_shell_fsm::PanelPolicy::from_capabilities(
+        &cbx_domain::PlatformCapabilities::windows_desktop(),
+    );
     let sample_handle = NativeWindowHandle::from_win32_isize(0x7001);
     for from_hover in [false, true] {
         for keep_topmost in [false, true] {
             let epoch = if from_hover { 0 } else { 7 };
-            let action = passive_panel_show_action(keep_topmost, from_hover, epoch, sample_handle);
+            let action =
+                passive_panel_show_action(policy, keep_topmost, from_hover, epoch, sample_handle);
             match action {
                 MainWindowShowAction::ShowNoActivate {
                     keep_topmost: actual,
@@ -500,44 +504,50 @@ fn characterization_logical_rect_bounds_roundtrip_and_initial_popup_bounds_paddi
 
 #[test]
 fn characterization_passive_panel_show_action_matrix() {
-    let handle = NativeWindowHandle::from_win32_isize(0x1234);
-    for keep_topmost in [false, true] {
-        // From hover always chooses ShowNoActivate carrying the passive epoch and native handle.
-        let action = passive_panel_show_action(keep_topmost, true, 77, handle);
-        match action {
-            MainWindowShowAction::ShowNoActivate {
-                keep_topmost: k,
-                passive_epoch,
-                main_native_handle,
-            } => {
-                assert_eq!(k, keep_topmost);
-                assert_eq!(passive_epoch, 77);
-                assert_eq!(main_native_handle, handle);
+    for caps in [
+        cbx_domain::PlatformCapabilities::windows_desktop(),
+        cbx_domain::PlatformCapabilities::macos_cocoa(false),
+    ] {
+        let policy = cbx_shell_fsm::PanelPolicy::from_capabilities(&caps);
+        let handle = NativeWindowHandle::from_win32_isize(0x1234);
+        for keep_topmost in [false, true] {
+            // From hover always chooses ShowNoActivate carrying the passive epoch and native handle.
+            let action = passive_panel_show_action(policy, keep_topmost, true, 77, handle);
+            match action {
+                MainWindowShowAction::ShowNoActivate {
+                    keep_topmost: k,
+                    passive_epoch,
+                    main_native_handle,
+                } => {
+                    assert_eq!(k, keep_topmost);
+                    assert_eq!(passive_epoch, 77);
+                    assert_eq!(main_native_handle, handle);
+                }
+                other => panic!("from_hover must never activate, got {other:?}"),
             }
-            other => panic!("from_hover must never activate, got {other:?}"),
+            // Without hover the result depends only on the platform passive-overlay key hook capability.
+            let action = passive_panel_show_action(policy, keep_topmost, false, 0, None);
+            if caps.supports_passive_overlay_key_hook() {
+                assert!(
+                    matches!(action, MainWindowShowAction::ShowNoActivate { keep_topmost: k, .. } if k == keep_topmost)
+                );
+            } else {
+                assert_eq!(
+                    action,
+                    MainWindowShowAction::ShowPassiveKey { keep_topmost }
+                );
+            }
         }
-        // Without hover the result depends only on the platform passive-overlay key hook capability.
-        let action = passive_panel_show_action(keep_topmost, false, 0, None);
-        if static_capabilities().supports_passive_overlay_key_hook() {
-            assert!(
-                matches!(action, MainWindowShowAction::ShowNoActivate { keep_topmost: k, .. } if k == keep_topmost)
-            );
-        } else {
-            assert_eq!(
+        // Only the two passive show variants are ever produced; Activate/TopmostOnly are never returned.
+        for from_hover in [false, true] {
+            let action = passive_panel_show_action(policy, true, from_hover, 1, None);
+            assert!(!matches!(
                 action,
-                MainWindowShowAction::ShowPassiveKey { keep_topmost }
-            );
+                MainWindowShowAction::Activate { .. }
+                    | MainWindowShowAction::ActivateResidentInline { .. }
+                    | MainWindowShowAction::TopmostOnly(_)
+            ));
         }
-    }
-    // Only the two passive show variants are ever produced; Activate/TopmostOnly are never returned.
-    for from_hover in [false, true] {
-        let action = passive_panel_show_action(true, from_hover, 1, None);
-        assert!(!matches!(
-            action,
-            MainWindowShowAction::Activate { .. }
-                | MainWindowShowAction::ActivateResidentInline { .. }
-                | MainWindowShowAction::TopmostOnly(_)
-        ));
     }
 }
 

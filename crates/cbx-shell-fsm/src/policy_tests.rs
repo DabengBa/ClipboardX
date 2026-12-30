@@ -113,18 +113,25 @@ fn active_panels_wait_for_positive_focus_evidence() {
     ] {
         for foreground in [false, true] {
             assert_eq!(
-                panel_focus_on_open(&caps, PanelFocusMode::ActiveInput, false, || foreground),
+                crate::PanelPolicy::from_capabilities(&caps).focus_on_open(
+                    PanelFocusMode::ActiveInput,
+                    false,
+                    || foreground
+                ),
                 foreground
             );
         }
-        assert!(!panel_focus_on_open(
-            &caps,
+        assert!(!crate::PanelPolicy::from_capabilities(&caps).focus_on_open(
             PanelFocusMode::PassiveOverlay,
             true,
             || true
         ));
         assert_eq!(
-            panel_focus_on_open(&caps, PanelFocusMode::PassiveOverlay, false, || false),
+            crate::PanelPolicy::from_capabilities(&caps).focus_on_open(
+                PanelFocusMode::PassiveOverlay,
+                false,
+                || false
+            ),
             caps.supports_non_activating_panel_summon()
         );
     }

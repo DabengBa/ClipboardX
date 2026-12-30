@@ -7,7 +7,7 @@ use cbx_platform_shared::NativeWindowHandle;
 use gpui_kit::App;
 
 use crate::capsule::CAPSULE_IDLE_WIDTH;
-use cbx_ui_core::platform_bridge::{PlatformBundle, global_platform_bundle, static_capabilities};
+use cbx_ui_core::platform_bridge::{PlatformBundle, global_platform_bundle};
 
 use super::{bump_effect_gen, sync_native_shadow_region_scaled};
 
@@ -114,12 +114,13 @@ pub(crate) fn sync_passive_overlay_for_summon(
 /// Resolves the [`MainWindowShowAction`] for summoning the floating history panel in
 /// [`cbx_shell_fsm::PanelFocusMode::PassiveOverlay`].
 pub(crate) fn passive_panel_show_action(
+    policy: cbx_shell_fsm::PanelPolicy,
     keep_topmost: bool,
     from_hover: bool,
     passive_epoch: cbx_platform_shared::PassiveOverlayEpoch,
     main_native_handle: Option<NativeWindowHandle>,
 ) -> MainWindowShowAction {
-    if from_hover || static_capabilities().supports_passive_overlay_key_hook() {
+    if from_hover || policy.session().passive_capture {
         MainWindowShowAction::ShowNoActivate {
             keep_topmost,
             passive_epoch,

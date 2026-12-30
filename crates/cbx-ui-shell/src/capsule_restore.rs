@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use cbx_domain::{AppConfig, LayoutSpec, WindowPopupPosition};
 use cbx_shell_fsm::{
-    DOCK_MARGIN_LOGICAL, ScreenRect, SummonKind, clamp_height_to_work_area,
-    compute_panel_bounds_from_capsule, estimate_display_scale_factor,
+    DOCK_MARGIN_LOGICAL, ScreenRect, clamp_height_to_work_area, compute_panel_bounds_from_capsule,
+    estimate_display_scale_factor,
 };
 use cbx_ui_primitives::MotionSpec;
 use gpui_kit::{Context, Window};
@@ -92,11 +92,10 @@ impl AppWorkspaceView {
         }
         if summon {
             // The window never left the screen: bind summon and immediate visibility atomically.
-            (self.on_action)(ShellAction::ExpandSummonImmediate(SummonKind::for_panel(
-                cbx_ui_core::platform_bridge::static_capabilities(),
-                self.page == ActivePage::Settings,
-                from_hover,
-            )));
+            (self.on_action)(ShellAction::ExpandSummonImmediate(
+                self.panel_policy
+                    .summon(self.page == ActivePage::Settings, from_hover),
+            ));
         }
         self.shell_morph = Some(
             ShellMorphAnim::new(

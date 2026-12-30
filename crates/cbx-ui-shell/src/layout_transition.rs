@@ -745,11 +745,14 @@ impl AppWorkspaceView {
         let cur_h = m.cur_h;
 
         self.pending_stage_transition = true;
-        let needs_curtain = to_x.abs() > 0.5
-            || to_y.abs() > 0.5
-            || cur_origin
-                .zip(target_origin)
-                .is_some_and(|((cx0, cy0), (tx, ty))| (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1);
+        let needs_curtain = self.panel_policy.uses_atomic_transition()
+            && (to_x.abs() > 0.5
+                || to_y.abs() > 0.5
+                || cur_origin
+                    .zip(target_origin)
+                    .is_some_and(|((cx0, cy0), (tx, ty))| {
+                        (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1
+                    }));
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             let still_valid = this
                 .read_with(cx, |ws, _| ws.geom_gen == geom_token)

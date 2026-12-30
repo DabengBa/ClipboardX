@@ -75,19 +75,6 @@ pub const fn should_remember_window_on_launch_for(caps: &PlatformCapabilities) -
     caps.remember_window_on_launch
 }
 
-/// Only a confirmed foreground or a native non-activating presentation starts focused.
-/// A missing window rectangle says nothing about asynchronous compositor activation.
-pub fn panel_focus_on_open(
-    caps: &PlatformCapabilities,
-    mode: PanelFocusMode,
-    passive_key_hook: bool,
-    is_foreground: impl FnOnce() -> bool,
-) -> bool {
-    !passive_key_hook
-        && ((mode == PanelFocusMode::PassiveOverlay && caps.supports_non_activating_panel_summon())
-            || is_foreground())
-}
-
 /// Resolves the `app_id` for the main ClipboardX panel based on the active compositor name,
 /// targeting native Wayland while leaving X11 (`WM_CLASS`), Windows, and macOS untouched.
 pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {

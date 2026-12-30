@@ -56,6 +56,7 @@ use crate::{
 pub struct AppWorkspaceView {
     pub(super) ports: WorkspacePorts,
     pub(super) platform: Arc<PlatformBundle>,
+    pub(super) panel_policy: cbx_shell_fsm::PanelPolicy,
     pub(super) view_session: Rc<Cell<cbx_shell_fsm::SessionId>>,
     pub(super) on_action: Rc<dyn Fn(ShellAction)>,
     pub(super) page: ActivePage,
@@ -135,7 +136,16 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let mut shell = Self::new_capsule(ports, platform, Rc::default(), on_action, window, cx);
+        let policy = cbx_shell_fsm::PanelPolicy::from_capabilities(&ports.shell().capabilities());
+        let mut shell = Self::new_capsule(
+            ports,
+            platform,
+            policy,
+            Rc::default(),
+            on_action,
+            window,
+            cx,
+        );
         shell.stage = FloatingStage::FullPanel;
         shell.is_focused = true;
         shell.mount_workspace_with_registry(images, window, cx);
@@ -145,6 +155,7 @@ impl AppWorkspaceView {
     pub(super) fn new_capsule(
         ports: WorkspacePorts,
         platform: Arc<PlatformBundle>,
+        panel_policy: cbx_shell_fsm::PanelPolicy,
         view_session: Rc<Cell<cbx_shell_fsm::SessionId>>,
         on_action: Rc<dyn Fn(ShellAction)>,
         window: &mut Window,
@@ -179,6 +190,7 @@ impl AppWorkspaceView {
         Self {
             ports,
             platform,
+            panel_policy,
             on_action,
             view_session,
             page: ActivePage::History,

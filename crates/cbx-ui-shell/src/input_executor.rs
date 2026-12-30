@@ -149,7 +149,7 @@ impl ShellController {
         }
         self.run_input(InputEvent::Shown { session }, cx);
         if matches!(self.input.phase(), InputPhase::Activating { .. })
-            && self.current_panel_owns_focus(cx)
+            && self.is_panel_foreground_eligible(self.current_panel_active(cx))
         {
             self.awaiting_initial_focus = false;
             self.run_input(
@@ -162,14 +162,18 @@ impl ShellController {
         }
     }
 
-    /// Whether the platform confirms the panel owns OS keyboard focus when GPUI activates it.
-    /// Platforms without strict OS foreground checks (such as pure Wayland) trust toolkit window
-    /// activation directly.
     fn is_panel_foreground_eligible(&self, window_active: bool) -> bool {
-        if !cbx_ui_core::platform_bridge::static_capabilities().strict_os_foreground_focus {
-            return window_active;
+        self.panel_policy.editor_focus(window_active, false, || {
+            self.ports.platform.window_focus.is_own_process_foreground()
+        }) == cbx_shell_fsm::EditorFocus::Confirmed
+    }
+
+    fn drain_for_session(&mut self, session: SessionId, cx: &mut App) -> bool {
+        if !self.input.admits(session) || !self.input.is_visible() {
+            return false;
         }
-        window_active && self.ports.platform.window_focus.is_own_process_foreground()
+        self.drain_passive_overlay_keys(cx);
+        self.input.admits(session) && self.input.is_visible()
     }
 
     /// The main window was activated or deactivated. Activation counts as focus only once the
@@ -182,8 +186,7 @@ impl ShellController {
     ) {
         // Keys the hook captured before focus arrived must reach the session before focus
         // disarms capture, or the platform drops them with its queue.
-        self.drain_passive_overlay_keys(cx);
-        if !self.input.admits(session) || !self.input.is_visible() {
+        if !self.drain_for_session(session, cx) {
             return;
         }
         let gained = self.is_panel_foreground_eligible(activated);
@@ -195,8 +198,9 @@ impl ShellController {
 
     /// The activation request ran: report focus or a refused activation to the session.
     pub(crate) fn on_activation_settled(&mut self, session: SessionId, cx: &mut App) {
-        self.drain_passive_overlay_keys(cx);
-        self.probe_activation(session, cx);
+        if self.drain_for_session(session, cx) {
+            self.probe_activation(session, cx);
+        }
     }
 
     fn probe_activation(&mut self, session: SessionId, cx: &mut App) {
@@ -205,39 +209,35 @@ impl ShellController {
         {
             return;
         }
-        let gained = self.current_panel_owns_focus(cx);
-        // A native activation can precede the toolkit focus event. Recheck once on
-        // settlement, including the literal fallback when the hook times out.
-        if !gained
-            && self.input.awaiting_editor_focus()
-            && cbx_ui_core::platform_bridge::static_capabilities().strict_os_foreground_focus
-            && self.ports.platform.window_focus.is_own_process_foreground()
-        {
-            self.deferred_editor_probe = Some(session);
-            return;
-        }
-        let event = if gained {
-            InputEvent::OwnFocus {
-                session,
-                gained: true,
-            }
-        } else {
-            InputEvent::ActivationFailed { session }
-        };
+        let active = self.current_panel_active(cx);
+        let event =
+            match self
+                .panel_policy
+                .editor_focus(active, self.input.awaiting_editor_focus(), || {
+                    self.ports.platform.window_focus.is_own_process_foreground()
+                }) {
+                cbx_shell_fsm::EditorFocus::Confirmed => InputEvent::OwnFocus {
+                    session,
+                    gained: true,
+                },
+                cbx_shell_fsm::EditorFocus::Refused => InputEvent::ActivationFailed { session },
+                cbx_shell_fsm::EditorFocus::AwaitToolkit => {
+                    self.deferred_editor_probe = Some(session);
+                    return;
+                }
+            };
         self.run_input(event, cx);
     }
 
-    fn current_panel_owns_focus(&self, cx: &mut App) -> bool {
-        let window_active = self
-            .active_window
+    fn current_panel_active(&self, cx: &mut App) -> bool {
+        self.active_window
             .as_ref()
             .and_then(|(handle, _)| {
                 handle
                     .update(cx, |_, window, _| window.is_window_active())
                     .ok()
             })
-            .unwrap_or(false);
-        self.is_panel_foreground_eligible(window_active)
+            .unwrap_or(false)
     }
 
     /// Schedules placement and show of the main window and reports back stamped with the active

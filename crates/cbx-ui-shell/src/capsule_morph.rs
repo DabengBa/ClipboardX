@@ -28,7 +28,7 @@ use crate::{
     ActivePage, AppWorkspaceView, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS,
     CAPSULE_OVERHANG_ALLOWANCE_LOGICAL, FloatingStage, SettingsOpenTarget, ShellAction,
 };
-use cbx_ui_core::platform_bridge::{static_capabilities, window_shadow_margin};
+use cbx_ui_core::platform_bridge::window_shadow_margin;
 
 /// Predicts whether `cursor` lies within the physical capsule rectangle defined by
 /// `(origin, phys_w, phys_h)` so hover suppression is accurate before the OS window shrinks.
@@ -409,7 +409,7 @@ impl AppWorkspaceView {
         self.locked_shell_rect = handoff.locked_shell_rect;
         self.locked_shell_hide_content = handoff.hide_content;
 
-        if !static_capabilities().atomic_window_transition {
+        if !self.panel_policy.uses_atomic_transition() {
             // On compositors without DWM freeze-curtain capture (macOS AppKit and Linux), flip
             // entity state right before shrinking the native window with zero intervening `await`
             // or pre-shrink `window.refresh()`. On macOS, `apply_main_window_visual_bounds` runs
@@ -774,10 +774,9 @@ impl AppWorkspaceView {
         let cfg = self.ports.config().snapshot_config();
         let platform = Arc::clone(&self.platform);
         let opening_settings = self.page == ActivePage::Settings;
-        let caps = static_capabilities();
-        let panel_summon = SummonKind::for_panel(caps, opening_settings, from_hover);
+        let panel_summon = self.panel_policy.summon(opening_settings, from_hover);
         let use_passive_key_hook =
-            panel_summon != SummonKind::Active && caps.supports_passive_overlay_key_hook();
+            panel_summon != SummonKind::Active && self.panel_policy.session().passive_capture;
         let summon_kind = summon.then_some(panel_summon);
         (self.on_action)(ShellAction::CapsuleExpandStarted {
             summon_kind,

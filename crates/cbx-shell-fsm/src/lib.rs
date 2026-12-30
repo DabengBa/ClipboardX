@@ -11,6 +11,8 @@ pub mod fsm;
 pub mod hover_corridor;
 pub mod input_session;
 pub mod mouse_hold;
+mod panel_policy;
+pub use panel_policy::{EditorFocus, PanelPolicy};
 pub mod paste_queue;
 pub mod policy;
 mod popup_geometry;
@@ -63,8 +65,8 @@ pub use policy::{
     PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
     SearchFocusTrigger, hover_popup_canvas_size_for, hover_popup_shadow_margin_for,
     initial_panel_focus_mode, merge_panel_cursor_coverage, next_idle_reclaim_tier,
-    panel_focus_on_open, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
-    resolve_main_panel_app_id, resolve_visible_panel_topmost, should_focus_search_input,
+    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
+    resolve_visible_panel_topmost, should_focus_search_input,
     should_promote_hover_expanded_to_focused, should_remember_window_on_launch_for,
     should_restore_main_focus_from_hover_preview, should_use_toolkit_window_move_for_blind_drag,
     uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,

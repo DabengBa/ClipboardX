@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use cbx_domain::WindowBlurBehavior;
 use cbx_platform_shared::{ForegroundChange, PointerButton, PointerButtonEvent};
 use cbx_shell_fsm::{
-    FocusEffect, FocusInput, FocusPolicyCaps, FocusSurface, PanelExemptions, PanelFocusMode,
-    PanelStage, PointerPress, TRAY_MENU_FOCUS_BLUR_GRACE_MS, merge_panel_cursor_coverage,
+    FocusEffect, FocusInput, FocusSurface, PanelExemptions, PanelFocusMode, PanelStage,
+    PointerPress, TRAY_MENU_FOCUS_BLUR_GRACE_MS, merge_panel_cursor_coverage,
     resolve_visible_panel_topmost, should_restore_main_focus_from_hover_preview,
 };
 use cbx_ui_primitives::{is_blind_dragging, is_hotkey_held};
@@ -19,7 +19,7 @@ use gpui_kit::{AnyWindowHandle, App};
 
 use crate::effect_executor::schedule_hover_popup_restore_main_focus;
 use crate::{FloatingStage, ShellAction, ShellController};
-use cbx_ui_core::platform_bridge::{effective_blur_behavior, static_capabilities};
+use cbx_ui_core::platform_bridge::effective_blur_behavior;
 
 /// Upper bound on policy rounds per pump. Each round consumes a queued input or a fact change
 /// caused by the previous round's effects; a settled shell needs two or three.
@@ -28,15 +28,6 @@ const MAX_FOCUS_ROUNDS: usize = 16;
 /// Corridor (logical px) between the panel and an open context menu that still counts as being
 /// over the panel.
 const CONTEXT_MENU_CORRIDOR_PX: f32 = 24.0;
-
-/// Focus policy capabilities of the running platform.
-pub(crate) fn focus_policy_caps() -> FocusPolicyCaps {
-    let caps = static_capabilities();
-    FocusPolicyCaps {
-        strict_os_foreground_focus: caps.strict_os_foreground_focus,
-        passive_key_hook: caps.supports_passive_overlay_key_hook(),
-    }
-}
 
 /// Shell state the focus policy reads, sampled on every pump; only changes reach the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
