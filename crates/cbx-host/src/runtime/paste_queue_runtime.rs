@@ -120,11 +120,21 @@ impl AppRuntime {
         expected: Option<cbx_ipc::host::QueuePasteGuard>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
         let Some(guard) = expected else {
+            // Badge snapshots default to empty on lock failure. Never treat that as a user action.
+            if self.paste_queue.is_poisoned() {
+                return Err(self.report_unavailable_queue());
+            }
             return Ok(self.report_empty_queue());
         };
         self.advance_sequential_paste_queue_with(Some(guard), |batch| {
             self.write_clipboard_batch_checked(batch)
         })
+    }
+
+    fn report_unavailable_queue(&self) -> ClipboardXError {
+        self.push_toast(cbx_config::t!("queue.unavailable_toast").into_owned());
+        self.notify_ui(UiEvent::HistoryUpdated);
+        ClipboardXError::validation("paste queue unavailable")
     }
 
     fn report_empty_queue(&self) -> QueueAdvanceOutcome {
@@ -155,16 +165,11 @@ impl AppRuntime {
             &dyn Fn() -> bool,
         ) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        let queue = || {
-            self.paste_queue
-                .lock()
-                .map_err(|_| ClipboardXError::validation("paste queue unavailable"))
-        };
+        let queue = || self.paste_queue.lock().map_err(|_| ());
         // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
-        let head = queue().map(|q| q.head()).inspect_err(|_| {
-            self.push_toast(cbx_config::t!("queue.unavailable_toast").into_owned());
-            self.notify_ui(UiEvent::HistoryUpdated);
-        })?;
+        let head = queue()
+            .map(|q| q.head())
+            .map_err(|_| self.report_unavailable_queue())?;
         let origin = self.pending_paste_handoff();
         let cfg = self.snapshot_config();
         let cancelled = || {
@@ -285,6 +290,7 @@ impl AppRuntime {
         }
 
         let outcome = queue()
+            .map_err(|()| ClipboardXError::validation("paste queue unavailable"))
             .and_then(|mut q| {
                 if q.head() != head {
                     return Err(ClipboardXError::validation("paste queue head changed"));
@@ -328,6 +334,48 @@ mod tests {
         rt.shutdown_gracefully();
         rt.engine.shutdown();
         Ok(())
+    }
+
+    #[test]
+    fn lost_commit_lock_never_reports_an_empty_queue_or_consumes_the_head()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "pending delivery", "Editor", 1_700_000_202_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let _ = rt.take_pending_toast();
+            let mut writes = 0;
+            let result = rt.advance_sequential_paste_queue_with(None, |_| {
+                writes += 1;
+                let queue = std::sync::Arc::clone(&rt.paste_queue);
+                assert!(
+                    std::panic::catch_unwind(move || {
+                        let _guard = queue.lock().expect("healthy queue before confirmation");
+                        panic!("injected interruption during confirmation");
+                    })
+                    .is_err()
+                );
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(writes, 1);
+            assert_eq!(
+                rt.take_pending_toast(),
+                Some(cbx_config::t!("queue.unconfirmed_toast").into_owned())
+            );
+            assert!(!rt.paste_queue_snapshot().has_pending_items());
+            assert!(rt.advance_sequential_paste_queue(None).is_err());
+            assert_eq!(
+                rt.take_pending_toast(),
+                Some(cbx_config::t!("queue.unavailable_toast").into_owned())
+            );
+            assert!(rt.take_pending_toast().is_none());
+            rt.paste_queue.clear_poison();
+            assert_eq!(
+                rt.paste_queue.lock().expect("restored test queue").peek(),
+                Some(id)
+            );
+        })
     }
 
     #[test]
