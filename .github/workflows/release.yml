@@ -150,6 +150,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/${{ matrix.bin }} dist/ClipboardX.exe
           Compress-Archive -Path dist/ClipboardX.exe -DestinationPath dist/clipboardx-windows-x86_64-portable.zip
+          python .github/scripts/verify_desktop_zip.py dist/clipboardx-windows-x86_64-portable.zip "target/release/${{ matrix.bin }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item dist/ClipboardX.exe
 
           $ver = $env:GITHUB_REF_NAME.Substring(1)
@@ -251,9 +253,11 @@ jobs:
             codesign --force --sign - ClipboardX.app
             codesign --verify --deep --strict ClipboardX.app
             ditto -c -k --sequesterRsrc --keepParent ClipboardX.app "dist/clipboardx-${arch_tag}.zip"
+            python3 .github/scripts/verify_desktop_zip.py "dist/clipboardx-${arch_tag}.zip" ClipboardX.app/Contents/MacOS/ClipboardX
             cp -R ClipboardX.app dmg_root/
             ln -s /Applications dmg_root/Applications
             hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO "dist/clipboardx-${arch_tag}.dmg"
+            hdiutil verify "dist/clipboardx-${arch_tag}.dmg"
           }
 
           package_macos_arch "macos-aarch64" "target/release/${{ matrix.bin }}"

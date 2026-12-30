@@ -3,8 +3,32 @@
 import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZipFile, ZipInfo
 
 from collect_release import collect
+from verify_desktop_zip import MAC_ENTRY, WIN_ENTRY, verify_package
+
+
+def executable(mac, arm):
+    data = bytearray(512)
+    if mac:
+        data[:4] = bytes.fromhex("cffaedfe")
+        data[4:8] = bytes.fromhex("0c000001" if arm else "07000001")
+        data[12] = 2
+    else:
+        data[:2] = b"MZ"
+        data[60] = 128
+        data[128:134] = bytes.fromhex("5045000064aa" if arm else "504500006486")
+        data[152:154] = bytes.fromhex("0b02")
+    return bytes(data)
+
+
+def write_zip(path, arm):
+    mac = "macos" in path.name
+    with ZipFile(path, "w") as archive:
+        archive.writestr(MAC_ENTRY if mac else WIN_ENTRY, executable(mac, arm))
+        if mac:
+            archive.writestr("ClipboardX.app/Contents/Info.plist", b"metadata")
 
 
 class ReleaseCollection(unittest.TestCase):
@@ -25,8 +49,13 @@ class ReleaseCollection(unittest.TestCase):
             folder.mkdir(parents=True)
             for member in members:
                 path = folder / ("clipboardx-" + member)
-                self.expected[path.name] = member.encode()
-                path.write_bytes(self.expected[path.name])
+                if member.endswith(".zip"):
+                    write_zip(path, "aarch64" in member)
+                else:
+                    path.write_bytes(member.encode())
+                self.expected[path.name] = path.read_bytes()
+        self.mac = self.source / "release-macos-universal/clipboardx-macos-aarch64.zip"
+        self.win = self.source / "release-windows-x86_64/clipboardx-windows-x86_64-portable.zip"
         self.arm = self.source / "release-linux-aarch64/clipboardx-linux-aarch64.AppImage"
         self.wrong = self.source / "release-linux-x86_64" / self.arm.name
 
@@ -63,9 +92,55 @@ class ReleaseCollection(unittest.TestCase):
 
     def test_optional_windows_portable(self):
         name = "clipboardx-windows-aarch64-portable.zip"
-        (self.source / "release-windows-x86_64" / name).write_bytes(b"optional")
+        path = self.win.with_name(name)
+        write_zip(path, True)
         collect(self.source, self.output)
-        self.assertEqual((self.output / name).read_bytes(), b"optional")
+        self.assertEqual((self.output / name).read_bytes(), path.read_bytes())
+
+    def test_wrong_architecture_in_correct_build_group(self):
+        for path, arm in ((self.mac, False), (self.win, True)):
+            with self.subTest(package=path.name):
+                write_zip(path, arm)
+                self.assert_rejected()
+                path.write_bytes(self.expected[path.name])
+
+    def test_rejects_missing_and_ambiguous_entry_points(self):
+        with ZipFile(self.mac, "a") as archive:
+            archive.writestr(MAC_ENTRY.lower(), executable(True, True))
+        self.assert_rejected()
+        with ZipFile(self.mac, "w") as archive:
+            archive.writestr("ClipboardX", executable(True, True))
+        self.assert_rejected()
+
+    def test_rejects_non_regular_and_additional_windows_payloads(self):
+        link = ZipInfo(WIN_ENTRY)
+        link.external_attr = 0o120777 << 16
+        with ZipFile(self.win, "w") as archive:
+            archive.writestr(link, executable(False, False))
+        self.assert_rejected()
+        write_zip(self.win, False)
+        with ZipFile(self.win, "a") as archive:
+            archive.writestr("extra.dll", b"unexpected")
+        self.assert_rejected()
+
+    def test_rejects_malformed_package_and_truncated_header(self):
+        self.win.write_bytes(b"invalid")
+        self.assert_rejected()
+        with ZipFile(self.win, "w") as archive:
+            archive.writestr(WIN_ENTRY, b"MZ")
+        self.assert_rejected()
+
+    def test_compares_complete_executable_with_build(self):
+        source = self.source.parent / "app"
+        for path, entry in ((self.mac, MAC_ENTRY), (self.win, WIN_ENTRY)):
+            data = executable(path == self.mac, path == self.mac) + bytes(70000)
+            with ZipFile(path, "w") as archive:
+                archive.writestr(entry, data)
+            source.write_bytes(data)
+            verify_package(path, source)
+            source.write_bytes(data[:-1] + b"x")
+            with self.assertRaisesRegex(ValueError, "differs from build"):
+                verify_package(path, source)
 
 
 if __name__ == "__main__":

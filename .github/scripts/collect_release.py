@@ -4,6 +4,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from verify_desktop_zip import verify_package
+
 
 def inventory(source: Path) -> list[Path]:
     packages = {
@@ -39,6 +41,8 @@ def inventory(source: Path) -> list[Path]:
             asset = folder / name
             if name in names or asset.is_symlink() or not asset.is_file() or not asset.stat().st_size:
                 raise ValueError(f"Invalid release asset: {name}")
+            if asset.suffix == ".zip":
+                verify_package(asset)
             names.add(name)
             files.append(asset)
     return files

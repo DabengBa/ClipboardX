@@ -55,6 +55,8 @@
 
 Linux 在 x86_64 和 aarch64 原生运行器中分别构建并验证 AppImage 和 tar.gz。两个架构的 tar.gz 均只含 clipboardx。过渡副本随 v0.8.25 退役。四个 Linux 资产必须具备与架构和包格式一致的签名清单条目，缺少签名密钥时停止发布。签名前逐一核验 Windows x86_64 便携包和安装包、macOS 双架构 ZIP 和 DMG、Linux 双架构 AppImage 和 tar.gz。目录与 SHA256SUMS.txt 必须逐项一致，拒绝缺失、空文件、重复校验行、非普通文件及未知额外产物。若提供 Windows ARM64 便携包，同步验收并加入更新清单。
 
+Windows 便携 ZIP 和 macOS 应用 ZIP 在构建机上必须回读唯一的主程序，核对架构、大小以及与打包输入一致的 SHA-256。macOS 以本地签名后的应用内程序为准，并验证 DMG 完整性。发布任务收集 ZIP 时再次检查程序路径、架构与解压大小，失败时停止签名。归档验证不代替系统签名、安装和升级回退演练。
+
 1. **Worktree 会话独占**：并发 Agent 须使用独立 git worktree，严禁共用 checkout/index 或清理其他会话文件；避免单机并发从零冷编译完整 workspace。
 2. **提交前“图货核对”**：每次 commit 后、推送前核对 `git show --stat HEAD` 与 `git log -1 --format=%B`，确认无夹带无关文件或误删测试，且 Commit Body 非空。
 3. **过程文档零入库**：临时规划、草稿、报告严禁写入仓库目录（`.trae/`、`docs/superpowers/`、`docs/architecture/`、`docs/arch-v2/` 已由 `.gitignore` 与公理双重拦截）。
