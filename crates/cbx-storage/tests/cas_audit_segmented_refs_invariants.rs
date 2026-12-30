@@ -44,16 +44,39 @@ fn directory_slices_charge_the_first_page_and_release_handles_after_cancel() -> 
             ..
         }
     ));
-    let CasAuditStepOutcome::Continue {
-        slice_entries,
-        slice_bytes,
-        ..
-    } = job.step_slice()
-    else {
-        panic!("pending directory must be split into multiple slices");
-    };
-    assert!((1..=16).contains(&slice_entries));
-    assert!((1..=128 * 1024).contains(&slice_bytes));
+    // Root verification may consume the work window before the cursor opens.
+    let budget = tight_budget();
+    let mut yields = 0;
+    loop {
+        let outcome = job.step_slice();
+        let CasAuditStepOutcome::Continue {
+            slice_entries,
+            slice_bytes,
+            slice_duration_ms,
+            ..
+        } = outcome
+        else {
+            panic!("expected a partial pending directory scan, got {outcome:?}");
+        };
+        if slice_entries > 0 {
+            assert!(slice_entries <= 8, "{outcome:?}");
+            assert!(
+                (1..=budget.max_bytes_per_slice).contains(&slice_bytes),
+                "{outcome:?}"
+            );
+            break;
+        }
+        assert_eq!(slice_bytes, 0, "{outcome:?}");
+        assert!(
+            u128::from(slice_duration_ms) >= budget.max_slice_duration.as_millis() * 9 / 10,
+            "{outcome:?}"
+        );
+        yields += 1;
+        assert!(
+            yields <= budget.max_retries,
+            "no directory progress: {outcome:?}"
+        );
+    }
     cancel.cancel();
     let CasAuditStepOutcome::Cancelled(report) = job.step_slice() else {
         panic!("audit must stop while the directory cursor is open");
