@@ -126,6 +126,32 @@ impl SingleFlightQueryCoordinator {
                 && self.applied_filter() == Some(&dispatch.request.filter))
     }
 
+    /// Only an adjacent, identical passive query can confirm a provisional first screen.
+    /// Never carry an action through navigation or a chain of superseded generations.
+    fn confirmation_dispatch(&self) -> Option<&PendingQueryDispatch> {
+        let active = self.in_flight.as_ref()?;
+        if !self.can_confirm_displayed_rows(active) {
+            return None;
+        }
+        let Some(next) = &self.latest_pending else {
+            return Some(active);
+        };
+        let a = &active.request;
+        let b = &next.request;
+        (self.is_provisional()
+            && !next.reset_scroll
+            && active.anchor.is_none()
+            && next.anchor.is_none()
+            && !active.center_on_anchor
+            && !next.center_on_anchor
+            && a.query_gen.0.checked_add(1) == Some(b.query_gen.0)
+            && a.filter == b.filter
+            && a.expected_dataset_epoch == b.expected_dataset_epoch
+            && a.expected_privacy_epoch == b.expected_privacy_epoch
+            && a.expected_vault_epoch == b.expected_vault_epoch)
+            .then_some(next)
+    }
+
     /// Returns `true` when the currently displayed rows come from a provisional first-screen
     /// fallback that has not yet been confirmed against the full normalized query context.
     pub(crate) const fn is_provisional(&self) -> bool {
@@ -439,10 +465,8 @@ impl HistoryPanel {
         // A new filter, epoch, anchor or explicit scroll reset still supersedes it.
         let q = &self.query_coordinator;
         if let Some(crate::PendingActivation { intent, .. }) = &self.pending_activation
-            && let Some(active) = &q.in_flight
+            && let Some(active) = q.confirmation_dispatch()
             && intent.query_gen == active.request.query_gen
-            && q.latest_pending.is_none()
-            && q.can_confirm_displayed_rows(active)
             && active.request.filter == filter
             && active.request.expected_dataset_epoch == Some(live_epochs.0)
             && active.request.expected_privacy_epoch == Some(live_epochs.2)
@@ -586,9 +610,10 @@ impl HistoryPanel {
         center_on_anchor: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let pending = self.pending_activation.take().filter(|pending| {
+        // Completing the predecessor must not consume an action bound to its queued successor.
+        let pending = self.pending_activation.take_if(|pending| pending.intent.query_gen == query_gen).filter(|pending| {
             let intent = &pending.intent;
-            intent.query_gen == query_gen && pending.target.index(self.active_index).is_some_and(|i| {
+            pending.target.index(self.active_index).is_some_and(|i| {
                 matches!(self.rows.get(i), Some(RowEntry::Clip(row)) if intent.version.matches_summary(row))
             })
         });

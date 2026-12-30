@@ -137,13 +137,14 @@ pub struct CapturedClipIntent {
 #[derive(Clone, Copy)]
 enum DeferredActivationTarget {
     Selection,
+    CopyAndDismiss,
     Slot(usize),
 }
 
 impl DeferredActivationTarget {
     fn index(self, selected: Option<usize>) -> Option<usize> {
         match self {
-            Self::Selection => selected,
+            Self::Selection | Self::CopyAndDismiss => selected,
             Self::Slot(index) => Some(index),
         }
     }

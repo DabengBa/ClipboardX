@@ -1445,4 +1445,5 @@ mod tests {
 
     mod menu;
     mod preview_copy;
+    mod queued_confirmation;
 }

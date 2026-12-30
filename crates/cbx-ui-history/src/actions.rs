@@ -904,7 +904,10 @@ impl HistoryPanel {
                 .pending_activation
                 .as_ref()
                 .is_some_and(|pending| match pending.target {
-                    crate::DeferredActivationTarget::Selection => ev.keystroke.key == "enter",
+                    crate::DeferredActivationTarget::Selection
+                    | crate::DeferredActivationTarget::CopyAndDismiss => {
+                        ev.keystroke.key == "enter"
+                    }
                     crate::DeferredActivationTarget::Slot(index) => {
                         ev.keystroke.key.parse::<usize>().ok() == index.checked_add(1)
                     }
@@ -1015,17 +1018,23 @@ impl HistoryPanel {
             return;
         }
 
-        if key == "enter"
-            && !ev.is_held
-            && !secondary
-            && !mods.shift
-            && !mods.alt
-            && self.defer_displayed_activation(crate::DeferredActivationTarget::Selection)
-        {
-            cx.stop_propagation();
-            return;
+        let action = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt);
+        if key == "enter" && !ev.is_held {
+            let binding = match action {
+                Some(ShortcutAction::PasteOrAutofill) => {
+                    Some(crate::DeferredActivationTarget::Selection)
+                }
+                Some(ShortcutAction::CopyOnlyAndDismiss) => {
+                    Some(crate::DeferredActivationTarget::CopyAndDismiss)
+                }
+                _ => None,
+            };
+            if binding.is_some_and(|target| self.defer_displayed_activation(target)) {
+                cx.stop_propagation();
+                return;
+            }
         }
-        if let Some(action) = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt)
+        if let Some(action) = action
             && self.dispatch_shortcut_action(action, search_focused, search_empty, window, cx)
         {
             cx.stop_propagation();

@@ -11,13 +11,11 @@ impl HistoryPanel {
         binding: crate::DeferredActivationTarget,
     ) -> bool {
         let q = &self.query_coordinator;
-        let Some(dispatch) = &q.in_flight else {
+        let Some(dispatch) = q.confirmation_dispatch() else {
             return false;
         };
         let filter = self.current_view_filter();
-        if !q.can_confirm_displayed_rows(dispatch)
-            || !matches!(self.active_overlay(), crate::ActiveOverlay::None)
-            || q.latest_pending.is_some()
+        if !matches!(self.active_overlay(), crate::ActiveOverlay::None)
             || !self.first_screen_confirmed
             || self.pending_search_query.is_some()
             || self.list_query_error.is_some()
@@ -80,7 +78,17 @@ impl HistoryPanel {
                 .and_then(|i| self.rows.get(i))
             && self.capture_clip_intent_for_id(row.id).as_ref() == Some(&intent)
         {
-            let _ = self.activate_captured_clip_intent(intent, false, None, false, cx);
+            let copy_only = matches!(target, crate::DeferredActivationTarget::CopyAndDismiss);
+            let outcome = self.activate_captured_clip_intent(
+                intent,
+                false,
+                copy_only.then_some(false),
+                copy_only,
+                cx,
+            );
+            if copy_only && outcome.is_executed() {
+                (self.on_request)(crate::PanelRequest::AfterPaste);
+            }
         }
     }
 }
