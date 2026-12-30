@@ -1094,6 +1094,13 @@ impl SyncTransport for WebDavTransport {
                     return Ok(ConditionalGetResult::NotModified);
                 }
                 404 if hop == 0 => return Ok(ConditionalGetResult::NotFound),
+                // A signed download can expire independently of the WebDAV account.
+                // Only a request carrying the account credentials can suspend auto-sync.
+                401 | 403 if !send_auth => {
+                    return Err(SyncError::Transport(format!(
+                        "WebDAV redirected GET denied HTTP {status}"
+                    )));
+                }
                 code if is_redirect_status(code) => {
                     if hop >= MAX_WEBDAV_GET_REDIRECTS {
                         return Err(SyncError::Transport(

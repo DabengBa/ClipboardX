@@ -143,13 +143,21 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
     let stored_payload: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let cdn_payload_bg = Arc::clone(&stored_payload);
 
-    // Serve 2 CDN GET requests: one for test_connection probe, one for get_conditional_bounded.
+    // The connection probe succeeds, two signed links expire, and a fresh link succeeds.
     let cdn_thread = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for status in [200, 401, 403, 200] {
             if let Ok((mut stream, _)) = cdn_listener.accept() {
                 let req_text = read_http_request(&mut stream);
                 if let Ok(mut list) = cdn_requests_bg.lock() {
                     list.push(req_text);
+                }
+                if status != 200 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .expect("deny expired link");
+                    continue;
                 }
                 let body = cdn_payload_bg.lock().map(|g| g.clone()).unwrap_or_default();
                 let header = format!(
@@ -168,8 +176,9 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
     let origin_addr = origin_listener.local_addr()?;
     let origin_payload_bg = Arc::clone(&stored_payload);
     let origin_thread = std::thread::spawn(move || {
-        // test_connection: MKCOL, HEAD, MKCOL(put_bytes), PUT, GET(->302), DELETE + conditional GET(->302) = 7 reqs.
-        for _ in 0..7 {
+        let mut link = 0;
+        // Six connection-probe requests, then three independent object downloads.
+        for _ in 0..9 {
             if let Ok((mut stream, _)) = origin_listener.accept() {
                 let req_text = read_http_request(&mut stream);
                 let first_line = req_text.lines().next().unwrap_or("");
@@ -188,8 +197,10 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
                         "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_owned()
                     }
-                    "GET" => "HTTP/1.1 302 Found\r\nETag: \"redirect-only\"\r\nLocation: https://m1-cdn.123pan.example/dl/object?auth_key=signed-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_owned(),
+                    "GET" => {
+                        link += 1;
+                        format!("HTTP/1.1 302 Found\r\nETag: \"redirect-only\"\r\nLocation: https://m1-cdn.123pan.example/dl//%2Fobject?auth_key=signed%2Btoken&link={link}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    }
                     "DELETE" => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         .to_owned(),
                     _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -220,6 +231,15 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
     if let Ok(mut guard) = stored_payload.lock() {
         *guard = b"sealed-sync-batch-bytes".to_vec();
     }
+    for status in [401, 403] {
+        let error = transport
+            .get_conditional_bounded("nodes/node-1.cxs", Some("\"old-etag\""), 1024)
+            .expect_err("expired download must fail without suspending WebDAV credentials");
+        assert_eq!(
+            error,
+            SyncError::Transport(format!("WebDAV redirected GET denied HTTP {status}"))
+        );
+    }
     let result =
         transport.get_conditional_bounded("nodes/node-1.cxs", Some("\"old-etag\""), 1024)?;
     assert_eq!(
@@ -232,14 +252,14 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
         }
     );
 
-    let _ = origin_thread.join();
-    let _ = cdn_thread.join();
+    origin_thread.join().map_err(|_| "origin fixture failed")?;
+    cdn_thread.join().map_err(|_| "CDN fixture failed")?;
 
     let captured = cdn_requests
         .lock()
         .map_err(|_| "cdn request lock poisoned")?;
-    assert_eq!(captured.len(), 2);
-    for raw_req in captured.iter() {
+    assert_eq!(captured.len(), 4);
+    for (index, raw_req) in captured.iter().enumerate() {
         let lower = raw_req.to_ascii_lowercase();
         assert!(
             !lower.contains("\r\nauthorization:"),
@@ -250,7 +270,10 @@ fn counterexample_123pan_cross_origin_get_302_strips_auth_and_passes_test_connec
             "cross-origin CDN request must strip origin If-None-Match header: {raw_req}"
         );
         assert!(
-            raw_req.contains("GET /dl/object?auth_key=signed-token HTTP/1.1"),
+            raw_req.starts_with(&format!(
+                "GET /dl//%2Fobject?auth_key=signed%2Btoken&link={} HTTP/1.1",
+                index + 1
+            )),
             "CDN request must preserve signed query string: {raw_req}"
         );
     }
@@ -615,6 +638,15 @@ fn counterexample_non_get_methods_still_reject_302_and_cross_origin_bounce_back_
 #[test]
 fn redirected_download_status_cannot_claim_origin_absence_or_freshness()
 -> Result<(), Box<dyn std::error::Error>> {
+    const RESPONSES: [(u16, u16); 7] = [
+        (301, 304),
+        (302, 404),
+        (303, 206),
+        (307, 404),
+        (308, 304),
+        (302, 401),
+        (302, 403),
+    ];
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let endpoint = format!("http://{}/dav", listener.local_addr()?);
     let transport = WebDavTransport::new(
@@ -643,7 +675,7 @@ fn redirected_download_status_cannot_claim_origin_absence_or_freshness()
                 }
             }
         };
-        for (redirect, status) in [(301, 304), (302, 404), (303, 206), (307, 404), (308, 304)] {
+        for (redirect, status) in RESPONSES {
             let mut first = accept()?;
             assert!(
                 read_http_request(&mut first)
@@ -658,6 +690,7 @@ fn redirected_download_status_cannot_claim_origin_absence_or_freshness()
             let mut next = accept()?;
             let request = read_http_request(&mut next).to_ascii_lowercase();
             assert!(request.starts_with("get /objects//signed "));
+            assert!(request.contains("\r\nauthorization: basic "));
             assert!(!request.contains("if-none-match:"));
             write!(
                 next,
@@ -666,12 +699,13 @@ fn redirected_download_status_cannot_claim_origin_absence_or_freshness()
         }
         Ok(())
     });
-    for _ in 0..5 {
-        assert!(
-            transport
-                .get_conditional_bounded("manifest.cxs", Some("\"original\""), 1024)
-                .is_err()
-        );
+    for (_, status) in RESPONSES {
+        let error = transport
+            .get_conditional_bounded("manifest.cxs", Some("\"original\""), 1024)
+            .expect_err("redirected response must not confirm origin metadata");
+        if matches!(status, 401 | 403) {
+            assert!(matches!(error, SyncError::Unauthorized(_)));
+        }
     }
     server.join().map_err(|_| "fixture failed")??;
     Ok(())
