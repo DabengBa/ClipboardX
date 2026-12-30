@@ -54,7 +54,7 @@ pub enum ContextMenuAction {
     ClipCopyFilePaths(ClipItemId),
     OpenTextCleanSubmenu,
     ClipCleanTransform {
-        id: ClipItemId,
+        intent: crate::CapturedClipIntent,
         kind: TextTransformKind,
         copy_only: bool,
     },
@@ -142,6 +142,7 @@ pub struct BuiltContextMenu {
     pub base_width: f32,
     pub sections: Vec<ContextMenuSection>,
     pub clean_source: Option<(ClipItemId, String)>,
+    pub clean_intent: Option<crate::CapturedClipIntent>,
 }
 
 fn action_badge(action: ShortcutAction) -> String {
@@ -156,11 +157,15 @@ impl HistoryPanel {
             .selected_item
             .as_ref()
             .map(|it| (it.summary.id, it.full_text.as_str()));
-        Some(build_context_menu_with_source(
+        let mut menu = build_context_menu_with_source(
             row,
             self.can_jump_row_to_timeline(row),
             selected_full_text,
-        ))
+        );
+        if let Some((id, _)) = menu.clean_source.as_ref() {
+            menu.clean_intent = Some(self.capture_clip_intent_for_id(*id)?);
+        }
+        Some(menu)
     }
 
     /// Executes an action chosen from the external context-menu popup window.
@@ -678,6 +683,7 @@ pub fn build_context_menu_with_source(
                 base_width: HISTORY_CONTEXT_MENU_WIDTH,
                 sections,
                 clean_source,
+                clean_intent: None,
             }
         }
         RowEntry::Vault(entry) => build_vault_context_menu(entry),
@@ -688,6 +694,7 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
     BuiltContextMenu {
         base_width: VAULT_CONTEXT_MENU_WIDTH,
         clean_source: None,
+        clean_intent: None,
         sections: vec![
             ContextMenuSection::Header(cbx_config::t!("context_menu.vault_header").to_string()),
             ContextMenuSection::Item(Box::new(ContextMenuItem::new(

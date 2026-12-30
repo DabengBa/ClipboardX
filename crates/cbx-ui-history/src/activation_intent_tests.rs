@@ -1159,6 +1159,7 @@ mod tests {
                 version: version.clone(),
                 shift_held: false,
                 explicit_plain: Some(true),
+                transform: None,
                 copy_only: true,
             },
             ActivationPrecondition {
@@ -1200,6 +1201,7 @@ mod tests {
                 version: ver2.clone(),
                 shift_held: false,
                 explicit_plain: Some(true),
+                transform: None,
                 copy_only: true,
             },
             ActivationPrecondition {
@@ -1227,6 +1229,7 @@ mod tests {
                 version: ver2,
                 shift_held: false,
                 explicit_plain: Some(true),
+                transform: None,
                 copy_only: true,
             },
             ActivationPrecondition {
@@ -1243,6 +1246,117 @@ mod tests {
             }
         );
 
+        runtime.history().shutdown();
+    }
+    #[gpui_kit::test]
+    fn stale_clean_menu_cannot_paste_an_item_filtered_out_of_the_view(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("stale-clean-menu");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "older-filtered-row", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "new-first-row", "Notes", 1_700_000_002_000);
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked = Arc::new(Mutex::new(Vec::new()));
+        let legacy = Arc::new(Mutex::new(Vec::new()));
+        let after = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(cx, &runtime, &target, &checked, &legacy, &after);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                let id = p.test_first_clip_id().expect("initial row");
+                let intent = p.capture_clip_intent_for_id(id).expect("menu intent");
+                p.search_input
+                    .update(cx, |input, cx| input.set_value("older", window, cx));
+                p.test_set_search_query("older", cx);
+                assert_ne!(p.test_first_clip_id().expect("filtered row"), id);
+                assert!(p.capture_clip_intent_for_id(id).is_none());
+                p.execute_context_menu_action(
+                    crate::ContextMenuAction::ClipCleanTransform {
+                        intent,
+                        kind: cbx_domain::TextTransformKind::Trim,
+                        copy_only: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        runtime.history().shutdown();
+        assert_eq!(
+            after.load(Ordering::SeqCst),
+            0,
+            "stale clean paste completed"
+        );
+        assert!(checked.lock().expect("checked").is_empty());
+        assert!(legacy.lock().expect("legacy").is_empty());
+    }
+    #[test]
+    fn checked_clean_copy_writes_only_transformed_plain_text_and_rejects_deleted_source() {
+        let dir = IsolatedTestDir::new("checked-clean-copy");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "Alpha   Bravo 中文", "Notes", 1_700_000_001_000);
+        let snap = runtime.history().render_snapshot();
+        let summary = &snap.clips[0];
+        let (dataset_epoch, vault_epoch, privacy_epoch) = runtime.history().live_epochs();
+        let run = |transform| {
+            runtime.execute_checked_activation(
+                CheckedActivationKind::Clip {
+                    version: ClipVersionFingerprint::from_summary(summary),
+                    shift_held: false,
+                    explicit_plain: None,
+                    copy_only: true,
+                    transform: Some(transform),
+                },
+                ActivationPrecondition {
+                    dataset_epoch,
+                    vault_epoch,
+                    privacy_epoch,
+                    expected_foreground: None,
+                },
+            )
+        };
+        assert!(matches!(
+            run(cbx_domain::TextTransformKind::Uppercase),
+            ActivationOutcome::Executed {
+                stage2_enqueued: false
+            }
+        ));
+        let check = || {
+            let value = runtime
+                .platform
+                .read_clipboard_snapshot()
+                .expect("test clipboard");
+            assert!(
+                matches!(value, Some(ClipboardPayload::Text { plain }) if plain == "ALPHA   BRAVO 中文")
+            );
+        };
+        check();
+        assert!(
+            runtime
+                .history()
+                .execute_delete_item(DeleteItemCommand::new(summary.id))
+                .is_committed()
+        );
+        assert!(matches!(
+            run(cbx_domain::TextTransformKind::Lowercase),
+            ActivationOutcome::CancelledBeforeWrite { .. }
+        ));
+        check();
         runtime.history().shutdown();
     }
 }

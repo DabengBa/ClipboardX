@@ -41,6 +41,7 @@ impl HistoryPanel {
         };
         let (dataset_epoch, vault_epoch, privacy_epoch) = q.applied_epochs();
         let intent = crate::CapturedClipIntent {
+            transform: None,
             view_id: q.view_id(),
             query_gen: dispatch.request.query_gen,
             version: cbx_domain::ClipVersionFingerprint::from_summary(row),

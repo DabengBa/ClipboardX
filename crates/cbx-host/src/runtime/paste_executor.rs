@@ -440,6 +440,7 @@ impl AppRuntime {
                 version,
                 shift_held,
                 explicit_plain,
+                transform,
                 copy_only,
             } => {
                 let origin = self.pending_paste_handoff();
@@ -469,9 +470,10 @@ impl AppRuntime {
                     };
                 }
                 let cfg = self.snapshot_config();
-                let effective_plain = explicit_plain.unwrap_or_else(|| {
-                    self.resolve_effective_paste_plain(&cfg, shift_held, copy_only)
-                });
+                let effective_plain = transform.is_some()
+                    || explicit_plain.unwrap_or_else(|| {
+                        self.resolve_effective_paste_plain(&cfg, shift_held, copy_only)
+                    });
                 let mut batch = match self.engine.load_write_batch(
                     version.id,
                     effective_plain,
@@ -490,6 +492,17 @@ impl AppRuntime {
                     effective_plain,
                     &self.paths.data_dir.join("paste_staging"),
                 );
+
+                if let Some(kind) = transform {
+                    let ClipboardPayload::Text { plain } = &mut batch.primary else {
+                        return ActivationOutcome::CancelledBeforeWrite {
+                            reason: ActivationCancelReason::ItemVersionMismatch,
+                        };
+                    };
+                    *plain = cbx_content::apply_text_transform(plain, kind);
+                    batch.native_formats.clear();
+                    batch.staged_file_paths.clear();
+                }
 
                 // Final re-check immediately before external clipboard write.
                 if !gate.authorize_clip_access(

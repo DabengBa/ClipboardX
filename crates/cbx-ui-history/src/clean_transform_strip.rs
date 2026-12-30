@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use cbx_content::apply_text_transform;
-use cbx_domain::{ClipItemId, ClipKind, DsRadius, DsType, SmartSubtype, TextTransformKind};
+use cbx_domain::{ClipKind, DsRadius, DsType, SmartSubtype, TextTransformKind};
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, mono_font_family, reset_blind_drag_click_guard, spx,
     was_blind_drag_consumed,
@@ -116,7 +116,7 @@ pub struct SharedTextCleanCallbacks {
 
 /// Visual state and source text snapshot rendered by [`render_shared_text_clean_card`].
 pub struct SharedTextCleanProps<'a> {
-    pub item_id: ClipItemId,
+    pub intent: &'a crate::CapturedClipIntent,
     pub source_text: &'a str,
     pub copy_only: bool,
     pub hovered_kind: Option<TextTransformKind>,
@@ -231,7 +231,6 @@ fn render_transform_chip_row(
     palette: &ThemePalette,
     callbacks: &SharedTextCleanCallbacks,
 ) -> AnyElement {
-    let item_id = props.item_id;
     let copy_only = props.copy_only;
     let hovered_kind = props.hovered_kind;
     let ui_scale = props.ui_scale;
@@ -252,6 +251,7 @@ fn render_transform_chip_row(
         let btn_id = transform_chip_id(kind);
         let label = transform_chip_label(kind);
         let is_hovered = hovered_kind == Some(kind);
+        let intent = props.intent.clone();
         let on_action = Rc::clone(&callbacks.on_action);
         let on_hover = Rc::clone(&callbacks.on_hover_kind);
         let base_bg = if is_hovered {
@@ -305,7 +305,7 @@ fn render_transform_chip_row(
                     if !was_blind_drag_consumed() {
                         on_action(
                             ContextMenuAction::ClipCleanTransform {
-                                id: item_id,
+                                intent: intent.clone(),
                                 kind,
                                 copy_only,
                             },
@@ -755,7 +755,7 @@ impl HistoryPanel {
         );
         let card = render_shared_text_clean_card(
             &SharedTextCleanProps {
-                item_id: item.summary.id,
+                intent: &self.capture_clip_intent_for_id(item.summary.id)?,
                 source_text,
                 copy_only: self.text_clean_copy_only,
                 hovered_kind: self.text_clean_hovered_kind,

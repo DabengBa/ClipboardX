@@ -253,6 +253,7 @@ impl HistoryPanel {
             return None;
         }
         Some(crate::CapturedClipIntent {
+            transform: None,
             version: cbx_domain::ClipVersionFingerprint::from_summary(summary),
             view_id: self.query_coordinator.view_id(),
             query_gen: self.query_coordinator.applied_generation(),
@@ -354,6 +355,7 @@ impl HistoryPanel {
             cbx_domain::CheckedActivationKind::Clip {
                 version: intent.version,
                 shift_held: shift,
+                transform: intent.transform,
                 explicit_plain,
                 copy_only,
             }
@@ -366,7 +368,15 @@ impl HistoryPanel {
         match &outcome {
             cbx_domain::ActivationOutcome::Executed { .. } => {
                 if copy_only {
-                    self.record_copied_feedback("clip".to_owned(), cx);
+                    self.record_copied_feedback(
+                        if intent.transform.is_some() {
+                            "clean"
+                        } else {
+                            "clip"
+                        }
+                        .to_owned(),
+                        cx,
+                    );
                 } else {
                     (self.on_request)(PanelRequest::AfterPaste);
                 }
@@ -564,11 +574,16 @@ impl HistoryPanel {
                 }
             }
             ContextMenuAction::ClipCleanTransform {
-                id,
+                mut intent,
                 kind,
                 copy_only,
             } => {
-                self.clean_transform_text_clip(id, kind, copy_only, cx);
+                intent.transform = Some(kind);
+                let outcome =
+                    self.activate_captured_clip_intent(intent, false, Some(true), copy_only, cx);
+                if copy_only && matches!(outcome, cbx_domain::ActivationOutcome::Executed { .. }) {
+                    self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
+                }
             }
             ContextMenuAction::ClipPinToScreen(id) => {
                 (self.on_request)(PanelRequest::PinToScreen(id));

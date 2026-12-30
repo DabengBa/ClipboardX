@@ -7,10 +7,7 @@ mod batch_actions_render;
 
 use std::time::Instant;
 
-use cbx_content::apply_text_transform;
-use cbx_domain::{
-    ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection, TextTransformKind,
-};
+use cbx_domain::{ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection};
 use cbx_domain::{UndoCaptureBudget, ViewFilterState};
 use gpui_kit::Window;
 use gpui_kit::prelude::*;
@@ -1086,53 +1083,6 @@ impl HistoryPanel {
             return;
         }
         self.show_toast(cbx_config::t!("toast.copied_file_paths").to_string(), cx);
-    }
-
-    pub(super) fn clean_transform_text_clip(
-        &mut self,
-        id: ClipItemId,
-        kind: TextTransformKind,
-        copy_only: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let raw = match self.ports.commands().load_paste_payload(id, true) {
-            Ok(ClipboardPayload::Text { plain }) => plain,
-            _ => match self.ports.query().load_cold_clip(id) {
-                Ok(item) => item.full_text,
-                Err(_) => return,
-            },
-        };
-        let transformed = apply_text_transform(&raw, kind);
-        if copy_only {
-            let payload = ClipboardPayload::Text { plain: transformed };
-            match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
-                Ok(()) => {
-                    self.ports.paste().commit_clip_usage(id);
-                    self.record_copied_feedback("clean".to_owned(), cx);
-                    self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "clean-transform copy-only failed");
-                    self.show_toast(
-                        cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                            .into_owned(),
-                        cx,
-                    );
-                }
-            }
-            return;
-        }
-        if let Err(err) = self.ports.paste().execute_raw_text_paste(transformed) {
-            tracing::warn!(error = %err, "clean-transform paste failed");
-            self.show_toast(
-                cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
-                cx,
-            );
-            return;
-        }
-        self.ports.paste().commit_clip_usage(id);
-        cx.notify();
-        (self.on_request)(PanelRequest::AfterPaste);
     }
 }
 

@@ -433,6 +433,7 @@ pub enum CheckedActivationKind {
         version: ClipVersionFingerprint,
         shift_held: bool,
         explicit_plain: Option<bool>,
+        transform: Option<crate::TextTransformKind>,
         copy_only: bool,
     },
     /// Extracted image OCR plain-text paste or copy-only bound to its source clip version.

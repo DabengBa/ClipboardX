@@ -588,7 +588,8 @@ impl Render for ExternalContextPopupView {
             gpui_kit::Stateful<gpui_kit::Div>,
             gpui_kit::Stateful<gpui_kit::Div>,
         )> = if self.clean_submenu_open
-            && let Some((clip_id, source_text)) = self.menu.clean_source.as_ref()
+            && let Some((_, source_text)) = self.menu.clean_source.as_ref()
+            && let Some(intent) = self.menu.clean_intent.as_ref()
         {
             let weak_mode = cx.weak_entity();
             let weak_kind = cx.weak_entity();
@@ -632,7 +633,7 @@ impl Render for ExternalContextPopupView {
 
             let sub_card = render_shared_text_clean_card(
                 &SharedTextCleanProps {
-                    item_id: *clip_id,
+                    intent,
                     source_text,
                     copy_only: self.clean_copy_only,
                     hovered_kind: self.clean_hovered_kind,

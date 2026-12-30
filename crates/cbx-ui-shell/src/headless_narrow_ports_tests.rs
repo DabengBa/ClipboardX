@@ -301,6 +301,7 @@ fn fake_pin_sticker_and_context_menu_ports_render_without_runtime(cx: &mut TestA
         base_width: 220.0,
         sections: Vec::new(),
         clean_source: None,
+        clean_intent: None,
     };
     let menu_win = cx.open_window(size(px(260.0), px(180.0)), move |window, cx| {
         let view = cx.new(|cx| {

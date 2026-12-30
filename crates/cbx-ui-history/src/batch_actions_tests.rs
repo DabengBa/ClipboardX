@@ -1,4 +1,6 @@
 use super::*;
+use cbx_content::apply_text_transform;
+use cbx_domain::TextTransformKind;
 
 #[test]
 fn text_transforms_handle_cleaning_extensions_and_developer_naming() {

@@ -126,7 +126,8 @@ pub enum RowEntry {
 /// epochs, and remembered foreground target so mid-flight list/dataset/target changes never
 /// resolve by row index or cross-dataset ID reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedClipIntent {
+pub struct CapturedClipIntent {
+    pub(crate) transform: Option<cbx_domain::TextTransformKind>,
     pub(crate) version: cbx_domain::ClipVersionFingerprint,
     pub(crate) view_id: cbx_domain::ViewInstanceId,
     pub(crate) query_gen: cbx_domain::QueryGeneration,
