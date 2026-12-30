@@ -31,6 +31,10 @@ impl PointerDeadzoneGuard {
         }
     }
 
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed_at.is_some()
+    }
+
     /// Arms the guard at `now`, capturing the current global screen cursor position when known.
     pub(crate) fn arm(&mut self, screen_cursor: Option<(i32, i32)>, now: Instant) {
         self.armed_at = Some(now);

@@ -45,6 +45,7 @@ type RowIconDragStartCb = Rc<dyn Fn(usize, ClipItemId, bool, Point<Pixels>, &mut
 
 #[derive(Clone)]
 pub(super) struct ClipRowActions {
+    guard_active: bool,
     on_press: ClipPressCb,
     on_activate: ClipActivateCb,
     on_hover: RowHoverCb,
@@ -142,6 +143,7 @@ fn build_clip_row_actions(
     list_weak: &WeakEntity<HistoryPanel>,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
+    guard_active: bool,
 ) -> ClipRowActions {
     let weak_press = list_weak.clone();
     let on_press: ClipPressCb = Rc::new(
@@ -240,6 +242,7 @@ fn build_clip_row_actions(
     });
 
     ClipRowActions {
+        guard_active,
         on_press,
         on_activate,
         on_hover,
@@ -497,8 +500,12 @@ impl HistoryPanel {
         // Allocate shared row callbacks once per list render instead of per visible row.
         let shared_hover = build_shared_row_hover_cb(&list_weak);
         let shared_ctx = build_shared_row_context_menu_cb(&list_weak);
-        let clip_actions_proto =
-            build_clip_row_actions(&list_weak, Rc::clone(&shared_hover), Rc::clone(&shared_ctx));
+        let clip_actions_proto = build_clip_row_actions(
+            &list_weak,
+            Rc::clone(&shared_hover),
+            Rc::clone(&shared_ctx),
+            self.hover_deadzone.is_armed(),
+        );
         let (dataset, vault, _) = self.query_coordinator.applied_epochs();
         let vault_actions_proto = build_vault_row_actions(
             &list_weak,

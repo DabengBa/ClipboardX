@@ -88,6 +88,15 @@ pub(super) fn wrap_clip_row_shell(
         .w_full()
         .h(px(props.row_height + props.row_gap))
         .pb(px(props.row_gap))
+        // A row under the pointer on mount receives no new enter event on in-row travel.
+        .when(actions.guard_active, |row| {
+            let resume = Rc::clone(&actions.on_hover);
+            row.on_mouse_move(move |ev, _, cx| {
+                if ev.pressed_button.is_none() && !is_blind_dragging() {
+                    resume(ix, true, cx);
+                }
+            })
+        })
         .on_hover(move |hovered, _, cx| {
             if !is_blind_dragging() {
                 on_hover(ix, *hovered, cx);

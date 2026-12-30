@@ -700,6 +700,31 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         Some(latest_initial_id)
     );
 
+    // A stationary pointer must not redirect Enter before the user moves it.
+    let row = vcx
+        .debug_bounds("clip-row-ix-3")
+        .expect("fourth row rendered");
+    let anchor = row.center();
+    vcx.simulate_mouse_move(anchor, None, Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(latest_initial_id),
+        "stationary pointer changed the first paste target"
+    );
+    let moved = gpui_kit::point(anchor.x + px(12.0), anchor.y);
+    vcx.simulate_mouse_move(moved, None, Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(3),
+        "deliberate motion inside the same row must resume selection"
+    );
+
+    // Keep the independent pagination test free of hover events from recycled rows.
+    vcx.simulate_mouse_move(gpui_kit::point(px(0.0), px(0.0)), None, Modifiers::none());
+    redraw_headless(&mut vcx);
+
     // Scroll deep into history, expand pagination, and select an older clip.
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {

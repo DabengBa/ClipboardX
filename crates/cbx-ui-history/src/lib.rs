@@ -688,6 +688,7 @@ impl HistoryPanel {
             deferred_allocator_trim_task: None,
         };
         actions::ensure_history_panel_key_bindings(cx);
+        panel.arm_hover_selection_deadzone(Instant::now());
         panel.apply_nonblocking_summon_projection(cx, true);
         panel
     }
