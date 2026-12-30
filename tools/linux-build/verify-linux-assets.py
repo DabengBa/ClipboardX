@@ -12,14 +12,17 @@ from urllib.parse import urlsplit
 MACHINES = {"x86_64": 62, "aarch64": 183}
 
 
-def check_elf(path, arch, appimage=False):
-    with path.open("rb") as stream:
-        header = stream.read(64)
+def check_header(header, path, arch, appimage=False):
     if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
             or int.from_bytes(header[18:20], "little") != MACHINES[arch]):
         raise ValueError(f"{path}: expected a little-endian ELF64 for {arch}")
     if appimage and header[8:11] != b"AI\x02":
         raise ValueError(f"{path}: missing type 2 AppImage marker")
+
+
+def check_elf(path, arch, appimage=False):
+    with path.open("rb") as stream:
+        check_header(stream.read(64), path, arch, appimage)
 
 
 def digest(stream):
@@ -29,19 +32,30 @@ def digest(stream):
     return result.hexdigest()
 
 
-def check_dist(directory, arch, binary):
+def check_dist(directory, arch, binary=None):
     stem = f"clipboardx-linux-{arch}"
     check_elf(directory / f"{stem}.AppImage", arch, appimage=True)
-    with tarfile.open(directory / f"{stem}.tar.gz", "r|gz") as archive:
+    tar = directory / f"{stem}.tar.gz"
+    with tarfile.open(tar, "r|gz") as archive:
         entry = archive.next()
         if (entry is None or entry.name != "clipboardx" or not entry.isfile()
-                or not entry.mode & 0o111 or entry.size != binary.stat().st_size):
+                or not entry.mode & 0o111
+                or (binary is not None and entry.size != binary.stat().st_size)):
             raise ValueError(f"{stem}: invalid executable in tarball")
-        with archive.extractfile(entry) as payload, binary.open("rb") as source:
-            if digest(payload) != digest(source):
-                raise ValueError(f"{stem}: tarball binary differs from release build")
+        with archive.extractfile(entry) as payload:
+            if binary is None:
+                check_header(payload.read(64), tar, arch)
+            else:
+                with binary.open("rb") as source:
+                    if digest(payload) != digest(source):
+                        raise ValueError(f"{stem}: tarball binary differs from release build")
         if archive.next() is not None:
             raise ValueError(f"{stem}: unexpected extra tarball member")
+
+
+def check_collected(directory):
+    for arch in MACHINES:
+        check_dist(directory, arch)
 
 
 def check_manifest(path):
@@ -103,6 +117,15 @@ def self_test():
                     "size_bytes": file.stat().st_size,
                     "signature_hex": "00" * 64,
                 }
+        check_collected(root)
+        for arch in MACHINES:
+            other = next(key for key in MACHINES if key != arch)
+            for extension in ("AppImage", "tar.gz"):
+                target = root / f"clipboardx-linux-{arch}.{extension}"
+                original = target.read_bytes()
+                target.write_bytes((root / f"clipboardx-linux-{other}.{extension}").read_bytes())
+                must_reject(check_collected, root)
+                target.write_bytes(original)
         manifest.write_text(json.dumps({"assets": assets}), encoding="utf-8")
         check_manifest(manifest)
         assets["linux-aarch64"]["url"] = assets["linux-x86_64"]["url"]
@@ -117,6 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--arch", choices=MACHINES)
+    mode.add_argument("--collected", type=Path)
     mode.add_argument("--manifest", type=Path)
     mode.add_argument("--self-test", action="store_true")
     parser.add_argument("--binary", type=Path)
@@ -124,6 +148,8 @@ def main():
     args = parser.parse_args()
     if args.self_test:
         self_test()
+    elif args.collected:
+        check_collected(args.collected)
     elif args.manifest:
         check_manifest(args.manifest)
     else:

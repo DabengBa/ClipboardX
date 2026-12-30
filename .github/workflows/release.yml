@@ -374,7 +374,9 @@ jobs:
           merge-multiple: false
 
       - name: Check artifact origin before signing
-        run: python3 .github/scripts/collect_release.py release-inputs artifacts
+        run: |
+          python3 .github/scripts/collect_release.py release-inputs artifacts
+          python3 tools/linux-build/verify-linux-assets.py --collected artifacts
 
       - name: Generate release notes
         run: |
