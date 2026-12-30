@@ -2891,6 +2891,12 @@ impl Window {
         self.visibility.is_visible()
     }
 
+    /// Avoid rendering a retiring surface until native visibility catches up.
+    /// Clear this before presenting the same window again.
+    pub fn set_hide_pending(&self, pending: bool) {
+        self.platform_window.set_hide_pending(pending);
+    }
+
     /// Registers a callback to be invoked when the window's visibility changes.
     pub fn observe_window_visibility(
         &self,

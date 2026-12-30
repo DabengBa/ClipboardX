@@ -285,6 +285,7 @@ pub struct X11WindowState {
     /// Owned by the client's `WindowRef`, which combines the mapped state with
     /// `VisibilityNotify`; this is the last value it reported.
     visibility: WindowVisibility,
+    hide_pending: bool,
     hovered: bool,
     force_render_after_recovery: bool,
     fullscreen: bool,
@@ -869,6 +870,7 @@ impl X11WindowState {
                 active: false,
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
+                hide_pending: false,
                 hovered: false,
                 force_render_after_recovery: false,
                 fullscreen: false,
@@ -1226,6 +1228,11 @@ impl X11WindowStatePtr {
     }
 
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        // A timer or expose can beat UnmapNotify. Preserve dirty state and recovery
+        // requests for the next presentation instead of drawing the closing frame.
+        if self.state.borrow().hide_pending {
+            return;
+        }
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
@@ -1416,6 +1423,10 @@ impl X11WindowStatePtr {
             fun(visibility);
             self.callbacks.borrow_mut().visibility_change = Some(fun);
         }
+    }
+
+    pub(crate) fn resume_after_map(&self) {
+        self.state.borrow_mut().hide_pending = false;
     }
 
     pub fn set_appearance(&mut self, appearance: WindowAppearance) {
@@ -1614,6 +1625,10 @@ impl PlatformWindow for X11Window {
 
     fn visibility(&self) -> WindowVisibility {
         self.0.state.borrow().visibility
+    }
+
+    fn set_hide_pending(&self, pending: bool) {
+        self.0.state.borrow_mut().hide_pending = pending;
     }
 
     fn is_hovered(&self) -> bool {

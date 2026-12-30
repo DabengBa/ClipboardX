@@ -207,6 +207,7 @@ impl ShellController {
 
         // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
         let res = handle.update(cx, |_, window, cx| {
+            window.set_hide_pending(false);
             // Publish before mounting history, once this resident window is known to be live.
             self.ports.engine().set_ui_visible(true);
             self.ports.sync().notify_panel_summoned_for_sync();

@@ -393,6 +393,7 @@ impl ShellController {
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let alive = handle
                 .update(cx, |_, window, cx| {
+                    window.set_hide_pending(true);
                     view.update(cx, |ws, cx| {
                         ws.commit_user_resize_if_armed(window, cx);
                         let _ = ws.cancel_pending_geometry();

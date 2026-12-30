@@ -1346,6 +1346,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
+    /// Bridges a client hide request and asynchronous native unmapping.
+    fn set_hide_pending(&self, _pending: bool) {}
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);

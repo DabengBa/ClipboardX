@@ -946,6 +946,8 @@ impl X11Client {
             Event::MapNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
+                    // A window manager can restore a resident surface independently.
+                    window_ref.window.resume_after_map();
                     window_ref.is_mapped = true;
                 }
                 handle_visibility_changed(state, event.window);
