@@ -369,6 +369,7 @@ pub struct HistoryPanel {
     pub(crate) native_drag_in_flight: Arc<AtomicBool>,
     pub(crate) revealed_sensitive_id: Option<ClipItemId>,
     pub(crate) external_context_anchor_row: Option<usize>,
+    pending_context_open: Option<(u64, std::rc::Weak<[RowEntry]>)>,
     pub(crate) selected_item: Option<ClipItem>,
     pub(crate) selected_item_hydrated: bool,
     pub(crate) prepared_preview: Option<PreparedPreview>,
@@ -655,6 +656,7 @@ impl HistoryPanel {
             native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,
             external_context_anchor_row: None,
+            pending_context_open: None,
             selected_item: None,
             selected_item_hydrated: false,
             prepared_preview: None,
@@ -837,11 +839,15 @@ impl HistoryPanel {
 
     /// Closes all transient popovers and any open external context menu before opening another
     /// overlay surface or switching rows, enforcing strict single-overlay mutual exclusion.
-    pub(crate) fn close_transient_overlays_for_open(&mut self) {
+    fn close_inline_popovers(&mut self) {
         self.close_toolbox_popover();
         self.close_group_popover();
         self.text_clean_popover_open = false;
         self.text_clean_hovered_kind = None;
+    }
+
+    pub(crate) fn close_transient_overlays_for_open(&mut self) {
+        self.close_inline_popovers();
         if self.external_context_anchor_row.is_some() {
             self.external_context_anchor_row = None;
             (self.on_request)(PanelRequest::CloseExternalContextMenu);

@@ -782,6 +782,15 @@ impl HistoryPanel {
     }
 
     pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        self.select_row(index, true, cx);
+    }
+
+    pub(super) fn select_row(
+        &mut self,
+        index: usize,
+        show_hover_preview: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.pending_activation = None;
         if self.rows.is_empty() {
             return;
@@ -800,8 +809,10 @@ impl HistoryPanel {
             if self.is_slim {
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
-                let req = self.hover_preview_request_for_index(clamped, true);
-                (self.on_request)(PanelRequest::HoverPreview(req));
+                if show_hover_preview {
+                    let req = self.hover_preview_request_for_index(clamped, true);
+                    (self.on_request)(PanelRequest::HoverPreview(req));
+                }
                 self.sync_lan_drop_shared_clip(cx);
             } else {
                 self.load_preview_entry(cx);

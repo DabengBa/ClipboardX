@@ -57,9 +57,11 @@ jobs:
       - name: Verify the workspace dependency lock is tracked
         run: git ls-files --error-unmatch Cargo.lock
 
-      - name: Verify release collection before flattening build outputs
+      - name: Verify release notes and artifact collection
         if: matrix.os == 'ubuntu-latest'
-        run: python3 -B .github/scripts/test_collect_release.py
+        run: |
+          python3 -B .github/scripts/test_collect_release.py
+          python3 -B .github/scripts/test_release_notes.py
 
       - name: Format gate
         run: cargo fmt --all -- --check

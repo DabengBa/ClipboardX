@@ -171,6 +171,12 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
         c.window.is_compact_mode = true;
         c.portable.smooth_collapse_animation = false;
     });
+    ingest_text(
+        &runtime,
+        "older-context-entry",
+        "Terminal",
+        1_700_000_020_000,
+    );
     ingest_text(&runtime, "slim-context-clip", "Terminal", 1_700_000_030_000);
 
     cx.update(gpui_kit::init);
@@ -218,13 +224,53 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
         vcx.read(|cx| history.read(cx).test_external_context_anchor_row()),
         Some(0)
     );
-    assert!(
-        requests.borrow().iter().any(|req| matches!(
-            req,
-            cbx_ui_core::view_types::PanelRequest::OpenExternalContextMenu { row_index: 0, .. }
-        )),
-        "slim mode right-click must still emit PanelRequest::OpenExternalContextMenu"
-    );
+    use cbx_ui_core::view_types::PanelRequest::{
+        CloseExternalContextMenu, OpenExternalContextMenu,
+    };
+    let last_open = || {
+        requests
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|req| match req {
+                OpenExternalContextMenu {
+                    request_id,
+                    row_index: 0,
+                    ..
+                } => Some(*request_id),
+                _ => None,
+            })
+            .expect("right click emitted an open request for the first row")
+    };
+    let first = last_open();
+    requests.borrow_mut().clear();
+    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
+    let current = last_open();
+    assert!(!requests.borrow().contains(&CloseExternalContextMenu));
+    assert_ne!(first, current);
+    vcx.update(|_, cx| {
+        history.update(cx, |panel, cx| {
+            assert!(panel.take_external_context_menu(first, 0, cx).is_none());
+            assert!(panel.take_external_context_menu(current, 0, cx).is_some());
+            assert!(panel.take_external_context_menu(current, 0, cx).is_none());
+        });
+    });
+    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
+    let stale = last_open();
+    vcx.update(|_, cx| {
+        history.update(cx, |panel, cx| {
+            let old_id = panel.test_first_clip_id().expect("original row");
+            panel.test_set_search_query("older", cx);
+            assert_ne!(old_id, panel.test_first_clip_id().expect("replacement row"));
+            assert!(panel.build_context_menu_for_row(0).is_some());
+            assert!(panel.take_external_context_menu(stale, 0, cx).is_none());
+            assert_eq!(panel.test_external_context_anchor_row(), None);
+            panel.test_set_search_query("", cx);
+        });
+    });
+    redraw_headless(&mut vcx);
+    right_click_debug_selector(&mut vcx, "clip-row-ix-0");
+    let canceled = last_open();
 
     // Pressing Escape while the slim external context menu is anchored must request closing
     // the external menu first rather than hiding the main panel.
@@ -232,23 +278,20 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
+    vcx.update(|_, cx| {
+        history.update(cx, |panel, cx| {
+            assert!(panel.take_external_context_menu(canceled, 0, cx).is_none());
+        });
+    });
     assert_eq!(
         vcx.read(|cx| history.read(cx).test_external_context_anchor_row()),
         None
     );
-    assert!(
-        requests.borrow().iter().any(|req| matches!(
-            req,
-            cbx_ui_core::view_types::PanelRequest::CloseExternalContextMenu
-        )),
-        "Escape while external context menu is open must emit CloseExternalContextMenu"
-    );
+    assert!(requests.borrow().contains(&CloseExternalContextMenu));
     assert!(
         !requests
             .borrow()
-            .iter()
-            .any(|req| matches!(req, cbx_ui_core::view_types::PanelRequest::HideWindow)),
-        "Escape while external context menu is open must not hide the main panel"
+            .contains(&cbx_ui_core::view_types::PanelRequest::HideWindow)
     );
 
     runtime.shell().shutdown_gracefully();

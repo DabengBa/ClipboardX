@@ -150,6 +150,32 @@ fn action_badge(action: ShortcutAction) -> String {
 }
 
 impl HistoryPanel {
+    /// Consume only the latest click on the same immutable list snapshot.
+    pub fn take_external_context_menu(
+        &mut self,
+        request_id: u64,
+        row_index: usize,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<BuiltContextMenu> {
+        let (_, rendered) = self
+            .pending_context_open
+            .take_if(|(id, _)| *id == request_id)?;
+        if self.external_context_anchor_row != Some(row_index) {
+            return None;
+        }
+        let menu = (self.is_slim
+            && self.active_index == Some(row_index)
+            && rendered.ptr_eq(&std::rc::Rc::downgrade(&self.rows))
+            && self.is_query_settled_for_activation())
+        .then(|| self.build_context_menu_for_row(row_index))
+        .flatten()
+        .filter(|menu| !menu.sections.is_empty());
+        if menu.is_none() {
+            self.set_external_context_anchor_row(None, cx);
+        }
+        menu
+    }
+
     /// Builds the context-menu specification for row `row_index`, if valid.
     pub fn build_context_menu_for_row(&self, row_index: usize) -> Option<BuiltContextMenu> {
         let row = self.rows.get(row_index)?;

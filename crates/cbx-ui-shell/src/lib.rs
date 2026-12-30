@@ -562,11 +562,12 @@ impl ShellController {
                     _,
                     _,
                     PanelRequest::OpenExternalContextMenu {
+                        request_id,
                         row_index,
                         row_top_logical_y,
                     },
                 ) => {
-                    self.open_external_context_menu(row_index, row_top_logical_y, cx);
+                    self.open_external_context_menu(request_id, row_index, row_top_logical_y, cx);
                 }
                 ShellAction::Panel(_, _, PanelRequest::CloseExternalContextMenu) => {
                     self.close_external_context_menu(cx);

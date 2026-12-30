@@ -40,22 +40,17 @@ def extract_from_changelog(changelog_path: pathlib.Path, current_tag: str) -> st
 
     text = changelog_path.read_text(encoding="utf-8")
     ver_no_v = current_tag.lstrip("vV")
-    heading_re = re.compile(
-        rf"^##\s+\[?v?{re.escape(ver_no_v)}\]?(?:\s|$)",
+    heading = re.compile(
+        rf"^##[ \t]+(?:\[v?{re.escape(ver_no_v)}\]|v?{re.escape(ver_no_v)})(?:[ \t].*)?$",
         re.IGNORECASE | re.MULTILINE,
     )
-    match = heading_re.search(text)
+    match = heading.search(text)
     if not match:
         return ""
 
     after = text[match.end() :]
-    next_heading = re.search(r"^##\s+", after, re.MULTILINE)
-    section = after[: next_heading.start()] if next_heading else after
-    # Skip the remainder of the heading line (e.g. " - 2026-12-03").
-    lines = section.splitlines()
-    if lines:
-        lines = lines[1:]
-    return "\n".join(lines).strip()
+    next_heading = re.search(r"^##[ \t]+", after, re.MULTILINE)
+    return (after[: next_heading.start()] if next_heading else after).strip()
 
 
 def generate_from_git_log(prev_tag: str, current_tag: str) -> str:
@@ -157,15 +152,29 @@ def build_manifest_summary(body: str, current_tag: str) -> str:
     if not raw_sections:
         return f"ClipboardX {current_tag} release"
 
-    per_section_budget = max(2048, (MAX_MANIFEST_NOTES_BYTES - 16 * len(raw_sections)) // len(raw_sections))
-    cleaned_sections = [
-        trimmed
-        for s in raw_sections
-        if (trimmed := _trim_markdown_section(s, per_section_budget))
-    ]
-    if cleaned_sections:
-        return "\n\n---\n\n".join(cleaned_sections)
-    return f"ClipboardX {current_tag} release"
+    divider = "\n\n---\n\n"
+    full = divider.join(
+        cleaned
+        for section in raw_sections
+        if (cleaned := _trim_markdown_section(section, MAX_MANIFEST_NOTES_BYTES))
+    )
+    if full and len(full.encode("utf-8")) < MAX_MANIFEST_NOTES_BYTES:
+        return full
+
+    remaining = MAX_MANIFEST_NOTES_BYTES - 1
+    cleaned_sections: list[str] = []
+    for index, section in enumerate(raw_sections):
+        gap = len(divider) if cleaned_sections else 0
+        count = len(raw_sections) - index
+        available = remaining - gap
+        if available <= 0:
+            break
+        share = (available - len(divider) * (count - 1)) // count
+        trimmed = _trim_markdown_section(section, min(available, max(256, share)))
+        if trimmed:
+            cleaned_sections.append(trimmed)
+            remaining -= gap + len(trimmed.encode("utf-8"))
+    return divider.join(cleaned_sections) or f"ClipboardX {current_tag} release"
 
 
 def main() -> int:
@@ -192,8 +201,8 @@ def main() -> int:
     if prev_tag:
         full_notes += f"\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{current_tag}"
 
-    release_out.write_text(full_notes + "\n", encoding="utf-8")
-    manifest_out.write_text(build_manifest_summary(body, current_tag) + "\n", encoding="utf-8")
+    release_out.write_bytes((full_notes + "\n").encode("utf-8"))
+    manifest_out.write_bytes((build_manifest_summary(body, current_tag) + "\n").encode("utf-8"))
     return 0
 
 

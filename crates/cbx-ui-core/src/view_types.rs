@@ -35,6 +35,7 @@ pub enum PanelRequest {
     HoverPreview(Option<HoverPreviewRequest>),
     AdvancePasteQueue,
     OpenExternalContextMenu {
+        request_id: u64,
         row_index: usize,
         row_top_logical_y: f32,
     },

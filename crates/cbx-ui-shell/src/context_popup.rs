@@ -785,10 +785,22 @@ impl ShellController {
 
     pub(super) fn open_external_context_menu(
         &mut self,
+        request_id: u64,
         row_index: usize,
         row_top_logical_y: f32,
         cx: &mut App,
     ) {
+        let Some((_, ws_view)) = self.active_window.as_ref().cloned() else {
+            return;
+        };
+        let Some(history) = ws_view.read(cx).history().cloned() else {
+            return;
+        };
+        let Some(built_menu) = history.update(cx, |panel, cx| {
+            panel.take_external_context_menu(request_id, row_index, cx)
+        }) else {
+            return;
+        };
         let had_visible_preview = self.hover_preview_visible;
         self.close_hover_preview(cx);
         if !had_visible_preview {
@@ -797,19 +809,6 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ContextMenu, cx);
 
-        let Some((_, ws_view)) = self.active_window.as_ref().cloned() else {
-            return;
-        };
-        let Some(built_menu) = ws_view
-            .read(cx)
-            .history()
-            .and_then(|history| history.read(cx).build_context_menu_for_row(row_index))
-        else {
-            return;
-        };
-        if built_menu.sections.is_empty() {
-            return;
-        }
         ws_view.update(cx, |ws, cx| {
             ws.update_history(cx, |h, cx| {
                 h.set_external_context_anchor_row(Some(row_index), cx);

@@ -115,22 +115,33 @@ fn build_shared_row_hover_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowHoverCb
     })
 }
 
-fn build_shared_row_context_menu_cb(list_weak: &WeakEntity<HistoryPanel>) -> RowContextMenuCb {
+fn build_shared_row_context_menu_cb(
+    list_weak: &WeakEntity<HistoryPanel>,
+    rendered: std::rc::Weak<[RowEntry]>,
+) -> RowContextMenuCb {
+    static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let weak_ctx = list_weak.clone();
     Rc::new(move |idx, _pos, cx: &mut App| {
         let _ = weak_ctx.update(cx, |panel, cx| {
             // Dual-pane mode exposes all actions inline on rows and the right Action Dock without
             // opening an overlay menu that obscures the right preview island.
-            if !panel.is_slim {
+            if !panel.is_slim
+                || !rendered.ptr_eq(&Rc::downgrade(&panel.rows))
+                || idx >= panel.rows.len()
+                || !panel.is_query_settled_for_activation()
+            {
                 return;
             }
-            panel.close_transient_overlays_for_open();
-            (panel.on_request)(PanelRequest::HoverPreview(None));
-            panel.select_index(idx, cx);
+            // The shell replaces the old popup only after it validates this request.
+            panel.close_inline_popovers();
+            panel.select_row(idx, false, cx);
             panel.pointer_hovered_index = None;
             panel.external_context_anchor_row = Some(idx);
             let row_top_y = panel.row_visual_top_y(idx);
+            let request_id = NEXT_OPEN.fetch_add(1, Ordering::Relaxed);
+            panel.pending_context_open = Some((request_id, rendered.clone()));
             (panel.on_request)(PanelRequest::OpenExternalContextMenu {
+                request_id,
                 row_index: idx,
                 row_top_logical_y: row_top_y,
             });
@@ -499,7 +510,7 @@ impl HistoryPanel {
 
         // Allocate shared row callbacks once per list render instead of per visible row.
         let shared_hover = build_shared_row_hover_cb(&list_weak);
-        let shared_ctx = build_shared_row_context_menu_cb(&list_weak);
+        let shared_ctx = build_shared_row_context_menu_cb(&list_weak, Rc::downgrade(&self.rows));
         let clip_actions_proto = build_clip_row_actions(
             &list_weak,
             Rc::clone(&shared_hover),
