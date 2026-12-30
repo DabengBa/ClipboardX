@@ -352,32 +352,11 @@ impl HistoryPanel {
                     return true;
                 }
                 if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx).cloned()
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                     && !summary.ocr_text.trim().is_empty()
                     && let Some(intent) = self.capture_clip_intent_for_id(summary.id)
                 {
-                    let outcome = self.ports.paste().execute_checked_activation(
-                        cbx_domain::CheckedActivationKind::ClipOcrText {
-                            version: intent.version,
-                            ocr_text: summary.ocr_text.trim().to_owned(),
-                            copy_only: true,
-                        },
-                        intent.precondition,
-                    );
-                    match outcome {
-                        cbx_domain::ActivationOutcome::Executed { .. } => {
-                            self.record_copied_feedback("ocr".to_owned(), cx);
-                        }
-                        cbx_domain::ActivationOutcome::CancelledBeforeWrite { .. } => {}
-                        cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
-                            tracing::warn!(error = %error, "shortcut copy OCR text failed");
-                            self.show_toast(
-                                cbx_config::t!("preview.copy_failed_toast", error = error)
-                                    .into_owned(),
-                                cx,
-                            );
-                        }
-                    }
+                    self.copy_checked_ocr(intent, cx);
                 }
                 true
             }

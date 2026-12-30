@@ -577,7 +577,7 @@ impl AppRuntime {
                     };
                 }
                 let text = ocr_text.trim().to_owned();
-                if text.is_empty() {
+                if text.is_empty() || text != loaded.summary.ocr_text.trim() {
                     return ActivationOutcome::CancelledBeforeWrite {
                         reason: ActivationCancelReason::ItemVersionMismatch,
                     };

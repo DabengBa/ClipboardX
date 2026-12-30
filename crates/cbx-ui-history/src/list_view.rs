@@ -415,7 +415,7 @@ impl HistoryPanel {
 
         if !self.is_slim && !self.is_editing_inline() {
             if active_changed {
-                self.text_clean_popover_open = false;
+                self.text_clean_session = None;
                 self.text_clean_hovered_kind = None;
                 self.load_preview_entry(cx);
             }

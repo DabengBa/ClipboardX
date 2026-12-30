@@ -47,11 +47,11 @@ pub enum ContextMenuItemStyle {
 #[derive(Debug, Clone)]
 pub enum ContextMenuAction {
     ClipPaste {
-        id: ClipItemId,
+        intent: crate::CapturedClipIntent,
         plain: bool,
     },
-    ClipCopyOnly(ClipItemId),
-    ClipCopyFilePaths(ClipItemId),
+    ClipCopyOnly(crate::CapturedClipIntent),
+    ClipCopyFilePaths(crate::CapturedClipIntent),
     OpenTextCleanSubmenu,
     ClipCleanTransform {
         intent: crate::CapturedClipIntent,
@@ -64,7 +64,7 @@ pub enum ContextMenuAction {
         id: ClipItemId,
         direction: PinMoveDirection,
     },
-    ClipCopyOcr(String),
+    ClipCopyOcr(crate::CapturedClipIntent),
     ClipEditAlias,
     ClipAssignGroup,
     ClipEditContent,
@@ -179,19 +179,26 @@ impl HistoryPanel {
     /// Builds the context-menu specification for row `row_index`, if valid.
     pub fn build_context_menu_for_row(&self, row_index: usize) -> Option<BuiltContextMenu> {
         let row = self.rows.get(row_index)?;
-        let selected_full_text = self
-            .selected_item
-            .as_ref()
-            .map(|it| (it.summary.id, it.full_text.as_str()));
-        let mut menu = build_context_menu_with_source(
-            row,
-            self.can_jump_row_to_timeline(row),
-            selected_full_text,
-        );
-        if let Some((id, _)) = menu.clean_source.as_ref() {
-            menu.clean_intent = Some(self.capture_clip_intent_for_id(*id)?);
+        match row {
+            RowEntry::Vault(entry) => Some(build_vault_context_menu(entry)),
+            RowEntry::Clip(summary) => {
+                let intent = self.capture_clip_intent_for_id(summary.id)?;
+                let selected_full_text = self
+                    .selected_item
+                    .as_ref()
+                    .filter(|item| {
+                        cbx_domain::ClipVersionFingerprint::from_summary(&item.summary)
+                            == intent.version
+                    })
+                    .map(|item| item.full_text.as_str());
+                Some(build_clip_context_menu(
+                    summary,
+                    intent,
+                    self.can_jump_row_to_timeline(row),
+                    selected_full_text,
+                ))
+            }
         }
-        Some(menu)
     }
 
     /// Executes an action chosen from the external context-menu popup window.
@@ -540,179 +547,199 @@ fn render_ctx_menu_row(
 
 #[cfg(test)]
 pub fn build_context_menu(row: &RowEntry, allow_jump_to_timeline: bool) -> BuiltContextMenu {
-    build_context_menu_with_source(row, allow_jump_to_timeline, None)
+    match row {
+        RowEntry::Vault(entry) => build_vault_context_menu(entry),
+        RowEntry::Clip(summary) => build_clip_context_menu(
+            summary,
+            crate::CapturedClipIntent {
+                version: cbx_domain::ClipVersionFingerprint::from_summary(summary),
+                transform: None,
+                view_id: cbx_domain::ViewInstanceId(1),
+                query_gen: cbx_domain::QueryGeneration(1),
+                precondition: cbx_domain::ActivationPrecondition {
+                    dataset_epoch: cbx_domain::DatasetEpoch(1),
+                    vault_epoch: cbx_domain::VaultEpoch(1),
+                    privacy_epoch: cbx_domain::PrivacyEpoch(1),
+                    expected_foreground: None,
+                },
+            },
+            allow_jump_to_timeline,
+            None,
+        ),
+    }
 }
 
-pub fn build_context_menu_with_source(
-    row: &RowEntry,
+fn build_clip_context_menu(
+    summary: &cbx_domain::ClipSummary,
+    intent: crate::CapturedClipIntent,
     allow_jump_to_timeline: bool,
-    selected_full_text: Option<(ClipItemId, &str)>,
+    selected_full_text: Option<&str>,
 ) -> BuiltContextMenu {
-    match row {
-        RowEntry::Clip(summary) => {
-            let id = summary.id;
-            let ocr_text = summary.ocr_text.trim();
-            let supports_text_clean = clip_supports_text_clean(summary.kind, summary.subtype);
+    let id = summary.id;
+    let ocr_text = summary.ocr_text.trim();
+    let supports_text_clean = clip_supports_text_clean(summary.kind, summary.subtype);
 
-            let mut sections = Vec::with_capacity(13);
-            sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
-                "ctx-paste",
-                ContextMenuIcon::App(AppIcon::Paste),
-                cbx_config::t!("footer.key_paste").to_string(),
-                Some(action_badge(ShortcutAction::PasteOrAutofill)),
-                false,
-                ContextMenuItemStyle::PrimaryDefault,
-                ContextMenuAction::ClipPaste { id, plain: false },
-            ))));
-            if supports_text_clean {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-paste-plain",
-                        ContextMenuIcon::App(AppIcon::Text),
-                        cbx_config::t!("context_menu.paste_plain").to_string(),
-                        Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
-                        ContextMenuAction::ClipPaste { id, plain: true },
-                    ),
-                )));
-            }
-            sections.push(ContextMenuSection::Item(Box::new(
-                ContextMenuItem::standard(
-                    "ctx-copy-only",
-                    ContextMenuIcon::App(AppIcon::Copy),
-                    cbx_config::t!("context_menu.copy_only").to_string(),
-                    Some(action_badge(ShortcutAction::CopyOnly)),
-                    ContextMenuAction::ClipCopyOnly(id),
-                ),
-            )));
-            if summary.kind == ClipKind::Files {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-copy-paths",
-                        ContextMenuIcon::Kit(KitIcon::Folder),
-                        cbx_config::t!("context_menu.copy_file_paths").to_string(),
-                        None,
-                        ContextMenuAction::ClipCopyFilePaths(id),
-                    ),
-                )));
-            }
-            if !ocr_text.is_empty() {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-copy-ocr",
-                        ContextMenuIcon::Kit(KitIcon::ScanText),
-                        cbx_config::t!("context_menu.copy_ocr").to_string(),
-                        Some(action_badge(ShortcutAction::CopyOcrText)),
-                        ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
-                    ),
-                )));
-            }
-            if supports_text_clean {
-                sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
-                    "ctx-open-clean-drilldown",
-                    ContextMenuIcon::App(AppIcon::Sparkles),
-                    cbx_config::t!("context_menu.clean_and_transform").to_string(),
-                    None,
-                    true,
-                    ContextMenuItemStyle::Standard,
-                    ContextMenuAction::OpenTextCleanSubmenu,
-                ))));
-            }
+    let mut sections = Vec::with_capacity(13);
+    sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+        "ctx-paste",
+        ContextMenuIcon::App(AppIcon::Paste),
+        cbx_config::t!("footer.key_paste").to_string(),
+        Some(action_badge(ShortcutAction::PasteOrAutofill)),
+        false,
+        ContextMenuItemStyle::PrimaryDefault,
+        ContextMenuAction::ClipPaste {
+            intent: intent.clone(),
+            plain: false,
+        },
+    ))));
+    if supports_text_clean {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-paste-plain",
+                ContextMenuIcon::App(AppIcon::Text),
+                cbx_config::t!("context_menu.paste_plain").to_string(),
+                Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
+                ContextMenuAction::ClipPaste {
+                    intent: intent.clone(),
+                    plain: true,
+                },
+            ),
+        )));
+    }
+    sections.push(ContextMenuSection::Item(Box::new(
+        ContextMenuItem::standard(
+            "ctx-copy-only",
+            ContextMenuIcon::App(AppIcon::Copy),
+            cbx_config::t!("context_menu.copy_only").to_string(),
+            Some(action_badge(ShortcutAction::CopyOnly)),
+            ContextMenuAction::ClipCopyOnly(intent.clone()),
+        ),
+    )));
+    if summary.kind == ClipKind::Files {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-copy-paths",
+                ContextMenuIcon::Kit(KitIcon::Folder),
+                cbx_config::t!("context_menu.copy_file_paths").to_string(),
+                None,
+                ContextMenuAction::ClipCopyFilePaths(intent.clone()),
+            ),
+        )));
+    }
+    if !ocr_text.is_empty() {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-copy-ocr",
+                ContextMenuIcon::Kit(KitIcon::ScanText),
+                cbx_config::t!("context_menu.copy_ocr").to_string(),
+                Some(action_badge(ShortcutAction::CopyOcrText)),
+                ContextMenuAction::ClipCopyOcr(intent.clone()),
+            ),
+        )));
+    }
+    if supports_text_clean {
+        sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+            "ctx-open-clean-drilldown",
+            ContextMenuIcon::App(AppIcon::Sparkles),
+            cbx_config::t!("context_menu.clean_and_transform").to_string(),
+            None,
+            true,
+            ContextMenuItemStyle::Standard,
+            ContextMenuAction::OpenTextCleanSubmenu,
+        ))));
+    }
 
-            sections.push(ContextMenuSection::Divider);
+    sections.push(ContextMenuSection::Divider);
 
-            sections.push(ContextMenuSection::Item(Box::new(
-                ContextMenuItem::standard(
-                    "ctx-pin-screen",
-                    ContextMenuIcon::App(AppIcon::PinScreen),
-                    cbx_config::t!("context_menu.pin_to_screen").to_string(),
-                    Some(action_badge(ShortcutAction::PinToScreen)),
-                    ContextMenuAction::ClipPinToScreen(id),
-                ),
-            )));
-            sections.push(ContextMenuSection::Item(Box::new(
-                ContextMenuItem::standard(
-                    "ctx-group",
-                    ContextMenuIcon::Kit(KitIcon::Folder),
-                    cbx_config::t!("context_menu.organize_item").to_string(),
-                    Some(action_badge(ShortcutAction::MoveToGroup)),
-                    ContextMenuAction::ClipAssignGroup,
-                ),
-            )));
+    sections.push(ContextMenuSection::Item(Box::new(
+        ContextMenuItem::standard(
+            "ctx-pin-screen",
+            ContextMenuIcon::App(AppIcon::PinScreen),
+            cbx_config::t!("context_menu.pin_to_screen").to_string(),
+            Some(action_badge(ShortcutAction::PinToScreen)),
+            ContextMenuAction::ClipPinToScreen(id),
+        ),
+    )));
+    sections.push(ContextMenuSection::Item(Box::new(
+        ContextMenuItem::standard(
+            "ctx-group",
+            ContextMenuIcon::Kit(KitIcon::Folder),
+            cbx_config::t!("context_menu.organize_item").to_string(),
+            Some(action_badge(ShortcutAction::MoveToGroup)),
+            ContextMenuAction::ClipAssignGroup,
+        ),
+    )));
 
-            if summary.is_top_pinned() {
-                sections.push(ContextMenuSection::PinReorderRow { id });
-            }
-            if allow_jump_to_timeline {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-jump-timeline",
-                        ContextMenuIcon::App(AppIcon::Clock),
-                        cbx_config::t!("context_menu.jump_to_timeline").to_string(),
-                        None,
-                        ContextMenuAction::ClipJumpToTimeline(id),
-                    ),
-                )));
-            }
+    if summary.is_top_pinned() {
+        sections.push(ContextMenuSection::PinReorderRow { id });
+    }
+    if allow_jump_to_timeline {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-jump-timeline",
+                ContextMenuIcon::App(AppIcon::Clock),
+                cbx_config::t!("context_menu.jump_to_timeline").to_string(),
+                None,
+                ContextMenuAction::ClipJumpToTimeline(id),
+            ),
+        )));
+    }
 
-            if supports_text_clean {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-edit-content",
-                        ContextMenuIcon::App(AppIcon::Edit),
-                        cbx_config::t!("context_menu.edit_content").to_string(),
-                        Some(action_badge(ShortcutAction::EditContentOrVault)),
-                        ContextMenuAction::ClipEditContent,
-                    ),
-                )));
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-open-external",
-                        ContextMenuIcon::App(AppIcon::External),
-                        cbx_config::t!("context_menu.open_external").to_string(),
-                        None,
-                        ContextMenuAction::ClipOpenExternalEditor(id),
-                    ),
-                )));
-            } else {
-                sections.push(ContextMenuSection::Item(Box::new(
-                    ContextMenuItem::standard(
-                        "ctx-alias",
-                        ContextMenuIcon::App(AppIcon::Edit),
-                        cbx_config::t!("context_menu.edit_alias").to_string(),
-                        Some(action_badge(ShortcutAction::EditAlias)),
-                        ContextMenuAction::ClipEditAlias,
-                    ),
-                )));
-            }
+    if supports_text_clean {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-edit-content",
+                ContextMenuIcon::App(AppIcon::Edit),
+                cbx_config::t!("context_menu.edit_content").to_string(),
+                Some(action_badge(ShortcutAction::EditContentOrVault)),
+                ContextMenuAction::ClipEditContent,
+            ),
+        )));
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-open-external",
+                ContextMenuIcon::App(AppIcon::External),
+                cbx_config::t!("context_menu.open_external").to_string(),
+                None,
+                ContextMenuAction::ClipOpenExternalEditor(id),
+            ),
+        )));
+    } else {
+        sections.push(ContextMenuSection::Item(Box::new(
+            ContextMenuItem::standard(
+                "ctx-alias",
+                ContextMenuIcon::App(AppIcon::Edit),
+                cbx_config::t!("context_menu.edit_alias").to_string(),
+                Some(action_badge(ShortcutAction::EditAlias)),
+                ContextMenuAction::ClipEditAlias,
+            ),
+        )));
+    }
 
-            sections.push(ContextMenuSection::Divider);
-            sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
-                "ctx-del",
-                ContextMenuIcon::Kit(KitIcon::Trash),
-                cbx_config::t!("context_menu.delete").to_string(),
-                Some(action_badge(ShortcutAction::DeleteItem)),
-                false,
-                ContextMenuItemStyle::Danger,
-                ContextMenuAction::ClipDelete(id),
-            ))));
+    sections.push(ContextMenuSection::Divider);
+    sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+        "ctx-del",
+        ContextMenuIcon::Kit(KitIcon::Trash),
+        cbx_config::t!("context_menu.delete").to_string(),
+        Some(action_badge(ShortcutAction::DeleteItem)),
+        false,
+        ContextMenuItemStyle::Danger,
+        ContextMenuAction::ClipDelete(id),
+    ))));
 
-            let clean_source = supports_text_clean.then(|| {
-                let raw = selected_full_text
-                    .filter(|(sid, txt)| *sid == id && !txt.is_empty())
-                    .map(|(_, txt)| txt)
-                    .unwrap_or(summary.preview_text.as_str());
-                let sample: String = raw.chars().take(240).collect();
-                (id, sample)
-            });
+    let clean_source = supports_text_clean.then(|| {
+        let raw = selected_full_text
+            .filter(|txt| !txt.is_empty())
+            .unwrap_or(summary.preview_text.as_str());
+        let sample: String = raw.chars().take(240).collect();
+        (id, sample)
+    });
 
-            BuiltContextMenu {
-                base_width: HISTORY_CONTEXT_MENU_WIDTH,
-                sections,
-                clean_source,
-                clean_intent: None,
-            }
-        }
-        RowEntry::Vault(entry) => build_vault_context_menu(entry),
+    BuiltContextMenu {
+        base_width: HISTORY_CONTEXT_MENU_WIDTH,
+        sections,
+        clean_source,
+        clean_intent: supports_text_clean.then_some(intent),
     }
 }
 

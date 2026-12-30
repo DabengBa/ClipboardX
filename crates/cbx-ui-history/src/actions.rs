@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 use cbx_domain::AutofillAction;
 use cbx_domain::{
-    ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, ShortcutAction,
-    resolve_panel_shortcut,
+    ClipItemId, ClipKind, FilterTab, HotkeyKeyDecision, ShortcutAction, resolve_panel_shortcut,
 };
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
@@ -266,50 +265,32 @@ impl HistoryPanel {
         })
     }
 
-    /// Unified activation pipeline for mouse clicks, drag-fallback clicks, keyboard Enter,
-    /// numeric shortcuts, context-menu paste/copy, and OCR text activation.
-    ///
-    /// Rejects stale query generations, missing rows, persisted version mismatches (including
-    /// cross-dataset ID reuse), revoked authorization epochs, and foreground target changes
-    /// before performing any external write, usage commit, or dismissal.
-    pub(crate) fn activate_captured_clip_intent(
-        &mut self,
-        intent: crate::CapturedClipIntent,
-        shift: bool,
-        explicit_plain: Option<bool>,
-        copy_only: bool,
-        cx: &mut Context<'_, Self>,
-    ) -> cbx_domain::ActivationOutcome {
-        self.flush_pending_search(cx);
+    pub(super) fn validate_clip_intent(
+        &self,
+        intent: &crate::CapturedClipIntent,
+        require_foreground: bool,
+    ) -> Result<(usize, &cbx_domain::ClipSummary), cbx_domain::ActivationCancelReason> {
         if !self.is_query_settled_for_activation() {
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::QueryUnsettled,
-            };
+            return Err(cbx_domain::ActivationCancelReason::QueryUnsettled);
         }
         if intent.view_id != self.query_coordinator.view_id()
             || intent.query_gen != self.query_coordinator.applied_generation()
         {
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::ViewOrQueryGenerationMismatch,
-            };
+            return Err(cbx_domain::ActivationCancelReason::ViewOrQueryGenerationMismatch);
         }
         let Some((cur_idx, summary)) =
             self.rows
                 .iter()
                 .enumerate()
                 .find_map(|(idx, row)| match row {
-                    RowEntry::Clip(s) if s.id == intent.version.id => Some((idx, s.clone())),
+                    RowEntry::Clip(s) if s.id == intent.version.id => Some((idx, s.as_ref())),
                     _ => None,
                 })
         else {
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::ItemMissingFromCurrentView,
-            };
+            return Err(cbx_domain::ActivationCancelReason::ItemMissingFromCurrentView);
         };
-        if !intent.version.matches_summary(&summary) {
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::ItemVersionMismatch,
-            };
+        if !intent.version.matches_summary(summary) {
+            return Err(cbx_domain::ActivationCancelReason::ItemVersionMismatch);
         }
         let history = self.ports.query();
         let (live_ds, _live_vault, live_priv) = history.live_epochs();
@@ -325,21 +306,75 @@ impl HistoryPanel {
                 clip_id = summary.id.0,
                 "blocked clip activation because item or epoch was revoked"
             );
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::AuthorizationRevoked,
-            };
+            return Err(cbx_domain::ActivationCancelReason::AuthorizationRevoked);
         }
-        if !copy_only
+        if require_foreground
             && intent.precondition.expected_foreground.is_some()
             && self.ports.capture().current_foreground_target()
                 != intent.precondition.expected_foreground
         {
-            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
-                reason: cbx_domain::ActivationCancelReason::ForegroundTargetChanged,
-            };
+            return Err(cbx_domain::ActivationCancelReason::ForegroundTargetChanged);
         }
 
-        self.select_index(cur_idx, cx);
+        Ok((cur_idx, summary))
+    }
+
+    pub(super) fn copy_checked_ocr(
+        &mut self,
+        intent: crate::CapturedClipIntent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_search(cx);
+        let Ok((_, summary)) = self.validate_clip_intent(&intent, false) else {
+            return;
+        };
+        let ocr_text = summary.ocr_text.trim().to_owned();
+        if ocr_text.is_empty() {
+            return;
+        }
+        let outcome = self.ports.paste().execute_checked_activation(
+            cbx_domain::CheckedActivationKind::ClipOcrText {
+                version: intent.version,
+                ocr_text,
+                copy_only: true,
+            },
+            intent.precondition,
+        );
+        match outcome {
+            cbx_domain::ActivationOutcome::Executed { .. } => {
+                self.record_copied_feedback("ocr".to_owned(), cx);
+            }
+            cbx_domain::ActivationOutcome::CancelledBeforeWrite { .. } => {}
+            cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
+                tracing::warn!(error = %error, "copy OCR text failed");
+                self.show_toast(
+                    cbx_config::t!("preview.copy_failed_toast", error = error).into_owned(),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Unified activation pipeline for mouse clicks, drag-fallback clicks, keyboard Enter,
+    /// numeric shortcuts, context-menu paste/copy, and OCR text activation.
+    ///
+    /// Rejects stale query generations, missing rows, persisted version mismatches (including
+    /// cross-dataset ID reuse), revoked authorization epochs, and foreground target changes
+    /// before performing any external write, usage commit, or dismissal.
+    pub(crate) fn activate_captured_clip_intent(
+        &mut self,
+        intent: crate::CapturedClipIntent,
+        shift: bool,
+        explicit_plain: Option<bool>,
+        copy_only: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> cbx_domain::ActivationOutcome {
+        self.flush_pending_search(cx);
+        let (cur_idx, summary) = match self.validate_clip_intent(&intent, !copy_only) {
+            Ok(row) => row,
+            Err(reason) => return cbx_domain::ActivationOutcome::CancelledBeforeWrite { reason },
+        };
+        let clip_id = summary.id;
 
         let kind = if shift
             && explicit_plain.is_none()
@@ -361,6 +396,7 @@ impl HistoryPanel {
             }
         };
 
+        self.select_index(cur_idx, cx);
         let outcome = self
             .ports
             .paste()
@@ -383,14 +419,14 @@ impl HistoryPanel {
             }
             cbx_domain::ActivationOutcome::CancelledBeforeWrite { reason } => {
                 tracing::debug!(
-                    clip_id = summary.id.0,
+                    clip_id = clip_id.0,
                     ?reason,
                     "clip activation cancelled before external write"
                 );
             }
             cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
                 tracing::warn!(
-                    clip_id = summary.id.0,
+                    clip_id = clip_id.0,
                     error = %error,
                     "checked clip activation failed before commit"
                 );
@@ -545,10 +581,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         match action {
-            ContextMenuAction::ClipPaste { id, plain } => {
-                let Some(intent) = self.capture_clip_intent_for_id(id) else {
-                    return;
-                };
+            ContextMenuAction::ClipPaste { intent, plain } => {
                 let _ = self.activate_captured_clip_intent(
                     intent,
                     false,
@@ -557,19 +590,15 @@ impl HistoryPanel {
                     cx,
                 );
             }
-            ContextMenuAction::ClipCopyOnly(id) => {
-                let Some(intent) = self.capture_clip_intent_for_id(id) else {
-                    return;
-                };
+            ContextMenuAction::ClipCopyOnly(intent) => {
                 let _ = self.activate_captured_clip_intent(intent, false, Some(false), true, cx);
             }
-            ContextMenuAction::ClipCopyFilePaths(id) => {
-                self.copy_file_paths_for_clip(id, cx);
+            ContextMenuAction::ClipCopyFilePaths(intent) => {
+                self.copy_file_paths_for_clip(intent, cx);
             }
             ContextMenuAction::OpenTextCleanSubmenu => {
                 if !self.is_slim {
-                    self.close_transient_overlays_for_open();
-                    self.text_clean_popover_open = true;
+                    self.open_text_clean_session();
                     cx.notify();
                 }
             }
@@ -595,20 +624,7 @@ impl HistoryPanel {
             ContextMenuAction::ClipMovePinned { id, direction } => {
                 self.move_pinned_and_follow(id, direction, cx);
             }
-            ContextMenuAction::ClipCopyOcr(ocr_text) => {
-                let payload = ClipboardPayload::Text { plain: ocr_text };
-                match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
-                    Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "copy OCR text to clipboard failed");
-                        self.show_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                    }
-                }
-            }
+            ContextMenuAction::ClipCopyOcr(intent) => self.copy_checked_ocr(intent, cx),
             ContextMenuAction::ClipEditAlias => {
                 self.begin_alias_edit(window, cx);
             }
@@ -797,7 +813,7 @@ impl HistoryPanel {
                 return true;
             }
             super::ActiveOverlay::TextCleanPopover => {
-                self.text_clean_popover_open = false;
+                self.text_clean_session = None;
                 self.text_clean_hovered_kind = None;
                 self.sync_focus_stack();
                 cx.notify();

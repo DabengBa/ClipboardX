@@ -1068,13 +1068,26 @@ impl HistoryPanel {
         }
     }
 
-    pub(super) fn copy_file_paths_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        let Ok(item) = self.ports.query().load_cold_clip(id) else {
+    pub(super) fn copy_file_paths_for_clip(
+        &mut self,
+        intent: crate::CapturedClipIntent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.flush_pending_search(cx);
+        if self.validate_clip_intent(&intent, false).is_err() {
+            return;
+        }
+        let Ok(item) = self.ports.query().load_cold_clip(intent.version.id) else {
             return;
         };
+        if item.summary.kind != cbx_domain::ClipKind::Files
+            || !intent.version.matches_summary(&item.summary)
+        {
+            return;
+        }
         let paths = extract_file_paths_from_item(&item);
         let joined = format_file_paths_for_copy(&paths);
-        if joined.is_empty() {
+        if joined.is_empty() || self.validate_clip_intent(&intent, false).is_err() {
             return;
         }
         let payload = ClipboardPayload::Text { plain: joined };

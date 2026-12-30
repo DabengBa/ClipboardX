@@ -316,7 +316,7 @@ pub struct HistoryPanel {
     pub(crate) lan_drop: Option<LanDropModalState>,
     pub(crate) group_popover: GroupPopoverState,
     pub(crate) toolbox_popover_open: bool,
-    pub(crate) text_clean_popover_open: bool,
+    pub(crate) text_clean_session: Option<Rc<CapturedClipIntent>>,
     pub(crate) text_clean_copy_only: bool,
     pub(crate) text_clean_hovered_kind: Option<TextTransformKind>,
     pub(crate) confirm_clear_open: bool,
@@ -599,7 +599,7 @@ impl HistoryPanel {
             lan_drop: None,
             group_popover: GroupPopoverState::default(),
             toolbox_popover_open: false,
-            text_clean_popover_open: false,
+            text_clean_session: None,
             text_clean_copy_only: false,
             text_clean_hovered_kind: None,
             confirm_clear_open: false,
@@ -777,7 +777,7 @@ impl HistoryPanel {
             ActiveOverlay::ConfirmClear
         } else if self.is_toolbox_popover_open() {
             ActiveOverlay::ToolboxPopover
-        } else if self.text_clean_popover_open {
+        } else if self.text_clean_session.is_some() {
             ActiveOverlay::TextCleanPopover
         } else if self.is_group_popover_open() {
             ActiveOverlay::GroupPopover
@@ -839,10 +839,30 @@ impl HistoryPanel {
 
     /// Closes all transient popovers and any open external context menu before opening another
     /// overlay surface or switching rows, enforcing strict single-overlay mutual exclusion.
+    fn open_text_clean_session(&mut self) {
+        let Some(item) = self.selected_item.as_ref() else {
+            return;
+        };
+        let Some(intent) = self.capture_clip_intent_for_id(item.summary.id) else {
+            return;
+        };
+        if intent.version != cbx_domain::ClipVersionFingerprint::from_summary(&item.summary) {
+            return;
+        }
+        self.close_transient_overlays_for_open();
+        self.text_clean_session = Some(Rc::new(intent));
+    }
+
+    fn owns_text_clean_session(&self, session: &Rc<CapturedClipIntent>) -> bool {
+        self.text_clean_session
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, session))
+    }
+
     fn close_inline_popovers(&mut self) {
         self.close_toolbox_popover();
         self.close_group_popover();
-        self.text_clean_popover_open = false;
+        self.text_clean_session = None;
         self.text_clean_hovered_kind = None;
     }
 
@@ -863,7 +883,7 @@ impl HistoryPanel {
         let had = stopped_lan_drop
             || self.is_group_popover_open()
             || self.is_toolbox_popover_open()
-            || self.text_clean_popover_open
+            || self.text_clean_session.is_some()
             || self.confirm_clear_open
             || (clear_batch && (self.batch_manage_mode || !self.multi_selection.is_empty()))
             || self.batch_group_modal_open
@@ -871,7 +891,7 @@ impl HistoryPanel {
             || self.revealed_vault_secret.is_some();
         self.close_group_popover();
         self.close_toolbox_popover();
-        self.text_clean_popover_open = false;
+        self.text_clean_session = None;
         self.text_clean_hovered_kind = None;
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;

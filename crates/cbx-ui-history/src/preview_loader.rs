@@ -803,7 +803,7 @@ impl HistoryPanel {
             self.image_load_attempted = None;
             self.active_index = Some(clamped);
             self.close_inline_editors();
-            self.text_clean_popover_open = false;
+            self.text_clean_session = None;
             self.text_clean_hovered_kind = None;
             self.list_state.scroll_to_reveal_item(clamped);
             if self.is_slim {

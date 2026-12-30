@@ -841,9 +841,11 @@ impl HistoryPanel {
                         return;
                     }
                     let _ = weak_clean.update(cx, |panel, cx| {
-                        let will_open = !panel.text_clean_popover_open;
-                        panel.close_transient_overlays_for_open();
-                        panel.text_clean_popover_open = will_open;
+                        if panel.text_clean_session.is_some() {
+                            panel.close_inline_popovers();
+                        } else {
+                            panel.open_text_clean_session();
+                        }
                         cx.notify();
                     });
                 }

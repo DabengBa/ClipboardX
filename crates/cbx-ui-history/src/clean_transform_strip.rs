@@ -702,7 +702,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if slim_visual || !self.text_clean_popover_open {
+        if slim_visual {
             return None;
         }
         let item = self.selected_item.as_ref()?;
@@ -716,19 +716,36 @@ impl HistoryPanel {
             item.full_text.as_str()
         };
 
+        // A redraw cannot rebind a paste to another item or foreground window.
+        let session = self.text_clean_session.as_ref()?;
+        if session.version != cbx_domain::ClipVersionFingerprint::from_summary(&item.summary) {
+            return None;
+        }
+        let action_session = session.clone();
+        let mode_session = session.clone();
+        let hover_session = session.clone();
+        let dismiss_session = session.clone();
+        let outside_session = session.clone();
         let weak_act = cx.weak_entity();
         let weak_mode = cx.weak_entity();
         let weak_hover = cx.weak_entity();
         let callbacks = SharedTextCleanCallbacks {
             on_action: Rc::new(move |action, window, cx| {
                 let _ = weak_act.update(cx, |panel, cx| {
-                    panel.text_clean_popover_open = false;
+                    if !panel.owns_text_clean_session(&action_session) {
+                        return;
+                    }
+                    panel.text_clean_session = None;
                     panel.text_clean_hovered_kind = None;
+                    cx.notify();
                     panel.execute_context_menu_action(action, window, cx);
                 });
             }),
             on_toggle_copy_only: Rc::new(move |copy_only, _window, cx| {
                 let _ = weak_mode.update(cx, |panel, cx| {
+                    if !panel.owns_text_clean_session(&mode_session) {
+                        return;
+                    }
                     if panel.text_clean_copy_only != copy_only {
                         panel.text_clean_copy_only = copy_only;
                         cx.notify();
@@ -737,6 +754,9 @@ impl HistoryPanel {
             }),
             on_hover_kind: Rc::new(move |kind, _window, cx| {
                 let _ = weak_hover.update(cx, |panel, cx| {
+                    if !panel.owns_text_clean_session(&hover_session) {
+                        return;
+                    }
                     if panel.text_clean_hovered_kind != kind {
                         panel.text_clean_hovered_kind = kind;
                         cx.notify();
@@ -755,7 +775,7 @@ impl HistoryPanel {
         );
         let card = render_shared_text_clean_card(
             &SharedTextCleanProps {
-                intent: &self.capture_clip_intent_for_id(item.summary.id)?,
+                intent: session.as_ref(),
                 source_text,
                 copy_only: self.text_clean_copy_only,
                 hovered_kind: self.text_clean_hovered_kind,
@@ -772,13 +792,19 @@ impl HistoryPanel {
         Some(dismissible_popover_backdrop(
             "text-clean-popover-backdrop",
             card,
-            cx.listener(|this, _, _, cx| {
-                this.text_clean_popover_open = false;
+            cx.listener(move |this, _, _, cx| {
+                if !this.owns_text_clean_session(&dismiss_session) {
+                    return;
+                }
+                this.text_clean_session = None;
                 this.text_clean_hovered_kind = None;
                 cx.notify();
             }),
-            cx.listener(|this, _, _, cx| {
-                this.text_clean_popover_open = false;
+            cx.listener(move |this, _, _, cx| {
+                if !this.owns_text_clean_session(&outside_session) {
+                    return;
+                }
+                this.text_clean_session = None;
                 this.text_clean_hovered_kind = None;
                 cx.notify();
             }),

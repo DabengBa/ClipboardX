@@ -55,6 +55,7 @@ mod tests {
     }
 
     struct SpyPaste {
+        runtime: Rc<AppRuntime>,
         checked_calls: Arc<Mutex<Vec<(CheckedActivationKind, ActivationPrecondition)>>>,
         legacy_clip_pastes: Arc<Mutex<Vec<(ClipItemId, bool, bool)>>>,
         usage_commits: Arc<Mutex<Vec<ClipItemId>>>,
@@ -66,9 +67,9 @@ mod tests {
         }
         fn write_clipboard_with_copy_cue(
             &self,
-            _payload: &ClipboardPayload,
+            payload: &ClipboardPayload,
         ) -> Result<(), PlatformError> {
-            Ok(())
+            self.runtime.write_clipboard_with_copy_cue(payload)
         }
     }
 
@@ -244,6 +245,7 @@ mod tests {
                 app: Arc::new(Mutex::new(Some("Notes".to_owned()))),
             },
             paste: SpyPaste {
+                runtime: runtime.clone(),
                 checked_calls: Arc::clone(checked_calls),
                 legacy_clip_pastes: Arc::clone(legacy_pastes),
                 usage_commits: Arc::new(Mutex::new(Vec::new())),
@@ -1359,4 +1361,6 @@ mod tests {
         check();
         runtime.history().shutdown();
     }
+
+    mod menu;
 }
