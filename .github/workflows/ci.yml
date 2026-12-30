@@ -63,6 +63,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
 
 
+      - name: Verify macOS software rendering, surface reclamation and font detection
+        if: runner.os == 'macOS'
+        run: cargo test --locked --profile ci -p gpui-pre-apple --lib -- software_renderer color_glyph_support_is_detected_from_tables --test-threads=1
+
       - name: Verify release manifests and archive fixtures without network support
         run: cargo test -p cbx-updater --locked --no-default-features --profile ci
 

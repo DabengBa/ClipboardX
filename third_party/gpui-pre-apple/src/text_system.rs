@@ -882,10 +882,10 @@ mod tests {
         fonts
             .add_fonts(vec![
                 std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+                    "../../gpui-pre/test_fonts/lilex/Lilex-Regular.ttf"
                 )),
                 std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../gpui/test_fonts/GpuiTestColor.ttf"
+                    "../../gpui-pre/test_fonts/GpuiTestColor.ttf"
                 )),
             ])
             .unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
         let fonts = AppleTextSystem::new();
         fonts
             .add_fonts(vec![
-                include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf")
+                include_bytes!("../../gpui-pre/test_fonts/lilex/Lilex-Regular.ttf")
                     .as_slice()
                     .into(),
             ])
