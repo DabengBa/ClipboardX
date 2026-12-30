@@ -517,6 +517,37 @@ fn live_permission_is_rechecked_before_target_restore_and_after_modifier_wait() 
 }
 
 #[test]
+fn targeted_paste_cannot_fall_back_to_an_unverified_portal_send() {
+    let state = MockState::new(
+        PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
+            .with_wayland_portal_auto_paste(true),
+    );
+    let bundle = bundle_from(Arc::clone(&state));
+    let target = ForegroundWindowToken(77);
+    let entered = std::cell::Cell::new(false);
+    assert!(bundle.restore_and_paste(target).is_err());
+    assert!(bundle.verify_and_paste(target).is_err());
+    assert!(
+        bundle
+            .verify_and_paste_rapid(target, &|send| {
+                entered.set(true);
+                send()
+            })
+            .is_err()
+    );
+    assert!(!entered.get());
+    assert!(state.pastes.lock().expect("test pastes").is_empty());
+
+    bundle
+        .simulate_paste_with_shortcut(PasteShortcut::PrimaryV)
+        .expect("explicit portal paste");
+    assert_eq!(
+        *state.pastes.lock().expect("test pastes"),
+        [PasteShortcut::PrimaryV]
+    );
+}
+
+#[test]
 fn ordinary_targetless_paste_attests_clipboard_again_after_backend_preparation() {
     let state = MockState::new(
         PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)

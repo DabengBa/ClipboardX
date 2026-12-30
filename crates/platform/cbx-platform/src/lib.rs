@@ -780,12 +780,10 @@ impl PlatformBundle {
         )
     }
 
-    pub fn restore_and_paste_with_timing(
+    fn targeted_paste_capabilities(
         &self,
         target: ForegroundWindowToken,
-        timing: PasteTiming,
-        modifiers_held: impl FnMut() -> bool,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<PlatformCapabilities, PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             tracing::warn!(
@@ -798,6 +796,21 @@ impl PlatformBundle {
             return Err(auto_paste_unavailable_error(&caps));
         }
 
+        if !caps.foreground_window_capture {
+            return Err(PlatformError::window(
+                "the current desktop session cannot verify the paste target",
+            ));
+        }
+        Ok(caps)
+    }
+
+    pub fn restore_and_paste_with_timing(
+        &self,
+        target: ForegroundWindowToken,
+        timing: PasteTiming,
+        modifiers_held: impl FnMut() -> bool,
+    ) -> Result<(), PlatformError> {
+        self.targeted_paste_capabilities(target)?;
         self.window_focus.restore_foreground_window(target)?;
         self.verify_and_paste_with_timing(target, timing, modifiers_held)
     }
@@ -818,18 +831,7 @@ impl PlatformBundle {
         mut modifiers_held: impl FnMut() -> bool,
         dispatch: &OrdinaryPasteDispatch<'_>,
     ) -> Result<(), PlatformError> {
-        let caps = self.capabilities();
-        if !caps.accessibility_granted {
-            tracing::warn!(
-                target_token = target.0,
-                "OS Accessibility permission denied; aborting simulated paste"
-            );
-            return Err(PlatformError::AccessibilityPermissionDenied);
-        }
-        if !caps.auto_paste {
-            return Err(auto_paste_unavailable_error(&caps));
-        }
-
+        let caps = self.targeted_paste_capabilities(target)?;
         wait_until_own_focus_released(
             self.window_focus.as_ref(),
             &caps,
@@ -903,11 +905,7 @@ impl PlatformBundle {
         if !modifier_aware && modifiers_held() {
             return Err(modifier_conflict());
         }
-        self.send_ordinary_paste(
-            shortcut,
-            caps.foreground_window_capture.then_some(target),
-            dispatch,
-        )
+        self.send_ordinary_paste(shortcut, Some(target), dispatch)
     }
 
     /// Executes vault credential autofill using zeroizing [`VaultSecretDetail`].

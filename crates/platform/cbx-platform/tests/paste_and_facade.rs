@@ -577,11 +577,19 @@ fn restore_and_paste_handles_secure_input_grace_missing_ax_and_modifier_switch()
     wayland_caps.auto_paste = true;
     let wayland_state = SharedMockState::new(wayland_caps, []);
     let wayland_bundle = make_bundle(Arc::clone(&wayland_state));
-    assert!(
-        wayland_bundle
-            .verify_and_paste_with_timing(ForegroundWindowToken(91), fast_timing(), || false)
-            .is_ok()
-    );
+    assert!(matches!(
+        wayland_bundle.verify_and_paste_with_timing(
+            ForegroundWindowToken(91),
+            fast_timing(),
+            || false
+        ),
+        Err(PlatformError::Window(_))
+    ));
+    assert_eq!(wayland_state.paste_calls.load(Ordering::Acquire), 0);
+    wayland_bundle
+        .simulate_paste_with_shortcut(PasteShortcut::PrimaryV)
+        .expect("explicit portal paste");
+    assert_eq!(wayland_state.paste_calls.load(Ordering::Acquire), 1);
     assert_eq!(wayland_bundle.read_clipboard_batch_snapshot(), Ok(None));
     let batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
         plain: "ok".to_owned(),
