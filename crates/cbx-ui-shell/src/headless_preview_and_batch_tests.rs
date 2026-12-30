@@ -22,9 +22,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("slim_topbar_img_zoom_credits");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime
         .config()
@@ -55,9 +53,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
@@ -191,9 +187,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
 fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("dual_batch_manage_isolation");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
@@ -234,9 +228,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -287,9 +279,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
 fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("slim_group_popover");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
@@ -318,9 +308,7 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
@@ -462,9 +450,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("batch_tag_input_preservation");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
     });
@@ -497,9 +483,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 

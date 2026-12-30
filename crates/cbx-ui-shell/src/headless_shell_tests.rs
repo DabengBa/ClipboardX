@@ -53,20 +53,15 @@ fn counterexample_first_cli_toggle_after_minimized_start_expands_parked_capsule(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("shell_f1_first_toggle");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
         c.portable.smooth_collapse_animation = false;
         // The host desktop's real foreground app must not hide the capsule mid-test.
         c.portable.hide_capsule_in_fullscreen = false;
     });
-    if effective_blur_behavior(&runtime.config().snapshot_config())
-        != WindowBlurBehavior::DockRightCapsule
-    {
-        return;
-    }
+    let docked = effective_blur_behavior(&runtime.config().snapshot_config())
+        == WindowBlurBehavior::DockRightCapsule;
     cx.update(gpui_kit::init);
 
     let ctrl = cx.update(|cx| ShellController::build(Rc::clone(&runtime), cx));
@@ -74,11 +69,15 @@ fn counterexample_first_cli_toggle_after_minimized_start_expands_parked_capsule(
     cx.run_until_parked();
     settle(&ctrl, cx, 1_500);
     let parked = main_window_state(&ctrl, cx);
-    assert_eq!(
-        parked.map(|(stage, _)| stage),
-        Some(FloatingStage::MiniCapsuleIdle),
-        "a minimized start must park the capsule"
-    );
+    if docked {
+        assert_eq!(
+            parked.map(|(stage, _)| stage),
+            Some(FloatingStage::MiniCapsuleIdle),
+            "a minimized start must park the capsule"
+        );
+    } else {
+        assert_eq!(parked, None, "auto-hide must not allocate a startup window");
+    }
     let leaked_token = cx.update(|cx| {
         ctrl.borrow()
             .active_window
@@ -108,7 +107,7 @@ fn counterexample_first_cli_toggle_after_minimized_start_expands_parked_capsule(
     assert_eq!(
         main_window_state(&ctrl, cx),
         Some((FloatingStage::FullPanel, false)),
-        "the first CLI toggle must expand the parked capsule into the visible full panel"
+        "the first CLI toggle must expose the full panel"
     );
 }
 
@@ -125,9 +124,7 @@ fn counterexample_summon_type_esc_and_safe_empty_under_2s_writer_latch(cx: &mut 
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("summon_under_2s_writer_latch");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
@@ -146,9 +143,7 @@ fn counterexample_summon_type_esc_and_safe_empty_under_2s_writer_latch(cx: &mut 
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
 
@@ -252,7 +247,7 @@ fn counterexample_summon_type_esc_and_safe_empty_under_2s_writer_latch(cx: &mut 
 fn minimized_start_keeps_workspace_unmounted_until_explicit_summon(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("minimized_capsule_workspace");
-    let runtime = build_test_runtime(&dir).expect("isolated capsule runtime");
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|config| {
         config.portable.blur_behavior = cbx_domain::WindowBlurBehavior::DockRightCapsule;
     });
@@ -320,7 +315,7 @@ fn counterexample_main_exit_rechecks_preview_without_a_final_mouse_move(cx: &mut
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("main_exit_preview");
-    let runtime = build_test_runtime(&dir).expect("isolated runtime");
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|cfg| {
         cfg.window.is_compact_mode = true;
         cfg.portable.smooth_collapse_animation = false;
@@ -392,7 +387,7 @@ fn startup_confirmation_waits_for_workspace_and_never_confirms_failed_open(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("initial_surface_receipt");
-    let runtime = build_test_runtime(&dir).expect("isolated runtime");
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime
         .config()
         .update_config(|c| c.portable.blur_behavior = WindowBlurBehavior::AutoHide);

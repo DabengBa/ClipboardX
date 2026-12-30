@@ -240,9 +240,12 @@ mod tests {
     }
 
     fn flush_search_on_main_window(ctrl: &Rc<RefCell<ShellController>>, cx: &mut TestAppContext) {
-        let Some((_, view)) = ctrl.borrow().active_window.as_ref().cloned() else {
-            return;
-        };
+        let (_, view) = ctrl
+            .borrow()
+            .active_window
+            .as_ref()
+            .cloned()
+            .expect("active search window");
         cx.update(|cx| {
             let history = view.read(cx).test_history();
             history.update(cx, |h, cx| {

@@ -11,9 +11,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("image_thumb_vs_full_tier");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
@@ -63,9 +61,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.simulate_scale_factor_change(1.0);
     vcx.run_until_parked();
@@ -189,9 +185,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("issue65_hover_zoom_memory");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.window.is_compact_mode = true;
@@ -310,9 +304,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         *capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(popup) = view_slot.borrow_mut().take() else {
-        return;
-    };
+    let popup = view_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
@@ -494,9 +486,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("transient_full_blob_fallback");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
@@ -567,9 +557,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.simulate_scale_factor_change(1.0);
     vcx.run_until_parked();
@@ -654,9 +642,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("file_image_preview");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime
         .config()
         .update_config(|c| c.portable.smooth_collapse_animation = false);
@@ -691,9 +677,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.simulate_scale_factor_change(1.0);
@@ -781,9 +765,7 @@ fn counterexample_large_local_file_image_refines_to_fit_tier_and_cancels_on_fast
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("file_image_fit_tier_debounce");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime
         .config()
         .update_config(|c| c.portable.smooth_collapse_animation = false);
@@ -842,9 +824,7 @@ fn counterexample_large_local_file_image_refines_to_fit_tier_and_cancels_on_fast
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.simulate_scale_factor_change(2.0);

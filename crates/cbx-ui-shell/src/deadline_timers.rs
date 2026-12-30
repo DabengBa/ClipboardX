@@ -344,9 +344,7 @@ mod tests {
 
         let _serial = acquire_headless_ui_test_lock();
         let dir = IsolatedTestDir::new("deep_idle_modal_resume");
-        let Some(runtime) = build_test_runtime(&dir) else {
-            return;
-        };
+        let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
         runtime.config().update_config(|config| {
             config.portable.blur_behavior = WindowBlurBehavior::AutoHide;
             config.portable.show_tray_icon = false;
@@ -708,9 +706,7 @@ mod tests {
 
         let _serial = acquire_headless_ui_test_lock();
         let dir = IsolatedTestDir::new("quiet_standby_zero_periodic_scans");
-        let Some(runtime) = build_test_runtime(&dir) else {
-            return;
-        };
+        let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
         runtime.config().update_config(|c| {
             c.portable.blur_behavior = WindowBlurBehavior::AutoHide;
             c.portable.show_tray_icon = false;

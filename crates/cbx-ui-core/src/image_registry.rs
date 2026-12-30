@@ -1056,9 +1056,8 @@ mod tests {
     #[test]
     fn file_image_follows_preview_load_tiers_and_shares_cache_budgets() {
         let dir = cbx_host::test_support::IsolatedTestDir::new("file_image_tier_cache");
-        let Some(runtime) = cbx_host::test_support::build_test_runtime(&dir) else {
-            return;
-        };
+        let runtime =
+            cbx_host::test_support::build_test_runtime(&dir).expect("bootstrap isolated runtime");
         let images = ImageRegistry::new(runtime.history(), runtime.desktop());
 
         let large_path = dir.path().join("wide-shot.png");
@@ -1149,9 +1148,8 @@ mod tests {
     #[test]
     fn counterexample_file_image_revalidates_format_and_dimensions_after_probe_toctou() {
         let dir = cbx_host::test_support::IsolatedTestDir::new("file_image_toctou");
-        let Some(runtime) = cbx_host::test_support::build_test_runtime(&dir) else {
-            return;
-        };
+        let runtime =
+            cbx_host::test_support::build_test_runtime(&dir).expect("bootstrap isolated runtime");
         let images = ImageRegistry::new(runtime.history(), runtime.desktop());
 
         let target_path = dir.path().join("mutable-shot.png");

@@ -22,9 +22,7 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("release_notes_markdown");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
@@ -68,9 +66,7 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
         *ws_capture.borrow_mut() = Some(view.clone());
         cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -128,9 +124,7 @@ fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("window_sticker_popup_monitor");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -142,9 +136,7 @@ fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
         *ws_capture.borrow_mut() = Some(view.clone());
         cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {

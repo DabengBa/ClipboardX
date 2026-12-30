@@ -177,6 +177,12 @@ pub fn cleanup_dangling_active_link(installed: &Path) {
     let Ok(link) = active_link(installed) else {
         return;
     };
+    if !matches!(read_active_reference(&link), Ok(Some(_))) {
+        return;
+    }
+    let Ok(_reference) = lock_reference(&link) else {
+        return;
+    };
     let Ok(Some(target)) = read_active_reference(&link) else {
         return;
     };
@@ -197,11 +203,32 @@ pub fn cleanup_dangling_active_link(installed: &Path) {
     }
 }
 
+// Keep a stable lock inode across atomic replacements of the active reference.
+// Each stage also has its own lifetime lock, which cannot serialize sibling stages.
+fn lock_reference(active: &Path) -> Result<InstallerLock, UpdaterError> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(active.with_extension("lock"))
+        .map_err(install_error)?;
+    file.try_lock().map_err(install_error)?;
+    Ok(InstallerLock(file))
+}
+
 /// Publishes the stage the installed app must consult before opening its database.
 pub fn activate_stage(installed: &Path, staged: &Path) -> Result<InstallerLock, UpdaterError> {
+    let active = active_link(installed)?;
+    let _reference = lock_reference(&active)?;
     validate_stage_path(installed, staged)?;
     if startup_state(staged)? != StartupState::Reserved {
         return Err(install_error("ClipboardX update stage is not reserved"));
+    }
+    if let Some(current) = active_staged_bundle(installed)?
+        && installer_is_running(&current)?
+    {
+        return Err(install_error("another ClipboardX update is already active"));
     }
     let directory = stage_directory(staged)?;
     let lock = open_installer_lock(directory).map_err(install_error)?;
@@ -211,7 +238,6 @@ pub fn activate_stage(installed: &Path, staged: &Path) -> Result<InstallerLock, 
         .file_name()
         .ok_or_else(|| install_error("missing update stage name"))?;
     let temporary = directory.join("activation-link");
-    let active = active_link(installed)?;
     write_active_reference(name, &temporary, &active)?;
     Ok(guard)
 }
@@ -234,9 +260,26 @@ pub fn active_staged_bundle(installed: &Path) -> Result<Option<PathBuf>, Updater
     Ok(Some(staged))
 }
 
-/// Clears the transaction reference after restoring or finalizing the application.
-pub fn deactivate_stage(installed: &Path) -> Result<(), UpdaterError> {
-    match fs::remove_file(active_link(installed)?) {
+/// Clear only the transaction that owns this reference.
+pub fn deactivate_stage(installed: &Path, staged: &Path) -> Result<(), UpdaterError> {
+    validate_stage_path(installed, staged)?;
+    let active = active_link(installed)?;
+    let _reference = lock_reference(&active)?;
+    clear_owned_reference(&active, staged)
+}
+
+fn clear_owned_reference(active: &Path, staged: &Path) -> Result<(), UpdaterError> {
+    let name = stage_directory(staged)?
+        .file_name()
+        .ok_or_else(|| install_error("missing update stage name"))?;
+    if read_active_reference(active)
+        .map_err(install_error)?
+        .as_deref()
+        != Some(Path::new(name))
+    {
+        return Ok(());
+    }
+    match fs::remove_file(active) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(install_error(err)),
@@ -290,9 +333,13 @@ pub fn remove_claimed_stage(installed: &Path, staged: &Path) -> Result<(), Updat
             "previous application bundle identifier does not match",
         ));
     }
+    let active = active_link(installed)?;
+    let _reference = lock_reference(&active)?;
+    if installer_is_running(staged)? {
+        return Err(install_error("cannot remove a running ClipboardX update"));
+    }
     fs::remove_dir_all(stage_directory(staged)?).map_err(install_error)?;
-    let _ = deactivate_stage(installed);
-    Ok(())
+    clear_owned_reference(&active, staged)
 }
 
 fn write_active_reference(
@@ -502,18 +549,13 @@ mod tests {
 
     #[test]
     fn reclaims_unclaimed_and_ready_stages_on_drop_and_next_startup() {
-        let Some((root, installed)) = build_stage_fixture() else {
-            return;
-        };
+        let (root, installed) = build_stage_fixture().expect("create bundle fixture");
         let exe = installed.join("Contents").join("MacOS").join("ClipboardX");
         let zip = root.join("release.zip");
 
-        let Ok(staged_drop) =
+        let staged_drop =
             stage_bundle_with_verifier(&zip, &exe, "2.0.0", |_, s, v| verify_bundle_metadata(s, v))
-        else {
-            let _ = fs::remove_dir_all(&root);
-            return;
-        };
+                .expect("stage bundle");
         let drop_path = staged_drop.path().to_path_buf();
         let clone_arc = Arc::clone(&staged_drop);
         drop(staged_drop);
@@ -521,23 +563,17 @@ mod tests {
         drop(clone_arc);
         assert!(!drop_path.exists());
 
-        let Ok(abandoned) =
+        let abandoned =
             stage_bundle_with_verifier(&zip, &exe, "2.0.0", |_, s, v| verify_bundle_metadata(s, v))
-        else {
-            let _ = fs::remove_dir_all(&root);
-            return;
-        };
+                .expect("stage bundle");
         assert!(claim_stage(abandoned.path()).is_ok());
         let orphan = abandoned.path().to_path_buf();
         drop(abandoned);
         assert!(unclaim_stage(&orphan).is_ok());
 
-        let Ok(claimed) =
+        let claimed =
             stage_bundle_with_verifier(&zip, &exe, "2.0.0", |_, s, v| verify_bundle_metadata(s, v))
-        else {
-            let _ = fs::remove_dir_all(&root);
-            return;
-        };
+                .expect("stage bundle");
         assert!(claim_stage(claimed.path()).is_ok());
         let installer_lock = activate_stage(&installed, claimed.path());
         assert!(installer_lock.is_ok());

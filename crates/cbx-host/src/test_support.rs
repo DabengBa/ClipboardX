@@ -41,7 +41,10 @@ impl IsolatedTestDir {
             "cbx_headless_ui_{prefix}_{}_{nanos}_{seq}",
             std::process::id()
         ));
-        let _ = fs::create_dir_all(&path);
+        assert!(
+            fs::create_dir(&path).is_ok(),
+            "create unique isolated test directory"
+        );
         Self(path)
     }
 
@@ -58,14 +61,10 @@ impl Drop for IsolatedTestDir {
 }
 
 /// Boots an isolated encrypted headless runtime inside `dir`.
-pub fn build_test_runtime(dir: &IsolatedTestDir) -> Option<Rc<AppRuntime>> {
-    let res = AppRuntime::new_for_headless_ui_test(dir.path());
-    assert!(
-        res.is_ok(),
-        "failed to bootstrap isolated headless UI test runtime: {:?}",
-        res.err()
-    );
-    res.ok()
+pub fn build_test_runtime(
+    dir: &IsolatedTestDir,
+) -> Result<Rc<AppRuntime>, cbx_domain::ClipboardXError> {
+    AppRuntime::new_for_headless_ui_test(dir.path())
 }
 
 /// Ingests a deterministic text clip into `rt` for test fixtures.

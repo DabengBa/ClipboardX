@@ -328,9 +328,8 @@ fn fake_pin_sticker_and_context_menu_ports_render_without_runtime(cx: &mut TestA
 #[test]
 fn production_host_projects_all_six_narrow_capabilities_accurately() {
     let dir = cbx_host::test_support::IsolatedTestDir::new("narrow-cap-prod");
-    let Some(runtime) = cbx_host::test_support::build_test_runtime(&dir) else {
-        panic!("expected isolated test runtime");
-    };
+    let runtime =
+        cbx_host::test_support::build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let host = cbx_client::Host::new(Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>);
 
     let query = host.query_capability();

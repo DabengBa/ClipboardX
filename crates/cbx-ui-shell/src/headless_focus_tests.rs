@@ -28,9 +28,7 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("search_focus_and_slim_ctx_anchor");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
@@ -53,9 +51,7 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -214,9 +210,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("fullscreen_screenshot_capsule_restore");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
@@ -240,9 +234,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
@@ -304,9 +296,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
 fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("history_no_resync_theme");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let sentinel = gpui_kit::Hsla {
         h: 0.33,
         s: 0.77,
@@ -343,9 +333,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("ctrl_t_p_s_chord_alignment");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let is_cmd = runtime.shell().capabilities().primary_modifier_is_command;
     let (chord_c, chord_t, chord_p, chord_s, badge_c, badge_t, badge_p, badge_s) = if is_cmd {
         ("cmd-c", "cmd-t", "cmd-p", "cmd-s", "⌘C", "⌘T", "⌘P", "⌘S")
@@ -388,17 +376,13 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
         *panel_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(history) = panel_slot.borrow_mut().take() else {
-        return;
-    };
+    let history = panel_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
     let first_clip = vcx.read(|cx| history.read(cx).test_first_clip_summary());
     assert!(first_clip.is_some());
-    let Some(clip) = first_clip else {
-        return;
-    };
+    let clip = first_clip.expect("required test data");
 
     // 1. Verify context menu shortcut badges and 4-tile quick organize strip in the unified menu.
     let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
@@ -487,9 +471,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("dual_to_slim_immediate_capsule_reexpand");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.remember_compact_mode = true;
@@ -508,9 +490,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -565,9 +545,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("brand_pin_slot_headless");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.blur_behavior = cbx_domain::WindowBlurBehavior::DockRightCapsule;
@@ -584,9 +562,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
@@ -708,9 +684,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("passive_batch_clear_624");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
@@ -756,9 +730,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -845,9 +817,7 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("tab_filter_cycling_and_cheatsheet");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
@@ -867,9 +837,7 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
     vcx.update(|window, cx| {
@@ -1075,9 +1043,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("cmd_ctrl_enter_copy_and_dismiss");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let is_cmd = runtime.shell().capabilities().primary_modifier_is_command;
     let (chord_copy_only, chord_copy_dismiss, chord_edit) = if is_cmd {
         ("cmd-c", "cmd-enter", "cmd-e")
@@ -1128,9 +1094,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
         *panel_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(history) = panel_slot.borrow_mut().take() else {
-        return;
-    };
+    let history = panel_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
 
@@ -1240,9 +1204,7 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("topbar_hover_tooltips");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -1256,9 +1218,7 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -1329,9 +1289,7 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("direct_type_to_search_and_vault_copy");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
@@ -1372,9 +1330,7 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());

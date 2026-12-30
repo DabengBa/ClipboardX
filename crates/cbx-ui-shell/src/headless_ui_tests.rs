@@ -71,17 +71,12 @@ fn open_tray_menu_for_test(
 fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("tray");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let received: Rc<RefCell<Vec<TrayMenuCommand>>> = Rc::new(RefCell::new(Vec::new()));
 
     // 1. Verify layout bounds and clicking "Ignore next copy" dispatches command and closes window.
-    let Some((mut vcx, handle)) =
-        open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
-    else {
-        return;
-    };
+    let (mut vcx, handle) = open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
+        .expect("open test tray menu");
     let card_bounds = vcx.debug_bounds("tray-menu-card");
     assert!(card_bounds.is_some(), "missing tray-menu-card bounds");
     for selector in [
@@ -133,11 +128,8 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
 
     // 2. Verify clicking "Pause" dispatches `TogglePause`.
     received.borrow_mut().clear();
-    let Some((mut vcx, _handle)) =
-        open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
-    else {
-        return;
-    };
+    let (mut vcx, _handle) = open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
+        .expect("open test tray menu");
     if let Some(pause_bounds) = vcx.debug_bounds("tray-item-pause") {
         vcx.simulate_mouse_down(pause_bounds.center(), MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
@@ -148,11 +140,8 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     );
 
     // 3. Verify clicking inside the card header does NOT dismiss, while pressing Escape DOES dismiss.
-    let Some((mut vcx, handle)) =
-        open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
-    else {
-        return;
-    };
+    let (mut vcx, handle) = open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
+        .expect("open test tray menu");
     if let Some(card_bounds) = vcx.debug_bounds("tray-menu-card") {
         let header_pt = point(
             card_bounds.origin.x + px(16.0),
@@ -176,11 +165,9 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     // 4. On platforms with an outer transparent shadow margin (Windows), clicking the shadow edge
     //    outside the visible card must immediately dismiss the menu.
     if window_shadow_margin() >= 8.0 {
-        let Some((mut vcx, handle)) =
+        let (mut vcx, handle) =
             open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
-        else {
-            return;
-        };
+                .expect("open test tray menu");
         let outer_shadow_pt = point(px(4.0), px(4.0));
         vcx.simulate_mouse_down(outer_shadow_pt, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
@@ -198,11 +185,9 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
             cfg.portable.ui_scale_percent = 140;
             cfg.portable.toggle_hotkey = "Ctrl+Shift+V".to_owned();
         });
-        let Some((mut vcx, handle)) =
+        let (mut vcx, handle) =
             open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
-        else {
-            return;
-        };
+                .expect("open test tray menu");
         let (expected_w, expected_h) = tray_menu_scaled_size(1.4);
         let card = vcx.debug_bounds("tray-menu-card");
         assert!(card.is_some(), "missing scaled tray-menu-card bounds");
@@ -252,9 +237,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
 fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("workspace");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     ingest_text(
         &runtime,
         "ClipboardX 无头 UI 测试文本",
@@ -284,9 +267,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
         ws_entity.is_some(),
         "workspace window and entity should be initialized"
     );
-    let Some(workspace) = ws_entity else {
-        return;
-    };
+    let workspace = ws_entity.expect("initialize test fixture: workspace");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {
@@ -392,9 +373,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
 fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("vault");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let pass = Zeroizing::new("StrongVaultPass!2026".to_owned());
 
     let init_res = runtime
@@ -436,9 +415,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
         ws_entity.is_some(),
         "vault workspace window should initialize"
     );
-    let Some(workspace) = ws_entity else {
-        return;
-    };
+    let workspace = ws_entity.expect("initialize test fixture: workspace");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -489,9 +466,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
 fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("undo");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     ingest_text(&runtime, "first-clip", "Editor", 1_700_000_010_000);
     ingest_text(&runtime, "second-clip", "Editor", 1_700_000_020_000);
 
@@ -510,9 +485,7 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
         ws_entity.is_some(),
         "undo workspace window should initialize"
     );
-    let Some(workspace) = ws_entity else {
-        return;
-    };
+    let workspace = ws_entity.expect("initialize test fixture: workspace");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {
@@ -626,9 +599,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
 ) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("derived_and_general");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
 
     // Ingest a >8 KiB rich-text + native-format clip to verify full-payload loading and lossless restore.
     let long_plain = format!("HEADER-{}-TAIL", "x".repeat(12_000));
@@ -653,9 +624,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         matches!(ingest_res, Ok(Some(_))),
         "expected rich multi-format clip ingestion to succeed: {ingest_res:?}"
     );
-    let Ok(Some(clip_id)) = ingest_res else {
-        return;
-    };
+    let clip_id = ingest_res.expect("ingest rich clip").expect("rich clip id");
 
     // Ensure dual-pane mode so the right-hand preview/editor surface is rendered.
     runtime.config().set_compact_mode(false);
@@ -670,9 +639,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {
@@ -1140,9 +1107,7 @@ fn verify_hotkey_and_mouse_trigger_settings(
 fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("sequential_queue_and_rules");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
@@ -1168,9 +1133,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {
@@ -1216,9 +1179,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
 fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("word_explode_color_tags_eviction");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime
         .config()
@@ -1264,9 +1225,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
@@ -1439,9 +1398,7 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
 ) {
     let _serial = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("quick_paste_settings_ui");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     assert_eq!(
         runtime
             .config()
@@ -1461,9 +1418,7 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     vcx.update(|window, cx| {

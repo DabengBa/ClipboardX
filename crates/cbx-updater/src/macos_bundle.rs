@@ -206,7 +206,7 @@ pub fn handoff(
         thread::sleep(Duration::from_millis(25));
     };
     crate::fault_log::terminate_child(&mut child, "macOS helper reservation failure");
-    discard_failed_stage(&installed, staged);
+    cleanup_claimed_stage(&installed, staged);
     Err(failure)
 }
 
@@ -342,7 +342,7 @@ pub(crate) fn install_and_launch_with<T>(
     let installer = activate_stage(installed, staged)?;
     let Some(guard) = wait_for_instance_lock(&mut acquire_lock, INSTANCE_LOCK_TIMEOUT) else {
         drop(installer);
-        discard_failed_stage(installed, staged);
+        cleanup_claimed_stage(installed, staged);
         return Err(install_error("ClipboardX did not quit before the update timeout").into());
     };
     let replace = validate_stage_path(installed, staged)
@@ -354,7 +354,7 @@ pub(crate) fn install_and_launch_with<T>(
         });
     if let Err(err) = replace {
         drop(installer);
-        discard_failed_stage(installed, staged);
+        cleanup_claimed_stage(installed, staged);
         drop(guard);
         relaunch_after_failure(installed, &launch);
         return Err(err.into());
@@ -403,18 +403,6 @@ fn release_claim(staged: &Path) {
     }
 }
 
-fn discard_failed_stage(installed: &Path, staged: &Path) {
-    if let Err(err) = remove_claimed_stage(installed, staged) {
-        tracing::warn!(error = %err, "could not remove failed ClipboardX update stage");
-        if active_staged_bundle(installed).is_ok_and(|active| active.as_deref() == Some(staged))
-            && let Err(err) = deactivate_stage(installed)
-        {
-            tracing::warn!(error = %err, "could not clear failed ClipboardX update reference");
-        }
-        release_claim(staged);
-    }
-}
-
 fn restore_bundle(
     system: &dyn SystemBackend,
     installed: &Path,
@@ -431,7 +419,7 @@ fn restore_bundle(
                 previous,
             )
         })?;
-    if let Err(err) = deactivate_stage(installed) {
+    if let Err(err) = deactivate_stage(installed, previous) {
         tracing::warn!(error = %err, "could not clear the restored ClipboardX update reference");
     }
     Ok(())
@@ -595,7 +583,7 @@ mod tests {
     }
 
     impl CrossPlatformFixture {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -604,12 +592,14 @@ mod tests {
             let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
             let root = std::env::temp_dir()
                 .join(format!("cbx-macos-tx-{}-{stamp}-{id}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).ok()?;
+
+            fs::create_dir(&root).expect("create unique bundle fixture");
             let installed = root.join("Renamed ClipboardX.app");
-            write_mock_bundle(&installed, "1.0.0").ok()?;
-            write_bundle_zip(&root.join("release.zip"), "2.0.0").ok()?;
-            Some(Self { root, installed })
+            let fixture = Self { root, installed };
+            write_mock_bundle(&fixture.installed, "1.0.0").expect("write installed application");
+            write_bundle_zip(&fixture.root.join("release.zip"), "2.0.0")
+                .expect("write update archive");
+            fixture
         }
 
         fn executable(&self) -> PathBuf {
@@ -619,14 +609,14 @@ mod tests {
                 .join("ClipboardX")
         }
 
-        fn stage(&self) -> Option<Arc<StagedBundle>> {
+        fn stage(&self) -> Arc<StagedBundle> {
             stage_bundle_with_verifier(
                 &self.root.join("release.zip"),
                 &self.executable(),
                 "2.0.0",
                 |_, staged, ver| verify_bundle_metadata(staged, ver),
             )
-            .ok()
+            .expect("stage and verify update archive")
         }
 
         fn lock(&self) -> Option<crate::lifecycle::UpdateSessionLock> {
@@ -764,17 +754,58 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_installer_cannot_replace_a_live_handoff() {
+        let fixture = CrossPlatformFixture::new();
+        let first = fixture.stage();
+        let second = fixture.stage();
+        claim_stage(first.path()).expect("reserve first update");
+        claim_stage(second.path()).expect("reserve second update");
+        let _owner =
+            activate_stage(&fixture.installed, first.path()).expect("activate first update");
+        assert!(activate_stage(&fixture.installed, second.path()).is_err());
+        assert!(remove_claimed_stage(&fixture.installed, first.path()).is_err());
+        cleanup_claimed_stage(&fixture.installed, first.path());
+        assert_eq!(
+            startup_state(first.path()).expect("reserved stage"),
+            StartupState::Reserved
+        );
+        assert!(first.path().exists());
+        cleanup_claimed_stage(&fixture.installed, second.path());
+        assert_eq!(
+            active_staged_bundle(&fixture.installed)
+                .expect("active update")
+                .as_deref(),
+            Some(first.path())
+        );
+        assert!(!second.path().exists());
+    }
+
+    #[test]
+    fn stale_installer_cleanup_preserves_the_new_handoff() {
+        let fixture = CrossPlatformFixture::new();
+        let first = fixture.stage();
+        let second = fixture.stage();
+        claim_stage(first.path()).expect("reserve first update");
+        claim_stage(second.path()).expect("reserve second update");
+        drop(activate_stage(&fixture.installed, first.path()).expect("activate first update"));
+        let _owner =
+            activate_stage(&fixture.installed, second.path()).expect("replace inactive owner");
+        remove_claimed_stage(&fixture.installed, first.path()).expect("discard old update");
+        assert_eq!(
+            active_staged_bundle(&fixture.installed)
+                .expect("active update")
+                .as_deref(),
+            Some(second.path())
+        );
+        assert!(!first.path().exists());
+    }
+
+    #[test]
     fn installs_bundle_atomically_after_old_instance_releases_lock() {
-        let Some(fixture) = CrossPlatformFixture::new() else {
-            return;
-        };
-        let Some(staged) = fixture.stage() else {
-            return;
-        };
+        let fixture = CrossPlatformFixture::new();
+        let staged = fixture.stage();
         assert!(claim_stage(staged.path()).is_ok());
-        let Some(old) = fixture.lock() else {
-            return;
-        };
+        let old = fixture.lock().expect("acquire original session");
         let (release, quit) = mpsc::channel();
         let exiting = thread::spawn(move || {
             let _ = quit.recv_timeout(Duration::from_secs(5));
@@ -842,14 +873,10 @@ mod tests {
 
     #[test]
     fn rolls_back_on_failure_before_data_and_retains_after_opening_data() {
-        let Some(fixture) = CrossPlatformFixture::new() else {
-            return;
-        };
+        let fixture = CrossPlatformFixture::new();
         let system = MockSystem;
 
-        let Some(staged1) = fixture.stage() else {
-            return;
-        };
+        let staged1 = fixture.stage();
         assert!(claim_stage(staged1.path()).is_ok());
         let reopened = Cell::new(false);
         let target1 = BundleTarget {
@@ -876,9 +903,7 @@ mod tests {
         assert!(reopened.get());
         assert!(verify_bundle_metadata(&fixture.installed, "1.0.0").is_ok());
 
-        let Some(staged2) = fixture.stage() else {
-            return;
-        };
+        let staged2 = fixture.stage();
         assert!(claim_stage(staged2.path()).is_ok());
         let reopened2 = Cell::new(false);
         let target2 = BundleTarget {
@@ -907,9 +932,7 @@ mod tests {
         assert!(reopened2.get());
         assert!(!staged2.path().exists());
 
-        let Some(staged3) = fixture.stage() else {
-            return;
-        };
+        let staged3 = fixture.stage();
         assert!(claim_stage(staged3.path()).is_ok());
         let target3 = BundleTarget {
             installed: &fixture.installed,

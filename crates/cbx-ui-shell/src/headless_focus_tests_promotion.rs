@@ -15,9 +15,7 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("passive_overlay_promotion_and_type_search");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_test_runtime(&dir).expect("bootstrap isolated runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
@@ -35,9 +33,7 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw_headless(&mut vcx);
     let history = vcx.read(|cx| workspace.read(cx).test_history());

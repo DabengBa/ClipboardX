@@ -395,9 +395,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
 ) {
     let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
     let dir = IsolatedSyncTestDir::new("lan_drop_ui");
-    let Some(runtime) = build_isolated_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_isolated_runtime(&dir).expect("initialize test fixture: runtime");
     runtime
         .config()
         .update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
@@ -418,9 +416,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace = ws_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw(&mut vcx);
@@ -457,9 +453,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
 
     let session = vcx.read(|cx| history.read(cx).test_lan_drop_session_info());
     assert!(session.is_some());
-    let Some((pairing_url, port, token, qr_png_len)) = session else {
-        return;
-    };
+    let (pairing_url, port, token, qr_png_len) = session.expect("required test data");
     assert!(pairing_url.starts_with("http://"));
     assert!(pairing_url.contains(&format!(":{port}/d/{token}")));
     assert_eq!(token.len(), 32);
@@ -510,9 +504,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     redraw(&mut vcx);
     let rotated = vcx.read(|cx| history.read(cx).test_lan_drop_session_info());
     assert!(rotated.is_some());
-    let Some((_, rotated_port, rotated_token, _)) = rotated else {
-        return;
-    };
+    let (_, rotated_port, rotated_token, _) = rotated.expect("required test data");
     assert_ne!(rotated_token, token);
     if rotated_port != port {
         let old_addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -833,9 +825,7 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
         *ws_b_cap.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace_b) = ws_b_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace_b = ws_b_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx_b = VisualTestContext::from_window(handle_b.into(), cx);
     vcx_b.update(|window, cx| {
@@ -846,9 +836,9 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     });
     vcx_b.run_until_parked();
 
-    let Some(settings_b) = vcx_b.read(|cx| workspace_b.read(cx).test_settings()) else {
-        return;
-    };
+    let settings_b = vcx_b
+        .read(|cx| workspace_b.read(cx).test_settings())
+        .expect("initialize test fixture: settings_b");
     let (prefilled_dav, prefilled_e2ee) =
         vcx_b.read(|cx| settings_b.read(cx).test_sync_prefilled_secrets(cx));
     assert!(prefilled_dav.is_empty());
@@ -963,17 +953,11 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     cx: &mut TestAppContext,
 ) {
     let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
-    let Some(dav) = LoopbackWebDavStub::spawn() else {
-        return;
-    };
+    let dav = LoopbackWebDavStub::spawn().expect("initialize test fixture: dav");
     let dir_a = IsolatedSyncTestDir::new("webdav_device_a");
     let dir_b = IsolatedSyncTestDir::new("webdav_device_b");
-    let Some(runtime_a) = build_isolated_runtime(&dir_a) else {
-        return;
-    };
-    let Some(runtime_b) = build_isolated_runtime(&dir_b) else {
-        return;
-    };
+    let runtime_a = build_isolated_runtime(&dir_a).expect("initialize test fixture: runtime_a");
+    let runtime_b = build_isolated_runtime(&dir_b).expect("initialize test fixture: runtime_b");
 
     let secret_clip_plain = "Confidential-CrossDevice-Clip-Payload-2026";
     let webdav_app_pw = "WebDavAppSecret!84920";
@@ -996,9 +980,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         *ws_a_cap.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(workspace_a) = ws_a_slot.borrow_mut().take() else {
-        return;
-    };
+    let workspace_a = ws_a_slot.borrow_mut().take().expect("mount test entity");
 
     let mut vcx_a = VisualTestContext::from_window(handle_a.into(), cx);
     vcx_a.update(|window, cx| {
@@ -1033,9 +1015,9 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
             .webdav_sync_enabled
     );
 
-    let Some(settings_a) = vcx_a.read(|cx| workspace_a.read(cx).test_settings()) else {
-        return;
-    };
+    let settings_a = vcx_a
+        .read(|cx| workspace_a.read(cx).test_settings())
+        .expect("initialize test fixture: settings_a");
 
     configure_e2ee_webdav_form_and_guards(
         &mut vcx_a,
@@ -1075,13 +1057,9 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
     cx: &mut TestAppContext,
 ) {
     let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
-    let Some(dav) = LoopbackWebDavStub::spawn() else {
-        return;
-    };
+    let dav = LoopbackWebDavStub::spawn().expect("initialize test fixture: dav");
     let dir = IsolatedSyncTestDir::new("main_panel_sync_entry");
-    let Some(runtime) = build_isolated_runtime(&dir) else {
-        return;
-    };
+    let runtime = build_isolated_runtime(&dir).expect("initialize test fixture: runtime");
     runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.local.webdav_sync_enabled = false;
@@ -1098,9 +1076,7 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
         *ws_cap.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
-    let Some(_workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
+    let _workspace = ws_slot.borrow_mut().take().expect("mount test entity");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     redraw(&mut vcx);
 
