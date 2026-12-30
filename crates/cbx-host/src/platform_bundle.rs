@@ -220,6 +220,8 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
         png_format,
     });
     bundle.desktop = Arc::new(HeadlessTestDesktop);
+    // Simulated window events must not compete with motion on the host desktop.
+    bundle.display = Arc::new(cbx_platform_shared::NoopDisplayBackend);
     bundle.window_frame = Arc::new(HeadlessWindow);
     bundle.window_focus = Arc::new(HeadlessWindow);
     Arc::new(bundle)
@@ -373,6 +375,13 @@ mod tests {
 
         let isolated = resolve_runtime_platform_bundle(true);
         assert!(!Arc::ptr_eq(&isolated, global_platform_bundle()));
+    }
+
+    #[test]
+    fn headless_windows_never_read_the_physical_cursor_or_monitors() {
+        let bundle = resolve_headless_test_platform_bundle();
+        assert_eq!(bundle.display.cursor_screen_pos(), None);
+        assert!(bundle.display.all_monitor_work_areas().is_empty());
     }
 
     #[test]
