@@ -270,6 +270,10 @@ impl X11ClientStatePtr {
         }
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
+            state.composing = false;
+            if let Some(handler) = state.xim_handler.as_mut() {
+                handler.bind_window(0);
+            }
         }
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
@@ -325,7 +329,10 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.composing
+            || state.ximc.is_none()
+            || !state.xim_handler.as_ref().is_some_and(XimHandler::active)
+        {
             return;
         }
 
@@ -810,7 +817,7 @@ impl X11Client {
                 let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
                     continue;
                 };
-                let xim_connected = xim_handler.connected;
+                let xim_connected = xim_handler.routes_keys();
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -871,11 +878,16 @@ impl X11Client {
 
     pub fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
-        if !state.has_xim() {
+        if !state.has_xim()
+            || !state
+                .xim_handler
+                .as_ref()
+                .is_some_and(XimHandler::can_create_context)
+        {
             return;
         }
 
-        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
             return;
         };
         let mut ic_attributes = ximc
@@ -907,8 +919,14 @@ impl X11Client {
                     });
             }
         }
-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
-            .ok();
+        if ximc
+            .create_ic(xim_handler.im_id, ic_attributes.build())
+            .is_err()
+        {
+            log::warn!("X11: failed to create input context");
+            return;
+        }
+        xim_handler.requested_context();
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
     }
@@ -916,11 +934,16 @@ impl X11Client {
     pub fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        if let Some(handler) = state.xim_handler.as_mut() {
+            handler.reset_preedit();
+        }
         if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
+            if let Some(xim_handler) = state
+                .xim_handler
+                .as_ref()
+                .filter(|h| h.connected_to_server())
+            {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
-            } else {
-                log::error!("bug: xim handler not set in reset_ime");
             }
             state.ximc = Some(ximc);
         }
@@ -1122,7 +1145,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
-                    handler.window = event.event;
+                    handler.bind_window(event.event);
                 }
                 drop(state);
                 self.enable_ime();
@@ -1131,9 +1154,16 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
+                // A delayed blur must not cancel composition in another window.
+                if state.keyboard_focused_window != Some(event.event) {
+                    return Some(());
+                }
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
+                if let Some(handler) = state.xim_handler.as_mut() {
+                    handler.bind_window(0);
+                }
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -1593,15 +1623,26 @@ impl X11Client {
                 ));
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
-                xim_handler.window = event.event;
-                ximc.forward_event(
-                    xim_handler.im_id,
-                    xim_handler.ic_id,
-                    xim::ForwardEventFlag::empty(),
-                    &event,
-                )
-                .context("X11: Failed to forward XIM event")
-                .log_err();
+                let submitted = xim_handler.active();
+                if xim_handler.forward_key(&mut ximc, event).is_err() {
+                    // Never replay a key after an ambiguous transport failure.
+                    log::warn!("X11: input method unavailable");
+                    for key in xim_handler
+                        .take_pending_keys()
+                        .into_iter()
+                        .chain((!submitted).then_some(event))
+                    {
+                        if self.0.borrow().keyboard_focused_window != Some(key.event) {
+                            break;
+                        }
+                        match key.response_type {
+                            xproto::KEY_PRESS_EVENT => self.handle_event(Event::KeyPress(key)),
+                            xproto::KEY_RELEASE_EVENT => self.handle_event(Event::KeyRelease(key)),
+                            _ => None,
+                        };
+                    }
+                    return Some(());
+                }
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
