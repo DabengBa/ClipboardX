@@ -1,4 +1,4 @@
-//! First-screen shortcuts retain the displayed row until the authoritative query completes.
+//! Retain the displayed row until initial confirmation or a matching passive refresh completes.
 use crate::{HistoryPanel, RowEntry};
 use cbx_domain::FilterTab;
 use gpui_kit::Context;
@@ -6,16 +6,16 @@ use gpui_kit::Context;
 impl HistoryPanel {
     /// Bind the selected or numbered shortcut to the exact row and query already being confirmed.
     /// Never execute against a provisional projection or transfer the key to a newer query.
-    pub(crate) fn defer_first_screen_activation(
+    pub(crate) fn defer_displayed_activation(
         &mut self,
-        binding: crate::FirstScreenTarget,
+        binding: crate::DeferredActivationTarget,
     ) -> bool {
         let q = &self.query_coordinator;
         let Some(dispatch) = &q.in_flight else {
             return false;
         };
         let filter = self.current_view_filter();
-        if !q.is_provisional()
+        if !q.can_confirm_displayed_rows(dispatch)
             || !matches!(self.active_overlay(), crate::ActiveOverlay::None)
             || q.latest_pending.is_some()
             || !self.first_screen_confirmed
@@ -60,7 +60,7 @@ impl HistoryPanel {
         true
     }
 
-    pub(super) fn confirm_first_screen_activation(
+    pub(super) fn confirm_displayed_activation(
         &mut self,
         pending: crate::PendingActivation,
         cx: &mut Context<'_, Self>,

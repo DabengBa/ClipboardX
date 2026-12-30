@@ -564,7 +564,7 @@ impl HistoryPanel {
         self.flush_pending_search(cx);
         if !self.is_query_settled_for_activation() {
             if !self.has_active_ime_composition(cx) {
-                self.defer_first_screen_activation(crate::FirstScreenTarget::Slot(idx));
+                self.defer_displayed_activation(crate::DeferredActivationTarget::Slot(idx));
             }
             return;
         }
@@ -888,8 +888,8 @@ impl HistoryPanel {
                 .pending_activation
                 .as_ref()
                 .is_some_and(|pending| match pending.target {
-                    crate::FirstScreenTarget::Selection => ev.keystroke.key == "enter",
-                    crate::FirstScreenTarget::Slot(index) => {
+                    crate::DeferredActivationTarget::Selection => ev.keystroke.key == "enter",
+                    crate::DeferredActivationTarget::Slot(index) => {
                         ev.keystroke.key.parse::<usize>().ok() == index.checked_add(1)
                     }
                 })
@@ -1004,7 +1004,7 @@ impl HistoryPanel {
             && !secondary
             && !mods.shift
             && !mods.alt
-            && self.defer_first_screen_activation(crate::FirstScreenTarget::Selection)
+            && self.defer_displayed_activation(crate::DeferredActivationTarget::Selection)
         {
             cx.stop_propagation();
             return;

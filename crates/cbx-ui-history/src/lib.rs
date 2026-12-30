@@ -135,12 +135,12 @@ pub struct CapturedClipIntent {
 }
 
 #[derive(Clone, Copy)]
-enum FirstScreenTarget {
+enum DeferredActivationTarget {
     Selection,
     Slot(usize),
 }
 
-impl FirstScreenTarget {
+impl DeferredActivationTarget {
     fn index(self, selected: Option<usize>) -> Option<usize> {
         match self {
             Self::Selection => selected,
@@ -151,7 +151,7 @@ impl FirstScreenTarget {
 
 struct PendingActivation {
     intent: CapturedClipIntent,
-    target: FirstScreenTarget,
+    target: DeferredActivationTarget,
     started: std::time::Instant,
 }
 

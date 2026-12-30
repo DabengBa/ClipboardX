@@ -503,6 +503,98 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn passive_refresh_binds_only_the_confirmed_unchanged_row(cx: &mut gpui_kit::TestAppContext) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("passive-refresh-enter");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let runtime = AppRuntime::new_for_headless_ui_test_with_paths(paths).expect("runtime");
+        ingest_text(&runtime, "older-filtered-row", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "new-first-row", "Notes", 1_700_000_002_000);
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+
+        for case in [
+            "enter",
+            "slot",
+            "target",
+            "selection",
+            "reset",
+            "anchor",
+            "center",
+            "filter",
+            "queued",
+            "reordered",
+            "repeat",
+        ] {
+            *target.lock().expect("target") = Some(ForegroundWindowToken(1001));
+            vcx.update(|_, cx| {
+                panel.update(cx, |p, cx| {
+                    p.test_set_search_query("",cx);
+                    p.active_index=Some(0);
+                    let epochs=p.ports.query().live_epochs();
+                    let mut filter=p.current_view_filter();
+                    assert!(p.is_query_settled_for_activation());
+                    let index=usize::from(case=="slot");
+                    let expected=match &p.rows[index] {
+                        crate::RowEntry::Clip(row)=>row.id,
+                        _=>unreachable!(),
+                    };
+                    if case=="filter" { filter.search_query="older".into(); }
+                    let anchor=(case=="anchor").then_some(expected);
+                    let query=p.query_coordinator.submit(filter.clone(),epochs,case=="reset",anchor,case=="center").expect("single flight").request;
+                    checked_calls.lock().expect("trace").clear();
+                    if case=="queued" {
+                        assert!(p.query_coordinator.submit(filter.clone(),epochs,false,None,false).is_none());
+                    }
+                    if case=="slot" {p.activate_slot(2,cx);} else {
+                        p.defer_displayed_activation(crate::DeferredActivationTarget::Selection);
+                    }
+                    assert!(checked_calls.lock().expect("trace").is_empty());
+                    if matches!(case,"filter"|"queued"|"reset"|"anchor"|"center") {
+                        assert!(p.pending_activation.is_none(),"{case}");
+                        return;
+                    }
+                    assert!(p.pending_activation.is_some(),"{case}");
+                    match case {
+                        "target"=>*target.lock().expect("target")=Some(ForegroundWindowToken(2002)),
+                        "selection"=>p.select_index(1,cx),
+                        "reordered"=>Rc::make_mut(&mut p.rows).swap(0,1),
+                        "repeat"=>p.enqueue_single_flight_query(cx,filter,epochs,false,None,false),
+                        _=>{}
+                    }
+                    let generation=query.query_gen;
+                    let response=p.ports.query().execute_query(query);
+                    p.finish_query_dispatch(generation,response,false,None,false,cx);
+                    assert!(p.pending_activation.is_none());
+                    let calls=checked_calls.lock().expect("trace");
+                    if matches!(case,"enter"|"slot"|"repeat"){
+                        assert!(matches!(&calls[..],[(CheckedActivationKind::Clip{version,..},_)] if version.id==expected),"{case}");
+                    } else {assert!(calls.is_empty(),"{case}");}
+                });
+            });
+        }
+        assert!(legacy_pastes.lock().expect("legacy").is_empty());
+    }
+
+    #[gpui_kit::test]
     fn first_screen_enter_and_slot_revalidate_target_selection_deadline_and_visibility(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -578,9 +670,9 @@ mod tests {
                     if slot {
                         p.activate_slot(2, cx);
                     } else {
-                        assert!(
-                            p.defer_first_screen_activation(crate::FirstScreenTarget::Selection)
-                        );
+                        assert!(p.defer_displayed_activation(
+                            crate::DeferredActivationTarget::Selection
+                        ));
                     }
                     assert!(checked_calls.lock().expect("trace").is_empty());
                     match case {

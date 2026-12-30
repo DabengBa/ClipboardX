@@ -116,6 +116,16 @@ impl SingleFlightQueryCoordinator {
         self.in_flight.is_some() || self.latest_pending.is_some()
     }
 
+    /// Only an initial projection or an identical background refresh may retain a key.
+    /// A navigation request can change which row occupies the selected position.
+    fn can_confirm_displayed_rows(&self, dispatch: &PendingQueryDispatch) -> bool {
+        self.is_provisional()
+            || (!dispatch.reset_scroll
+                && dispatch.anchor.is_none()
+                && !dispatch.center_on_anchor
+                && self.applied_filter() == Some(&dispatch.request.filter))
+    }
+
     /// Returns `true` when the currently displayed rows come from a provisional first-screen
     /// fallback that has not yet been confirmed against the full normalized query context.
     pub(crate) const fn is_provisional(&self) -> bool {
@@ -432,7 +442,7 @@ impl HistoryPanel {
             && let Some(active) = &q.in_flight
             && intent.query_gen == active.request.query_gen
             && q.latest_pending.is_none()
-            && q.is_provisional()
+            && q.can_confirm_displayed_rows(active)
             && active.request.filter == filter
             && active.request.expected_dataset_epoch == Some(live_epochs.0)
             && active.request.expected_privacy_epoch == Some(live_epochs.2)
@@ -612,7 +622,7 @@ impl HistoryPanel {
             && next_dispatch.is_none()
             && let Some(pending) = pending
         {
-            self.confirm_first_screen_activation(pending, cx);
+            self.confirm_displayed_activation(pending, cx);
         }
 
         if let Some(next) = next_dispatch {
