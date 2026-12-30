@@ -238,42 +238,38 @@ mod tests {
 
         struct EintrThenExitChild {
             eintr_left: usize,
-            reaped: Arc<AtomicBool>,
+            decisions: std::sync::mpsc::Sender<bool>,
         }
         impl ReapableChild for EintrThenExitChild {
             fn try_reap(&mut self) -> bool {
-                let res: io::Result<Option<()>> = if self.eintr_left > 0 {
+                let res = if self.eintr_left > 0 {
                     self.eintr_left -= 1;
                     Err(io::Error::from(io::ErrorKind::Interrupted))
                 } else {
-                    self.reaped.store(true, Ordering::Release);
                     Ok(Some(()))
                 };
-                should_drop_child_after_try_wait(&res)
+                let finished = should_drop_child_after_try_wait(&res);
+                self.decisions.send(finished).expect("decision receiver");
+                finished
             }
             fn kill_and_reap(&mut self) {
-                self.reaped.store(true, Ordering::Release);
+                panic!("interrupted child must exit without forced termination");
             }
         }
 
         let reaper = DetachedChildReaper::new(2, Duration::from_millis(3));
-        let reaped = Arc::new(AtomicBool::new(false));
+        let (decisions, received) = std::sync::mpsc::channel();
         reaper.enqueue(EintrThenExitChild {
             eintr_left: 2,
-            reaped: Arc::clone(&reaped),
+            decisions,
         });
-        assert!(
-            !reaped.load(Ordering::Acquire),
-            "first EINTR probe must not treat the child as reaped"
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while (reaper.pending_len() > 0 || reaper.is_worker_running()) && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
+        // Inspect each decision even if the worker finishes before enqueue returns.
+        for expected in [false, false, true] {
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(expected));
         }
-        assert!(
-            reaped.load(Ordering::Acquire),
-            "child must be retained across EINTR and reaped once it exits"
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
         assert_eq!(reaper.pending_len(), 0);
         assert!(!reaper.is_worker_running());
