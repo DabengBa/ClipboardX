@@ -491,8 +491,32 @@ pub fn apply_atomic_binary_replacement(
     staged_binary: &Path,
     target_binary: &Path,
 ) -> Result<PathBuf, UpdaterError> {
-    let meta = fs::metadata(staged_binary)
+    // The startup session serializes processes. Serialize competing requests within it too.
+    static REPLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = REPLACEMENT
+        .lock()
+        .map_err(|_| UpdaterError::install("replacement interrupted".to_owned()))?;
+    let backup_path = backup_path_for(target_binary);
+    match fs::symlink_metadata(&backup_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(UpdaterError::install(format!(
+                "cannot inspect rollback copy: {err}"
+            )));
+        }
+        Ok(_) => {
+            return Err(UpdaterError::install(
+                "previous update awaiting recovery or startup confirmation".to_owned(),
+            ));
+        }
+    }
+    let meta = fs::symlink_metadata(staged_binary)
         .map_err(|err| UpdaterError::install(format!("staged binary inaccessible: {err}")))?;
+    if !meta.is_file() || staged_binary == target_binary || staged_binary == backup_path {
+        return Err(UpdaterError::install(
+            "expected an independent staged file".to_owned(),
+        ));
+    }
     if meta.len() == 0 {
         return Err(UpdaterError::install("staged binary is empty".to_owned()));
     }
@@ -506,15 +530,10 @@ pub fn apply_atomic_binary_replacement(
         ));
     }
 
-    let original_mode = existing_unix_mode(target_binary);
-    let backup_path = backup_path_for(target_binary);
-
     apply_atomic_binary_replacement_with_ops(
         staged_binary,
         target_binary,
         &backup_path,
-        original_mode,
-        || target_binary.exists(),
         ensure_executable_permissions,
         snapshot_live_binary_to_backup,
         |staged, target, mode| match fs::rename(staged, target) {
@@ -529,30 +548,17 @@ pub fn apply_atomic_binary_replacement(
 /// Snapshots the live executable to its `.old` backup without unlinking or moving the live path.
 /// Prefers a zero-copy hard link; falls back to an atomic copy when the filesystem cannot link.
 fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> std::io::Result<()> {
-    let tmp = backup.with_file_name(format!(
-        "{}.snapshot.{}",
-        backup.file_name().and_then(|n| n.to_str()).unwrap_or("old"),
-        std::process::id()
-    ));
-    fl::remove_file(&tmp, "backup snapshot temp cleanup");
-    if fs::hard_link(live, &tmp).is_err() {
-        // Snapshot semantics: never unlink the live executable when the copy fallback runs.
-        copy_then_atomic_rename(live, &tmp, existing_unix_mode(live), false)?;
+    match fs::hard_link(live, backup) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => copy_then_atomic_rename(live, backup, existing_unix_mode(live), false),
     }
-    fl::remove_file(backup, "backup snapshot replace");
-    fs::rename(&tmp, backup)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dependency-injected file operations enable deterministic cross-platform fault-injection tests for rollback paths"
-)]
 fn apply_atomic_binary_replacement_with_ops(
     staged_binary: &Path,
     target_binary: &Path,
     backup_path: &Path,
-    original_mode: Option<u32>,
-    target_exists: impl Fn() -> bool,
     mut prepare_permissions: impl FnMut(&Path, Option<u32>) -> Result<(), UpdaterError>,
     mut stage_backup: impl FnMut(&Path, &Path) -> std::io::Result<()>,
     mut install_replacement: impl FnMut(&Path, &Path, Option<u32>) -> std::io::Result<()>,
@@ -560,18 +566,32 @@ fn apply_atomic_binary_replacement_with_ops(
 ) -> Result<(), UpdaterError> {
     // Apply executable permissions to the staged file BEFORE touching the live target so a
     // permission failure never leaves the live installation displaced without rollback.
+    let original_mode = existing_unix_mode(target_binary);
     prepare_permissions(staged_binary, original_mode)?;
 
-    let had_target = target_exists();
+    let target_exists = || {
+        target_binary.try_exists().map_err(|err| {
+            UpdaterError::install(format!("cannot inspect current executable: {err}"))
+        })
+    };
+    let had_target = target_exists()?;
     if had_target {
         stage_backup(target_binary, backup_path).map_err(|err| {
             UpdaterError::install(format!(
-                "cannot move current executable aside (check folder write permissions): {err}"
+                "cannot snapshot current executable (check folder write permissions): {err}"
             ))
         })?;
     }
 
     if let Err(err) = install_replacement(staged_binary, target_binary, original_mode) {
+        if had_target && target_exists()? {
+            // A failed atomic rename leaves the original live. Renaming a hard link
+            // over the same inode can succeed without consuming the extra name.
+            fl::remove_file(backup_path, "unused replacement snapshot");
+            return Err(UpdaterError::install(format!(
+                "failed to install updated binary (current executable retained): {err}"
+            )));
+        }
         if had_target {
             return match restore_backup(backup_path, target_binary) {
                 Ok(()) => Err(UpdaterError::install(format!(
@@ -594,7 +614,11 @@ fn apply_atomic_binary_replacement_with_ops(
 /// Cleans up leftover `.old` executable backups from a prior successful restart update.
 pub fn cleanup_stale_backup(current_exe: &Path) {
     let backup = backup_path_for(current_exe);
-    if backup.exists() {
+    // A retired daemon's replacement lives at the canonical tarball path.
+    if backup.exists()
+        && fs::metadata(canonical_linux_tarball_target(current_exe))
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
         fl::remove_file(&backup, "stale backup cleanup");
     }
 }
@@ -896,11 +920,12 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
 }
 
 pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
-    let name = target
+    let mut name = target
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("clipboardx-app");
-    target.with_file_name(format!("{name}.old"))
+        .unwrap_or_else(|| std::ffi::OsStr::new("clipboardx-app"))
+        .to_owned();
+    name.push(".old");
+    target.with_file_name(name)
 }
 
 /// Copies `source` over `target_binary` via a sibling temp file + atomic rename. When

@@ -433,6 +433,31 @@ fn counterexample_windows_msi_magic_never_overwrites_exe_via_atomic_binary_swap(
 }
 
 #[test]
+fn startup_confirmation_cannot_retire_a_later_update() {
+    for os in [OsKind::Windows, OsKind::Linux] {
+        let root = temp_test_dir("later-update");
+        let data = root.join("data");
+        fs::create_dir_all(&data).expect("data");
+        let live = root.join("clipboardx");
+        let staged = root.join("next");
+        fs::write(&live, b"confirmed").expect("current");
+        fs::write(&staged, b"pending").expect("pending");
+        let mut first = begin_startup_session_with_paths(&data, os, Some(&live), None);
+        let backup = apply_atomic_binary_replacement(&staged, &live).expect("replace");
+        assert!(!first.has_pending_backup_cleanup());
+        first.confirm_startup_ready();
+        drop(first);
+        assert_eq!(fs::read(&backup).expect("rollback"), b"confirmed");
+        let mut second = begin_startup_session_with_paths(&data, os, Some(&live), None);
+        assert!(second.has_pending_backup_cleanup());
+        second.confirm_startup_ready();
+        drop(second);
+        assert!(!backup.exists());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
 fn counterexample_non_macos_old_backup_survives_startup_failure_and_cleans_only_on_ready() {
     for os in [OsKind::Windows, OsKind::Linux] {
         let root = std::env::temp_dir().join(format!(

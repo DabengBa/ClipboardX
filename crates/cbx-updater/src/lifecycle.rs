@@ -515,6 +515,8 @@ fn build_startup_guard(
         {
             pending_backup_cleanup_paths.push(appimage.to_path_buf());
         }
+        // A snapshot created later belongs to the next launch, not this handshake.
+        pending_backup_cleanup_paths.retain(|path| backup_path_for(path).is_file());
 
         return UpdateStartupGuard {
             data_dir: data_dir.to_path_buf(),

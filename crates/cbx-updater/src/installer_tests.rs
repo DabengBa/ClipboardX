@@ -382,6 +382,32 @@ fn counterexample_ensure_executable_permissions_strips_setuid_setgid_and_sticky_
 }
 
 #[test]
+fn failed_atomic_install_keeps_live_and_releases_only_its_own_snapshot() {
+    let root = make_installer_test_dir("retry_snapshot");
+    let target = root.join("clipboardx");
+    let staged = root.join("clipboardx.new");
+    let backup = backup_path_for(&target);
+    fs::write(&target, b"confirmed").expect("live");
+    fs::write(&staged, b"next").expect("staged");
+    let failure = apply_atomic_binary_replacement_with_ops(
+        &staged,
+        &target,
+        &backup,
+        ensure_executable_permissions,
+        snapshot_live_binary_to_backup,
+        |_, _, _| Err(std::io::Error::other("install denied")),
+        |_, _| panic!("must not replace a live executable on a failed atomic rename"),
+    );
+    assert!(failure.is_err());
+    assert!(!backup.exists());
+    assert_eq!(fs::read(&target).expect("original"), b"confirmed");
+    apply_atomic_binary_replacement(&staged, &target).expect("retry");
+    assert_eq!(fs::read(&backup).expect("snapshot"), b"confirmed");
+    assert_eq!(fs::read(&target).expect("updated"), b"next");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn counterexample_binary_replacement_prepares_permissions_first_and_reports_rollback_status() {
     let root = make_installer_test_dir("rollback_faults");
     let target = root.join("clipboardx");
@@ -395,8 +421,6 @@ fn counterexample_binary_replacement_prepares_permissions_first_and_reports_roll
         &staged,
         &target,
         &backup,
-        Some(0o755),
-        || target.exists(),
         |_, _| Err(UpdaterError::install("simulated chmod EPERM".to_owned())),
         |from, to| fs::rename(from, to),
         |from, to, _| fs::rename(from, to),
@@ -411,8 +435,6 @@ fn counterexample_binary_replacement_prepares_permissions_first_and_reports_roll
         &staged,
         &target,
         &backup,
-        Some(0o755),
-        || target.exists(),
         |_, _| Ok(()),
         |from, to| fs::rename(from, to),
         |_, _, _| {
@@ -436,8 +458,6 @@ fn counterexample_binary_replacement_prepares_permissions_first_and_reports_roll
         &staged,
         &target,
         &backup,
-        Some(0o755),
-        || target.exists(),
         |_, _| Ok(()),
         |from, to| fs::rename(from, to),
         |_, _, _| {
@@ -485,8 +505,6 @@ fn property_binary_replacement_preserves_live_or_backup_across_all_fault_combina
                         &staged,
                         &target,
                         &backup,
-                        Some(0o755),
-                        || target.exists(),
                         |_, _| {
                             if fail_perm {
                                 Err(UpdaterError::install("chmod err".to_owned()))

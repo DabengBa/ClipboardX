@@ -59,7 +59,8 @@
 
 - **自更新与 Clean-Room 重启**：
   - [verifier.rs](../../crates/cbx-updater/src/verifier.rs) 独立验证清单、更新通道和平台包，拒绝缺少顶层 `manifest_signature_hex` 的清单。[github.rs](../../crates/cbx-updater/src/github.rs) 只负责联网发现和下载。API 与网页回退均核对所选版本和发现标签，验签失败时不切换来源。关闭网络功能仍须运行签名和归档兼容测试；
-  - [tarball.rs](../../crates/cbx-updater/src/tarball.rs) 从 Linux `.tar.gz` 只提取正在运行的 `clipboardx`（校验和、路径穿越、链接与解压炸弹防护，其余条目跳过），再经原子替换与 `.old` 备份更新，备份在启动确认后清理；
+  - [tarball.rs](../../crates/cbx-updater/src/tarball.rs) 从 Linux `.tar.gz` 只提取正在运行的 `clipboardx`（校验和、路径穿越、链接与解压炸弹防护，其余条目跳过），再经原子替换与 `.old` 备份更新；
+  - Windows 与 Linux 的应用内二进制替换遇到未确认的 `.old` 时停止。启动确认仅清理本次启动时已发现的备份，主程序缺失或为空时保留恢复副本。旧 Linux 守护程序的备份以现有主程序为确认依据；
   - [Windows 安装交接](../../crates/cbx-updater/src/windows_msi.rs) 由复制到更新暂存区的 helper 接管更新会话和移交锁。原进程交出会话后才开始安装。失败或取消删除可回收的阶段文件，仍被占用的 helper 在安全时机清理。正常退出关闭检查、下载和应用操作的准入，发送取消并等待已启动的任务清理阶段文件。
   - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-host/src/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
 - **OCR 插件与归档闸门**：

@@ -221,6 +221,57 @@ fn characterization_verify_staged_file_rejects_msi_magic_in_executable_slot() ->
 // ---------------------------------------------------------------------------
 
 #[test]
+fn replacement_rejects_staging_at_live_or_rollback_paths() -> TestResult {
+    let dir = TempDirGuard::new("staged_identity");
+    let target = dir.path().join("clipboardx");
+    let backup = dir.path().join("clipboardx.old");
+    fs::write(&target, b"live")?;
+    assert!(apply_atomic_binary_replacement(&target, &target).is_err());
+    assert!(!backup.exists());
+    fs::write(&backup, b"recoverable")?;
+    assert!(apply_atomic_binary_replacement(&backup, &target).is_err());
+    assert_eq!(fs::read(&target)?, b"live");
+    assert_eq!(fs::read(&backup)?, b"recoverable");
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_upgrade_retains_the_last_known_good_binary_until_ready() -> TestResult {
+    let dir = TempDirGuard::new("unconfirmed");
+    let target = dir.path().join("clipboardx");
+    let staged = dir.path().join("clipboardx.new");
+    fs::write(&target, b"confirmed")?;
+    fs::write(&staged, b"pending")?;
+    let backup = apply_atomic_binary_replacement(&staged, &target)?;
+    fs::write(&staged, b"next")?;
+    assert!(apply_atomic_binary_replacement(&staged, &target).is_err());
+    assert_eq!(fs::read(&backup)?, b"confirmed");
+    assert_eq!(fs::read(&target)?, b"pending");
+    assert_eq!(fs::read(&staged)?, b"next");
+    cleanup_stale_backup(&target);
+    apply_atomic_binary_replacement(&staged, &target)?;
+    assert_eq!(fs::read(&target)?, b"next");
+    assert_eq!(fs::read(&backup)?, b"pending");
+    Ok(())
+}
+
+#[test]
+fn missing_live_binary_does_not_discard_the_only_recovery_copy() -> TestResult {
+    let dir = TempDirGuard::new("missing_live");
+    let target = dir.path().join("clipboardx");
+    let backup = dir.path().join("clipboardx.old");
+    let staged = dir.path().join("clipboardx.new");
+    fs::write(&backup, b"recoverable")?;
+    fs::write(&staged, b"next")?;
+    cleanup_stale_backup(&target);
+    assert_eq!(fs::read(&backup)?, b"recoverable");
+    assert!(apply_atomic_binary_replacement(&staged, &target).is_err());
+    assert_eq!(fs::read(&backup)?, b"recoverable");
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[test]
 fn characterization_atomic_binary_replacement_swaps_and_keeps_backup_then_cleanup() -> TestResult {
     let dir = TempDirGuard::new("replace");
     let target = dir.path().join("clipboardx");
