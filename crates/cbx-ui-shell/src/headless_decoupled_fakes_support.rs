@@ -116,6 +116,7 @@ pub(crate) struct FakeTrace {
     pub(crate) ui_events_posted: RefCell<Vec<UiEvent>>,
     reconcile_queue_calls: Cell<usize>,
     pub(crate) fail_queue: Cell<bool>,
+    pub(crate) quick_slots: RefCell<Vec<u8>>,
     pub(crate) queue_guard: Cell<Option<cbx_ipc::host::QueuePasteGuard>>,
     pub(crate) queue: RefCell<cbx_shell_fsm::SequentialPasteQueue>,
     pub(crate) deliveries: RefCell<Vec<ClipItemId>>,
@@ -269,9 +270,10 @@ impl PastePort for FakePortsImpl {
     }
     fn execute_quick_paste_slot(
         &self,
-        _slot: u8,
+        slot: u8,
         _target_override: Option<QuickPasteTargetOverride>,
     ) {
+        self.trace.quick_slots.borrow_mut().push(slot);
     }
     fn pending_paste_handoff(&self) -> cbx_ipc::host::PasteHandoff {
         self.trace.paste_handoff.get()

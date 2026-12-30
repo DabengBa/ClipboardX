@@ -382,6 +382,73 @@ mod tests {
         assert_eq!(fake.trace.deliveries.borrow().as_slice(), &ids[..2]);
     }
 
+    #[gpui_kit::test]
+    fn composition_revokes_held_chords_and_blocks_new_queue_and_slot_requests(
+        cx: &mut TestAppContext,
+    ) {
+        use cbx_domain::ClipItemId;
+        use cbx_shell_fsm::{InputEvent, SummonKind};
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let (fake, _, mut ports) =
+            crate::headless_decoupled_fakes_support::build_fake_bundles(Vec::new());
+        let state = MockInputState::new();
+        let platform = Arc::make_mut(&mut ports.platform);
+        platform.input = Arc::new(ControllableInputBackend {
+            state: Arc::clone(&state),
+        });
+        platform.window_focus = Arc::new(QueueFocus(AtomicUsize::new(41)));
+        let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+        let first = ClipItemId(7);
+        fake.trace
+            .queue
+            .borrow_mut()
+            .load_batch([first, ClipItemId(27)]);
+        state.mod_held.store(true, Ordering::Release);
+        let session = cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.input.step(InputEvent::Summon {
+                kind: SummonKind::Active,
+                anchor: Some(cbx_domain::ForegroundWindowToken(41)),
+            });
+            let session = shell.input.current_session();
+            shell.input.step(InputEvent::Shown { session });
+            shell.trigger_advance_paste_queue(cx);
+            assert!(shell.queue_release.is_some());
+            shell.run_input(
+                InputEvent::ImeStarted {
+                    session: session + 1,
+                },
+                cx,
+            );
+            assert!(shell.queue_release.is_some());
+            shell.run_input(InputEvent::ImeStarted { session }, cx);
+            assert!(shell.queue_release.is_none());
+            state.mod_held.store(false, Ordering::Release);
+            shell.trigger_quick_paste_slot(3, cx);
+            shell.trigger_advance_paste_queue(cx);
+            assert!(fake.trace.quick_slots.borrow().is_empty());
+            assert!(fake.trace.deliveries.borrow().is_empty());
+            assert_eq!(fake.trace.queue.borrow().peek(), Some(first));
+            session
+        });
+        cx.update(|cx| {
+            controller
+                .borrow_mut()
+                .run_input(InputEvent::ImeEnded { session }, cx)
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(fake.trace.deliveries.borrow().is_empty());
+        cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.trigger_quick_paste_slot(3, cx);
+            shell.trigger_advance_paste_queue(cx);
+        });
+        assert_eq!(*fake.trace.quick_slots.borrow(), [3]);
+        assert_eq!(*fake.trace.deliveries.borrow(), [first]);
+    }
+
     fn build_shell_with_mock_input(
         dir: &IsolatedTestDir,
         state: Arc<MockInputState>,

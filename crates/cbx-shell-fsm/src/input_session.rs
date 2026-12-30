@@ -720,6 +720,11 @@ impl InputSession {
         };
     }
 
+    /// Includes native preedit before the window confirms keyboard focus.
+    pub const fn has_ime_composition(&self) -> bool {
+        self.ime_composing
+    }
+
     /// Composition can precede the focus and held-key acknowledgements.
     pub const fn admits_panel_paste(&self) -> bool {
         !self.ime_composing

@@ -59,6 +59,10 @@ impl ShellController {
         let mut pending = VecDeque::from([event]);
         while let Some(next) = pending.pop_front() {
             let effects = self.input.step(next);
+            if self.input.has_ime_composition() {
+                // A chord queued before preedit cannot become valid again on commit.
+                self.queue_release = None;
+            }
             self.view_session.set(self.input.current_session());
             for effect in effects {
                 if let Some(fact) = self.run_input_effect(effect, cx) {

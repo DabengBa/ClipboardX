@@ -184,6 +184,9 @@ impl ShellController {
     }
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
+        if self.input.has_ime_composition() {
+            return;
+        }
         let snapshot = self.ports.paste().paste_queue_snapshot();
         if !snapshot.has_pending_items() {
             self.queue_release = None;
@@ -244,6 +247,10 @@ impl ShellController {
     }
 
     pub(super) fn poll_queue_release(&mut self, now: Instant, cx: &mut App) -> Option<Duration> {
+        if self.input.has_ime_composition() {
+            self.queue_release = None;
+            return None;
+        }
         let burst = self.queue_release.as_ref()?.0;
         let timing = cbx_platform::PasteTiming::DEFAULT;
         if now < burst.deadline && self.ports.platform.input.are_any_modifiers_held() {

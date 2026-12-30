@@ -334,6 +334,9 @@ impl ShellController {
     /// opening the main panel; if the panel happens to be visible, dismisses it first and restores
     /// the previously focused external target before pasting.
     pub(super) fn trigger_quick_paste_slot(&mut self, slot: u8, cx: &mut App) {
+        if self.input.has_ime_composition() {
+            return;
+        }
         let target_override = if !self.main_window_hidden && self.is_full_panel_visible(cx) {
             let ov = cbx_domain::QuickPasteTargetOverride {
                 window: self.ports.capture().current_foreground_target(),
