@@ -190,6 +190,56 @@ pub enum InputEffect {
     },
 }
 
+/// A native handoff is a focus request and a level, not a buffered user command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentationHandoff {
+    before_key: usize,
+    settled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PresentationInput {
+    keys: Vec<KeyStroke>,
+    handoff: Option<PresentationHandoff>,
+}
+
+impl PresentationInput {
+    fn push(&mut self, stroke: KeyStroke) {
+        match stroke.key {
+            PassivePanelKeyEvent::TextInputHandoff => {
+                self.handoff
+                    .get_or_insert(PresentationHandoff {
+                        before_key: self.keys.len(),
+                        settled: false,
+                    })
+                    .settled = false;
+            }
+            PassivePanelKeyEvent::TextInputSettled => {
+                if let Some(handoff) = self.handoff.as_mut() {
+                    handoff.settled = true;
+                }
+            }
+            PassivePanelKeyEvent::Action(_) | PassivePanelKeyEvent::TypeToSearch(_) => {
+                if self.keys.len() < PRE_SHOW_QUEUE_CAP {
+                    self.keys.push(stroke);
+                }
+            }
+        }
+    }
+
+    fn discard_commands(&mut self) {
+        self.keys.clear();
+        if let Some(handoff) = self.handoff.as_mut() {
+            handoff.before_key = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.handoff = None;
+    }
+}
+
 /// Pure input-ownership state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputSession {
@@ -200,7 +250,7 @@ pub struct InputSession {
     capture_armed: bool,
     next_seq: u64,
     /// Keys captured before the window was confirmed visible.
-    pre_show: Vec<KeyStroke>,
+    pre_show: PresentationInput,
     /// A text-input hand-off is in progress: the platform still holds typed keys.
     handoff_pending: bool,
     /// OS focus arrived before presentation or before the held keys finished draining.
@@ -218,7 +268,10 @@ impl InputSession {
             anchor: None,
             capture_armed: false,
             next_seq: 0,
-            pre_show: Vec::new(),
+            pre_show: PresentationInput {
+                keys: Vec::new(),
+                handoff: None,
+            },
             handoff_pending: false,
             focus_confirmed: false,
             ime_composing: false,
@@ -326,14 +379,6 @@ impl InputSession {
     /// Advances the session and returns the effects to run, in order.
     pub fn step(&mut self, event: InputEvent) -> Vec<InputEffect> {
         let mut fx = Vec::new();
-        // An unconfirmed activation can still be superseded by another session.
-        if self.ime_composing
-            && self.focus_confirmed
-            && matches!(self.phase, InputPhase::Activating { .. })
-            && matches!(event, InputEvent::Summon { .. })
-        {
-            return fx;
-        }
         match event {
             InputEvent::Summon { kind, anchor } => self.on_summon(kind, anchor, &mut fx),
             InputEvent::Shown { session } if self.admits(session) => self.on_shown(&mut fx),
@@ -381,13 +426,7 @@ impl InputSession {
             }
             InputEvent::ImeStarted { session } if self.admits(session) && self.is_visible() => {
                 // A completed composition must not resurrect queued panel commands.
-                self.pre_show.retain(|stroke| {
-                    matches!(
-                        stroke.key,
-                        PassivePanelKeyEvent::TextInputHandoff
-                            | PassivePanelKeyEvent::TextInputSettled
-                    )
-                });
+                self.pre_show.discard_commands();
                 self.ime_composing = true;
                 if let InputPhase::Editing { session } = self.phase {
                     self.phase = InputPhase::Composing { session };
@@ -471,7 +510,10 @@ impl InputSession {
         anchor: Option<ForegroundWindowToken>,
         fx: &mut Vec<InputEffect>,
     ) {
-        if matches!(self.phase, InputPhase::Composing { .. }) {
+        // Only confirmed ownership protects preedit from a superseding summon.
+        if matches!(self.phase, InputPhase::Composing { .. })
+            || (self.ime_composing && self.focus_confirmed)
+        {
             return;
         }
         if let InputPhase::Restoring { kind: paste, .. } = self.phase {
@@ -519,7 +561,15 @@ impl InputSession {
             SummonKind::Passive | SummonKind::Hover => {
                 self.phase = InputPhase::Passive { session };
                 let buffered = std::mem::take(&mut self.pre_show);
-                for stroke in buffered {
+                let mut keys = buffered.keys.into_iter();
+                if let Some(handoff) = buffered.handoff {
+                    for stroke in keys.by_ref().take(handoff.before_key) {
+                        self.on_key(stroke, fx);
+                    }
+                    self.begin_handoff(fx);
+                    self.handoff_pending = !handoff.settled;
+                }
+                for stroke in keys {
                     self.on_key(stroke, fx);
                 }
             }
@@ -532,7 +582,14 @@ impl InputSession {
     fn on_own_focus(&mut self, gained: bool, fx: &mut Vec<InputEffect>) {
         let session = self.session;
         match (self.phase, gained) {
-            (InputPhase::Summoning { .. }, _) => self.focus_confirmed = gained,
+            (InputPhase::Summoning { .. }, _) => {
+                if self.focus_confirmed && !gained && self.ime_composing {
+                    // Presentation must not reactivate an editor that already lost preedit.
+                    self.ime_composing = false;
+                    self.pre_show.clear();
+                }
+                self.focus_confirmed = gained;
+            }
             // Capture stays armed until the platform has delivered every held key: disarming
             // earlier would drop keys the user typed while the window was switching.
             (InputPhase::Activating { .. }, true) if self.handoff_pending => {
@@ -580,9 +637,7 @@ impl InputSession {
                 kind: SummonKind::Passive | SummonKind::Hover,
                 ..
             } => {
-                if self.pre_show.len() < PRE_SHOW_QUEUE_CAP {
-                    self.pre_show.push(stroke);
-                }
+                self.pre_show.push(stroke);
             }
             InputPhase::Passive { .. } => match stroke.key {
                 PassivePanelKeyEvent::Action(action) => {
@@ -604,12 +659,7 @@ impl InputSession {
                 PassivePanelKeyEvent::Action(_) | PassivePanelKeyEvent::TypeToSearch(_) => {
                     fx.push(InputEffect::RouteToPanel { session, stroke });
                 }
-                PassivePanelKeyEvent::TextInputHandoff => {
-                    if !self.handoff_pending {
-                        self.handoff_pending = true;
-                        fx.push(InputEffect::FocusSearch { session });
-                    }
-                }
+                PassivePanelKeyEvent::TextInputHandoff => self.begin_handoff(fx),
                 PassivePanelKeyEvent::TextInputSettled => {
                     if self.handoff_pending {
                         self.handoff_pending = false;
@@ -635,12 +685,17 @@ impl InputSession {
     /// The platform holds a typed key that needs the system input method: focus the search box
     /// and activate.
     fn begin_handoff(&mut self, fx: &mut Vec<InputEffect>) {
+        if self.handoff_pending {
+            return;
+        }
         self.handoff_pending = true;
-        self.focus_confirmed = false;
         fx.push(InputEffect::FocusSearch {
             session: self.session,
         });
-        self.begin_activation(fx);
+        if matches!(self.phase, InputPhase::Passive { .. }) {
+            self.focus_confirmed = false;
+            self.begin_activation(fx);
+        }
     }
 
     /// Requests activation. Passive capture stays armed until the window reports focus (and, for

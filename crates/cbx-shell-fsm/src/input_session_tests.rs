@@ -868,3 +868,116 @@ fn composition_admission_preserves_only_native_receipts_after_early_commit() {
     assert_eq!(s.phase(), InputPhase::Editing { session });
     assert!(!s.is_capture_armed());
 }
+
+#[test]
+fn presentation_handoff_receipts_survive_full_command_buffer() {
+    for kind in [SummonKind::Passive, SummonKind::Hover] {
+        for before in [0, PRE_SHOW_QUEUE_CAP - 1, PRE_SHOW_QUEUE_CAP] {
+            for settled in [false, true] {
+                let mut s = InputSession::new(POLICY);
+                s.step(InputEvent::Summon {
+                    kind,
+                    anchor: Some(ANCHOR),
+                });
+                let session = s.current_session();
+                let literal = PassivePanelKeyEvent::TypeToSearch('n');
+                for _ in 0..before {
+                    key(&mut s, literal);
+                }
+                key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+                for _ in before..PRE_SHOW_QUEUE_CAP + 1 {
+                    key(&mut s, literal);
+                }
+                if settled {
+                    key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+                }
+                focus(&mut s);
+                let effects = s.step(InputEvent::Shown { session });
+                let focus_at = effects
+                    .iter()
+                    .position(|e| matches!(e, InputEffect::FocusSearch { .. }))
+                    .unwrap();
+                let routed = |events: &[InputEffect]| {
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, InputEffect::RouteToPanel { .. }))
+                        .count()
+                };
+                assert_eq!(routed(&effects[..focus_at]), before);
+                assert_eq!(routed(&effects), PRE_SHOW_QUEUE_CAP);
+                if !settled {
+                    assert_eq!(s.phase(), InputPhase::Activating { session });
+                    assert!(s.is_capture_armed());
+                    key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+                }
+                assert_eq!(s.phase(), InputPhase::Editing { session });
+                assert!(!s.is_capture_armed());
+            }
+        }
+    }
+}
+
+#[test]
+fn presentation_handoff_retains_last_native_state_across_preedit() {
+    let mut s = InputSession::new(POLICY);
+    s.step(InputEvent::Summon {
+        kind: SummonKind::Passive,
+        anchor: Some(ANCHOR),
+    });
+    let session = s.current_session();
+    for _ in 0..PRE_SHOW_QUEUE_CAP {
+        key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    }
+    key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    focus(&mut s);
+    s.step(InputEvent::ImeStarted { session });
+    let replay = s.step(InputEvent::Shown { session });
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|e| matches!(e, InputEffect::FocusSearch { .. }))
+            .count(),
+        1
+    );
+    assert!(s.is_capture_armed());
+    key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    assert_eq!(s.phase(), InputPhase::Composing { session });
+    assert!(!s.is_capture_armed());
+}
+
+#[test]
+fn presentation_handoff_protects_confirmed_preedit_until_focus_leaves() {
+    for kind in [SummonKind::Passive, SummonKind::Hover, SummonKind::Active] {
+        let mut s = InputSession::new(POLICY);
+        s.step(InputEvent::Summon {
+            kind,
+            anchor: Some(ANCHOR),
+        });
+        let session = s.current_session();
+        key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        focus(&mut s);
+        s.step(InputEvent::ImeStarted { session });
+        let next = InputEvent::Summon {
+            kind: SummonKind::Active,
+            anchor: None,
+        };
+        assert!(s.step(next).is_empty());
+        assert_eq!(s.current_session(), session);
+        assert_eq!(s.anchor(), Some(ANCHOR));
+        assert!(s.has_ime_composition());
+        s.step(InputEvent::OwnFocus {
+            session,
+            gained: false,
+        });
+        assert!(!s.has_ime_composition());
+        let effects = s.step(InputEvent::Shown { session });
+        assert!(!effects.iter().any(|fx| matches!(
+            fx,
+            InputEffect::FocusSearch { .. } | InputEffect::RequestActivation { .. }
+        )));
+        s.step(next);
+        assert_ne!(s.current_session(), session);
+        assert!(s.step(InputEvent::ImeEnded { session }).is_empty());
+    }
+}
