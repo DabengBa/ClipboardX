@@ -236,7 +236,6 @@ impl ShellController {
     pub(crate) fn build_with_ports(ports: ShellControllerPorts, cx: &mut App) -> Rc<RefCell<Self>> {
         install_window_selection_copy_handler(&ports.copy);
         let (action_tx, action_rx) = mpsc::channel();
-        let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
         let (dataset, vault, _) = ports.query().live_epochs();
         let controller = Rc::new(RefCell::new(Self {
@@ -278,8 +277,6 @@ impl ShellController {
             hover_aim: HoverAimTracker::new(),
             action_rx,
             action_tx,
-            tray_menu_rx,
-            tray_menu_tx,
             pin_stickers: Vec::new(),
             pin_sticker_seq: 0,
             pin_sticker_loads: Default::default(),

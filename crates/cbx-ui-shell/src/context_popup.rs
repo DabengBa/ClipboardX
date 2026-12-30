@@ -1096,15 +1096,16 @@ impl ShellController {
                     built_menu,
                     placement_anchor,
                     Rc::new(move |act| {
-                        let _ = action_tx.send(ShellAction::ContextPopupAction(act));
+                        let _ = action_tx.send(ShellAction::ContextPopupAction(ctx_token, act));
                         wake_act();
                     }),
                     Rc::new(move |card| {
-                        let _ = resize_tx.send(ShellAction::ContextPopupCardResized(card));
+                        let _ =
+                            resize_tx.send(ShellAction::ContextPopupCardResized(ctx_token, card));
                         wake_resize();
                     }),
                     Rc::new(move || {
-                        let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed);
+                        let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed(ctx_token));
                         wake_dis();
                     }),
                     Rc::new(move || {

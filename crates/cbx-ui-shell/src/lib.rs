@@ -139,10 +139,11 @@ pub(crate) enum ShellAction {
     AfterPaste(std::sync::Weak<()>, PasteHandoff),
     CapsuleExpandFull,
     WakeStandby,
-    ContextPopupAction(cbx_ui_history::ContextMenuAction),
-    ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
-    ContextPopupDismissed,
-    TrayMenuDismissed,
+    ContextPopupAction(u64, cbx_ui_history::ContextMenuAction),
+    ContextPopupCardResized(u64, cbx_shell_fsm::HoverCardRect),
+    ContextPopupDismissed(u64),
+    TrayMenuCommand(u64, TrayMenuCommand),
+    TrayMenuDismissed(u64),
     ColorLoupeFinished(crate::color_loupe::ColorLoupeOutcome),
     /// The view expanded the panel immediately from a still-visible collapsing morph.
     ExpandSummonImmediate(cbx_shell_fsm::SummonKind),
@@ -231,8 +232,6 @@ pub struct ShellController {
     pub(crate) hover_aim: HoverAimTracker,
     action_rx: mpsc::Receiver<ShellAction>,
     action_tx: mpsc::Sender<ShellAction>,
-    tray_menu_rx: mpsc::Receiver<TrayMenuCommand>,
-    pub(crate) tray_menu_tx: mpsc::Sender<TrayMenuCommand>,
     pub(crate) pin_stickers: Vec<(
         u64,
         AnyWindowHandle,
@@ -459,12 +458,21 @@ impl ShellController {
             });
         }
 
-        while let Ok(cmd) = self.tray_menu_rx.try_recv() {
-            self.handle_tray_command(cmd, cx);
-        }
-
         while let Ok(act) = self.action_rx.try_recv() {
             match &act {
+                ShellAction::TrayMenuCommand(generation, _)
+                | ShellAction::TrayMenuDismissed(generation)
+                    if *generation != self.tray_menu_gen.get() =>
+                {
+                    continue;
+                }
+                ShellAction::ContextPopupAction(generation, _)
+                | ShellAction::ContextPopupCardResized(generation, _)
+                | ShellAction::ContextPopupDismissed(generation)
+                    if *generation != self.context_popup_gen.get() =>
+                {
+                    continue;
+                }
                 ShellAction::Panel(lifetime, _, _) | ShellAction::AfterPaste(lifetime, _)
                     if lifetime.strong_count() == 0 =>
                 {
@@ -577,7 +585,7 @@ impl ShellController {
                     };
                     self.run_input(event, cx);
                 }
-                ShellAction::ContextPopupAction(ctx_act) => {
+                ShellAction::ContextPopupAction(_, ctx_act) => {
                     self.close_external_context_menu(cx);
                     if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                         let _ = handle.update(cx, |_, window, cx| {
@@ -589,17 +597,18 @@ impl ShellController {
                         });
                     }
                 }
-                ShellAction::ContextPopupCardResized(card) => {
+                ShellAction::ContextPopupCardResized(_, card) => {
                     self.context_hover_tracker.update_menu_card(
                         card,
                         self.ports.platform.display.cursor_screen_pos(),
                         Instant::now(),
                     );
                 }
-                ShellAction::ContextPopupDismissed => {
+                ShellAction::ContextPopupDismissed(_) => {
                     self.close_external_context_menu(cx);
                 }
-                ShellAction::TrayMenuDismissed => {
+                ShellAction::TrayMenuCommand(_, command) => self.handle_tray_command(command, cx),
+                ShellAction::TrayMenuDismissed(_) => {
                     self.close_tray_menu(cx);
                 }
                 ShellAction::ColorLoupeFinished(outcome) => {

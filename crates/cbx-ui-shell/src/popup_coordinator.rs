@@ -776,7 +776,7 @@ impl ShellController {
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let tray_port: Rc<dyn cbx_ui_core::view_ports::TrayMenuPort> =
             Rc::clone(&self.ports.view_ports) as Rc<dyn cbx_ui_core::view_ports::TrayMenuPort>;
-        let tx = self.tray_menu_tx.clone();
+        let tx = self.action_tx.clone();
         let dismiss_tx = self.action_tx.clone();
         let act_tx = self.action_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
@@ -808,11 +808,11 @@ impl ShellController {
                 TrayMenuView::new(
                     tray_port,
                     Rc::new(move |act| {
-                        let _ = tx.send(act);
+                        let _ = tx.send(crate::ShellAction::TrayMenuCommand(tray_token, act));
                         wake_tray();
                     }),
                     Rc::new(move || {
-                        let _ = dismiss_tx.send(crate::ShellAction::TrayMenuDismissed);
+                        let _ = dismiss_tx.send(crate::ShellAction::TrayMenuDismissed(tray_token));
                         wake_dismiss();
                     }),
                     Rc::new(move || {

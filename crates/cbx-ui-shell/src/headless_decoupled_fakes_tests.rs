@@ -805,3 +805,124 @@ fn reversing_capsule_collapse_cannot_restore_focus_over_the_reopened_panel(
         "stale focus restore"
     );
 }
+
+#[gpui_kit::test]
+fn retired_context_popup_events_cannot_close_or_resize_the_next_menu(cx: &mut TestAppContext) {
+    use crate::ShellAction;
+    use cbx_shell_fsm::HoverCardRect;
+
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (_fake, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    cx.update(|cx| {
+        let mut shell = controller.borrow_mut();
+        let existing = HoverCardRect::from_i32(0, 0, 100, 100, false);
+        let replacement = HoverCardRect::from_i32(200, 0, 300, 100, false);
+        let old = shell.context_popup_gen.get();
+        let pending = [
+            ShellAction::ContextPopupCardResized(old, existing),
+            ShellAction::ContextPopupDismissed(old),
+            ShellAction::ContextPopupAction(
+                old,
+                cbx_ui_history::ContextMenuAction::OpenTextCleanSubmenu,
+            ),
+        ];
+        for event in pending {
+            assert!(shell.action_tx.send(event).is_ok());
+        }
+        shell.close_external_context_menu(cx);
+        let (_, current) = crate::effect_executor::bump_effect_gen(&shell.context_popup_gen);
+        shell
+            .context_hover_tracker
+            .open(1, Some(replacement), None, std::time::Instant::now());
+        shell.drain_pending_actions(cx);
+        assert_eq!(
+            shell.context_popup_gen.get(),
+            current,
+            "retired popup closed the replacement"
+        );
+        assert_eq!(
+            shell
+                .context_hover_tracker
+                .is_cursor_over_menu_card(Some((250, 50))),
+            Some(true)
+        );
+
+        assert!(
+            shell
+                .action_tx
+                .send(ShellAction::ContextPopupCardResized(current, existing))
+                .is_ok()
+        );
+        shell.drain_pending_actions(cx);
+        assert_eq!(
+            shell
+                .context_hover_tracker
+                .is_cursor_over_menu_card(Some((50, 50))),
+            Some(true)
+        );
+        assert!(
+            shell
+                .action_tx
+                .send(ShellAction::ContextPopupDismissed(current))
+                .is_ok()
+        );
+        shell.drain_pending_actions(cx);
+        assert_ne!(shell.context_popup_gen.get(), current);
+        assert_eq!(
+            shell
+                .context_hover_tracker
+                .is_cursor_over_menu_card(Some((50, 50))),
+            None
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn retired_tray_menu_cannot_arm_capture_or_dismiss_its_replacement(cx: &mut TestAppContext) {
+    use crate::ShellAction;
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (_fake, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    cx.update(|cx| {
+        let mut shell = controller.borrow_mut();
+        let old = shell.tray_menu_gen.get();
+        assert!(
+            shell
+                .action_tx
+                .send(ShellAction::TrayMenuCommand(
+                    old,
+                    TrayMenuCommand::IgnoreNextCopy
+                ))
+                .is_ok()
+        );
+        assert!(
+            shell
+                .action_tx
+                .send(ShellAction::TrayMenuDismissed(old))
+                .is_ok()
+        );
+        shell.close_tray_menu(cx);
+        let (_, current) = crate::effect_executor::bump_effect_gen(&shell.tray_menu_gen);
+        shell.drain_pending_actions(cx);
+        assert!(
+            !shell.last_tray_ignore_next_armed,
+            "retired tray command reached capture"
+        );
+        assert_eq!(shell.tray_menu_gen.get(), current);
+        assert!(
+            shell
+                .action_tx
+                .send(ShellAction::TrayMenuCommand(
+                    current,
+                    TrayMenuCommand::IgnoreNextCopy
+                ))
+                .is_ok()
+        );
+        shell.drain_pending_actions(cx);
+        assert!(shell.last_tray_ignore_next_armed);
+        assert_ne!(shell.tray_menu_gen.get(), current);
+    });
+}
