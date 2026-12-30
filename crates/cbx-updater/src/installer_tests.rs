@@ -27,9 +27,13 @@ fn verifies_zip_release_rejects_bad_hash_and_replaces_atomically() {
         assert!(file.is_some());
         if let Some(f) = file {
             let mut zw = zip::ZipWriter::new(f);
-            let _ = zw.start_file("clipboardx-app.exe", SimpleFileOptions::default());
-            let _ = zw.write_all(b"NEW-BINARY-PAYLOAD-V2");
-            let _ = zw.finish();
+            zw.start_file("clipboardx-app.exe", SimpleFileOptions::default())
+                .expect("local alias");
+            zw.write_all(b"NOT THE RELEASE").expect("alias content");
+            zw.start_file("ClipboardX.exe", SimpleFileOptions::default())
+                .expect("release member");
+            zw.write_all(b"NEW-BINARY-PAYLOAD-V2").expect("payload");
+            zw.finish().expect("complete archive");
         }
     }
 
@@ -233,18 +237,18 @@ fn zip_extraction_rejects_oversized_entry_and_removes_partial_output() {
         assert!(file.is_some());
         if let Some(f) = file {
             let mut zw = zip::ZipWriter::new(f);
-            let _ = zw.start_file("clipboardx-app.exe", SimpleFileOptions::default());
+            let _ = zw.start_file("ClipboardX.exe", SimpleFileOptions::default());
             let _ = zw.write_all(&[b'Z'; 65]);
             let _ = zw.finish();
         }
     }
 
     let dest = root.join("extracted-clipboardx-app.exe");
-    let rejected = extract_binary_from_zip_with_limit(&zip_path, "clipboardx-app.exe", &dest, 64);
+    let rejected = extract_binary_from_zip(&zip_path, &dest, 64);
     assert!(matches!(rejected, Err(UpdaterError::Install(_))));
     assert!(!dest.exists());
 
-    let allowed = extract_binary_from_zip_with_limit(&zip_path, "clipboardx-app.exe", &dest, 65);
+    let allowed = extract_binary_from_zip(&zip_path, &dest, 65);
     assert!(allowed.is_ok());
     assert_eq!(fs::read(&dest).ok().map(|v| v.len()), Some(65));
 
@@ -587,4 +591,27 @@ fn cancellation_after_first_chunk_discards_owned_partial_staging() {
     assert!(!verified.exists());
     assert_eq!(fs::read(unrelated).expect("unrelated fixture"), b"PRESERVE");
     fs::remove_dir_all(root).expect("fixture cleanup");
+}
+
+#[test]
+fn portable_zip_requires_one_nonempty_release_member() -> Result<(), Box<dyn std::error::Error>> {
+    let root = make_installer_test_dir("zip-members");
+    let archive = root.join("release.zip");
+    let dest = root.join("output");
+    for (names, content) in [
+        (vec!["other.exe"], "binary"),
+        (vec!["ClipboardX.exe", "nested/clipboardx.EXE"], "binary"),
+        (vec!["ClipboardX.exe"], ""),
+    ] {
+        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+        for name in names {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(content.as_bytes())?;
+        }
+        zip.finish()?;
+        assert!(extract_binary_from_zip(&archive, &dest, 1024).is_err());
+        assert!(!dest.exists());
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

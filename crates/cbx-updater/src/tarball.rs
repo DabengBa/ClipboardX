@@ -18,20 +18,20 @@ const MAX_TAR_ENTRIES: usize = 256;
 const MAX_TAR_METADATA_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = MAX_EXTRACTED_BINARY_BYTES.saturating_mul(2);
 
-/// Stages `binary_name` from a verified `.tar.gz` archive into a fresh `staged-tar-*` directory
+const RELEASE_MEMBER: &str = "clipboardx";
+
+/// Stages `clipboardx` from a verified `.tar.gz` archive into a fresh `staged-tar-*` directory
 /// under `staging_dir`, enforcing checksum, path-traversal, symlink, and extraction-bomb guards
 /// before granting executable permissions. Returns `(staging_root, staged_binary)`.
 pub(crate) fn stage_tarball_binary(
     artifact_path: &Path,
     staging_dir: &Path,
     version: &str,
-    binary_name: &str,
 ) -> Result<(PathBuf, PathBuf), UpdaterError> {
     stage_tarball_binary_with_limit(
         artifact_path,
         staging_dir,
         version,
-        binary_name,
         MAX_EXTRACTED_BINARY_BYTES,
     )
 }
@@ -40,7 +40,6 @@ fn stage_tarball_binary_with_limit(
     artifact_path: &Path,
     staging_dir: &Path,
     version: &str,
-    binary_name: &str,
     max_single_bytes: u64,
 ) -> Result<(PathBuf, PathBuf), UpdaterError> {
     if !is_gzip_archive(artifact_path)? {
@@ -55,10 +54,9 @@ fn stage_tarball_binary_with_limit(
         staging_dir.join(format!("staged-tar-{}-{pid}-{seq}", sanitize_tag(version)));
     fs::create_dir(&staging_root).map_err(|err| UpdaterError::install(err.to_string()))?;
 
-    let binary_dest = staging_root.join(binary_name);
-    let staged =
-        extract_binary_from_tar_gz(artifact_path, binary_name, &binary_dest, max_single_bytes)
-            .and_then(|()| ensure_executable_permissions(&binary_dest, None));
+    let binary_dest = staging_root.join(RELEASE_MEMBER);
+    let staged = extract_binary_from_tar_gz(artifact_path, &binary_dest, max_single_bytes)
+        .and_then(|()| ensure_executable_permissions(&binary_dest, None));
     if let Err(err) = staged {
         let _ = fs::remove_dir_all(&staging_root);
         return Err(err);
@@ -78,7 +76,6 @@ pub(crate) fn is_gzip_archive(path: &Path) -> Result<bool, UpdaterError> {
 
 fn extract_binary_from_tar_gz(
     archive_path: &Path,
-    binary_name: &str,
     binary_dest: &Path,
     max_single_bytes: u64,
 ) -> Result<(), UpdaterError> {
@@ -166,10 +163,10 @@ fn extract_binary_from_tar_gz(
         let entry_path = resolve_tar_entry_path(&header, pending_long_name.take())?;
         let leaf_name = validate_safe_tar_path(&entry_path)?;
 
-        let dest_slot = if leaf_name == binary_name {
+        let dest_slot = if leaf_name == RELEASE_MEMBER {
             if found {
                 return Err(UpdaterError::install(format!(
-                    "duplicate `{binary_name}` entry in release tarball"
+                    "duplicate `{RELEASE_MEMBER}` entry in release tarball"
                 )));
             }
             found = true;
@@ -207,7 +204,7 @@ fn extract_binary_from_tar_gz(
 
     if !found {
         return Err(UpdaterError::install(format!(
-            "release tarball is missing `{binary_name}`"
+            "release tarball is missing `{RELEASE_MEMBER}`"
         )));
     }
     Ok(())
@@ -524,12 +521,12 @@ mod tests {
             ("excess padding", encode(1024 * 1024 + TAR_BLOCK_SIZE)?),
         ] {
             fs::write(&path, data)?;
-            let result = stage_tarball_binary(&path, &staging, "1.0.0", "clipboardx");
+            let result = stage_tarball_binary(&path, &staging, "1.0.0");
             assert!(result.is_err(), "{label}");
             assert!(fs::read_dir(&staging)?.next().is_none(), "{label}");
         }
         fs::write(&path, encode(18 * TAR_BLOCK_SIZE)?)?;
-        assert!(stage_tarball_binary(&path, &staging, "1.0.0", "clipboardx").is_ok());
+        assert!(stage_tarball_binary(&path, &staging, "1.0.0").is_ok());
         fs::remove_dir_all(root)
     }
 
@@ -544,7 +541,7 @@ mod tests {
             &valid_tar,
             &[("README", b'0', b"notes"), ("clipboardx", b'0', b"ELF-V2")],
         );
-        let staged = stage_tarball_binary(&valid_tar, &staging, "0.9.0", "clipboardx");
+        let staged = stage_tarball_binary(&valid_tar, &staging, "0.9.0");
         assert!(staged.is_ok(), "valid tarball must stage: {staged:?}");
         if let Ok((stage_root, binary)) = staged {
             assert_eq!(
@@ -562,17 +559,17 @@ mod tests {
         // 2. Missing executable is rejected cleanly.
         let partial_tar = root.join("partial.tar.gz");
         build_test_tar_gz(&partial_tar, &[("other", b'0', b"X")]);
-        assert!(stage_tarball_binary(&partial_tar, &staging, "0.9.0", "clipboardx").is_err());
+        assert!(stage_tarball_binary(&partial_tar, &staging, "0.9.0").is_err());
 
         // 3. Symlink entry is rejected before touching disk.
         let symlink_tar = root.join("symlink.tar.gz");
         build_test_tar_gz(&symlink_tar, &[("clipboardx", b'2', b"")]);
-        assert!(stage_tarball_binary(&symlink_tar, &staging, "0.9.0", "clipboardx").is_err());
+        assert!(stage_tarball_binary(&symlink_tar, &staging, "0.9.0").is_err());
 
         // 4. Path traversal (`../clipboardx`) is rejected.
         let traversal_tar = root.join("traversal.tar.gz");
         build_test_tar_gz(&traversal_tar, &[("../clipboardx", b'0', b"EVIL")]);
-        assert!(stage_tarball_binary(&traversal_tar, &staging, "0.9.0", "clipboardx").is_err());
+        assert!(stage_tarball_binary(&traversal_tar, &staging, "0.9.0").is_err());
 
         // 5. Duplicate executable entries are rejected.
         let dup_tar = root.join("dup.tar.gz");
@@ -580,15 +577,12 @@ mod tests {
             &dup_tar,
             &[("clipboardx", b'0', b"A"), ("bin/clipboardx", b'0', b"B")],
         );
-        assert!(stage_tarball_binary(&dup_tar, &staging, "0.9.0", "clipboardx").is_err());
+        assert!(stage_tarball_binary(&dup_tar, &staging, "0.9.0").is_err());
 
         // 6. Extraction bomb exceeding the single-binary cap is rejected.
         let bomb_tar = root.join("bomb.tar.gz");
         build_test_tar_gz(&bomb_tar, &[("clipboardx", b'0', &[0x41u8; 4096])]);
-        assert!(
-            stage_tarball_binary_with_limit(&bomb_tar, &staging, "0.9.0", "clipboardx", 1024)
-                .is_err()
-        );
+        assert!(stage_tarball_binary_with_limit(&bomb_tar, &staging, "0.9.0", 1024).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

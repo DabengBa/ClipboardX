@@ -341,6 +341,40 @@ fn valid_manifest_stages_windows_linux_and_tarball_archive_fixtures() -> TestRes
 }
 
 #[test]
+fn linux_release_member_is_independent_of_the_local_install_name() -> TestResult {
+    for platform in ["linux-x86_64-tarball", "linux-aarch64-tarball"] {
+        for name in ["my-clipboard", "clipboardx-daemon", "剪贴工具"] {
+            let dir = TempDirGuard::new("renamed_tarball")?;
+            let artifact = fixture_copy(&dir, "archives/archive_dual_ok.tar.gz", "release.tar.gz")?;
+            let info = signed_release_info(
+                &fs::read(&artifact)?,
+                "0.9.0",
+                platform,
+                "https://example.invalid/download/release.tar.gz",
+            );
+            let live = dir.path().join(name);
+            fs::write(&live, b"OLD")?;
+            let staged = verify_staged_file(
+                &artifact,
+                &info,
+                &dir.path().join("updates"),
+                TEST_PUBLIC_KEY_HEX,
+                platform,
+                &live,
+            )?;
+            let executable = staged.staged_path().join("clipboardx");
+            assert_eq!(fs::read(&executable)?, b"COMPAT-UI-V2");
+            assert_eq!(fs::read_dir(staged.staged_path())?.count(), 1);
+            let backup = cbx_updater::apply_atomic_binary_replacement(&executable, &live)?;
+            assert_eq!(fs::read(&backup)?, b"OLD");
+            assert_eq!(fs::read(&live)?, b"COMPAT-UI-V2");
+            assert!(!dir.path().join("clipboardx").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn archive_traversal_zip_counterexamples_never_escape_staging() -> TestResult {
     // Traversal-only ZIP has no safe executable: rejected and nothing extracted.
     let dir = TempDirGuard::new("zip_traversal_only")?;

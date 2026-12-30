@@ -408,17 +408,8 @@ fn stage_verified_artifact(
     }
 
     if platform_key.ends_with("-tarball") {
-        let target_exe = canonical_linux_tarball_target(current_exe);
-        let binary_name = target_exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| UpdaterError::install("missing current executable name".to_owned()))?;
-        let (staging_root, binary) = crate::tarball::stage_tarball_binary(
-            artifact_path,
-            staging_dir,
-            &info.version,
-            binary_name,
-        )?;
+        let (staging_root, binary) =
+            crate::tarball::stage_tarball_binary(artifact_path, staging_dir, &info.version)?;
         let sha256 = compute_file_sha256(&binary).inspect_err(|_| {
             fl::remove_dir_all(&staging_root, "failed tarball staging cleanup");
         })?;
@@ -458,7 +449,7 @@ fn stage_verified_artifact(
 
     let prepare = || {
         if is_zip {
-            extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
+            extract_binary_from_zip(artifact_path, &staged_binary, MAX_EXTRACTED_BINARY_BYTES)?;
         } else {
             fs::copy(artifact_path, &staged_binary)
                 .map_err(|err| UpdaterError::install(err.to_string()))?;
@@ -1017,20 +1008,6 @@ fn is_zip_archive(path: &Path) -> Result<bool, UpdaterError> {
 
 fn extract_binary_from_zip(
     zip_path: &Path,
-    executable_name: &str,
-    dest_path: &Path,
-) -> Result<(), UpdaterError> {
-    extract_binary_from_zip_with_limit(
-        zip_path,
-        executable_name,
-        dest_path,
-        MAX_EXTRACTED_BINARY_BYTES,
-    )
-}
-
-fn extract_binary_from_zip_with_limit(
-    zip_path: &Path,
-    executable_name: &str,
     dest_path: &Path,
     max_bytes: u64,
 ) -> Result<(), UpdaterError> {
@@ -1038,8 +1015,7 @@ fn extract_binary_from_zip_with_limit(
     let mut archive =
         ZipArchive::new(file).map_err(|err| UpdaterError::install(err.to_string()))?;
 
-    let target_lower = executable_name.to_ascii_lowercase();
-    let mut fallback_idx: Option<usize> = None;
+    const RELEASE_MEMBER: &str = "ClipboardX.exe";
     let mut selected_idx: Option<usize> = None;
 
     for idx in 0..archive.len() {
@@ -1056,20 +1032,14 @@ fn extract_binary_from_zip_with_limit(
             continue;
         };
 
-        if name == executable_name {
-            selected_idx = Some(idx);
-            break;
-        }
-        if fallback_idx.is_none()
-            && (name.eq_ignore_ascii_case(&target_lower)
-                || name.eq_ignore_ascii_case("ClipboardX.exe")
-                || name.eq_ignore_ascii_case("clipboardx"))
-        {
-            fallback_idx = Some(idx);
+        if name.eq_ignore_ascii_case(RELEASE_MEMBER) && selected_idx.replace(idx).is_some() {
+            return Err(UpdaterError::install(format!(
+                "duplicate executable '{RELEASE_MEMBER}' inside release archive"
+            )));
         }
     }
 
-    if let Some(idx) = selected_idx.or(fallback_idx) {
+    if let Some(idx) = selected_idx {
         let entry = archive
             .by_index(idx)
             .map_err(|err| UpdaterError::install(err.to_string()))?;
@@ -1080,6 +1050,12 @@ fn extract_binary_from_zip_with_limit(
             std::io::copy(&mut limited, &mut out).and_then(|copied| out.flush().map(|()| copied));
         drop(out);
         return match copy_res {
+            Ok(0) => {
+                fl::remove_file(dest_path, "zip extraction cleanup");
+                Err(UpdaterError::install(
+                    "empty portable executable".to_owned(),
+                ))
+            }
             Ok(copied) if copied > max_bytes => {
                 fl::remove_file(dest_path, "zip extraction cleanup");
                 Err(UpdaterError::install(format!(
@@ -1095,7 +1071,7 @@ fn extract_binary_from_zip_with_limit(
     }
 
     Err(UpdaterError::install(format!(
-        "executable '{executable_name}' not found inside release archive"
+        "executable '{RELEASE_MEMBER}' not found inside release archive"
     )))
 }
 
