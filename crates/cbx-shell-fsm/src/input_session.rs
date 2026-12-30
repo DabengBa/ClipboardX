@@ -345,22 +345,11 @@ impl InputSession {
     /// Advances the session and returns the effects to run, in order.
     pub fn step(&mut self, event: InputEvent) -> Vec<InputEffect> {
         let mut fx = Vec::new();
-        // Composition can start before the last held key has drained. Keep the
-        // hand-off live, but never dispatch panel commands through the IME.
-        // An unconfirmed activation may still be superseded by another session.
+        // An unconfirmed activation can still be superseded by another session.
         if self.ime_composing
-            && (self.focus_confirmed || !matches!(event, InputEvent::Summon { .. }))
+            && self.focus_confirmed
             && matches!(self.phase, InputPhase::Activating { .. })
-            && matches!(
-                event,
-                InputEvent::Summon { .. }
-                    | InputEvent::Paste { .. }
-                    | InputEvent::PassiveKey {
-                        key: PassivePanelKeyEvent::Action(_)
-                            | PassivePanelKeyEvent::TypeToSearch(_),
-                        ..
-                    }
-            )
+            && matches!(event, InputEvent::Summon { .. })
         {
             return fx;
         }
@@ -409,7 +398,15 @@ impl InputSession {
                     }
                 }
             }
-            InputEvent::ImeStarted { session } if self.admits(session) => {
+            InputEvent::ImeStarted { session } if self.admits(session) && self.is_visible() => {
+                // A completed composition must not resurrect queued panel commands.
+                self.pre_show.retain(|stroke| {
+                    matches!(
+                        stroke.key,
+                        PassivePanelKeyEvent::TextInputHandoff
+                            | PassivePanelKeyEvent::TextInputSettled
+                    )
+                });
                 self.ime_composing = true;
                 if let InputPhase::Editing { session } = self.phase {
                     self.phase = InputPhase::Composing { session };
@@ -586,6 +583,16 @@ impl InputSession {
     }
 
     fn on_key(&mut self, stroke: KeyStroke, fx: &mut Vec<InputEffect>) {
+        // Buffered strokes bypass step when the window is shown. Apply the same
+        // composition guard here while allowing native hand-off receipts to drain.
+        if self.ime_composing
+            && matches!(
+                stroke.key,
+                PassivePanelKeyEvent::Action(_) | PassivePanelKeyEvent::TypeToSearch(_)
+            )
+        {
+            return;
+        }
         let session = self.session;
         match self.phase {
             InputPhase::Summoning {
@@ -713,18 +720,23 @@ impl InputSession {
         };
     }
 
+    /// Composition can precede the focus and held-key acknowledgements.
+    pub const fn admits_panel_paste(&self) -> bool {
+        !self.ime_composing
+            && matches!(
+                self.phase,
+                InputPhase::Passive { .. }
+                    | InputPhase::Activating { .. }
+                    | InputPhase::Editing { .. }
+                    | InputPhase::Bystander { .. }
+            )
+    }
+
     fn on_paste(&mut self, kind: PasteKind, keep_visible: bool, fx: &mut Vec<InputEffect>) {
-        let session = self.session;
-        match self.phase {
-            InputPhase::Passive { .. }
-            | InputPhase::Activating { .. }
-            | InputPhase::Editing { .. }
-            | InputPhase::Bystander { .. } => {}
-            InputPhase::Dormant
-            | InputPhase::Summoning { .. }
-            | InputPhase::Composing { .. }
-            | InputPhase::Restoring { .. } => return,
+        if !self.admits_panel_paste() {
+            return;
         }
+        let session = self.session;
         if kind == PasteKind::Sensitive && self.anchor.is_none() {
             fx.push(InputEffect::AbortPaste { session, kind });
             return;

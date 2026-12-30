@@ -785,3 +785,83 @@ fn early_focus_loss_or_show_failure_never_confirms_a_later_summon() {
         }
     }
 }
+
+#[test]
+fn composition_admission_covers_pre_show_replay_and_passive_commands() {
+    for early in [true, false] {
+        let mut s = InputSession::new(POLICY);
+        s.step(InputEvent::Summon {
+            kind: SummonKind::Passive,
+            anchor: Some(ANCHOR),
+        });
+        let session = s.current_session();
+        if early {
+            key(
+                &mut s,
+                PassivePanelKeyEvent::Action(ShortcutAction::SelectNext),
+            );
+            key(&mut s, PassivePanelKeyEvent::TypeToSearch('n'));
+        } else {
+            s.step(InputEvent::Shown { session });
+        }
+        s.step(InputEvent::ImeStarted { session });
+        let replay = s.step(InputEvent::Shown { session });
+        assert!(
+            !replay
+                .iter()
+                .any(|fx| matches!(fx, InputEffect::RouteToPanel { .. }))
+        );
+        assert!(
+            key(
+                &mut s,
+                PassivePanelKeyEvent::Action(ShortcutAction::SelectNext)
+            )
+            .is_empty()
+        );
+        assert!(key(&mut s, PassivePanelKeyEvent::TypeToSearch('n')).is_empty());
+        for kind in [PasteKind::Regular, PasteKind::Sensitive] {
+            assert!(
+                s.step(InputEvent::Paste {
+                    kind,
+                    keep_visible: false
+                })
+                .is_empty()
+            );
+        }
+        key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+        focus(&mut s);
+        key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+        assert_eq!(s.phase(), InputPhase::Composing { session });
+        s.step(InputEvent::ImeEnded { session });
+        assert_eq!(s.phase(), InputPhase::Editing { session });
+    }
+}
+
+#[test]
+fn composition_admission_preserves_only_native_receipts_after_early_commit() {
+    let mut s = InputSession::new(POLICY);
+    s.step(InputEvent::Summon {
+        kind: SummonKind::Passive,
+        anchor: Some(ANCHOR),
+    });
+    let session = s.current_session();
+    key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    key(
+        &mut s,
+        PassivePanelKeyEvent::Action(ShortcutAction::SelectNext),
+    );
+    key(&mut s, PassivePanelKeyEvent::TypeToSearch('n'));
+    key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    focus(&mut s);
+    s.step(InputEvent::ImeStarted { session });
+    s.step(InputEvent::ImeEnded { session });
+    let replay = s.step(InputEvent::Shown { session });
+    assert!(
+        !replay
+            .iter()
+            .any(|fx| matches!(fx, InputEffect::RouteToPanel { .. }))
+    );
+    assert!(replay.contains(&InputEffect::FocusSearch { session }));
+    assert_eq!(s.phase(), InputPhase::Editing { session });
+    assert!(!s.is_capture_armed());
+}

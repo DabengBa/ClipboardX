@@ -81,23 +81,16 @@ impl ShellController {
         cx: &mut App,
     ) {
         self.paste_decision = None;
-        let composing = matches!(self.input.phase(), InputPhase::Composing { .. });
-        self.run_input(
-            InputEvent::Paste {
-                kind: PasteKind::Regular,
-                keep_visible,
-            },
-            cx,
-        );
-        if composing {
-            // Do not dismiss the panel or overwrite paste hand-off while an IME composition is
-            // still uncommitted; discard the queued auto-paste cleanly.
+        // A copy-only completion can outlive the panel. A real paste without
+        // a panel session is allowed only before the first tracked summon.
+        let standalone = self.input.phase() == InputPhase::Dormant
+            && (handoff.request.is_none() || self.input.current_session() == 0);
+        if !standalone && !self.input.admits_panel_paste() {
             self.ports.paste().discard_pending_auto_paste(handoff);
             return;
         }
-        if self.paste_decision.is_none() {
-            // The session was not tracking a visible panel (for example a pinned panel that
-            // never took input); return focus and paste for the current session directly.
+        self.close_hover_preview(cx);
+        if standalone {
             let target = handoff.target;
             if handoff.request.is_some() {
                 self.ports.paste().restore_foreground_target_now(target);
@@ -108,6 +101,18 @@ impl ShellController {
                 session: self.input.current_session(),
                 target,
             });
+        } else {
+            self.run_input(
+                InputEvent::Paste {
+                    kind: PasteKind::Regular,
+                    keep_visible,
+                },
+                cx,
+            );
+            if self.paste_decision.is_none() {
+                self.ports.paste().discard_pending_auto_paste(handoff);
+                return;
+            }
         }
         if keep_visible {
             self.enter_pinned_bystander(cx);

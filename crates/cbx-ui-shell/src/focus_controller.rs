@@ -311,7 +311,6 @@ impl ShellController {
             self.ports.paste().discard_pending_auto_paste(handoff);
             return;
         }
-        self.close_hover_preview(cx);
         let is_favorite = !self.main_window_hidden
             && self
                 .active_window

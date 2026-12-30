@@ -926,3 +926,111 @@ fn retired_tray_menu_cannot_arm_capture_or_dismiss_its_replacement(cx: &mut Test
         assert_ne!(shell.tray_menu_gen.get(), current);
     });
 }
+
+#[gpui_kit::test]
+fn composition_admission_prevents_direct_paste_during_focus_transfer(cx: &mut TestAppContext) {
+    use cbx_domain::PassivePanelKeyEvent;
+    use cbx_ipc::host::PasteHandoff;
+    use cbx_shell_fsm::{InputEvent, InputSession, SessionPolicy, SummonKind};
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    for focused in [false, true] {
+        let (fake, _, ports) = build_fake_bundles(Vec::new());
+        let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+        let mut shell = controller.borrow_mut();
+        let target = Some(cbx_domain::ForegroundWindowToken(100));
+        fake.trace.foreground_target.set(target);
+        shell.input = InputSession::new(SessionPolicy {
+            passive_capture: true,
+            foreground_window_capture: true,
+        });
+        shell.input.step(InputEvent::Summon {
+            kind: SummonKind::Passive,
+            anchor: target,
+        });
+        let session = shell.input.current_session();
+        shell.input.step(InputEvent::Shown { session });
+        shell.input.step(InputEvent::PassiveKey {
+            session,
+            key: PassivePanelKeyEvent::TextInputHandoff,
+        });
+        if focused {
+            shell.input.step(InputEvent::OwnFocus {
+                session,
+                gained: true,
+            });
+        }
+        shell.input.step(InputEvent::ImeStarted { session });
+        let phase = shell.input.phase();
+        let pending = PasteHandoff {
+            session,
+            request: Some(1),
+            target,
+            watermark: 2,
+        };
+        fake.trace.paste_handoff.set(pending);
+        cx.update(|cx| shell.handle_after_paste(pending, cx));
+        assert_eq!(fake.trace.foreground_restores.get(), 0);
+        assert_eq!(fake.trace.trigger_hidden.get(), 0);
+        assert!(fake.trace.dispatched_paste.borrow().is_empty());
+        assert_eq!(*fake.trace.discarded_paste.borrow(), [pending]);
+        assert_eq!(shell.input.phase(), phase);
+        assert!(shell.input.is_capture_armed());
+        shell.input.step(InputEvent::PassiveKey {
+            session,
+            key: PassivePanelKeyEvent::TextInputSettled,
+        });
+        shell.input.step(InputEvent::OwnFocus {
+            session,
+            gained: true,
+        });
+        shell.input.step(InputEvent::ImeEnded { session });
+        let next = PasteHandoff {
+            request: Some(2),
+            watermark: 3,
+            ..pending
+        };
+        fake.trace.paste_handoff.set(next);
+        cx.update(|cx| shell.handle_after_paste(next, cx));
+        assert_eq!(*fake.trace.dispatched_paste.borrow(), [next]);
+    }
+}
+
+#[gpui_kit::test]
+fn unfinished_or_retired_panel_never_dispatches_a_paste_callback(cx: &mut TestAppContext) {
+    use cbx_shell_fsm::{InputEvent, SummonKind};
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let (fake, _, ports) = build_fake_bundles(Vec::new());
+    let controller = cx.update(|cx| ShellController::build_with_ports(ports, cx));
+    let mut shell = controller.borrow_mut();
+    let target = Some(cbx_domain::ForegroundWindowToken(100));
+    fake.trace.foreground_target.set(target);
+    shell.input.step(InputEvent::Summon {
+        kind: SummonKind::Passive,
+        anchor: target,
+    });
+    let session = shell.input.current_session();
+    for retired in [false, true] {
+        if retired {
+            shell.input.step(InputEvent::Hide);
+        }
+        let callback = cbx_ipc::host::PasteHandoff {
+            session,
+            request: Some(1),
+            target,
+            watermark: 2,
+        };
+        fake.trace.paste_handoff.set(callback);
+        let phase = shell.input.phase();
+        cx.update(|cx| shell.handle_after_paste(callback, cx));
+        assert_eq!(shell.input.phase(), phase);
+        assert_eq!(fake.trace.foreground_restores.get(), 0);
+        assert_eq!(fake.trace.trigger_hidden.get(), 0);
+        assert!(fake.trace.dispatched_paste.borrow().is_empty());
+        assert_eq!(
+            fake.trace.discarded_paste.borrow_mut().pop(),
+            Some(callback)
+        );
+    }
+}
