@@ -703,7 +703,7 @@ where
                 tracing::warn!(
                     shortcut = %entry.spec,
                     error = %err,
-                    "secondary global hotkey already claimed by another app; skipping slot"
+                    "global hotkey registration failed; skipping optional slot"
                 );
                 on_issue(HotkeyRegistrationIssue {
                     slot: Some(entry.event),

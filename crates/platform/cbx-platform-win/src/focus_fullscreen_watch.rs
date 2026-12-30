@@ -6,7 +6,7 @@
 
 use std::mem::size_of;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cbx_domain::PlatformError;
 use cbx_platform_shared::{FullscreenChange, FullscreenChangeSink};
@@ -45,31 +45,77 @@ const FULLSCREEN_CLASS_UTF16: &[u16] = &[
 ];
 
 static SINK: Mutex<Option<FullscreenChangeSink>> = Mutex::new(None);
-static WATCHER: Mutex<Option<EventThread>> = Mutex::new(None);
+static WATCHER: Mutex<WatchState> = Mutex::new(WatchState::new());
 
-/// Installs, replaces or removes the fullscreen-change sink; the AppBar lives exactly as long.
-pub(super) fn watch(sink: Option<FullscreenChangeSink>) -> bool {
-    let start = sink.is_some();
-    if let Ok(mut slot) = SINK.lock() {
-        *slot = sink;
+struct WatchState {
+    thread: Option<EventThread>,
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl WatchState {
+    const INITIAL_DELAY: Duration = Duration::from_secs(2);
+
+    const fn new() -> Self {
+        Self {
+            thread: None,
+            retry_at: None,
+            delay: Self::INITIAL_DELAY,
+        }
     }
+
+    fn reconcile(
+        &mut self,
+        slot: &Mutex<Option<FullscreenChangeSink>>,
+        sink: Option<FullscreenChangeSink>,
+        now: Instant,
+        start: impl FnOnce() -> Result<EventThread, PlatformError>,
+    ) -> bool {
+        let Some(sink) = sink else {
+            let Ok(mut current) = slot.lock() else {
+                return false;
+            };
+            *current = None;
+            // The worker can be delivering its last message while the thread is joined.
+            drop(current);
+            *self = Self::new();
+            return true;
+        };
+        if self.thread.is_none() {
+            // Retry only on a later reconciliation, without scheduling a periodic wake.
+            if self.retry_at.is_some_and(|deadline| now < deadline) {
+                return false;
+            }
+            match start() {
+                Ok(thread) => {
+                    self.thread = Some(thread);
+                    self.retry_at = None;
+                    self.delay = Self::INITIAL_DELAY;
+                }
+                Err(err) => {
+                    self.retry_at = now.checked_add(self.delay);
+                    self.delay = (self.delay * 2).min(Duration::from_secs(30));
+                    tracing::warn!(error = %err, "fullscreen AppBar events are unavailable");
+                    return false;
+                }
+            }
+        }
+        let Ok(mut current) = slot.lock() else {
+            return false;
+        };
+        *current = Some(sink);
+        true
+    }
+}
+
+/// Only publish a callback once the AppBar has registered successfully.
+pub(super) fn watch(sink: Option<FullscreenChangeSink>) -> bool {
     let Ok(mut watcher) = WATCHER.lock() else {
         return false;
     };
-    if !start {
-        *watcher = None;
-        return true;
-    }
-    if watcher.is_none() {
-        match EventThread::start("clipboardx-fullscreen-watch", install, uninstall) {
-            Ok(thread) => *watcher = Some(thread),
-            Err(err) => {
-                tracing::warn!(error = %err, "fullscreen AppBar events are unavailable");
-                return false;
-            }
-        }
-    }
-    true
+    watcher.reconcile(&SINK, sink, Instant::now(), || {
+        EventThread::start("clipboardx-fullscreen-watch", install, uninstall)
+    })
 }
 
 unsafe extern "system" fn fullscreen_wndproc(
@@ -163,11 +209,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_registration_releases_the_sink_and_limits_worker_creation() {
+        let mut state = WatchState::new();
+        let slot = Mutex::new(None);
+        let base = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let fail = || {
+            attempts.set(attempts.get() + 1);
+            Err(PlatformError::window("AppBar unavailable".to_owned()))
+        };
+        for seconds in [0, 0, 1, 2, 5, 6, 13, 14, 29, 30, 59, 60] {
+            let sink: FullscreenChangeSink = Arc::new(|_| {});
+            let witness = Arc::downgrade(&sink);
+            let now = base + Duration::from_secs(seconds);
+            assert!(!state.reconcile(&slot, Some(sink), now, fail));
+            assert!(witness.upgrade().is_none());
+            assert!(state.thread.is_none());
+        }
+        assert_eq!(attempts.get(), 6);
+        let now = base + Duration::from_secs(61);
+        assert!(state.reconcile(&slot, None, now, fail));
+        assert!(!state.reconcile(&slot, Some(Arc::new(|_| {})), now, fail));
+        assert_eq!(attempts.get(), 7);
+        assert_eq!(state.retry_at, Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
     fn fullscreen_watcher_exists_only_while_a_sink_is_set() {
         let sink: FullscreenChangeSink = Arc::new(|_| {});
         assert!(watch(Some(sink)));
-        assert!(WATCHER.lock().is_ok_and(|w| w.is_some()));
+        assert!(WATCHER.lock().is_ok_and(|w| w.thread.is_some()));
         assert!(watch(None));
-        assert!(WATCHER.lock().is_ok_and(|w| w.is_none()));
+        assert!(WATCHER.lock().is_ok_and(|w| w.thread.is_none()));
     }
 }
