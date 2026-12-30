@@ -101,6 +101,38 @@ fn release_inventory(artifacts_dir: &Path) -> Result<Inventory, Box<dyn Error>> 
     Ok(inventory)
 }
 
+struct ReleaseVersion<'a> {
+    tag: &'a str,
+    version: &'a str,
+    channel: UpdateChannel,
+}
+
+impl<'a> ReleaseVersion<'a> {
+    fn for_package(tag: &'a str, package: &str) -> Result<Self, Box<dyn Error>> {
+        let version = tag
+            .strip_prefix('v')
+            .ok_or("expected a v-prefixed release tag")?;
+        if version != package {
+            return Err(format!("release tag does not match package version {package}").into());
+        }
+        let channel = if version.contains('-') {
+            UpdateChannel::Beta
+        } else {
+            UpdateChannel::Stable
+        };
+        if version.starts_with(['v', 'V'])
+            || !cbx_updater::version_matches_update_channel(version, channel)
+        {
+            return Err("release version is not accepted by the updater".into());
+        }
+        Ok(Self {
+            tag,
+            version,
+            channel,
+        })
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
@@ -109,7 +141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let tag = args[1].trim();
+    let release = ReleaseVersion::for_package(&args[1], env!("CARGO_PKG_VERSION"))?;
     let repo = args[2].trim();
     let artifacts_dir = Path::new(&args[3]);
     let published_at = args[4].trim().to_owned();
@@ -117,7 +149,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .get(5)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("ClipboardX {tag}"));
+        .unwrap_or_else(|| format!("ClipboardX {}", release.tag));
 
     let inventory = release_inventory(artifacts_dir)?;
     let key_hex = env::var("CLIPBOARDX_RELEASE_SIGNING_KEY")?;
@@ -135,7 +167,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let manifest = sign_release(tag, repo, published_at, notes, inventory, &signing_key)?;
+    let manifest = sign_release(release, repo, published_at, notes, inventory, &signing_key)?;
     let out_path = artifacts_dir.join(RELEASE_MANIFEST_ASSET_NAME);
     let json = serde_json::to_string_pretty(&manifest)?;
     fs::write(&out_path, json)?;
@@ -144,7 +176,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn sign_release(
-    tag: &str,
+    release: ReleaseVersion<'_>,
     repo: &str,
     published_at: String,
     notes: String,
@@ -152,24 +184,15 @@ fn sign_release(
     signing_key: &SigningKey,
 ) -> Result<SignedUpdateManifest, Box<dyn Error>> {
     let public_key = hex::encode(signing_key.verifying_key().to_bytes());
-    let version = tag
-        .strip_prefix('v')
-        .ok_or("expected a v-prefixed release tag")?
-        .to_owned();
-    let channel = if tag.contains('-') {
-        UpdateChannel::Beta
-    } else {
-        UpdateChannel::Stable
-    };
-    if version.starts_with(['v', 'V'])
-        || !cbx_updater::version_matches_update_channel(&version, channel)
-    {
-        return Err("release version is not accepted by the updater".into());
-    }
+    let ReleaseVersion {
+        tag,
+        version,
+        channel,
+    } = release;
 
     let mut assets = BTreeMap::new();
     for (platform_key, (filename, sha256_hex, size_bytes)) in inventory {
-        let signing_msg = canonical_asset_signing_bytes(&version, platform_key, &sha256_hex);
+        let signing_msg = canonical_asset_signing_bytes(version, platform_key, &sha256_hex);
         let signature_hex = hex::encode(signing_key.sign(&signing_msg).to_bytes());
         verify_ed25519_hex(&public_key, &signing_msg, &signature_hex)?;
 
@@ -186,7 +209,7 @@ fn sign_release(
 
     let mut manifest = SignedUpdateManifest {
         schema_version: 1,
-        version,
+        version: version.to_owned(),
         channel,
         published_at,
         notes,
@@ -218,22 +241,30 @@ mod tests {
     }
 
     #[test]
+    fn release_tag_must_identify_the_exact_package_before_signing() {
+        let package = env!("CARGO_PKG_VERSION");
+        assert!(ReleaseVersion::for_package(&format!("v{package}"), package).is_ok());
+        for tag in [
+            "v1.2.4",
+            "v1.2.2",
+            "v1.2.3-beta.1",
+            "v1.2.3+build",
+            "v1.2.3 ",
+            "1.2.3",
+            "V1.2.3",
+        ] {
+            assert!(ReleaseVersion::for_package(tag, "1.2.3").is_err());
+        }
+        assert!(ReleaseVersion::for_package("v1.2.3", "1.2.3-beta.1").is_err());
+        for invalid in ["vbad", "vv1.2.3", "v1.2.3-preview..1"] {
+            assert!(ReleaseVersion::for_package(invalid, &invalid[1..]).is_err());
+        }
+    }
+
+    #[test]
     fn signed_channels_and_platforms_match_the_publisher() -> Result<(), Box<dyn Error>> {
         let key = SigningKey::from_bytes(&[42; 32]);
         let public_key = hex::encode(key.verifying_key().to_bytes());
-        for invalid in ["vbad", "vv1.2.3", "v1.2.3-preview..1"] {
-            assert!(
-                sign_release(
-                    invalid,
-                    "fixture/clipboardx",
-                    String::new(),
-                    String::new(),
-                    Inventory::new(),
-                    &key
-                )
-                .is_err()
-            );
-        }
         for tag in ["v1.2.3", "v1.2.3-rc.1", "v1.2.3-preview.1"] {
             let inventory = PLATFORM_ASSETS
                 .iter()
@@ -249,7 +280,7 @@ mod tests {
                 })
                 .collect();
             let mut manifest = sign_release(
-                tag,
+                ReleaseVersion::for_package(tag, &tag[1..])?,
                 "fixture/clipboardx",
                 "2026-01-01T00:00:00Z".into(),
                 "fixture".into(),

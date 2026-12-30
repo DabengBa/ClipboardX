@@ -16,6 +16,23 @@ jobs:
     outputs:
       ci_verified: ${{ steps.check.outputs.ci_verified }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag against application package versions
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--offline", "--no-deps", "--format-version", "1",
+          ]))
+          versions = {p["name"]: p["version"] for p in metadata["packages"]}
+          for name in ("cbx-app", "cbx-host", "cbx-ui-settings", "cbx-updater"):
+              if os.environ["GITHUB_REF_NAME"] != "v" + versions[name]:
+                  raise SystemExit(f"Release tag does not match {name} {versions[name]}")
+          PY
+
       - name: Verify tagged commit already passed 3-OS CI
         id: check
         env:
@@ -138,7 +155,7 @@ jobs:
           Compress-Archive -Path dist/ClipboardX.exe -DestinationPath dist/clipboardx-windows-x86_64-portable.zip
           Remove-Item dist/ClipboardX.exe
 
-          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
           cargo build --release -p cbx-host --example windows_setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $payload = (Resolve-Path "target/release/${{ matrix.bin }}").Path
@@ -361,8 +378,8 @@ jobs:
       - name: Generate release notes
         run: |
           python3 .github/scripts/generate_release_notes.py \
-            "${{ github.ref_name }}" \
-            "${{ github.repository }}" \
+            "$GITHUB_REF_NAME" \
+            "$GITHUB_REPOSITORY" \
             "release_notes.md" \
             "manifest_notes.txt"
           cat release_notes.md
@@ -391,8 +408,8 @@ jobs:
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
           cargo run --profile ci -p cbx-updater --example sign_manifest -- \
-            "${{ github.ref_name }}" \
-            "${{ github.repository }}" \
+            "$GITHUB_REF_NAME" \
+            "$GITHUB_REPOSITORY" \
             "artifacts" \
             "$PUBLISHED_AT" \
             "$MANIFEST_NOTES"
