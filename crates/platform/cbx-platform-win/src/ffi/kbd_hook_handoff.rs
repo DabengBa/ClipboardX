@@ -191,6 +191,10 @@ pub(super) fn route_real_key(key: HeldKey) -> GateRoute {
 /// Hook thread: counts a re-injected key. Returns `true` when every held key has reached the
 /// panel.
 pub(super) fn on_replayed_key() -> bool {
+    // The pending reset owns cleanup outside this re-entrant callback.
+    if HOOK_SESSION.get() != PANEL_SESSION.load(Ordering::Acquire) {
+        return false;
+    }
     let progress = GATE.with(|gate| gate.borrow_mut().on_replayed_key());
     match progress {
         DrainProgress::DrainAgain => {
@@ -262,15 +266,45 @@ fn admit_replay(
         && (bound == 0 || bound == target)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ShortSend {
+    Literal(Vec<HeldKey>),
+    Progress(DrainProgress),
+}
+
+/// Only a completely refused first batch can fall back to literal search text.
+/// An accepted prefix may have already started composition in the editor.
+fn reconcile_short_send(
+    gate: &mut KeystrokeHandoffGate,
+    mut batch: Vec<HeldKey>,
+    sent: usize,
+    first: bool,
+) -> ShortSend {
+    if first
+        && sent == 0
+        && gate.phase()
+            == (HandoffPhase::Draining {
+                pending: batch.len(),
+            })
+    {
+        batch.extend(gate.abort());
+        return ShortSend::Literal(batch);
+    }
+    ShortSend::Progress(gate.on_batch_injected(batch.len(), sent))
+}
+
 /// Hook thread: re-injects the held keys in order. The hook callbacks for the injected keys run
 /// re-entrantly on this thread and are counted by [`on_replayed_key`].
 pub(super) fn drain(expected_gen: usize, target: usize) -> HandoffOutcome {
-    sync_session();
+    let session = sync_session();
+    let first = REPLAY.get().1 == 0;
     if !admit_replay(
         REPLAY.get(),
         (expected_gen, target),
         HANDOFF_GEN.load(Ordering::Acquire),
-    ) {
+    ) || !GATE.with(|gate| gate.borrow().phase() == HandoffPhase::Holding)
+    {
+        // A duplicate drain must not disarm the watchdog for an in-flight batch.
         return HandoffOutcome::None;
     }
     if !has_keyboard_focus(HWND(target as *mut core::ffi::c_void)) {
@@ -293,21 +327,42 @@ pub(super) fn drain(expected_gen: usize, target: usize) -> HandoffOutcome {
             expected = inputs.len(),
             "SendInput accepted only part of the text hand-off batch"
         );
-        let progress = GATE.with(|gate| gate.borrow_mut().on_batch_injected(inputs.len(), sent));
+        // Release only unpaired modifier ups in the unsent suffix. Never retry text.
+        if sent != 0 || !first {
+            release_orphaned_modifiers(&batch[sent..]);
+        }
+        if sync_session() != session || REPLAY.get() != (expected_gen, target) {
+            if first && sent == 0 {
+                release_orphaned_modifiers(&batch);
+            }
+            return HandoffOutcome::None;
+        }
+        let progress =
+            GATE.with(|gate| reconcile_short_send(&mut gate.borrow_mut(), batch, sent, first));
         match progress {
-            DrainProgress::Settled => {
+            ShortSend::Literal(held) => {
+                disarm_liveness_timer();
+                REPLAY.set((0, 0));
+                release_orphaned_modifiers(&held);
+                return if sync_session() == session {
+                    HandoffOutcome::Released(held)
+                } else {
+                    HandoffOutcome::None
+                };
+            }
+            ShortSend::Progress(DrainProgress::Settled) => {
                 disarm_liveness_timer();
                 return HandoffOutcome::Settled;
             }
-            DrainProgress::DrainAgain => {
+            ShortSend::Progress(DrainProgress::DrainAgain) => {
                 if sent == 0 {
-                    // UIPI or input injection blocked completely: abort rather than spin.
-                    return release_held();
+                    reset();
+                    return HandoffOutcome::Settled;
                 }
                 let (generation, target) = REPLAY.get();
                 let _ = post_control(WM_APP_HANDOFF_DRAIN, generation, target);
             }
-            DrainProgress::InFlight | DrainProgress::Ignored => {}
+            ShortSend::Progress(DrainProgress::InFlight | DrainProgress::Ignored) => {}
         }
     }
     HandoffOutcome::None
@@ -495,6 +550,84 @@ pub(super) fn typed_key_sequence(packed: usize, shift_vk: u32, shift_scan: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_replay_receipt_cannot_finish_a_retired_session() {
+        let previous = HOOK_SESSION.replace(PANEL_SESSION.load(Ordering::Acquire).wrapping_sub(1));
+        GATE.with(|gate| {
+            let mut gate = gate.borrow_mut();
+            gate.begin(typed_key_sequence(0x41, 0xa0, 0x2a)[0]);
+            assert!(gate.take_batch().is_some());
+        });
+        let accepted = on_replayed_key();
+        HOOK_SESSION.set(previous);
+        assert!(!accepted);
+        GATE.with(|gate| {
+            assert_eq!(gate.borrow().phase(), HandoffPhase::Draining { pending: 1 });
+            gate.borrow_mut().reset();
+        });
+    }
+
+    #[test]
+    fn refused_first_batch_preserves_order_and_settles_only_once() {
+        let mut gate = KeystrokeHandoffGate::new();
+        let mut expected = typed_key_sequence(0x41 | (1 << 16), 0xa0, 0x2a);
+        for &key in &expected {
+            gate.begin(key);
+        }
+        let batch = gate.take_batch().unwrap();
+        for key in typed_key_sequence(0x42, 0xa0, 0x2a) {
+            assert_eq!(gate.on_real_key(key), HeldVerdict::Hold);
+            expected.push(key);
+        }
+        assert_eq!(
+            reconcile_short_send(&mut gate, batch.clone(), 0, true),
+            ShortSend::Literal(expected)
+        );
+        assert!(!gate.is_engaged());
+        assert!(gate.abort().is_empty());
+        assert_eq!(
+            reconcile_short_send(&mut gate, batch, 0, true),
+            ShortSend::Progress(DrainProgress::Ignored)
+        );
+    }
+
+    #[test]
+    fn partial_shifted_batch_never_repeats_text_or_loses_modifier_cleanup() {
+        let keys = typed_key_sequence(0x41 | (1 << 16), 0xa0, 0x2a);
+        for sent in 0..keys.len() {
+            for observed in 0..=sent {
+                let mut gate = KeystrokeHandoffGate::new();
+                for &key in &keys {
+                    gate.begin(key);
+                }
+                let batch = gate.take_batch().unwrap();
+                for _ in 0..observed {
+                    assert_eq!(gate.on_replayed_key(), DrainProgress::InFlight);
+                }
+                let orphans = orphaned_modifier_keyups(&batch[sent..]);
+                if sent > 0 {
+                    assert_eq!(orphans, [keys[3]]);
+                } else {
+                    assert!(orphans.is_empty());
+                }
+                let expected = if sent == observed {
+                    DrainProgress::Settled
+                } else {
+                    DrainProgress::InFlight
+                };
+                assert_eq!(
+                    reconcile_short_send(&mut gate, batch, sent, sent != 0),
+                    ShortSend::Progress(expected)
+                );
+                for _ in observed..sent {
+                    gate.on_replayed_key();
+                }
+                assert!(!gate.is_engaged());
+                assert!(gate.abort().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn delayed_timer_cannot_expire_a_rearmed_gate() {
