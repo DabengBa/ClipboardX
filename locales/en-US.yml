@@ -174,7 +174,7 @@ editor:
   format: "Format"
   trim: "Trim"
   status: "Editing · %{lines} lines · %{chars} chars"
-  shortcut_hint: "Esc Discard · Ctrl+Enter Save"
+  shortcut_hint: "Esc Discard · %{save} Save"
   derived_badge: "Edited"
   restore_original: "Restore Original"
   open_external: "External Editor"

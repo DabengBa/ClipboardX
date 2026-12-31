@@ -1,6 +1,7 @@
 //! Zero-border floating modals for note/group editing and unpinned history clear confirmation,
 //! plus the inline multi-line text/code content editor and PNG disk export dialog for [`HistoryPanel`].
 
+use cbx_domain::shortcuts::EditorShortcut;
 use cbx_domain::{
     ClipItemId, ClipKind, ClipboardPayload, DsRadius, DsType, GroupId, ShortcutAction, SmartSubtype,
 };
@@ -1153,7 +1154,13 @@ impl HistoryPanel {
                             .text_size(px(spx(ui_scale, 10.0)))
                             .line_height(px(spx(ui_scale, 13.0)))
                             .text_color(palette.text_muted)
-                            .child(cbx_config::t!("editor.shortcut_hint").to_string()),
+                            .child(
+                                cbx_config::t!(
+                                    "editor.shortcut_hint",
+                                    save = EditorShortcut::Save.keycap()
+                                )
+                                .to_string(),
+                            ),
                     ),
             )
             .child(self.render_content_editor_actions(palette, ui_scale, cx))

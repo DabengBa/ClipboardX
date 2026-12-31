@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use cbx_domain::AutofillAction;
+use cbx_domain::shortcuts::EditorShortcut;
 use cbx_domain::{
     ClipItemId, ClipKind, FilterTab, HotkeyKeyDecision, ShortcutAction, resolve_panel_shortcut,
 };
@@ -951,8 +952,10 @@ impl HistoryPanel {
             return;
         }
 
-        if key == "enter" && secondary && self.content_editing_id.is_some() {
-            self.save_content_edit(false, mods.shift, window, cx);
+        if self.content_editing_id.is_some()
+            && let Some(shortcut) = EditorShortcut::resolve(key, secondary, mods.shift)
+        {
+            self.save_content_edit(false, shortcut == EditorShortcut::SaveAndPaste, window, cx);
             cx.stop_propagation();
             return;
         }

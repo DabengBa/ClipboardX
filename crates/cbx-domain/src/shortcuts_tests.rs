@@ -463,3 +463,50 @@ fn property_shortcut_specs_table_is_unique_and_complete() {
         );
     }
 }
+
+#[test]
+fn cheatsheet_combines_related_actions_and_keeps_contextual_keys_out() {
+    for cmd in [false, true] {
+        let entries = ShortcutAction::cheatsheet(cmd);
+        for expected in [
+            (
+                cheatsheet_enter_pair_label(),
+                "settings.general.cheatsheet_enter",
+            ),
+            (
+                cheatsheet_quick_paste_range_label(cmd),
+                "settings.general.cheatsheet_1_9",
+            ),
+            (
+                ShortcutAction::CopyOnly.cheatsheet_label(cmd),
+                "settings.general.cheatsheet_copy_only",
+            ),
+        ] {
+            assert!(entries.contains(&expected));
+        }
+        let mut descriptions = std::collections::HashSet::new();
+        for &(keys, id) in entries {
+            assert!(descriptions.insert(id), "duplicate {id}");
+            assert_ne!(keys, ShortcutAction::CopyOcrText.cheatsheet_label(cmd));
+            assert_ne!(keys, ShortcutAction::SelectNext.cheatsheet_label(cmd));
+        }
+    }
+}
+
+#[test]
+fn editor_chords_do_not_change_panel_enter() {
+    assert_eq!(
+        resolve_panel_shortcut("enter", true, false, false),
+        Some(ShortcutAction::CopyOnlyAndDismiss)
+    );
+    assert_eq!(EditorShortcut::resolve("enter", false, true), None);
+    assert_eq!(EditorShortcut::resolve("return", true, false), None);
+    assert_eq!(
+        EditorShortcut::resolve("enter", true, false),
+        Some(EditorShortcut::Save)
+    );
+    assert_eq!(
+        EditorShortcut::resolve("enter", true, true),
+        Some(EditorShortcut::SaveAndPaste)
+    );
+}

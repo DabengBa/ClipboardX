@@ -174,7 +174,7 @@ editor:
   format: "格式化"
   trim: "去首尾空格"
   status: "编辑中 · %{lines} 行 · %{chars} 字符"
-  shortcut_hint: "Esc 放弃 · Ctrl+Enter 保存"
+  shortcut_hint: "Esc 放弃 · %{save} 保存"
   derived_badge: "已编辑"
   restore_original: "还原初始内容"
   open_external: "外部编辑器"

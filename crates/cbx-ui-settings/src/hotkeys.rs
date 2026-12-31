@@ -43,6 +43,10 @@ pub(super) fn poll_capture_event(
     last_warning
 }
 
+fn shortcut_rows<T: Copy>(items: &[T]) -> impl Iterator<Item = (T, Option<T>)> + '_ {
+    items.chunks(2).map(|row| (row[0], row.get(1).copied()))
+}
+
 impl SettingsView {
     fn render_hotkey_win_v_section(
         &self,
@@ -241,52 +245,9 @@ impl SettingsView {
     }
 
     fn render_hotkey_cheat_sheet(&self, s: f32, palette: &ThemePalette) -> AnyElement {
-        let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
-
-        let cheat_rows: &[(&str, &str, &str, &str)] = &[
-            (
-                cbx_domain::cheatsheet_filter_tab_cycle_label(),
-                "settings.general.cheatsheet_switch_tab",
-                cbx_domain::cheatsheet_enter_pair_label(),
-                "settings.general.cheatsheet_enter",
-            ),
-            (
-                cbx_domain::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_copy_dismiss",
-                cbx_domain::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_copy_only",
-            ),
-            (
-                cbx_domain::cheatsheet_quick_paste_range_label(is_cmd_mod),
-                "settings.general.cheatsheet_1_9",
-                cbx_domain::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_select_all",
-            ),
-            (
-                cbx_domain::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
-                "settings.general.cheatsheet_edit_alias",
-                cbx_domain::cheatsheet_pin_and_favorite_label(is_cmd_mod),
-                "settings.general.cheatsheet_pin_fav",
-            ),
-            (
-                cbx_domain::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
-                "settings.general.cheatsheet_group",
-                cbx_domain::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_pin_screen",
-            ),
-            (
-                cbx_domain::cheatsheet_delete_and_undo_label(is_cmd_mod),
-                "settings.general.cheatsheet_del_undo",
-                cbx_domain::cheatsheet_search_and_compact_label(is_cmd_mod),
-                "settings.general.cheatsheet_search_compact",
-            ),
-            (
-                cbx_domain::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_space",
-                cbx_domain::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_esc",
-            ),
-        ];
+        let shortcuts = cbx_domain::ShortcutAction::cheatsheet(
+            self.cached_capabilities.primary_modifier_is_command,
+        );
         bento_subcard(
             10.0,
             13.0,
@@ -295,24 +256,17 @@ impl SettingsView {
             s,
             palette,
         )
-        .children(cheat_rows.iter().map(|(k1, d1, k2, d2)| {
+        .children(shortcut_rows(shortcuts).map(|(left, right)| {
+            let cell = |(keys, id): (&str, &str)| {
+                cheat_sheet_cell(keys, &cbx_config::i18n::translate(id), s, palette)
+            };
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(spx(s, 10.0)))
-                .child(cheat_sheet_cell(
-                    k1,
-                    &cbx_config::i18n::translate(d1),
-                    s,
-                    palette,
-                ))
-                .child(cheat_sheet_cell(
-                    k2,
-                    &cbx_config::i18n::translate(d2),
-                    s,
-                    palette,
-                ))
+                .child(cell(left))
+                .children(right.map(cell))
         }))
         .into_any_element()
     }
@@ -741,6 +695,19 @@ fn format_hotkey_display(combo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cheatsheet_keeps_an_unpaired_last_item() {
+        let rows = shortcut_rows(&[1, 2, 3]).collect::<Vec<_>>();
+        assert_eq!(rows, [(1, Some(2)), (3, None)]);
+    }
+
+    #[test]
+    fn cheatsheet_descriptions_are_localized() {
+        for &(_, id) in cbx_domain::ShortcutAction::cheatsheet(false) {
+            assert_ne!(cbx_config::i18n::translate_in_locale("zh-CN", id), id);
+        }
+    }
 
     #[test]
     fn hotkey_display_formats_plus_delimiters_cleanly() {

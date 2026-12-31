@@ -698,8 +698,138 @@ pub fn classify_passive_overlay_key(
     None
 }
 
+/// Editor chords take precedence over panel actions only while editing content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorShortcut {
+    Save,
+    SaveAndPaste,
+}
+
+impl EditorShortcut {
+    pub fn resolve(key: &str, primary: bool, shift: bool) -> Option<Self> {
+        if !primary || key != "enter" {
+            return None;
+        }
+        Some(if shift {
+            Self::SaveAndPaste
+        } else {
+            Self::Save
+        })
+    }
+
+    pub const fn keycap(self) -> &'static str {
+        match self {
+            Self::Save => "Ctrl+Enter",
+            Self::SaveAndPaste => "Ctrl+Shift+Enter",
+        }
+    }
+}
+
+type SheetEntry = (&'static str, &'static str);
+
+enum Presentation {
+    Entry(u8, SheetEntry),
+    Contextual,
+    Unlisted,
+    Navigation,
+    DeleteVariant,
+}
+
+impl ShortcutAction {
+    fn presentation(self, cmd: bool) -> Presentation {
+        use Presentation::{Contextual, DeleteVariant, Entry, Navigation, Unlisted};
+        let entry = |order, keys, description| Entry(order, (keys, description));
+        let single = |order, description| entry(order, self.cheatsheet_label(cmd), description);
+        match self {
+            Self::NextFilterTab | Self::PrevFilterTab => entry(
+                0,
+                cheatsheet_filter_tab_cycle_label(),
+                "settings.general.cheatsheet_switch_tab",
+            ),
+            Self::PasteOrAutofill | Self::PastePlainOrPasswordOnly => entry(
+                1,
+                cheatsheet_enter_pair_label(),
+                "settings.general.cheatsheet_enter",
+            ),
+            Self::CopyOnlyAndDismiss => single(2, "settings.general.cheatsheet_copy_dismiss"),
+            Self::CopyOnly => single(3, "settings.general.cheatsheet_copy_only"),
+            Self::QuickPasteIndex(_) => entry(
+                4,
+                cheatsheet_quick_paste_range_label(cmd),
+                "settings.general.cheatsheet_1_9",
+            ),
+            Self::ToggleBatchSelectAll => single(5, "settings.general.cheatsheet_select_all"),
+            Self::EditContentOrVault | Self::EditAlias => entry(
+                6,
+                cheatsheet_edit_content_and_alias_label(cmd),
+                "settings.general.cheatsheet_edit_alias",
+            ),
+            Self::ToggleTopPin | Self::ToggleFavorite => entry(
+                7,
+                cheatsheet_pin_and_favorite_label(cmd),
+                "settings.general.cheatsheet_pin_fav",
+            ),
+            Self::MoveToGroup | Self::ToggleGroupFilter => entry(
+                8,
+                cheatsheet_group_assign_and_filter_label(cmd),
+                "settings.general.cheatsheet_group",
+            ),
+            Self::PinToScreen => single(9, "settings.general.cheatsheet_pin_screen"),
+            Self::CopyOcrText | Self::PasteVaultUsername | Self::NewVaultEntry => Contextual,
+            Self::ClearUnprotectedPrompt
+            | Self::MovePinnedUp
+            | Self::MovePinnedDown
+            | Self::ExtendSelectionUp
+            | Self::ExtendSelectionDown => Unlisted,
+            Self::DeleteItem | Self::UndoDelete => entry(
+                10,
+                cheatsheet_delete_and_undo_label(cmd),
+                "settings.general.cheatsheet_del_undo",
+            ),
+            Self::BackspaceDelete | Self::ForceDeleteItem => DeleteVariant,
+            Self::FocusSearch | Self::ToggleCompactMode => entry(
+                11,
+                cheatsheet_search_and_compact_label(cmd),
+                "settings.general.cheatsheet_search_compact",
+            ),
+            Self::ToggleSpacePreview => single(12, "settings.general.cheatsheet_space"),
+            Self::HideOrClearSearch => single(13, "settings.general.cheatsheet_esc"),
+            Self::SelectPrev
+            | Self::SelectNext
+            | Self::SelectPageUp
+            | Self::SelectPageDown
+            | Self::SelectFirst
+            | Self::SelectLast => Navigation,
+        }
+    }
+
+    /// Build each platform's immutable keycaps once. Translate descriptions at render time.
+    pub fn cheatsheet(cmd: bool) -> &'static [SheetEntry] {
+        use std::sync::OnceLock;
+        static SHEETS: [OnceLock<Vec<SheetEntry>>; 2] = [OnceLock::new(), OnceLock::new()];
+        SHEETS[usize::from(cmd)].get_or_init(|| {
+            let mut entries = SHORTCUT_SPECS
+                .iter()
+                .map(|spec| spec.action)
+                .chain([Self::QuickPasteIndex(1)])
+                .filter_map(|action| match action.presentation(cmd) {
+                    Presentation::Entry(order, item) => Some((order, item)),
+                    Presentation::Navigation
+                    | Presentation::DeleteVariant
+                    | Presentation::Contextual
+                    | Presentation::Unlisted => None,
+                })
+                .collect::<Vec<_>>();
+            // Paired actions share a single entry; display order is independent of wire codes.
+            entries.sort_unstable();
+            entries.dedup();
+            entries.into_iter().map(|(_, item)| item).collect()
+        })
+    }
+}
+
 /// Combined cheat-sheet keycap label for quick-paste slots `1..=9`.
-pub const fn cheatsheet_quick_paste_range_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_quick_paste_range_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "⌘1 ~ ⌘9"
     } else {
@@ -708,12 +838,12 @@ pub const fn cheatsheet_quick_paste_range_label(primary_is_command: bool) -> &'s
 }
 
 /// Combined cheat-sheet keycap label for `Enter` and `Shift+Enter`.
-pub const fn cheatsheet_enter_pair_label() -> &'static str {
+const fn cheatsheet_enter_pair_label() -> &'static str {
     "Enter / Shift+Enter"
 }
 
 /// Combined cheat-sheet keycap label for top-pin (`Ctrl/Cmd+P`) and favorite (`Ctrl/Cmd+S`).
-pub const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "⌘P / ⌘S"
     } else {
@@ -722,12 +852,12 @@ pub const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'st
 }
 
 /// Combined cheat-sheet keycap label for forward/backward filter-tab cycling (`Tab` / `Shift+Tab`).
-pub const fn cheatsheet_filter_tab_cycle_label() -> &'static str {
+const fn cheatsheet_filter_tab_cycle_label() -> &'static str {
     "Tab / Shift+Tab"
 }
 
 /// Combined cheat-sheet keycap label for content/vault edit (`Ctrl/Cmd+E`) and alias rename (`F2`).
-pub const fn cheatsheet_edit_content_and_alias_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_edit_content_and_alias_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "⌘E / F2"
     } else {
@@ -736,7 +866,7 @@ pub const fn cheatsheet_edit_content_and_alias_label(primary_is_command: bool) -
 }
 
 /// Combined cheat-sheet keycap label for group assignment (`Ctrl/Cmd+G`) and group filter (`Ctrl/Cmd+K`).
-pub const fn cheatsheet_group_assign_and_filter_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_group_assign_and_filter_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "⌘G / ⌘K"
     } else {
@@ -745,7 +875,7 @@ pub const fn cheatsheet_group_assign_and_filter_label(primary_is_command: bool) 
 }
 
 /// Combined cheat-sheet keycap label for delete (`Del`) and undo last delete (`Ctrl/Cmd+Z`).
-pub const fn cheatsheet_delete_and_undo_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_delete_and_undo_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "Del / ⌘Z"
     } else {
@@ -754,7 +884,7 @@ pub const fn cheatsheet_delete_and_undo_label(primary_is_command: bool) -> &'sta
 }
 
 /// Combined cheat-sheet keycap label for search focus (`Ctrl/Cmd+F`) and compact toggle (`Ctrl/Cmd+\`).
-pub const fn cheatsheet_search_and_compact_label(primary_is_command: bool) -> &'static str {
+const fn cheatsheet_search_and_compact_label(primary_is_command: bool) -> &'static str {
     if primary_is_command {
         "⌘F / ⌘\\"
     } else {
