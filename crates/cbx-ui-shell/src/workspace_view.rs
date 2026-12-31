@@ -1013,33 +1013,29 @@ impl AppWorkspaceView {
             } else {
                 0
             };
-            let platform = &self.platform;
+            let Some((rect, work)) = self.drag.visual_geometry(&self.platform) else {
+                return was_dragging;
+            };
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                if let (Some(cur_rect), Some(work)) = (
-                    platform.window_frame.main_window_visual_rect(),
-                    platform.display.main_window_monitor_work_area(),
-                ) {
-                    let cur_rect = self.drag.finishing_rect(cur_rect);
+                if let Some(work) = work {
                     let outcome = compute_capsule_snap_after_drag_with_velocity(
-                        ScreenRect::from_tuple(cur_rect),
-                        ScreenRect::from_tuple(work),
+                        rect,
+                        work,
                         phys_margin,
                         snap_phys,
                         scale,
                         release_velocity,
                     );
-                    let moved_to_snap = cur_rect.0 != outcome.vis_x || cur_rect.1 != outcome.vis_y;
-                    let size_changed = (cur_rect.2 - cur_rect.0) != outcome.phys_w
-                        || (cur_rect.3 - cur_rect.1) != outcome.phys_h;
+                    let moved_to_snap = rect.left != outcome.vis_x || rect.top != outcome.vis_y;
+                    let size_changed =
+                        rect.width() != outcome.phys_w || rect.height() != outcome.phys_h;
                     let geom_token = self.geom_gen;
                     let target_x = outcome.vis_x;
                     let target_y = outcome.vis_y;
                     let target_w = outcome.phys_w;
                     let target_h = outcome.phys_h;
-                    let move_gen = Rc::clone(self.drag.move_gen());
-                    let next_move = move_gen.get().wrapping_add(1);
-                    move_gen.set(next_move);
+                    let (move_gen, next_move) = self.drag.supersede_move();
                     cx.spawn(async move |this, cx| {
                         let still_valid = this
                             .read_with(cx, |ws, _| ws.geom_gen == geom_token)
@@ -1078,7 +1074,7 @@ impl AppWorkspaceView {
                                 target_x.saturating_add(target_w),
                                 target_y.saturating_add(target_h),
                             ),
-                            ScreenRect::from_tuple(work),
+                            work,
                             outcome.placement,
                             None,
                             (width * scale).round() as i32,
@@ -1089,7 +1085,7 @@ impl AppWorkspaceView {
                         let saved = cbx_shell_fsm::placement::saved_capsule(
                             outcome.placement,
                             (target_x, target_y),
-                            work,
+                            work.to_tuple(),
                         );
                         self.ports
                             .config()
@@ -1109,15 +1105,13 @@ impl AppWorkspaceView {
                     }
                     cx.notify();
                 }
-            } else if let Some(rect) = platform.window_frame.main_window_visual_rect() {
-                let (pl, pt, pr, pb) = self.drag.finishing_rect(rect);
-                self.ports.config().persist_window_placement((pl, pt), None);
+            } else {
+                self.ports
+                    .config()
+                    .persist_window_placement((rect.left, rect.top), None);
                 let (next_placement, next_offset) = update_placement_after_panel_drag(
-                    ScreenRect::from_tuple((pl, pt, pr, pb)),
-                    platform
-                        .display
-                        .main_window_monitor_work_area()
-                        .map(ScreenRect::from_tuple),
+                    rect,
+                    work,
                     self.capsule_placement,
                     self.free_capsule_panel_offset,
                     scale,

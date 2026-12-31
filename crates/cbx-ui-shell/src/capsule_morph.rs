@@ -226,51 +226,49 @@ impl AppWorkspaceView {
         let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
         let phys_overhang = (CAPSULE_OVERHANG_ALLOWANCE_LOGICAL * scale).round() as i32;
         let (default_cap_w, default_cap_h) = self.capsule_placement.capsule_logical_size();
-        let platform = &self.platform;
-
-        let (target_vis_origin, to_x, to_y, cap_w, cap_h, glide_window) =
-            if let (Some(panel_rect), Some(work)) = (
-                platform.window_frame.main_window_visual_rect(),
-                platform.display.main_window_monitor_work_area(),
-            ) {
-                let work_rect = ScreenRect::from_tuple(work);
-                if self.page == ActivePage::History
-                    && let Some(restored) = cbx_shell_fsm::placement::remembered_capsule(
-                        &self.ports.config().snapshot_config(),
-                        work_rect,
-                        scale,
-                        Some(ScreenRect::from_tuple(panel_rect)),
-                    )
-                {
-                    self.capsule_placement = restored;
-                }
-                let plan = compute_capsule_collapse_plan(
-                    ScreenRect::from_tuple(panel_rect),
+        let (target_vis_origin, to_x, to_y, cap_w, cap_h, glide_window) = if let Some((
+            panel_rect,
+            Some(work_rect),
+        )) =
+            self.drag.visual_geometry(&self.platform)
+        {
+            if self.page == ActivePage::History
+                && let Some(restored) = cbx_shell_fsm::placement::remembered_capsule(
+                    &self.ports.config().snapshot_config(),
                     work_rect,
-                    self.capsule_placement,
-                    phys_cap_margin,
-                    phys_overhang,
                     scale,
-                );
-                self.capsule_placement = plan.updated_placement;
-                (
-                    Some((plan.cap_x, plan.cap_y)),
-                    plan.to_local_x,
-                    plan.to_local_y,
-                    plan.cap_logical_w,
-                    plan.cap_logical_h,
-                    plan.glide_window,
+                    Some(panel_rect),
                 )
-            } else {
-                (
-                    None,
-                    cur_w - default_cap_w,
-                    (cur_h - default_cap_h) * 0.5,
-                    default_cap_w,
-                    default_cap_h,
-                    None,
-                )
-            };
+            {
+                self.capsule_placement = restored;
+            }
+            let plan = compute_capsule_collapse_plan(
+                panel_rect,
+                work_rect,
+                self.capsule_placement,
+                phys_cap_margin,
+                phys_overhang,
+                scale,
+            );
+            self.capsule_placement = plan.updated_placement;
+            (
+                Some((plan.cap_x, plan.cap_y)),
+                plan.to_local_x,
+                plan.to_local_y,
+                plan.cap_logical_w,
+                plan.cap_logical_h,
+                plan.glide_window,
+            )
+        } else {
+            (
+                None,
+                cur_w - default_cap_w,
+                (cur_h - default_cap_h) * 0.5,
+                default_cap_w,
+                default_cap_h,
+                None,
+            )
+        };
 
         self.shell_morph = Some(
             ShellMorphAnim::new(

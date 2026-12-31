@@ -7,6 +7,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use cbx_domain::{BlindDragMoveDecision, BlindDragOrigin};
+use cbx_platform::PlatformBundle;
+use cbx_shell_fsm::ScreenRect;
 use cbx_ui_primitives::{
     arm_shell_blind_drag, evaluate_shell_blind_drag_move, finish_shell_blind_drag,
 };
@@ -36,6 +38,11 @@ impl BlindDragTracker {
         &self.move_gen
     }
 
+    pub(crate) fn supersede_move(&self) -> (Rc<Cell<u64>>, u64) {
+        self.pending_origin.set(None);
+        bump_effect_gen(self.move_gen())
+    }
+
     pub(crate) fn on_mouse_down(&mut self, position: Point<Pixels>, scale_factor: f32) {
         let platform = global_platform_bundle();
         arm_shell_blind_drag(BlindDragOrigin {
@@ -56,16 +63,33 @@ impl BlindDragTracker {
         self.moved
     }
 
-    pub(crate) fn finishing_rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
-        let Some((x, y)) = self.pending_origin.take() else {
+    // Release and collapse can both run before the deferred native move. Neither owns it.
+    fn projected_rect(&self, rect: ScreenRect) -> ScreenRect {
+        let Some((x, y)) = self.pending_origin.get() else {
             return rect;
         };
-        (
+        ScreenRect::new(
             x,
             y,
-            x.saturating_add(rect.2.saturating_sub(rect.0)),
-            y.saturating_add(rect.3.saturating_sub(rect.1)),
+            x.saturating_add(rect.width()),
+            y.saturating_add(rect.height()),
         )
+    }
+
+    pub(crate) fn visual_geometry(
+        &self,
+        platform: &PlatformBundle,
+    ) -> Option<(ScreenRect, Option<ScreenRect>)> {
+        let native = ScreenRect::from_tuple(platform.window_frame.main_window_visual_rect()?);
+        let rect = self.projected_rect(native);
+        let display = &platform.display;
+        let work = if rect != native {
+            display.monitor_work_area_at(rect.center_x(), rect.center_y())
+        } else {
+            None
+        }
+        .or_else(|| display.main_window_monitor_work_area());
+        Some((rect, work.map(ScreenRect::from_tuple)))
     }
 
     pub(crate) fn on_mouse_move(
@@ -91,10 +115,12 @@ impl BlindDragTracker {
                 let (guard_cell, token) = bump_effect_gen(&self.move_gen);
                 cx.spawn(async move |_| {
                     if guard_cell.get() == token {
-                        pending.set(None);
                         let _ = global_platform_bundle()
                             .window_frame
                             .move_main_window_visual_to(x, y);
+                        if guard_cell.get() == token {
+                            pending.set(None);
+                        }
                     }
                 })
                 .detach();
@@ -102,10 +128,10 @@ impl BlindDragTracker {
             }
             BlindDragMoveDecision::StartNativeDrag => {
                 self.moved = true;
+                let (guard_cell, token) = self.supersede_move();
                 if uses_toolkit_window_move_for_blind_drag() {
                     window.start_window_move();
                 } else {
-                    let (guard_cell, token) = bump_effect_gen(&self.move_gen);
                     cx.spawn(async move |_| {
                         if guard_cell.get() == token {
                             global_platform_bundle()
@@ -126,21 +152,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn final_pending_move_is_consumed_once_even_after_pointer_reset() {
+    fn immediate_collapse_uses_the_same_final_drag_as_persistence() {
+        use cbx_domain::{AppConfig, WindowPopupPosition};
+        use cbx_shell_fsm::{CapsulePlacement, DockEdge, placement::remembered_capsule};
+
+        let stale = ScreenRect::new(1330, 582, 2450, 1253);
         let mut drag = BlindDragTracker {
             moved: true,
             ..Default::default()
         };
+        drag.pending_origin.set(Some((197, 88)));
+        assert!(drag.on_mouse_up());
+        let saved = drag.projected_rect(stale);
+        let mut cfg = AppConfig::default();
+        cfg.portable.popup_position = WindowPopupPosition::RememberLast;
+        cfg.window.remembered_window_origin = Some((saved.left, saved.top));
+
+        let panel = drag.projected_rect(stale);
+        let work = ScreenRect::new(0, 0, 2560, 1540);
+        assert!(matches!(
+            remembered_capsule(&cfg, work, 1.5, Some(panel)),
+            Some(CapsulePlacement::Docked {
+                edge: DockEdge::Top,
+                ..
+            })
+        ));
+        assert_eq!(panel.to_tuple(), (197, 88, 1317, 759));
+    }
+
+    #[test]
+    fn replacing_a_move_invalidates_its_token_and_pending_origin_after_pointer_reset() {
+        let mut drag = BlindDragTracker {
+            moved: true,
+            ..Default::default()
+        };
+        let (generation, token) = bump_effect_gen(drag.move_gen());
         drag.pending_origin.set(Some((-900, 88)));
         assert!(drag.on_mouse_up());
         assert_eq!(
-            drag.finishing_rect((100, 200, 780, 620)),
-            (-900, 88, -220, 508)
+            drag.projected_rect(ScreenRect::new(100, 200, 780, 620)),
+            ScreenRect::new(-900, 88, -220, 508)
         );
         assert!(!drag.on_mouse_up());
+        drag.supersede_move();
+        assert_ne!(generation.get(), token);
         assert_eq!(
-            drag.finishing_rect((100, 200, 780, 620)),
-            (100, 200, 780, 620)
+            drag.projected_rect(ScreenRect::new(100, 200, 780, 620)),
+            ScreenRect::new(100, 200, 780, 620)
         );
     }
 }
