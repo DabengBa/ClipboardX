@@ -112,8 +112,11 @@ jobs:
           python3 ./tools/linux-build/verify-linux-assets.py --self-test
           python3 ./tools/linux-build/verify-glibc-ceiling.py --self-test
           fixture="$RUNNER_TEMP/packed-relocations"
-          printf '%s\n' 'int main(void) { return 0; }' |
-            cc -x c -fPIE -pie -Wl,-z,pack-relative-relocs -o "$fixture" -
+          # The default AArch64 linker can ignore -z pack-relative-relocs.
+          printf '%s\n' 'static int n; int *p = &n; int main(void) { return *p; }' |
+            cc -x c -fPIE -pie -fuse-ld=mold -Wl,--pack-dyn-relocs=relr -o "$fixture" -
+          readelf -dW "$fixture" >"$fixture.dynamic"
+          grep -F '(RELR)' "$fixture.dynamic"
           if python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 "$fixture" >"$fixture.log" 2>&1; then
             echo "GLIBC 2.35 check accepted packed relative relocations" >&2
             exit 1
