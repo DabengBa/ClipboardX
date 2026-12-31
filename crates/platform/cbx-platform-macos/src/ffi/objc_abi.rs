@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::{Arc, Mutex, mpsc};
 #[cfg(any(target_os = "macos", test))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cbx_domain::ClipboardSensitivity;
 
@@ -164,8 +164,9 @@ impl MainThreadHandoffClaim {
 #[cfg(any(target_os = "macos", test))]
 pub struct MainQueueHandoffJob<F, R> {
     claim: MainThreadHandoffClaim,
+    deadline: Instant,
     func: Mutex<Option<F>>,
-    tx: mpsc::SyncSender<R>,
+    tx: mpsc::SyncSender<Option<R>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -174,33 +175,30 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    /// Claims and executes the closure on the main thread, invoking `run_on_main` so callers can
-    /// wrap execution in a pasteboard lock and autorelease pool.
-    pub fn execute_on_main(&self, run_on_main: impl FnOnce(F) -> R) {
+    /// Hold the platform guards across the operation, checking its deadline after acquisition.
+    pub fn execute_on_main<G>(&self, prepare: impl FnOnce() -> G) {
         if !self.claim.try_claim() {
             return;
         }
-        let taken = self
-            .func
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(op) = taken {
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_on_main(op)));
-            if let Ok(value) = outcome {
-                let _ = self.tx.send(value);
+        let execute = || {
+            let op = self
+                .func
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()?;
+            if Instant::now() >= self.deadline {
+                return None;
             }
-        }
+            let _guards = prepare();
+            (Instant::now() < self.deadline).then(op)
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
+        let _ = self.tx.send(outcome.ok().flatten());
     }
 }
 
-/// Dispatches `op` onto the AppKit main queue via `enqueue_on_main` and waits up to `timeout`.
-///
-/// If the timeout expires before the main thread claims the job, the caller reclaims and drops the
-/// closure and returns `None` (fail-closed) rather than running non-thread-safe AppKit APIs on a
-/// background thread. If the main thread already won the claim right as the timeout elapsed, the
-/// caller waits for the in-flight main-thread completion value.
+/// Dispatch and platform setup share one start deadline. An operation that started in time
+/// has at most one additional budget to report completion.
 #[cfg(any(target_os = "macos", test))]
 pub fn run_main_queue_handoff_bounded<R, F>(
     timeout: Duration,
@@ -211,16 +209,18 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    let deadline = Instant::now().checked_add(timeout)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let job = Arc::new(MainQueueHandoffJob {
         claim: MainThreadHandoffClaim::new(),
+        deadline,
         func: Mutex::new(Some(op)),
         tx,
     });
     enqueue_on_main(Arc::clone(&job));
 
-    match rx.recv_timeout(timeout) {
-        Ok(result) => Some(result),
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
         Err(_) => {
             if job.claim.try_claim() {
                 // Main thread did not start the job before timeout: drop closure and fail closed
@@ -232,9 +232,10 @@ where
                     .take();
                 return None;
             }
-            // Main thread already won `try_claim()` right as the timeout elapsed; bound the final
-            // completion wait as well so a stalled main-thread AppKit call never wedges the caller.
-            rx.recv_timeout(timeout).ok()
+            let completion = deadline.checked_add(timeout)?;
+            rx.recv_timeout(completion.saturating_duration_since(Instant::now()))
+                .ok()
+                .flatten()
         }
     }
 }
@@ -301,6 +302,86 @@ mod tests {
     }
 
     #[test]
+    fn main_queue_handoff_keeps_the_guard_until_the_single_operation_finishes() {
+        let gate = Arc::new(Mutex::new(()));
+        let observed = Arc::clone(&gate);
+        let mut preparations = 0;
+        let outcome = run_main_queue_handoff_bounded(
+            Duration::from_secs(1),
+            move || {
+                matches!(
+                    observed.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
+            },
+            |job| {
+                for _ in 0..2 {
+                    job.execute_on_main(|| {
+                        preparations += 1;
+                        gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    });
+                }
+            },
+        );
+        assert_eq!(outcome, Some(true));
+        assert_eq!(preparations, 1);
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn expired_main_queue_handoff_skips_context_acquisition() {
+        let mut prepared = false;
+        let outcome = run_main_queue_handoff_bounded(
+            Duration::ZERO,
+            || 7,
+            |job| job.execute_on_main(|| prepared = true),
+        );
+        assert_eq!(outcome, None);
+        assert!(!prepared);
+    }
+
+    #[test]
+    fn expired_main_queue_handoff_cannot_start_before_the_caller_resumes() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&ran);
+        let outcome = run_main_queue_handoff_bounded(
+            Duration::from_millis(5),
+            move || {
+                observed.store(true, Ordering::Release);
+                7
+            },
+            |job| {
+                // Keep the caller inside dispatch until the late main thread has finished.
+                let main = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(15));
+                    job.execute_on_main(|| ());
+                });
+                assert!(main.join().is_ok());
+            },
+        );
+        assert_eq!(outcome, None);
+        assert!(!ran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn expired_main_queue_handoff_cannot_start_after_context_setup() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&ran);
+        let outcome = run_main_queue_handoff_bounded(
+            Duration::from_millis(5),
+            move || observed.store(true, Ordering::Release),
+            |job| {
+                job.execute_on_main(|| {
+                    // Acquiring the pasteboard lock can consume the remaining budget.
+                    std::thread::sleep(Duration::from_millis(15));
+                });
+            },
+        );
+        assert_eq!(outcome, None);
+        assert!(!ran.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn counterexample_active_main_runloop_timeout_never_executes_closure_on_background_thread() {
         use std::sync::atomic::AtomicUsize;
 
@@ -336,7 +417,7 @@ mod tests {
         if let Ok(mut slot) = parked_job.lock()
             && let Some(stale) = slot.take()
         {
-            stale.execute_on_main(|op| op());
+            stale.execute_on_main(|| ());
         }
         assert_eq!(calls.load(Ordering::Acquire), 0);
     }
@@ -369,7 +450,7 @@ mod tests {
                         if delay_ms > 0 {
                             std::thread::sleep(Duration::from_millis(delay_ms));
                         }
-                        job.execute_on_main(|op| op());
+                        job.execute_on_main(|| ());
                     });
                 },
             );
@@ -450,7 +531,7 @@ mod tests {
             },
             move |job| {
                 let _ = std::thread::spawn(move || {
-                    job.execute_on_main(|f| f());
+                    job.execute_on_main(|| ());
                 });
                 let _ = started_rx.recv_timeout(Duration::from_secs(1));
             },

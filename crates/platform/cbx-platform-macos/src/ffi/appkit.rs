@@ -147,10 +147,7 @@ where
     R: Send + 'static,
 {
     fn execute_on_main_thread(&self) {
-        self.execute_on_main(|op| {
-            let _pool = AutoreleasePool::new();
-            op()
-        });
+        self.execute_on_main(AutoreleasePool::new);
     }
 }
 

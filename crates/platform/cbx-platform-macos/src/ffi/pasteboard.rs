@@ -78,10 +78,9 @@ where
     else {
         return;
     };
-    job.execute_on_main(|op| {
-        let _pb_lock = lock_general_pasteboard();
-        let _pool = AutoreleasePool::new();
-        op()
+    job.execute_on_main(|| {
+        let lock = lock_general_pasteboard();
+        (AutoreleasePool::new(), lock)
     });
 }
 
