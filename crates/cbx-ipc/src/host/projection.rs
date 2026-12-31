@@ -65,8 +65,12 @@ impl ConfigPort for HostProjection {
         self.0.config().persist_window_height(height);
     }
 
-    fn persist_window_origin(&self, origin: (i32, i32)) {
-        self.0.config().persist_window_origin(origin);
+    fn persist_window_placement(
+        &self,
+        origin: (i32, i32),
+        capsule: Option<cbx_domain::SavedCapsule>,
+    ) {
+        self.0.config().persist_window_placement(origin, capsule);
     }
 
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {

@@ -183,6 +183,9 @@ impl AppWorkspaceView {
         if self.shell_morph.is_some_and(|m| m.is_closing_to_idle()) {
             return;
         }
+        if self.drag.has_moved() {
+            self.finish_blind_drag(window, cx);
+        }
         self.commit_user_resize_if_armed(window, cx);
         self.update_history(cx, |history, cx| history.focus_panel_host(window, cx));
         self.is_focused = false;
@@ -231,6 +234,16 @@ impl AppWorkspaceView {
                 platform.display.main_window_monitor_work_area(),
             ) {
                 let work_rect = ScreenRect::from_tuple(work);
+                if self.page == ActivePage::History
+                    && let Some(restored) = cbx_shell_fsm::placement::remembered_capsule(
+                        &self.ports.config().snapshot_config(),
+                        work_rect,
+                        scale,
+                        Some(ScreenRect::from_tuple(panel_rect)),
+                    )
+                {
+                    self.capsule_placement = restored;
+                }
                 let plan = compute_capsule_collapse_plan(
                     ScreenRect::from_tuple(panel_rect),
                     work_rect,
@@ -323,6 +336,14 @@ impl AppWorkspaceView {
                 .max(0.5);
             sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
             let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+            if let Some(restored) = cbx_shell_fsm::placement::remembered_capsule(
+                &self.ports.config().snapshot_config(),
+                ScreenRect::from_tuple(work),
+                scale,
+                None,
+            ) {
+                self.capsule_placement = restored;
+            }
             let (cap_x, cap_y, phys_w, phys_h, updated_placement) = compute_resting_capsule_bounds(
                 ScreenRect::from_tuple(work),
                 self.capsule_placement,

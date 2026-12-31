@@ -107,11 +107,31 @@ impl AppRuntime {
     }
 
     /// Silently persists the last manually dragged panel origin into `window-state.toml`.
-    pub fn persist_window_origin(&self, origin: (i32, i32)) {
-        if self.config.load().window.remembered_window_origin == Some(origin) {
-            return;
+    pub fn persist_window_placement(
+        &self,
+        origin: (i32, i32),
+        capsule: Option<cbx_domain::SavedCapsule>,
+    ) {
+        let capsule_origin = capsule.map(|c| c.origin);
+        let anchor = capsule.map(|c| c.anchor);
+        let work = capsule.map(|c| c.work);
+        {
+            let cfg = self.config.load();
+            let win = &cfg.window;
+            if win.remembered_window_origin == Some(origin)
+                && win.remembered_capsule_origin == capsule_origin
+                && win.capsule_anchor == anchor
+                && win.capsule_work_area == work
+            {
+                return;
+            }
         }
-        let _ = self.mutate_config_locked(|cfg| cfg.window.remembered_window_origin = Some(origin));
+        let _ = self.mutate_config_locked(|cfg| {
+            cfg.window.remembered_window_origin = Some(origin);
+            cfg.window.remembered_capsule_origin = capsule_origin;
+            cfg.window.capsule_anchor = anchor;
+            cfg.window.capsule_work_area = work;
+        });
         self.save_window_state();
     }
 

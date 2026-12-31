@@ -14,6 +14,7 @@ pub mod mouse_hold;
 mod panel_policy;
 pub use panel_policy::{EditorFocus, PanelPolicy};
 pub mod paste_queue;
+pub mod placement;
 pub mod policy;
 mod popup_geometry;
 pub mod reclaim;

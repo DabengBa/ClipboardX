@@ -531,8 +531,12 @@ impl ConfigPort for AppRuntime {
     fn persist_window_height(&self, height: Option<f32>) {
         AppRuntime::persist_window_height(self, height);
     }
-    fn persist_window_origin(&self, origin: (i32, i32)) {
-        AppRuntime::persist_window_origin(self, origin);
+    fn persist_window_placement(
+        &self,
+        origin: (i32, i32),
+        capsule: Option<cbx_domain::SavedCapsule>,
+    ) {
+        AppRuntime::persist_window_placement(self, origin, capsule);
     }
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
         AppRuntime::set_launch_at_startup(self, enabled)

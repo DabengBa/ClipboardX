@@ -23,13 +23,13 @@ use super::bump_effect_gen;
 #[derive(Clone, Default)]
 pub(crate) struct BlindDragTracker {
     move_gen: Rc<Cell<u64>>,
+    pending_origin: Rc<Cell<Option<(i32, i32)>>>,
+    moved: bool,
 }
 
 impl BlindDragTracker {
     pub(crate) fn new() -> Self {
-        Self {
-            move_gen: Rc::new(Cell::new(0)),
-        }
+        Self::default()
     }
 
     pub(crate) fn move_gen(&self) -> &Rc<Cell<u64>> {
@@ -49,7 +49,23 @@ impl BlindDragTracker {
 
     /// Completes the current pointer press/drag cycle and returns `true` if the window moved.
     pub(crate) fn on_mouse_up(&mut self) -> bool {
-        finish_shell_blind_drag()
+        finish_shell_blind_drag() | std::mem::take(&mut self.moved)
+    }
+
+    pub(crate) fn has_moved(&self) -> bool {
+        self.moved
+    }
+
+    pub(crate) fn finishing_rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let Some((x, y)) = self.pending_origin.take() else {
+            return rect;
+        };
+        (
+            x,
+            y,
+            x.saturating_add(rect.2.saturating_sub(rect.0)),
+            y.saturating_add(rect.3.saturating_sub(rect.1)),
+        )
     }
 
     pub(crate) fn on_mouse_move(
@@ -69,9 +85,13 @@ impl BlindDragTracker {
         match decision {
             BlindDragMoveDecision::Idle => false,
             BlindDragMoveDecision::MoveVisualTo { x, y } => {
+                self.moved = true;
+                let pending = Rc::clone(&self.pending_origin);
+                pending.set(Some((x, y)));
                 let (guard_cell, token) = bump_effect_gen(&self.move_gen);
                 cx.spawn(async move |_| {
                     if guard_cell.get() == token {
+                        pending.set(None);
                         let _ = global_platform_bundle()
                             .window_frame
                             .move_main_window_visual_to(x, y);
@@ -81,6 +101,7 @@ impl BlindDragTracker {
                 true
             }
             BlindDragMoveDecision::StartNativeDrag => {
+                self.moved = true;
                 if uses_toolkit_window_move_for_blind_drag() {
                     window.start_window_move();
                 } else {
@@ -97,5 +118,29 @@ impl BlindDragTracker {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_pending_move_is_consumed_once_even_after_pointer_reset() {
+        let mut drag = BlindDragTracker {
+            moved: true,
+            ..Default::default()
+        };
+        drag.pending_origin.set(Some((-900, 88)));
+        assert!(drag.on_mouse_up());
+        assert_eq!(
+            drag.finishing_rect((100, 200, 780, 620)),
+            (-900, 88, -220, 508)
+        );
+        assert!(!drag.on_mouse_up());
+        assert_eq!(
+            drag.finishing_rect((100, 200, 780, 620)),
+            (100, 200, 780, 620)
+        );
     }
 }

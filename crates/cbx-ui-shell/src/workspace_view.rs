@@ -162,6 +162,25 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = ports.config().snapshot_config();
+        let capsule_placement = if cfg.window.remembered_window_origin.is_some()
+            && cfg.portable.popup_position == cbx_domain::WindowPopupPosition::RememberLast
+        {
+            platform
+                .display
+                .main_window_monitor_work_area()
+                .or_else(|| platform.display.cursor_monitor_work_area())
+                .and_then(|work| {
+                    cbx_shell_fsm::placement::remembered_capsule(
+                        &cfg,
+                        ScreenRect::from_tuple(work),
+                        window.scale_factor().max(0.5),
+                        None,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            CapsulePlacement::default()
+        };
         let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
@@ -198,7 +217,7 @@ impl AppWorkspaceView {
             capsule_expand_trigger: cfg.portable.capsule_expand_trigger,
             window_pinned: false,
             hover_expanded_panel: false,
-            capsule_placement: CapsulePlacement::default(),
+            capsule_placement,
             free_capsule_panel_offset: None,
             history_snapshot_dirty: false,
             was_slim_before_settings: false,
@@ -351,6 +370,9 @@ impl AppWorkspaceView {
     }
 
     pub(super) fn retire_workspace(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.stage == FloatingStage::FullPanel && self.drag.has_moved() {
+            self.finish_blind_drag(window, cx);
+        }
         if let Some(panel) = self.mounted.take() {
             window.blur(cx);
             self.ports.engine().set_ui_visible(false);
@@ -907,7 +929,7 @@ impl AppWorkspaceView {
         if any_geometry_persisted
             && let Some(origin) = self.platform.window_frame.main_window_visual_origin()
         {
-            self.ports.config().persist_window_origin(origin);
+            self.ports.config().persist_window_placement(origin, None);
         }
     }
 
@@ -949,6 +971,10 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.drag.has_moved() && ev.pressed_button != Some(gpui_kit::MouseButton::Left) {
+            self.finish_blind_drag(window, cx);
+            return;
+        }
         let was_dragging = cbx_ui_primitives::is_blind_dragging();
         if !self.drag.on_mouse_move(ev, window, cx) {
             return;
@@ -994,6 +1020,7 @@ impl AppWorkspaceView {
                     platform.window_frame.main_window_visual_rect(),
                     platform.display.main_window_monitor_work_area(),
                 ) {
+                    let cur_rect = self.drag.finishing_rect(cur_rect);
                     let outcome = compute_capsule_snap_after_drag_with_velocity(
                         ScreenRect::from_tuple(cur_rect),
                         ScreenRect::from_tuple(work),
@@ -1036,6 +1063,38 @@ impl AppWorkspaceView {
                     .detach();
                     self.free_capsule_panel_offset = None;
                     self.capsule_placement = outcome.placement;
+                    let cfg = self.ports.config().snapshot_config();
+                    if cfg.portable.popup_position == cbx_domain::WindowPopupPosition::RememberLast
+                    {
+                        let width = if self.workspace_is_slim(cx) {
+                            cfg.effective_slim_width()
+                        } else {
+                            cfg.effective_dual_width()
+                        };
+                        let (x, y, offset) = cbx_shell_fsm::compute_panel_bounds_from_capsule(
+                            ScreenRect::new(
+                                target_x,
+                                target_y,
+                                target_x.saturating_add(target_w),
+                                target_y.saturating_add(target_h),
+                            ),
+                            ScreenRect::from_tuple(work),
+                            outcome.placement,
+                            None,
+                            (width * scale).round() as i32,
+                            (self.base_height_for_monitor(scale) * scale).round() as i32,
+                            (cbx_shell_fsm::DOCK_MARGIN_LOGICAL * scale).round() as i32,
+                        );
+                        self.free_capsule_panel_offset = offset;
+                        let saved = cbx_shell_fsm::placement::saved_capsule(
+                            outcome.placement,
+                            (target_x, target_y),
+                            work,
+                        );
+                        self.ports
+                            .config()
+                            .persist_window_placement((x, y), Some(saved));
+                    }
                     if moved_to_snap || size_changed {
                         self.capsule_scale_spring = Some((
                             SpringState::with_velocity(
@@ -1050,8 +1109,9 @@ impl AppWorkspaceView {
                     }
                     cx.notify();
                 }
-            } else if let Some((pl, pt, pr, pb)) = platform.window_frame.main_window_visual_rect() {
-                self.ports.config().persist_window_origin((pl, pt));
+            } else if let Some(rect) = platform.window_frame.main_window_visual_rect() {
+                let (pl, pt, pr, pb) = self.drag.finishing_rect(rect);
+                self.ports.config().persist_window_placement((pl, pt), None);
                 let (next_placement, next_offset) = update_placement_after_panel_drag(
                     ScreenRect::from_tuple((pl, pt, pr, pb)),
                     platform

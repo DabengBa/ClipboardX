@@ -112,8 +112,7 @@ pub(crate) use effect_executor::{
 /// programmatic stage transitions never overwrite persisted custom panel dimensions.
 pub(crate) static USER_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 10.0;
-pub(crate) const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = 42.0;
+use cbx_shell_fsm::placement::{CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_SNAP_THRESHOLD_LOGICAL};
 pub(crate) const CAPSULE_OVERHANG_ALLOWANCE_LOGICAL: f32 = 16.0;
 pub(crate) const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
 pub(crate) const HOVER_OPEN_DEBOUNCE_MS: u64 = MotionSpec::IMAGE_HOVER_DELAY_MS;

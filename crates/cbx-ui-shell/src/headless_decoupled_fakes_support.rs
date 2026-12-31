@@ -180,7 +180,12 @@ impl ConfigPort for FakePortsImpl {
     }
     fn persist_window_width(&self, _is_slim: bool, _width: Option<f32>) {}
     fn persist_window_height(&self, _height: Option<f32>) {}
-    fn persist_window_origin(&self, _origin: (i32, i32)) {}
+    fn persist_window_placement(
+        &self,
+        _origin: (i32, i32),
+        _capsule: Option<cbx_domain::SavedCapsule>,
+    ) {
+    }
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
         self.cfg.borrow_mut().local.launch_at_startup = enabled;
         Ok(())

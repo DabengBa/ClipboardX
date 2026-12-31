@@ -146,7 +146,22 @@ fn characterization_window_state_persistence_clamps_and_stays_out_of_config_toml
     assert_eq!(rt.snapshot_config().window.remembered_dual_width, None);
 
     // Origin persists verbatim.
-    rt.persist_window_origin((140, 260));
+    let capsule = cbx_domain::SavedCapsule {
+        anchor: cbx_domain::SavedCapsuleAnchor::Top(350),
+        origin: (321, 10),
+        work: (0, 0, 1920, 1080),
+    };
+    rt.persist_window_placement((140, 260), Some(capsule));
+    rt.flush_pending_config();
+    let saved: cbx_domain::WindowGeometryState =
+        cbx_config::ConfigStore::new(dir.path.join("config.toml"))
+            .load_or_default()?
+            .window;
+    assert_eq!(saved.capsule_anchor, Some(capsule.anchor));
+    assert_eq!(saved.remembered_capsule_origin, Some(capsule.origin));
+    assert_eq!(saved.capsule_work_area, Some(capsule.work));
+    rt.persist_window_placement((140, 260), None);
+    assert_eq!(rt.snapshot_config().window.capsule_anchor, None);
     assert_eq!(
         rt.snapshot_config().window.remembered_window_origin,
         Some((140, 260))

@@ -466,7 +466,9 @@ pub fn update_placement_after_panel_drag(
                 let dist_left = panel_rect.left.saturating_sub(w.left).max(0);
                 let dist_right = w.right.saturating_sub(panel_rect.right).max(0);
                 let dist_top = panel_rect.top.saturating_sub(w.top).max(0);
-                let top_zone = snap_threshold.max(36);
+                // Panel intent spans a wider band than the small capsule's magnetic snap.
+                let band = (w.height() / 8).min((144.0 * scale) as i32);
+                let top_zone = snap_threshold.max((36.0 * scale) as i32).max(band);
                 if dist_top <= top_zone && dist_top <= dist_left && dist_top <= dist_right {
                     DockEdge::Top
                 } else if panel_rect.center_x() >= w.center_x() {
@@ -961,6 +963,49 @@ mod tests {
         assert!(plan.glide_window.is_none());
         assert_eq!(plan.to_local_x, (931 - 620) as f32);
         assert_eq!(plan.to_local_y, (10 - 12) as f32);
+    }
+
+    #[test]
+    fn top_band_tracks_work_area_without_stealing_corner_or_center_drags() {
+        for (scale, work, panel, expected) in [
+            (
+                1.0,
+                WORK_1080P,
+                ScreenRect::new(600, 88, 1280, 508),
+                DockEdge::Top,
+            ),
+            (
+                2.0,
+                ScreenRect::new(-3840, 0, 0, 2160),
+                ScreenRect::new(-2640, 176, -1280, 1016),
+                DockEdge::Top,
+            ),
+            (
+                1.0,
+                WORK_1080P,
+                ScreenRect::new(12, 88, 692, 508),
+                DockEdge::Left,
+            ),
+            (
+                1.0,
+                WORK_1080P,
+                ScreenRect::new(660, 320, 1340, 740),
+                DockEdge::Right,
+            ),
+        ] {
+            let (next, _) = update_placement_after_panel_drag(
+                panel,
+                Some(work),
+                CapsulePlacement::default(),
+                None,
+                scale,
+                (42.0 * scale) as i32,
+            );
+            assert!(
+                matches!(next, CapsulePlacement::Docked { edge, .. } if edge == expected),
+                "{next:?}"
+            );
+        }
     }
 
     #[test]

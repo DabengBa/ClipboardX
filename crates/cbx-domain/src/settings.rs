@@ -644,6 +644,23 @@ impl Default for LocalMachineConfig {
     }
 }
 
+/// User-selected capsule anchor in physical work-area coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedCapsuleAnchor {
+    Left(i32),
+    Right(i32),
+    Top(i32),
+    Free,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCapsule {
+    pub anchor: SavedCapsuleAnchor,
+    pub work: (i32, i32, i32, i32),
+    pub origin: (i32, i32),
+}
+
 /// Transient per-machine window coordinates, resized dimensions, and compact-mode state
 /// persisted independently in `window-state.toml` so dragging or resizing never rewrites
 /// `config.toml` or leaks into portable `.cbx` archives.
@@ -652,6 +669,8 @@ impl Default for LocalMachineConfig {
 pub struct WindowGeometryState {
     pub remembered_window_origin: Option<(i32, i32)>,
     pub remembered_capsule_origin: Option<(i32, i32)>,
+    pub capsule_anchor: Option<SavedCapsuleAnchor>,
+    pub capsule_work_area: Option<(i32, i32, i32, i32)>,
     pub remembered_window_height: Option<f32>,
     pub remembered_slim_width: Option<f32>,
     pub remembered_dual_width: Option<f32>,

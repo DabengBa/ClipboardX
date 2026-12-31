@@ -28,7 +28,11 @@ pub trait ConfigPort: PreviewConfigPort {
     /// Remembers the panel height.
     fn persist_window_height(&self, height: Option<f32>);
     /// Remembers the panel origin.
-    fn persist_window_origin(&self, origin: (i32, i32));
+    fn persist_window_placement(
+        &self,
+        origin: (i32, i32),
+        capsule: Option<cbx_domain::SavedCapsule>,
+    );
     /// Registers or removes the login item.
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String>;
 }

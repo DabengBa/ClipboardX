@@ -106,6 +106,7 @@ enum PointerGesture {
     TextInputShielded,
     BlindDragArmed(BlindDragOrigin),
     BlindDragging(BlindDragOrigin),
+    NativeDragging,
 }
 
 /// Deterministic arbiter coordinating hotkey hold protection, search focus gating,
@@ -136,7 +137,9 @@ impl WindowInputArbiter {
 
     pub fn phase(&self) -> WindowInputPhase {
         match self.pointer {
-            PointerGesture::BlindDragging(_) => WindowInputPhase::BlindDragging,
+            PointerGesture::BlindDragging(_) | PointerGesture::NativeDragging => {
+                WindowInputPhase::BlindDragging
+            }
             PointerGesture::TextInputShielded => WindowInputPhase::TextInputShielded,
             PointerGesture::Idle | PointerGesture::BlindDragArmed(_) => {
                 if let Some(main_key) = &self.held_hotkey {
@@ -161,7 +164,10 @@ impl WindowInputArbiter {
     }
 
     pub fn is_blind_dragging(&self) -> bool {
-        matches!(self.pointer, PointerGesture::BlindDragging(_))
+        matches!(
+            self.pointer,
+            PointerGesture::BlindDragging(_) | PointerGesture::NativeDragging
+        )
     }
 
     pub fn was_blind_drag_consumed(&self) -> bool {
@@ -202,7 +208,9 @@ impl WindowInputArbiter {
         self.held_hotkey = None;
         !matches!(
             self.pointer,
-            PointerGesture::TextInputShielded | PointerGesture::BlindDragging(_)
+            PointerGesture::TextInputShielded
+                | PointerGesture::BlindDragging(_)
+                | PointerGesture::NativeDragging
         )
     }
 
@@ -248,7 +256,9 @@ impl WindowInputArbiter {
         let (origin, already_dragging) = match self.pointer {
             PointerGesture::BlindDragArmed(origin) => (origin, false),
             PointerGesture::BlindDragging(origin) => (origin, true),
-            PointerGesture::Idle | PointerGesture::TextInputShielded => {
+            PointerGesture::Idle
+            | PointerGesture::TextInputShielded
+            | PointerGesture::NativeDragging => {
                 return BlindDragMoveDecision::Idle;
             }
         };
@@ -276,7 +286,7 @@ impl WindowInputArbiter {
         let dx = window_x - origin.window_x;
         let dy = window_y - origin.window_y;
         if dx * dx + dy * dy >= BLIND_DRAG_THRESHOLD_SQ_F32 {
-            self.pointer = PointerGesture::Idle;
+            self.pointer = PointerGesture::NativeDragging;
             self.last_drag_consumed = true;
             return BlindDragMoveDecision::StartNativeDrag;
         }
@@ -285,7 +295,10 @@ impl WindowInputArbiter {
     }
 
     pub fn on_pointer_up(&mut self) -> bool {
-        let was_dragging = matches!(self.pointer, PointerGesture::BlindDragging(_));
+        let was_dragging = matches!(
+            self.pointer,
+            PointerGesture::BlindDragging(_) | PointerGesture::NativeDragging
+        );
         self.pointer = PointerGesture::Idle;
         was_dragging
     }
@@ -378,6 +391,29 @@ mod tests {
         assert!(arbiter.was_blind_drag_consumed());
         arbiter.on_interactive_mouse_down();
         assert!(!arbiter.was_blind_drag_consumed());
+    }
+
+    #[test]
+    fn native_drag_arms_only_once_and_finishes_once() {
+        let mut arbiter = WindowInputArbiter::new();
+        arbiter.on_shell_mouse_down(BlindDragOrigin {
+            window_x: 0.0,
+            window_y: 0.0,
+            screen_cursor: None,
+            visual_origin: None,
+            scale_factor: 1.0,
+        });
+        assert_eq!(
+            arbiter.on_pointer_move(true, 40.0, 20.0, None),
+            BlindDragMoveDecision::StartNativeDrag
+        );
+        assert!(arbiter.is_blind_dragging());
+        assert_eq!(
+            arbiter.on_pointer_move(true, 50.0, 20.0, None),
+            BlindDragMoveDecision::Idle
+        );
+        assert!(arbiter.on_pointer_up());
+        assert!(!arbiter.on_pointer_up());
     }
 
     #[test]

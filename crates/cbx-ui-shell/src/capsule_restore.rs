@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use cbx_domain::{AppConfig, LayoutSpec, WindowPopupPosition};
+use cbx_domain::{AppConfig, LayoutSpec};
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, ScreenRect, clamp_height_to_work_area, compute_panel_bounds_from_capsule,
     estimate_display_scale_factor,
@@ -139,7 +139,11 @@ impl AppWorkspaceView {
             phys_margin,
             from_x,
             from_y,
-        ) = if !from_hover && cfg.portable.popup_position != WindowPopupPosition::AutoEdge {
+        ) = if cbx_shell_fsm::placement::uses_popup_policy(
+            cfg.portable.popup_position,
+            from_hover,
+            cfg.window.remembered_window_origin,
+        ) {
             let (placement, _) = resolve_panel_placement_with_platform(
                 platform.as_ref(),
                 cfg.portable.popup_position,
@@ -157,6 +161,16 @@ impl AppWorkspaceView {
                 let _ = self.migrate_capsule_to_monitor(cap_work, dst_work, placement.scale);
             }
             if let Some((px_x, px_y)) = placement.visual_origin {
+                let offset = platform
+                    .window_frame
+                    .main_window_visual_origin()
+                    .filter(|_| from_hover && placement.target_work_area == cap_work)
+                    .map_or((0.0, 0.0), |(x, y)| {
+                        (
+                            x.saturating_sub(px_x) as f32 / placement.scale,
+                            y.saturating_sub(px_y) as f32 / placement.scale,
+                        )
+                    });
                 (
                     Some((px_x, px_y)),
                     placement.scale,
@@ -164,8 +178,8 @@ impl AppWorkspaceView {
                     placement.phys_w,
                     placement.phys_h,
                     placement.phys_margin,
-                    0.0,
-                    0.0,
+                    offset.0,
+                    offset.1,
                 )
             } else {
                 let h = self.base_height_for_monitor(capsule_scale);

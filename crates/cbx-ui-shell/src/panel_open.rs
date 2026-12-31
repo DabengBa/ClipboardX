@@ -12,7 +12,7 @@ use cbx_domain::{AppConfig, LayoutSpec, WindowBlurBehavior, WindowPopupPosition,
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
-    CapsulePlacement, LogicalRect, PanelFocusMode, ScreenRect, SearchFocusTrigger, ShellInput,
+    LogicalRect, PanelFocusMode, ScreenRect, SearchFocusTrigger, ShellInput,
     compute_resting_capsule_bounds, estimate_display_scale_factor, resolve_visible_panel_topmost,
 };
 use gpui_kit::{AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, WindowBounds, px, size};
@@ -77,8 +77,14 @@ struct OpenedWindow {
     should_standby: bool,
 }
 
-fn initial_capsule_bounds(work_area: ScreenRect, scale: f32, shadow: f32) -> Bounds<Pixels> {
-    let placement = CapsulePlacement::default();
+fn initial_capsule_bounds(
+    cfg: &AppConfig,
+    work_area: ScreenRect,
+    scale: f32,
+    shadow: f32,
+) -> Bounds<Pixels> {
+    let placement = cbx_shell_fsm::placement::remembered_capsule(cfg, work_area, scale, None)
+        .unwrap_or_default();
     let dock_margin = (crate::CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
     let (x, y, _, _, _) = compute_resting_capsule_bounds(work_area, placement, dock_margin, scale);
     let (width, height) = placement.capsule_logical_size();
@@ -411,9 +417,31 @@ impl ShellController {
         let shadow = window_shadow_margin();
         let pad = shadow * 2.0;
         let bounds = if start_in_capsule {
-            env.platform
-                .display
-                .main_window_monitor_work_area()
+            let remembered_work = (cfg.portable.popup_position
+                == WindowPopupPosition::RememberLast
+                && cfg.window.remembered_window_origin.is_some())
+            .then(|| {
+                resolve_panel_placement_with_platform(
+                    platform.as_ref(),
+                    cfg.portable.popup_position,
+                    cfg.portable.follow_cursor_monitor,
+                    cfg.window.remembered_window_origin,
+                    if cfg.window.is_compact_mode {
+                        cfg.effective_slim_width()
+                    } else {
+                        cfg.effective_dual_width()
+                    },
+                    cfg.effective_window_height(),
+                    None,
+                    1.0,
+                    env.primary_logical,
+                )
+                .0
+                .target_work_area
+            })
+            .flatten();
+            remembered_work
+                .or_else(|| env.platform.display.main_window_monitor_work_area())
                 .or_else(|| env.platform.display.cursor_monitor_work_area())
                 .map(|work| {
                     let work_rect = ScreenRect::from_tuple(work);
@@ -423,7 +451,7 @@ impl ShellController {
                         .monitor_scale_factor_at(x, y)
                         .unwrap_or_else(|| estimate_display_scale_factor(work, env.primary_logical))
                         .clamp(0.5, 8.0);
-                    WindowBounds::Windowed(initial_capsule_bounds(work_rect, scale, shadow))
+                    WindowBounds::Windowed(initial_capsule_bounds(cfg, work_rect, scale, shadow))
                 })
                 .unwrap_or_else(|| {
                     WindowBounds::centered(
@@ -897,11 +925,24 @@ mod tests {
     }
 
     #[test]
+    fn startup_capsule_uses_saved_top_anchor_before_first_frame() {
+        let mut cfg = AppConfig::default();
+        cfg.portable.popup_position = WindowPopupPosition::RememberLast;
+        cfg.window.remembered_window_origin = Some((600, 88));
+        for scale in [1.0, 1.5, 2.0] {
+            let bounds =
+                initial_capsule_bounds(&cfg, ScreenRect::new(0, 0, 3840, 2160), scale, 0.0);
+            assert!(f32::from(bounds.size.width) > f32::from(bounds.size.height));
+            assert!((f32::from(bounds.origin.y) - crate::CAPSULE_DOCK_MARGIN_LOGICAL).abs() < 1.0);
+        }
+    }
+
+    #[test]
     fn startup_capsule_uses_docked_dimensions_without_the_history_panel_height_floor() {
         let work = ScreenRect::new(300, 100, 1500, 900);
         let shadow = 14.0;
         for scale in [1.0, 1.5, 2.0] {
-            let bounds = initial_capsule_bounds(work, scale, shadow);
+            let bounds = initial_capsule_bounds(&AppConfig::default(), work, scale, shadow);
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             assert_eq!(width - 2.0 * shadow, CAPSULE_IDLE_WIDTH);
