@@ -281,7 +281,7 @@ fn counterexample_processor_tracked_entry_seq_settles_actually_read_sequence_not
     // Caller observed 20 (stale); processor actually reads 21.
     let observed = Some(20u64);
     let (outcome, read_seq) =
-        processor.process_change_tracked(0, |_, _, _| NativeClipboardProbe::Ready {
+        processor.process_change_tracked(0, |_, _, _, _| NativeClipboardProbe::Ready {
             formats: vec!["CF_UNICODETEXT".to_owned()],
             native_formats: Vec::new(),
             os_confidential: false,
@@ -413,5 +413,123 @@ fn privacy_gates_stop_synthetic_image_materialization_and_delivery() {
             "{scenario}"
         );
         assert!(!gate.is_ignore_next_once_armed());
+    }
+}
+
+#[test]
+fn paused_change_settles_without_reading_or_replaying_on_resume() {
+    let backend = Arc::new(StubClipboardBackend::new(42));
+    let gate = CaptureGate::from_config(&AppConfig::default());
+    gate.pause_indefinitely();
+    let processor = NativeChangeProcessor::new(
+        backend.clone(),
+        gate.clone(),
+        SelfWriteSuppressor::new(),
+        Arc::new(ActiveWindowInfo::default),
+        Box::new(|_| {}),
+    );
+    let mut tracker = ClipboardSequenceTracker::new(Some(41), 3);
+    let mut probes = 0;
+    let (outcome, observed) = processor.process_change_tracked(0, |_, _, _, _| {
+        probes += 1;
+        NativeClipboardProbe::ConfidentialBlocked
+    });
+    tracker.record_outcome(observed, backend.sequence_number(), outcome);
+    gate.resume();
+    assert_eq!(probes, 0);
+    assert_eq!(outcome, ClipboardCaptureOutcome::SkippedByPolicy);
+    assert!(!tracker.should_process(backend.sequence_number()));
+    backend.seq.store(43, Ordering::Release);
+    assert!(tracker.should_process(backend.sequence_number()));
+}
+
+#[test]
+fn busy_retry_must_not_deliver_new_clipboard_under_previous_source() {
+    let backend = Arc::new(StubClipboardBackend::new(42));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let counter = delivered.clone();
+    let processor = NativeChangeProcessor::new(
+        backend.clone(),
+        CaptureGate::from_config(&AppConfig::default()),
+        SelfWriteSuppressor::new(),
+        Arc::new(ActiveWindowInfo::default),
+        Box::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let mut probes = 0;
+    let (outcome, observed) = processor.process_change_tracked(0, |_, _, _, _| {
+        probes += 1;
+        if probes == 1 {
+            backend.seq.store(43, Ordering::Release);
+            return NativeClipboardProbe::Busy("busy".into());
+        }
+        let payload = ClipboardPayload::Text {
+            plain: "new owner".into(),
+        };
+        NativeClipboardProbe::Ready {
+            formats: vec!["CF_UNICODETEXT".into()],
+            native_formats: Vec::new(),
+            os_confidential: false,
+            outcome: ClipboardReadOutcome::Captured(payload.clone(), payload_hash(&payload)),
+        }
+    });
+    assert_eq!(delivered.load(Ordering::Relaxed), 0);
+    assert_eq!(probes, 1);
+    assert_eq!(
+        (outcome, observed),
+        (ClipboardCaptureOutcome::RetryableFailure, Some(42))
+    );
+}
+
+#[test]
+fn delayed_render_settles_once_and_leaves_the_next_owner_pending() {
+    let backend = Arc::new(StubClipboardBackend::new(42));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let counter = delivered.clone();
+    let processor = NativeChangeProcessor::new(
+        backend.clone(),
+        CaptureGate::from_config(&AppConfig::default()),
+        SelfWriteSuppressor::new(),
+        Arc::new(|| ActiveWindowInfo {
+            app_name: Some("rdpclip.exe".into()),
+            ..Default::default()
+        }),
+        Box::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let mut tracker = ClipboardSequenceTracker::new(Some(42), 3);
+    for (initial, rendered, latest, expected) in [
+        (42, 51, 51, 1),
+        (51, 51, 51, 1),
+        (51, 52, 53, 2),
+        (53, 53, 53, 3),
+    ] {
+        let before = delivered.load(Ordering::Relaxed);
+        let outcome = tracker.process_notification(&processor, 90, |_, _, _, revision| {
+            assert_eq!(revision.current(), Some(initial));
+            assert!(revision.accepts(Some(initial)));
+            assert!(!revision.accepts(None));
+            assert!(!revision.accepts(Some(initial + 1)));
+            revision.observe_locked(Some(rendered));
+            backend.seq.store(latest, Ordering::Release);
+            let payload = ClipboardPayload::Text {
+                plain: "same template".into(),
+            };
+            NativeClipboardProbe::Ready {
+                formats: vec!["CF_UNICODETEXT".into()],
+                native_formats: Vec::new(),
+                os_confidential: false,
+                outcome: ClipboardReadOutcome::Captured(payload.clone(), payload_hash(&payload)),
+            }
+        });
+        assert_eq!(delivered.load(Ordering::Relaxed), expected);
+        assert_eq!(
+            outcome == ClipboardCaptureOutcome::Captured,
+            before != expected
+        );
+        assert_eq!(tracker.settled_seq(), Some(rendered));
+        assert_eq!(tracker.should_process(Some(latest)), latest != rendered);
     }
 }

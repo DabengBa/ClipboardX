@@ -214,12 +214,12 @@ mod win_native {
     };
     use cbx_platform_shared::{
         AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, CaptureGate, ClipboardBackend,
-        ClipboardReadOutcome, ClipboardSequenceTracker, ClipboardWatchSubscription,
-        ClipboardWriteReceipt, ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor,
-        NativeClipboardProbe, OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT, RawClipboardData,
-        SelfWriteSuppressor, classify_raw_clipboard_data, decode_win32_dib_to_png,
-        encode_png_to_win32_dib, is_windows_confidential_format_value, sleep_interruptible,
-        wrap_windows_cf_html,
+        ClipboardReadOutcome, ClipboardReadRevision, ClipboardSequenceTracker,
+        ClipboardWatchSubscription, ClipboardWriteReceipt, ForegroundWindowProbe,
+        MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
+        OWNED_CONFIDENTIAL_CLIPBOARD_FORMAT, RawClipboardData, SelfWriteSuppressor,
+        classify_raw_clipboard_data, decode_win32_dib_to_png, encode_png_to_win32_dib,
+        is_windows_confidential_format_value, sleep_interruptible, wrap_windows_cf_html,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::{
@@ -419,21 +419,29 @@ mod win_native {
         unsafe { check_confidential_unlocked() }
     }
 
-    pub(super) fn read_atomic_text_snapshot(max_bytes: usize) -> AtomicTextSnapshotResult {
+    pub(super) fn read_atomic_text_snapshot(
+        max_bytes: usize,
+        revision: &mut ClipboardReadRevision,
+    ) -> AtomicTextSnapshotResult {
         let Some(_guard) = ClipboardOpenGuard::open() else {
             return AtomicTextSnapshotResult::RetryableFailure;
         };
         // SAFETY: Lock-free sequence query before reading formats.
         let seq_before = unsafe { GetClipboardSequenceNumber() };
+        if !revision.accepts(resolve_locked_clipboard_sequence(seq_before, seq_before)) {
+            return AtomicTextSnapshotResult::RetryableFailure;
+        }
         // SAFETY: `_guard` holds the Win32 clipboard open.
         let mut snapshot = unsafe { read_atomic_text_unlocked(seq_before, max_bytes) };
         // SAFETY: Lock-free sequence query after reading formats (may advance during `WM_RENDERFORMAT`).
         let seq_after = unsafe { GetClipboardSequenceNumber() };
         snapshot.sequence = resolve_locked_clipboard_sequence(seq_before, seq_after);
+        revision.observe_locked(snapshot.sequence);
         AtomicTextSnapshotResult::Snapshot(snapshot)
     }
 
     fn probe_transaction_with_optional_hwnd(
+        revision: &mut ClipboardReadRevision,
         explicit_hwnd: Option<HWND>,
         check_confidential: bool,
         collect_native_raw: bool,
@@ -450,9 +458,13 @@ mod win_native {
 
         // SAFETY: `clip_guard` holds the Win32 clipboard open on this thread.
         let seq_before = unsafe { GetClipboardSequenceNumber() };
+        if !revision.accepts(resolve_locked_clipboard_sequence(seq_before, seq_before)) {
+            return NativeClipboardProbe::Busy("clipboard owner changed before lock".to_owned());
+        }
         // SAFETY: `clip_guard` holds the clipboard open.
         let os_confidential = unsafe { check_confidential_unlocked() };
         if has_owned_confidential_marker() || (check_confidential && os_confidential) {
+            revision.observe_locked(sequence_number());
             return NativeClipboardProbe::ConfidentialBlocked;
         }
 
@@ -554,6 +566,7 @@ mod win_native {
         // SAFETY: Captures any sequence advance triggered by in-lock delayed rendering (`WM_RENDERFORMAT`)
         // before releasing `clip_guard`.
         let seq_after = unsafe { GetClipboardSequenceNumber() };
+        revision.observe_locked(resolve_locked_clipboard_sequence(seq_before, seq_after));
         drop(clip_guard);
         if seq_before != 0 && seq_after != 0 && seq_before != seq_after {
             tracing::debug!(
@@ -588,7 +601,7 @@ mod win_native {
             source_app_id,
             || {
                 reread_triggered.set(true);
-                match read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES) {
+                match read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES, revision) {
                     AtomicTextSnapshotResult::Snapshot(next) => Some(next),
                     AtomicTextSnapshotResult::RetryableFailure
                     | AtomicTextSnapshotResult::Unsupported => None,
@@ -615,7 +628,14 @@ mod win_native {
     }
 
     pub(super) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
-        match probe_transaction_with_optional_hwnd(None, false, false, None, None) {
+        match probe_transaction_with_optional_hwnd(
+            &mut ClipboardReadRevision::default(),
+            None,
+            false,
+            false,
+            None,
+            None,
+        ) {
             NativeClipboardProbe::Ready {
                 outcome: ClipboardReadOutcome::Captured(payload, _),
                 ..
@@ -628,7 +648,14 @@ mod win_native {
     }
 
     pub(super) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
-        match probe_transaction_with_optional_hwnd(None, false, true, None, None) {
+        match probe_transaction_with_optional_hwnd(
+            &mut ClipboardReadRevision::default(),
+            None,
+            false,
+            true,
+            None,
+            None,
+        ) {
             NativeClipboardProbe::Ready {
                 formats,
                 native_formats,
@@ -836,6 +863,28 @@ mod win_native {
         }
     }
 
+    fn capture_notification(
+        processor: &NativeChangeProcessor,
+        tracker: &mut ClipboardSequenceTracker,
+        hwnd: HWND,
+        coalesced_ms: u64,
+    ) {
+        tracker.process_notification(
+            processor,
+            coalesced_ms,
+            |check_conf, app_name, app_id, revision| {
+                probe_transaction_with_optional_hwnd(
+                    revision,
+                    Some(hwnd),
+                    check_conf,
+                    true,
+                    app_name,
+                    app_id,
+                )
+            },
+        );
+    }
+
     pub(super) fn start_native_watcher(
         backend: Arc<dyn ClipboardBackend>,
         gate: CaptureGate,
@@ -906,43 +955,16 @@ mod win_native {
                         if worker_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let (outcome, read_seq) = processor.process_change_tracked(
+                        capture_notification(
+                            &processor,
+                            &mut seq_tracker,
+                            hwnd,
                             WIN32_COALESCE_DELAY_MS,
-                            |check_conf, app_name, app_id| {
-                                probe_transaction_with_optional_hwnd(
-                                    Some(hwnd),
-                                    check_conf,
-                                    true,
-                                    app_name,
-                                    app_id,
-                                )
-                            },
                         );
-                        // Settle on the exact sequence the processor actually read; any newer value
-                        // observed around the call was not consumed and stays unsettled.
-                        seq_tracker.record_outcome(read_seq, read_seq, outcome);
                     } else if msg.message == WM_TIMER && msg.wParam.0 == WIN32_SEQ_WATCHDOG_TIMER_ID
                     {
-                        let observed_seq = sequence_number();
-                        if seq_tracker.should_process(observed_seq) {
-                            tracing::debug!(
-                                observed_seq = ?observed_seq,
-                                settled_seq = ?seq_tracker.settled_seq(),
-                                "Win32 sequence watchdog detected unsettled clipboard sequence"
-                            );
-                            let (outcome, read_seq) = processor.process_change_tracked(
-                                0,
-                                |check_conf, app_name, app_id| {
-                                    probe_transaction_with_optional_hwnd(
-                                        Some(hwnd),
-                                        check_conf,
-                                        true,
-                                        app_name,
-                                        app_id,
-                                    )
-                                },
-                            );
-                            seq_tracker.record_outcome(read_seq, read_seq, outcome);
+                        if seq_tracker.should_process(sequence_number()) {
+                            capture_notification(&processor, &mut seq_tracker, hwnd, 0);
                         }
                     } else {
                         // SAFETY: Standard Win32 message translation and dispatch for `msg_win`.
@@ -1046,7 +1068,10 @@ impl ClipboardBackend for WinClipboardBackend {
     }
 
     fn read_atomic_text_snapshot(&self, max_bytes: usize) -> AtomicTextSnapshotResult {
-        win_native::read_atomic_text_snapshot(max_bytes)
+        win_native::read_atomic_text_snapshot(
+            max_bytes,
+            &mut cbx_platform_shared::ClipboardReadRevision::default(),
+        )
     }
 
     fn native_png_format_name(&self) -> &'static str {

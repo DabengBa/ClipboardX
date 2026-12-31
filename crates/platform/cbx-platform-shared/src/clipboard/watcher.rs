@@ -38,6 +38,7 @@ pub enum ClipboardCaptureOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardSequenceTracker {
     settled_seq: Option<u64>,
+    settled_by_capture: bool,
     retrying_seq: Option<u64>,
     retry_count: u8,
     max_retries: u8,
@@ -52,6 +53,7 @@ impl ClipboardSequenceTracker {
         };
         Self {
             settled_seq,
+            settled_by_capture: false,
             retrying_seq: None,
             retry_count: 0,
             max_retries: if max_retries == 0 { 1 } else { max_retries },
@@ -90,6 +92,7 @@ impl ClipboardSequenceTracker {
                 // `observed` is None nothing was read, so never settle on `latest`.
                 if let Some(seq) = observed {
                     self.settled_seq = Some(seq);
+                    self.settled_by_capture = true;
                 }
                 self.retrying_seq = None;
                 self.retry_count = 0;
@@ -120,11 +123,50 @@ impl ClipboardSequenceTracker {
                         "clipboard sequence retry budget exhausted; settling sequence"
                     );
                     self.settled_seq = Some(seq);
+                    self.settled_by_capture = false;
                     self.retrying_seq = None;
                     self.retry_count = 0;
                 }
             }
         }
+    }
+
+    /// Process an explicit change even when the counter can advance only during rendering.
+    pub fn process_notification<P>(
+        &mut self,
+        processor: &NativeChangeProcessor,
+        coalesced_ms: u64,
+        mut probe: P,
+    ) -> ClipboardCaptureOutcome
+    where
+        P: FnMut(
+            bool,
+            Option<&str>,
+            Option<&str>,
+            &mut ClipboardReadRevision,
+        ) -> NativeClipboardProbe,
+    {
+        // A delayed write can start at the previous sequence. Deduplicate only after
+        // materialization, without mistaking the startup baseline or exhausted retries for delivery.
+        let (outcome, consumed) =
+            processor.process_change_tracked(coalesced_ms, |check, name, id, revision| {
+                let mut result = probe(check, name, id, revision);
+                if self.settled_by_capture
+                    && revision.current() == self.settled_seq
+                    && let NativeClipboardProbe::Ready { outcome, .. } = &mut result
+                    && matches!(outcome, ClipboardReadOutcome::Captured(..))
+                {
+                    *outcome = ClipboardReadOutcome::Skipped;
+                }
+                result
+            });
+        let latest = if outcome == ClipboardCaptureOutcome::RetryableFailure && consumed.is_some() {
+            processor.backend.sequence_number()
+        } else {
+            consumed
+        };
+        self.record_outcome(consumed, latest, outcome);
+        outcome
     }
 
     /// Returns the most recently settled non-zero sequence number, if any.
@@ -135,6 +177,28 @@ impl ClipboardSequenceTracker {
     /// Returns the retry attempt counter for the currently failing sequence number.
     pub const fn retry_count(&self) -> u8 {
         self.retry_count
+    }
+}
+
+/// Revision bound to one source and privacy decision. Only a continuous native
+/// lock may advance it when a delayed format is materialized by the same owner.
+#[derive(Debug, Default)]
+pub struct ClipboardReadRevision(Option<u64>);
+
+impl ClipboardReadRevision {
+    pub fn current(&self) -> Option<u64> {
+        self.0
+    }
+
+    pub fn accepts(&self, observed: Option<u64>) -> bool {
+        self.0.is_none() || self.0 == observed
+    }
+
+    /// Call after checking the initial revision and before releasing the native lock.
+    pub fn observe_locked(&mut self, observed: Option<u64>) {
+        if let Some(seq) = observed.filter(|v| *v != 0) {
+            self.0 = Some(seq);
+        }
     }
 }
 
@@ -169,15 +233,22 @@ impl NativeChangeProcessor {
     ///
     /// `pre_coalesced_ms` specifies how many milliseconds the native watcher loop already waited
     /// to coalesce rapid consecutive clipboard updates (e.g. Excel / WPS multi-step writes).
-    pub fn process_change<P>(&self, pre_coalesced_ms: u64, probe_fn: P) -> ClipboardCaptureOutcome
+    pub fn process_change<P>(
+        &self,
+        pre_coalesced_ms: u64,
+        mut probe_fn: P,
+    ) -> ClipboardCaptureOutcome
     where
         P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
     {
-        self.process_change_tracked(pre_coalesced_ms, probe_fn).0
+        self.process_change_tracked(pre_coalesced_ms, |check, name, id, _| {
+            probe_fn(check, name, id)
+        })
+        .0
     }
 
     /// Like [`Self::process_change`], but also returns the exact OS clipboard sequence number
-    /// (`entry_seq`) that was read during this attempt. Callers maintaining a
+    /// observed within this attempt, including any locked render. Callers maintaining a
     /// [`ClipboardSequenceTracker`] must settle on this value rather than on a sequence observed
     /// before the call, which may already be stale and cause the watchdog to re-dispatch.
     pub fn process_change_tracked<P>(
@@ -186,13 +257,19 @@ impl NativeChangeProcessor {
         mut probe_fn: P,
     ) -> (ClipboardCaptureOutcome, Option<u64>)
     where
-        P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
+        P: FnMut(
+            bool,
+            Option<&str>,
+            Option<&str>,
+            &mut ClipboardReadRevision,
+        ) -> NativeClipboardProbe,
     {
-        let Some(permit) = self.gate.begin_capture() else {
-            return (ClipboardCaptureOutcome::SkippedByPolicy, None);
-        };
-
+        // Settle paused notifications by number without probing the owner or its data.
+        let permit = self.gate.begin_capture();
         let entry_seq = self.backend.sequence_number();
+        let Some(permit) = permit else {
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+        };
         if self.suppressor.should_ignore_sequence(entry_seq) {
             tracing::debug!(
                 seq = ?entry_seq,
@@ -252,16 +329,31 @@ impl NativeChangeProcessor {
             app_backoff_ms > 0 || pre_coalesced_ms >= DELAY_SAVING_BACKOFF_MS;
         let check_confidential = permit.policy.ignore_confidential;
         let mut last_format_count = 0usize;
-        let mut superseded_mid_backoff = false;
+        let mut superseded = false;
+        let mut revision = ClipboardReadRevision(entry_seq);
+        let mut retrying = false;
 
         let captured = retry_clipboard_op(|| {
             if !self.gate.accepts(&permit) {
                 return Ok(None);
             }
+            // A new owner must go through source policy again on the next notification.
+            if retrying
+                && revision.current().is_some()
+                && !revision.accepts(self.backend.sequence_number())
+            {
+                superseded = true;
+                return Ok(None);
+            }
+            if retrying && self.suppressor.should_ignore_sequence(revision.current()) {
+                return Ok(None);
+            }
+            retrying = true;
             match probe_fn(
                 check_confidential,
                 win_info.app_name.as_deref(),
                 win_info.app_id.as_deref(),
+                &mut revision,
             ) {
                 NativeClipboardProbe::ConfidentialBlocked => {
                     tracing::debug!(
@@ -285,8 +377,8 @@ impl NativeChangeProcessor {
                         if self.suppressor.should_ignore_sequence(after_seq) {
                             return Ok(None);
                         }
-                        if is_clipboard_sequence_superseded(entry_seq, after_seq) {
-                            superseded_mid_backoff = true;
+                        if !revision.accepts(after_seq) {
+                            superseded = true;
                             return Ok(None);
                         }
                         return Err("delay-saving clipboard format backoff".to_owned());
@@ -344,25 +436,26 @@ impl NativeChangeProcessor {
             }
         });
 
+        let read_seq = revision.current();
         let (payload, hash, native_formats) = match captured {
             Ok(Some(item)) => item,
             Ok(None) => {
                 return (
-                    if superseded_mid_backoff {
+                    if superseded {
                         ClipboardCaptureOutcome::RetryableFailure
                     } else {
                         ClipboardCaptureOutcome::SkippedByPolicy
                     },
-                    entry_seq,
+                    read_seq,
                 );
             }
             Err(_) => {
                 tracing::warn!(
-                    seq = ?entry_seq,
+                    seq = ?read_seq,
                     format_count = last_format_count,
                     "clipboard capture retries exhausted"
                 );
-                return (ClipboardCaptureOutcome::RetryableFailure, entry_seq);
+                return (ClipboardCaptureOutcome::RetryableFailure, read_seq);
             }
         };
 
@@ -370,7 +463,7 @@ impl NativeChangeProcessor {
             payload,
             native_formats,
             hash,
-            entry_seq,
+            read_seq,
             win_info,
             &permit,
         )
@@ -381,16 +474,17 @@ impl NativeChangeProcessor {
         payload: ClipboardPayload,
         native_formats: Vec<CapturedNativeFormat>,
         hash: String,
-        entry_seq: Option<u64>,
+        read_seq: Option<u64>,
         win_info: ActiveWindowInfo,
         permit: &CapturePermit,
     ) -> (ClipboardCaptureOutcome, Option<u64>) {
         if self.gate.is_paused()
+            || self.suppressor.should_ignore_sequence(read_seq)
             || self
                 .suppressor
                 .should_ignore_sequence(self.backend.sequence_number())
         {
-            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+            return (ClipboardCaptureOutcome::SkippedByPolicy, read_seq);
         }
         let secondary_fp = secondary_payload_fingerprint(&payload);
         let ignored = match secondary_fp.as_deref() {
@@ -399,10 +493,10 @@ impl NativeChangeProcessor {
         };
         if ignored {
             tracing::debug!(
-                seq = ?entry_seq,
+                seq = ?read_seq,
                 "clipboard change ignored by self-write fingerprint suppressor"
             );
-            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+            return (ClipboardCaptureOutcome::SkippedByPolicy, read_seq);
         }
 
         let now_ms = SystemTime::now()
@@ -424,7 +518,7 @@ impl NativeChangeProcessor {
         });
 
         if !self.gate.accepts(permit) {
-            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
+            return (ClipboardCaptureOutcome::SkippedByPolicy, read_seq);
         }
         (self.on_event)(CapturedClipboardEvent {
             payload,
@@ -434,6 +528,6 @@ impl NativeChangeProcessor {
             source_window_title: safe_window_title,
             captured_at_ms: now_ms,
         });
-        (ClipboardCaptureOutcome::Captured, entry_seq)
+        (ClipboardCaptureOutcome::Captured, read_seq)
     }
 }

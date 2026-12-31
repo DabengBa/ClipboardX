@@ -76,7 +76,9 @@ pub use privacy_markers::{
     windows_emitted_confidential_markers, windows_privacy_rule_kind,
 };
 pub use utf8::trim_utf8_bytes_to_char_boundary;
-pub use watcher::{ClipboardCaptureOutcome, ClipboardSequenceTracker, NativeChangeProcessor};
+pub use watcher::{
+    ClipboardCaptureOutcome, ClipboardReadRevision, ClipboardSequenceTracker, NativeChangeProcessor,
+};
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
 pub const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);

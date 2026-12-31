@@ -110,12 +110,14 @@ impl MacosClipboardBackend {
 
 #[cfg(target_os = "macos")]
 fn probe_macos_pasteboard(
+    expected_revision: Option<u64>,
     check_confidential: bool,
     collect_native_raw: bool,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> NativeClipboardProbe {
     let raw_pb = match appkit::read_pasteboard_raw(
+        expected_revision,
         check_confidential,
         MAX_CLIP_TEXT_BYTES,
         MAX_MACOS_IMAGE_BYTES,
@@ -257,7 +259,7 @@ impl ClipboardBackend for MacosClipboardBackend {
     fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            match probe_macos_pasteboard(false, false, None, None) {
+            match probe_macos_pasteboard(None, false, false, None, None) {
                 NativeClipboardProbe::Ready {
                     outcome: ClipboardReadOutcome::Captured(payload, _),
                     ..
@@ -279,7 +281,7 @@ impl ClipboardBackend for MacosClipboardBackend {
     fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            match probe_macos_pasteboard(false, true, None, None) {
+            match probe_macos_pasteboard(None, false, true, None, None) {
                 NativeClipboardProbe::Ready {
                     formats,
                     native_formats,
@@ -405,9 +407,13 @@ impl ClipboardBackend for MacosClipboardBackend {
                                 || {
                                     processor.process_change_tracked(
                                         MACOS_COALESCE_MS,
-                                        |check_conf, app_name, app_id| {
+                                        |check_conf, app_name, app_id, revision| {
                                             probe_macos_pasteboard(
-                                                check_conf, true, app_name, app_id,
+                                                revision.current(),
+                                                check_conf,
+                                                true,
+                                                app_name,
+                                                app_id,
                                             )
                                         },
                                     )

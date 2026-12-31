@@ -347,6 +347,7 @@ unsafe fn read_pasteboard_files(
 
 /// Snapshots raw pasteboard formats, file URLs, text/data fields, and native formats on the main thread.
 unsafe fn snapshot_pasteboard_main_thread(
+    expected_revision: Option<u64>,
     check_confidential: bool,
     max_text_bytes: usize,
     max_image_bytes: usize,
@@ -361,6 +362,9 @@ unsafe fn snapshot_pasteboard_main_thread(
         }
         let change_sel = sel(c"changeCount");
         let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
+        if expected_revision.is_some() && change_before != expected_revision {
+            return Err(RawMainThreadReadError::TornChangeCount);
+        }
         let formats = read_types_from_pasteboard_ptr(pb);
         let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
         if plan.block_confidential {
@@ -507,6 +511,7 @@ unsafe fn snapshot_pasteboard_main_thread(
 }
 
 pub(crate) fn read_pasteboard_raw(
+    expected_revision: Option<u64>,
     check_confidential: bool,
     max_text_bytes: usize,
     max_image_bytes: usize,
@@ -517,6 +522,7 @@ pub(crate) fn read_pasteboard_raw(
         // fresh autorelease pool; UTF-16/lossy text decoding runs after returning to the worker.
         unsafe {
             snapshot_pasteboard_main_thread(
+                expected_revision,
                 check_confidential,
                 max_text_bytes,
                 max_image_bytes,
