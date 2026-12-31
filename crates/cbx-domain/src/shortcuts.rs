@@ -142,7 +142,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         ShortcutAction::CopyOcrText,
         8,
         ("⌘O", "^O"),
-        ("⌘O", "^O"),
+        ("⌘O", "Ctrl+O"),
         false,
         false,
     ),
@@ -150,7 +150,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         ShortcutAction::PasteVaultUsername,
         9,
         ("⌘U", "^U"),
-        ("⌘U", "^U"),
+        ("⌘U", "Ctrl+U"),
         false,
         false,
     ),
@@ -262,7 +262,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         ShortcutAction::ClearUnprotectedPrompt,
         23,
         ("⌘⇧⌫", "^⇧Del"),
-        ("⌘⇧⌫", "^⇧Del"),
+        ("⌘⇧⌫", "Ctrl+Shift+Del"),
         false,
         true,
     ),
@@ -724,6 +724,20 @@ pub const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'st
 /// Combined cheat-sheet keycap label for forward/backward filter-tab cycling (`Tab` / `Shift+Tab`).
 pub const fn cheatsheet_filter_tab_cycle_label() -> &'static str {
     "Tab / Shift+Tab"
+}
+
+/// Combined top-pin reorder keycap label for moving a pinned item up or down.
+pub const fn cheatsheet_pin_reorder_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘⇧↑↓"
+    } else {
+        "Ctrl+Shift+↑↓"
+    }
+}
+
+/// Combined range-selection keycap label for extending the selection up or down.
+pub const fn cheatsheet_extend_selection_label() -> &'static str {
+    "Shift+↑↓"
 }
 
 /// Combined cheat-sheet keycap label for content/vault edit (`Ctrl/Cmd+E`) and alias rename (`F2`).

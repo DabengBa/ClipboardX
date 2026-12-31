@@ -21,6 +21,11 @@ use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use super::shared_ui::{centered_modal_overlay, floating_modal_card, modal_action_btn};
 use super::{HistoryPanel, PanelRequest, RowEntry};
 
+fn localized_editor_shortcut_hint(locale: &str, primary_is_command: bool) -> String {
+    let primary = if primary_is_command { "⌘" } else { "Ctrl+" };
+    cbx_config::t!("editor.shortcut_hint", locale = locale, primary = primary).into_owned()
+}
+
 mod note_group_modal;
 
 fn editor_toolbar_pill(
@@ -1133,6 +1138,8 @@ impl HistoryPanel {
                     .px(px(spx(ui_scale, 2.0)))
                     .flex()
                     .items_center()
+                    .flex_wrap()
+                    .gap_x(px(spx(ui_scale, 8.0)))
                     .justify_between()
                     .child(
                         div()
@@ -1153,7 +1160,10 @@ impl HistoryPanel {
                             .text_size(px(spx(ui_scale, 10.0)))
                             .line_height(px(spx(ui_scale, 13.0)))
                             .text_color(palette.text_muted)
-                            .child(cbx_config::t!("editor.shortcut_hint").to_string()),
+                            .child(localized_editor_shortcut_hint(
+                                cbx_config::i18n::current_locale(),
+                                primary_modifier_is_command(),
+                            )),
                     ),
             )
             .child(self.render_content_editor_actions(palette, ui_scale, cx))
@@ -1253,5 +1263,26 @@ impl HistoryPanel {
                     )),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_shortcut_hint_names_save_and_save_with_paste_in_both_locales() {
+        for (locale, save, paste) in [
+            ("zh-CN", "保存", "保存并粘贴"),
+            ("en-US", "Save", "Save and paste"),
+        ] {
+            for (cmd, primary) in [(false, "Ctrl+"), (true, "⌘")] {
+                let hint = localized_editor_shortcut_hint(locale, cmd);
+                assert!(hint.contains("Esc"));
+                assert!(hint.contains(&format!("{primary}Enter {save}")));
+                assert!(!hint.contains(&format!("{primary}Enter {paste}")));
+                assert!(hint.contains(&format!("{primary}Shift+Enter {paste}")));
+            }
+        }
     }
 }

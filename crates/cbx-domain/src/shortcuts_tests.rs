@@ -90,6 +90,26 @@ fn counterexample_ctrl_t_maps_to_pin_to_screen_and_never_to_favorite_or_top_pin(
 }
 
 #[test]
+fn visible_shortcut_labels_use_platform_readable_key_names() {
+    assert_eq!(cheatsheet_pin_reorder_label(false), "Ctrl+Shift+↑↓");
+    assert_eq!(cheatsheet_pin_reorder_label(true), "⌘⇧↑↓");
+    assert_eq!(cheatsheet_extend_selection_label(), "Shift+↑↓");
+    for (action, ctrl, cmd) in [
+        (
+            ShortcutAction::ClearUnprotectedPrompt,
+            "Ctrl+Shift+Del",
+            "⌘⇧⌫",
+        ),
+        (ShortcutAction::CopyOcrText, "Ctrl+O", "⌘O"),
+        (ShortcutAction::PasteVaultUsername, "Ctrl+U", "⌘U"),
+        (ShortcutAction::NewVaultEntry, "Ctrl+N", "⌘N"),
+    ] {
+        assert_eq!(action.cheatsheet_label(false), ctrl);
+        assert_eq!(action.cheatsheet_label(true), cmd);
+    }
+}
+
+#[test]
 fn property_every_menu_badged_action_roundtrips_to_identical_shortcut_action() {
     let all_actions = [
         ShortcutAction::PasteOrAutofill,
