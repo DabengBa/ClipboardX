@@ -773,8 +773,10 @@ impl Platform for WindowsPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        // SAFETY: Read only the current UI thread's active handle.
         let active_window_hwnd = unsafe { GetActiveWindow() };
         self.window_from_hwnd(active_window_hwnd)
+            .filter(|inner| inner.has_input_focus())
             .map(|inner| inner.handle)
     }
 

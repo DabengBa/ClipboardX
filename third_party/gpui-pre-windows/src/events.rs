@@ -96,6 +96,10 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                self.report_activation();
+                None
+            }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
@@ -803,16 +807,6 @@ impl WindowsWindowInner {
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
-
         let this = self.clone();
 
         if !activated {
@@ -837,16 +831,36 @@ impl WindowsWindowInner {
             }
         }
 
+        self.report_activation();
+        None
+    }
+
+    /// Resolve the final native state after the synchronous focus and visibility messages.
+    fn report_activation(self: &Rc<Self>) {
+        if self.state.last_active.get().is_none() || self.state.activation_queued.replace(true) {
+            return;
+        }
+        let this = self.clone();
         self.executor
             .spawn(async move {
+                this.state.activation_queued.set(false);
+                let active = this.has_input_focus();
+                if this.state.last_active.replace(Some(active)) == Some(active) {
+                    return;
+                }
+                let events =
+                    this.state.a11y.try_borrow_mut().ok().and_then(|mut a11y| {
+                        a11y.as_mut()?.adapter.update_window_focus_state(active)
+                    });
+                if let Some(events) = events {
+                    events.raise();
+                }
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
-                    func(activated);
+                    func(active);
                     this.state.callbacks.active_status_change.set(Some(func));
                 }
             })
             .detach();
-
-        None
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -1309,6 +1323,7 @@ impl WindowsWindowInner {
     // update completes, as activation does. The state is read at delivery so
     // a burst of messages collapses to the final value.
     fn report_visibility(self: &Rc<Self>) {
+        self.report_activation();
         if self.state.last_visibility.get().is_none() {
             return;
         }

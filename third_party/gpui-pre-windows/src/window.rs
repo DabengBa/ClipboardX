@@ -66,6 +66,8 @@ pub struct WindowsWindowState {
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
+    pub last_active: Cell<Option<bool>>,
+    pub activation_queued: Cell<bool>,
     pub direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -180,6 +182,8 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
+            last_active: Cell::new(None),
+            activation_queued: Cell::new(false),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
@@ -260,6 +264,21 @@ impl WindowsWindowInner {
     pub(crate) fn unregister(&self) {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
+        }
+    }
+
+    /// A hidden window can remain the thread's active HWND after losing keyboard focus.
+    pub(crate) fn has_input_focus(&self) -> bool {
+        // SAFETY: These read-only queries run on the window's owning UI thread.
+        unsafe {
+            if GetActiveWindow() != self.hwnd
+                || !IsWindowVisible(self.hwnd).as_bool()
+                || IsIconic(self.hwnd).as_bool()
+            {
+                return false;
+            }
+            let focus = GetFocus();
+            focus == self.hwnd || (!focus.0.is_null() && GetAncestor(focus, GA_ROOT) == self.hwnd)
         }
     }
 
@@ -910,7 +929,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.inner.hwnd == unsafe { GetActiveWindow() }
+        self.inner.has_input_focus()
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -1000,6 +1019,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner.state.last_active.set(Some(self.is_active()));
         self.inner
             .state
             .callbacks

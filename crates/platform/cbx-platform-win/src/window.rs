@@ -115,8 +115,8 @@ mod frame {
         corner_radius_for_hwnd, force_foreground_window, forward_to_original_wndproc,
         install_wndproc_subclass, is_hwnd_live, is_no_activate_click_mode,
         monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
-        query_window_dpi, resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
-        shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
+        query_window_dpi, resize_hit_slop_for_hwnd, resolve_main_hwnd, restore_main_keyboard_focus,
+        set_no_activate_click_mode, shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
@@ -761,7 +761,9 @@ mod frame {
         // Passive capture swallowed the key that asked for activation, so the foreground lock
         // treats ClipboardX as a background process; `force_foreground_window` first makes it the
         // source of the latest input event.
-        if force_foreground_window(hwnd) {
+        let promoted = force_foreground_window(hwnd);
+        restore_main_keyboard_focus(hwnd);
+        if promoted {
             request_input_paint(hwnd);
         } else {
             request_text_handoff_abort();

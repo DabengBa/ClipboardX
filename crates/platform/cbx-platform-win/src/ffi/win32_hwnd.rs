@@ -21,13 +21,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    GetActiveWindow, GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE,
+    MOUSEINPUT, SendInput, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_NOACTIVATE,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+    IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC,
+    WS_EX_NOACTIVATE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -151,6 +153,24 @@ pub(crate) fn force_foreground_window(hwnd: HWND) -> bool {
     unsafe {
         let _ = BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd
+    }
+}
+
+/// Repairs focus after explicit promotion without changing a different foreground target.
+pub(crate) fn restore_main_keyboard_focus(hwnd: HWND) {
+    // SW_HIDE can clear keyboard focus but keep the thread's active HWND.
+    // Showing that same HWND again need not send a new WM_ACTIVATE.
+    // SAFETY: Only repair an empty focus slot on our own active visible window.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if (foreground == hwnd || foreground.is_invalid())
+            && GetActiveWindow() == hwnd
+            && GetFocus().is_invalid()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+        {
+            let _ = SetFocus(Some(hwnd));
+        }
     }
 }
 
