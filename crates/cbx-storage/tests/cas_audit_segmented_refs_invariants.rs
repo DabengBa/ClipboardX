@@ -597,8 +597,11 @@ fn segmented_reference_scan_enforces_four_budgets_across_17_10k_and_100k_rows() 
         );
         assert!(report.max_slice_entries <= budget.max_entries_per_slice);
         assert!(report.max_slice_bytes <= budget.max_bytes_per_slice);
+        assert!(report.max_slice_duration_ms <= budget.max_slice_duration.as_millis() as u64);
+        assert!(report.max_lock_hold_ms <= budget.max_lock_hold.as_millis() as u64);
+        assert!(report.max_reference_batch_ms <= report.max_slice_duration_ms);
         println!(
-            "[SEG-REF-SCAN] tier={} expected_rows={} scanned_rows={} slices={} max_entries={} max_bytes={} max_dur_ms={} max_lock_ms={} wall_ms={}",
+            "[SEG-REF-SCAN] tier={} expected_rows={} scanned_rows={} slices={} max_entries={} max_bytes={} max_dur_ms={} max_lock_ms={} max_page_ms={} wall_ms={}",
             label,
             expected_rows,
             report.scanned_ref_rows,
@@ -607,6 +610,7 @@ fn segmented_reference_scan_enforces_four_budgets_across_17_10k_and_100k_rows() 
             report.max_slice_bytes,
             report.max_slice_duration_ms,
             report.max_lock_hold_ms,
+            report.max_reference_batch_ms,
             t0.elapsed().as_millis()
         );
     }

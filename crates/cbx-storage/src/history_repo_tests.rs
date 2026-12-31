@@ -65,6 +65,76 @@ fn sample_text_rec(hash: &str, text: &str, ts: i64, blob_ref: Option<String>) ->
 }
 
 #[test]
+fn reference_pages_progress_during_a_foreground_write_without_pinning_the_wal() -> TestResult {
+    use crate::{CasAuditBudget, CasAuditCancelHandle, CasAuditStepOutcome, SegmentedCasAuditJob};
+
+    let dir = TempDirGuard::new("audit_reader")?;
+    let root = dir.path().join("blobs");
+    let db = dir.path().join("history.db");
+    let store = HistoryStore::open(&db, Arc::new(BlobStore::new(root.clone())?))?;
+    let canon = root.canonicalize()?;
+    for (ts, text) in [(1000, "a"), (1001, "b")] {
+        store
+            .clips()
+            .upsert_item(&sample_text_rec(&text.repeat(64), text, ts, None))?;
+    }
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store.clone(),
+        root,
+        canon.clone(),
+        Duration::ZERO,
+        CasAuditBudget {
+            max_entries_per_slice: 1,
+            ..CasAuditBudget::default()
+        },
+        CasAuditCancelHandle::new(canon),
+    );
+    let one_row = |job: &mut SegmentedCasAuditJob| {
+        for _ in 0..4 {
+            match job.step_slice() {
+                CasAuditStepOutcome::Continue {
+                    slice_entries: 1, ..
+                } => return,
+                CasAuditStepOutcome::Continue {
+                    slice_entries: 0, ..
+                } => {}
+                other => panic!("unexpected page outcome: {other:?}"),
+            }
+        }
+        panic!("reference paging blocked by the writer")
+    };
+    one_row(&mut job);
+    {
+        let mut foreground = store.lock_conn()?;
+        let transaction =
+            foreground.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        one_row(&mut job);
+        transaction.rollback()?;
+        let busy: i64 =
+            foreground.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        assert_eq!(
+            busy, 0,
+            "a completed page must not retain its read transaction"
+        );
+    }
+    store
+        .clips()
+        .upsert_item(&sample_text_rec(&"c".repeat(64), "c", 1002, None))?;
+    for _ in 0..32 {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(report) => {
+                assert!(report.references_complete);
+                assert_eq!(report.scanned_ref_rows, 6);
+                return Ok(());
+            }
+            other => panic!("unexpected audit outcome: {other:?}"),
+        }
+    }
+    panic!("reference scan did not finish")
+}
+
+#[test]
 fn history_db_sets_busy_timeout_memory_temp_store_and_waits_out_transient_write_lock() -> TestResult
 {
     let dir = TempDirGuard::new("busy_timeout")?;

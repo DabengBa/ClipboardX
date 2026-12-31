@@ -76,13 +76,39 @@ impl Drop for HoldTimer<'_> {
     }
 }
 
+/// Include early returns and statement cleanup in the measured phase.
+pub(super) struct PhaseTimer<'a> {
+    peak_ms: &'a mut u64,
+    started: Instant,
+}
+
+impl<'a> PhaseTimer<'a> {
+    pub(super) fn start(peak_ms: &'a mut u64) -> Self {
+        Self {
+            peak_ms,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for PhaseTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        *self.peak_ms = (*self.peak_ms).max(elapsed);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct AuditMetrics {
     pub(super) max_slice_duration_ms: u64,
     pub(super) max_lock_acquire_ms: u64,
     pub(super) max_lock_hold_ms: u64,
+    pub(super) max_reference_batch_ms: u64,
     pub(super) max_candidate_prepare_ms: u64,
     pub(super) max_candidate_recheck_ms: u64,
+    pub(super) max_candidate_query_ms: u64,
+    pub(super) max_candidate_rename_ms: u64,
+    pub(super) max_candidate_release_ms: u64,
     pub(super) max_candidate_unlink_ms: u64,
 }
 

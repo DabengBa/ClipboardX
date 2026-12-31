@@ -36,33 +36,11 @@ use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::HistoryStore;
 use crate::pending_blob_gc::StorageFaultStage;
-use cas_audit_metrics::{AuditMetrics, SliceLocks};
-use cas_audit_references::{FixedRefBloomFilter, ReferenceKey};
+use cas_audit_metrics::{AuditMetrics, PhaseTimer, SliceLocks};
+use cas_audit_references::{FixedRefBloomFilter, RefScanCursor};
 
 const DEFAULT_AUDIT_PENDING_GRACE: Duration = Duration::from_secs(600);
 const SLICE_TIME_RESERVE: Duration = Duration::from_millis(5);
-const REF_ROW_BASE_BYTES: u64 = 16;
-
-/// Stable primary-key cursor state across paginated `clip_items` and `item_formats` reference scans.
-#[derive(Debug, Clone, Copy)]
-struct RefScanCursor {
-    next_clip_id: Option<i64>,
-    next_format_id: Option<i64>,
-    scanned_rows_total: usize,
-    non_empty_refs_seen: usize,
-}
-
-impl Default for RefScanCursor {
-    fn default() -> Self {
-        // SQLite accepts explicit nonpositive rowids even on AUTOINCREMENT tables.
-        Self {
-            next_clip_id: Some(i64::MIN),
-            next_format_id: Some(i64::MIN),
-            scanned_rows_total: 0,
-            non_empty_refs_seen: 0,
-        }
-    }
-}
 
 /// Pre-registered resource budgets governing each background CAS audit slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,8 +117,14 @@ pub struct SegmentedCasAuditReport {
     pub max_lock_acquire_ms: u64,
     /// Longest acquired guard lifetime, including release.
     pub max_lock_hold_ms: u64,
+    /// Longest private read statement, including cursor teardown.
+    pub max_reference_batch_ms: u64,
     pub max_candidate_prepare_ms: u64,
     pub max_candidate_recheck_ms: u64,
+    pub max_candidate_query_ms: u64,
+    pub max_candidate_rename_ms: u64,
+    /// Release of the exclusive shard after the final reference check.
+    pub max_candidate_release_ms: u64,
     pub max_candidate_unlink_ms: u64,
     pub scanned_ref_rows: usize,
     pub cancelled: bool,
@@ -374,8 +358,12 @@ impl SegmentedCasAuditJob {
             max_slice_duration_ms: self.metrics.max_slice_duration_ms,
             max_lock_acquire_ms: self.metrics.max_lock_acquire_ms,
             max_lock_hold_ms: self.metrics.max_lock_hold_ms,
+            max_reference_batch_ms: self.metrics.max_reference_batch_ms,
             max_candidate_prepare_ms: self.metrics.max_candidate_prepare_ms,
             max_candidate_recheck_ms: self.metrics.max_candidate_recheck_ms,
+            max_candidate_query_ms: self.metrics.max_candidate_query_ms,
+            max_candidate_rename_ms: self.metrics.max_candidate_rename_ms,
+            max_candidate_release_ms: self.metrics.max_candidate_release_ms,
             max_candidate_unlink_ms: self.metrics.max_candidate_unlink_ms,
             scanned_ref_rows: self.ref_cursor.scanned_rows_total,
             cancelled,
@@ -395,16 +383,16 @@ impl SegmentedCasAuditJob {
         let mut slice_bytes = 0u64;
         let locks = SliceLocks::new(slice_start);
         if self.cancel.is_cancelled() {
-            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             self.finish_directory_scan();
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             return CasAuditStepOutcome::Cancelled(self.build_report(true));
         }
         if !self.verify_root_unchanged() {
             self.root_mismatch_aborted = true;
             self.report.skipped_redirected_entries += 1;
             self.report.skipped_unprotected_orphan_scan = true;
-            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             self.finish_directory_scan();
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             return CasAuditStepOutcome::Failed(self.build_report(false));
         }
 
@@ -435,6 +423,7 @@ impl SegmentedCasAuditJob {
                     &locks,
                 ) {
                     Ok(true) => {
+                        self.ref_cursor.close();
                         self.references_complete = true;
                         self.report.referenced_blobs = self.ref_cursor.non_empty_refs_seen;
                         self.stage = AuditStage::AuditPending;
@@ -446,7 +435,7 @@ impl SegmentedCasAuditJob {
                         self.pending_safe_for_orphan_gc = false;
                         self.report.io_errors += 1;
                         self.report.skipped_unprotected_orphan_scan = true;
-                        self.stage = AuditStage::Done;
+                        self.finish_directory_scan();
                         self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
                         return CasAuditStepOutcome::Failed(self.build_report(false));
                     }
@@ -479,15 +468,15 @@ impl SegmentedCasAuditJob {
         }
 
         if self.cancel.is_cancelled() {
-            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             self.finish_directory_scan();
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             CasAuditStepOutcome::Cancelled(self.build_report(true))
         } else if !self.verify_root_unchanged() {
             self.root_mismatch_aborted = true;
             self.report.skipped_redirected_entries += 1;
             self.report.skipped_unprotected_orphan_scan = true;
-            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             self.finish_directory_scan();
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
             CasAuditStepOutcome::Failed(self.build_report(false))
         } else if matches!(self.stage, AuditStage::Done) {
             self.record_slice_metrics(slice_entries, slice_bytes, slice_start, &locks);
@@ -505,6 +494,7 @@ impl SegmentedCasAuditJob {
     }
 
     fn finish_directory_scan(&mut self) {
+        self.ref_cursor.close();
         self.pending = None;
         self.pending_identity = None;
         self.root_entries = None;
@@ -707,119 +697,6 @@ impl SegmentedCasAuditJob {
         self.metrics.record_slice(start, locks)
     }
 
-    /// Advances cursor-paginated reference scanning across `clip_items` and `item_formats` within
-    /// one bounded slice, counting every scanned row (including duplicates and NULLs), releasing
-    /// the SQLite connection lock at the end of every slice, and returning `Ok(true)` only once
-    /// both tables have reached EOF cleanly.
-    fn step_collect_references_slice(
-        &mut self,
-        slice_start: Instant,
-        slice_entries: &mut usize,
-        slice_bytes: &mut u64,
-        locks: &SliceLocks,
-    ) -> Result<bool, StorageError> {
-        let max_entries = self.budget.max_entries_per_slice.max(1);
-        let max_bytes = self.budget.max_bytes_per_slice.max(1);
-        let max_dur = self.budget.max_slice_duration;
-        let max_lock = self.budget.max_lock_hold;
-
-        // Keep only one small batch of owned references. Hashing does not
-        // need SQLite and must not block a foreground writer.
-        const BATCH: usize = 16;
-        let scan_start = Instant::now();
-        let exhausted = || {
-            self.cancel.is_cancelled()
-                || slice_time_exhausted(slice_start, max_dur)
-                || scan_start.elapsed() >= max_lock
-        };
-        while *slice_entries < max_entries && *slice_bytes < max_bytes && !exhausted() {
-            let (sql, cursor) = if self.ref_cursor.next_clip_id.is_some() {
-                (
-                    "SELECT id, thumb_ref FROM clip_items WHERE id >= ?1 ORDER BY id ASC LIMIT ?2",
-                    &mut self.ref_cursor.next_clip_id,
-                )
-            } else {
-                (
-                    "SELECT id, blob_hash FROM item_formats WHERE id >= ?1 ORDER BY id ASC LIMIT ?2",
-                    &mut self.ref_cursor.next_format_id,
-                )
-            };
-            let Some(lower_bound) = *cursor else {
-                break;
-            };
-            let limit = (max_entries - *slice_entries).min(BATCH);
-            let mut byte_limit_reached = false;
-            let mut batch: [Option<ReferenceKey>; BATCH] = std::array::from_fn(|_| None);
-            {
-                let Some(conn) = locks.measure(|| self.store.try_lock_conn())? else {
-                    break;
-                };
-                if exhausted() {
-                    break;
-                }
-                let db_error = |err: rusqlite::Error| {
-                    StorageError::database(format!("segmented reference scan: {err}"))
-                };
-                let mut stmt = conn.prepare_cached(sql).map_err(db_error)?;
-                let mut rows = stmt
-                    .query(params![
-                        lower_bound,
-                        i64::try_from(limit).unwrap_or(i64::MAX)
-                    ])
-                    .map_err(db_error)?;
-                for slot in &mut batch[..limit] {
-                    if *slice_bytes >= max_bytes || exhausted() {
-                        break;
-                    }
-                    let Some(row) = rows.next().map_err(db_error)? else {
-                        *cursor = None;
-                        break;
-                    };
-                    let id: i64 = row.get(0).map_err(db_error)?;
-                    let hash = match row.get_ref(1).map_err(db_error)? {
-                        rusqlite::types::ValueRef::Null => None,
-                        rusqlite::types::ValueRef::Text(bytes) => {
-                            Some(std::str::from_utf8(bytes).map_err(|err| {
-                                StorageError::database(format!("audit reference: {err}"))
-                            })?)
-                        }
-                        _ => {
-                            return Err(StorageError::database(
-                                "invalid audit reference type".to_owned(),
-                            ));
-                        }
-                    };
-                    let bytes =
-                        REF_ROW_BASE_BYTES.saturating_add(hash.map_or(0, |s| s.len() as u64));
-                    if bytes > max_bytes.saturating_sub(*slice_bytes) {
-                        // Never skip a reference that cannot fit. A single oversized
-                        // row aborts the audit before any orphan can be removed.
-                        if *slice_entries == 0 {
-                            return Err(StorageError::database(
-                                "audit row exceeds slice budget".to_owned(),
-                            ));
-                        }
-                        byte_limit_reached = true;
-                        break;
-                    }
-                    *slot = hash.filter(|s| !s.is_empty()).map(ReferenceKey::capture);
-                    *cursor = id.checked_add(1);
-                    self.ref_cursor.scanned_rows_total += 1;
-                    *slice_entries += 1;
-                    *slice_bytes += bytes;
-                }
-            }
-            for hash in batch.iter().flatten() {
-                self.ref_bloom.insert(hash);
-                self.ref_cursor.non_empty_refs_seen += 1;
-            }
-            if byte_limit_reached {
-                break;
-            }
-        }
-        Ok(self.ref_cursor.next_clip_id.is_none() && self.ref_cursor.next_format_id.is_none())
-    }
-
     /// Resolves whether `hash` is currently referenced by SQLite using the fixed-size Bloom filter
     /// as a fast zero-lock negative gate and an indexed single-row query on Bloom hit to eliminate
     /// false positives.
@@ -832,14 +709,9 @@ impl SegmentedCasAuditJob {
             .ok_or_else(|| {
                 StorageError::database("history connection busy during audit".to_owned())
             })?;
-        let referenced: bool = conn
-            .query_row(GC_BLOB_REFERENCED_EXISTS_SQL, params![hash], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map(|flag| flag != 0)
-            .map_err(|err| StorageError::database(format!("segmented audit ref recheck: {err}")))?;
-        drop(conn);
-        Ok(referenced)
+        conn.prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+            .and_then(|mut stmt| stmt.query_row(params![hash], |row| row.get(0)))
+            .map_err(|err| StorageError::database(format!("segmented audit ref recheck: {err}")))
     }
 
     fn audit_single_pending_entry(
@@ -1246,12 +1118,20 @@ impl SegmentedCasAuditJob {
         }
 
         let detach = (|| -> Result<bool, StorageError> {
+            // The shard is exclusive. Check name reuse before blocking the writer.
+            if !matches!(fs::symlink_metadata(&detached), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                || out_of_time()
+                || self.cancel.is_cancelled()
+            {
+                return Ok(true);
+            }
             let Some(conn) = locks.measure(|| self.store.try_lock_conn())? else {
                 return Ok(true);
             };
             if out_of_time() {
                 return Ok(true);
             }
+            let query_time = PhaseTimer::start(&mut self.metrics.max_candidate_query_ms);
             let mut stmt = conn
                 .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
                 .map_err(|err| StorageError::database(format!("segmented recheck: {err}")))?;
@@ -1265,18 +1145,17 @@ impl SegmentedCasAuditJob {
             {
                 return Ok(false);
             }
-            if out_of_time() {
-                return Ok(true);
-            }
-            // Never replace an earlier process's temporary file after PID reuse.
-            if !matches!(fs::symlink_metadata(&detached), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Ok(true);
-            }
+            drop(stmt);
+            drop(query_time);
             if out_of_time() || self.cancel.is_cancelled() {
                 return Ok(true);
             }
-            match fs::rename(path, &detached) {
+            let rename = {
+                let _timer = PhaseTimer::start(&mut self.metrics.max_candidate_rename_ms);
+                fs::rename(path, &detached)
+            };
+            drop(conn);
+            match rename {
                 Ok(()) => {
                     self.max_deferred_path_bytes = self.max_deferred_path_bytes.max(cost);
                     self.detached_blob = Some(detached);
@@ -1286,7 +1165,10 @@ impl SegmentedCasAuditJob {
             }
             Ok(false)
         })();
-        drop(shard_ex_lease);
+        {
+            let _timer = PhaseTimer::start(&mut self.metrics.max_candidate_release_ms);
+            drop(shard_ex_lease);
+        }
         match detach {
             Ok(retry) => retry,
             Err(_) => {
