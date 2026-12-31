@@ -204,6 +204,86 @@ fn fault_boundary_child_runner() -> TestResult {
     }
 }
 
+// Reopen with fresh connections on every pass, including the standalone recovery path.
+fn verify_reopens(dir: &Path, hit: &BoundaryHit, expected_rows: usize) -> TestResult {
+    let paths = AppPaths::from_root(dir.to_owned());
+    let config = ConfigStore::new(paths.config_path.clone());
+    let expected_retention = config.load_or_default()?.portable.retention.max_items;
+    let (rows, oplog) = {
+        let (store, _vault) = open_direct_services(dir)?;
+        (
+            store
+                .clips()
+                .query_summaries(FilterTab::All, None, "", 10)?,
+            store
+                .sync_oplog()
+                .export_sync_events_since(0, i64::MAX, 0, 10_000)?,
+        )
+    };
+    assert_eq!(rows.len(), expected_rows);
+    for pass in 1..=2 {
+        {
+            let (actor, _creds, audit) = spawn_engine_actor_with_audit(
+                &paths,
+                config.load_or_default()?,
+                &make_test_caps(),
+                None,
+                EngineAuditBootstrapTuning {
+                    isolated_local_secret: true,
+                    queue_limits: cbx_engine::EngineQueueLimits::default(),
+                    audit_budget: fast_audit_budget(),
+                },
+                || Ok(()),
+            )?;
+            let report = audit.wait_for_completion();
+            let count = actor.current_snapshot().total_clip_count;
+            actor.shutdown();
+            let cas = report.ok_or("missing repeated startup audit")?.cas_report;
+            assert_eq!(count as usize, expected_rows);
+            assert!(cas.dangling_refs.is_empty());
+            assert_eq!(cas.removed_orphan_blobs, 0);
+            assert_eq!(cas.removed_temp_files, 0);
+            assert_eq!(cas.removed_stale_pending_markers, 0);
+        }
+        for entry in ["production", "standalone"] {
+            let (store, _vault) = open_direct_services(dir)?;
+            if entry == "standalone" {
+                let audit = run_startup_artifact_recovery(&paths, &store, Duration::from_secs(600));
+                assert_eq!(audit.temp_sweep.removed_files, 0);
+                let cas = audit.cas_recovery?;
+                assert!(cas.dangling_refs.is_empty());
+                assert_eq!(cas.removed_orphan_blobs, 0);
+                assert_eq!(cas.removed_temp_files, 0);
+                assert_eq!(cas.removed_stale_pending_markers, 0);
+            }
+            assert_eq!(
+                config.load_or_default()?.portable.retention.max_items,
+                expected_retention
+            );
+            assert_eq!(
+                store
+                    .clips()
+                    .query_summaries(FilterTab::All, None, "", 10)?,
+                rows
+            );
+            assert_eq!(
+                store
+                    .sync_oplog()
+                    .export_sync_events_since(0, i64::MAX, 0, 10_000)?,
+                oplog
+            );
+            println!(
+                "RECOVERY_REOPEN run_id={} entry={entry} pass={pass} rows={} events={} seq={}",
+                hit.run_id,
+                rows.len(),
+                oplog.0.len(),
+                oplog.1
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn real_pre_commit_boundaries_recover_via_production_startup_and_standalone_entry() -> TestResult {
     // 1a. ConfigStore::save interrupted after fsync and before atomic rename.
@@ -262,6 +342,8 @@ fn real_pre_commit_boundaries_recover_via_production_startup_and_standalone_entr
         let standalone = run_startup_artifact_recovery(&paths, &store, Duration::from_secs(600));
         assert_eq!(standalone.temp_sweep.removed_files, 0);
         assert!(standalone.cas_recovery?.dangling_refs.is_empty());
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 0)?;
     }
 
     // 1b. CAS blob atomic write interrupted before rename.
@@ -308,6 +390,7 @@ fn real_pre_commit_boundaries_recover_via_production_startup_and_standalone_entr
         assert!(!tmp_path.exists());
         assert_eq!(actor.current_snapshot().total_clip_count, 1);
         actor.shutdown();
+        verify_reopens(&dir.path(), &hit, 1)?;
     }
 
     // 2. Blob persisted with fresh pending marker before SQLite tx starts.
@@ -394,6 +477,8 @@ fn real_pre_commit_boundaries_recover_via_production_startup_and_standalone_entr
         assert_eq!(r1.cas_recovery?.removed_orphan_blobs, 0);
         assert_eq!(store.clips().total_count()?, 0);
         assert_eq!(oplog_state(&store)?, (0, 0));
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 0)?;
     }
 
     // 3. Killed inside real SQLite IMMEDIATE transaction before tx.commit().
@@ -451,6 +536,8 @@ fn real_pre_commit_boundaries_recover_via_production_startup_and_standalone_entr
         assert!(cas2.dangling_refs.is_empty());
         assert_eq!(cas2.removed_orphan_blobs, 0);
         assert_eq!(oplog_state(&store)?, oplog_before);
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 1)?;
     }
 
     Ok(())
@@ -462,7 +549,7 @@ fn real_post_commit_and_gc_boundaries_converge_without_replay_or_data_loss() -> 
     {
         let dir = IsolatedTestDir::new("host_b4_commit_before_receipt");
         let paths = AppPaths::from_root(dir.path());
-        let _hit = run_host_child_and_kill_at_boundary(
+        let hit = run_host_child_and_kill_at_boundary(
             "after_commit_before_receipt",
             "after_commit_before_receipt",
             "",
@@ -487,6 +574,8 @@ fn real_post_commit_and_gc_boundaries_converge_without_replay_or_data_loss() -> 
         assert!(r2.cas_recovery?.dangling_refs.is_empty());
         assert_eq!(store.clips().total_count()?, 1);
         assert_eq!(oplog_state(&store)?, oplog_before);
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 1)?;
     }
 
     // 5. Killed after delete commit before post-commit GC starts.
@@ -580,6 +669,8 @@ fn real_post_commit_and_gc_boundaries_converge_without_replay_or_data_loss() -> 
         assert_eq!(r2.cas_recovery?.removed_orphan_blobs, 0);
         assert_eq!(store.clips().total_count()?, 1);
         assert_eq!(oplog_state(&store)?, oplog_after);
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 1)?;
     }
 
     // 6. Killed during post-commit GC unlink while holding cross-process L0/L1 locks.
@@ -673,6 +764,8 @@ fn real_post_commit_and_gc_boundaries_converge_without_replay_or_data_loss() -> 
         assert_eq!(r2.cas_recovery?.removed_orphan_blobs, 0);
         assert_eq!(store.clips().total_count()?, 1);
         assert_eq!(oplog_state(&store)?, oplog_after);
+        drop((store, _vault));
+        verify_reopens(&dir.path(), &hit, 1)?;
     }
 
     Ok(())

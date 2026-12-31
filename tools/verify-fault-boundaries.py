@@ -52,6 +52,26 @@ def verify(output):
     expected["control", "expected"] = 1
     if hits != expected:
         raise ValueError(f"missing={expected - hits}, unexpected={hits - expected}")
+    reopens = Counter()
+    states = {}
+    for line in output.splitlines():
+        if "RECOVERY_REOPEN " not in line:
+            continue
+        match = re.search(
+            r"RECOVERY_REOPEN run_id=(\S+) entry=(production|standalone) pass=([12]) "
+            r"rows=(\d+) events=(\d+) seq=(\d+)$", line)
+        if not match:
+            raise ValueError("malformed recovery receipt")
+        run, entry, number, rows, events, seq = match.groups()
+        state = (rows, events, seq)
+        empty = run in ("host-b1a-config", "host-b2-blob-before-tx")
+        if rows != str(int(not empty)) or states.setdefault(run, state) != state:
+            raise ValueError(f"unexpected recovery state for {run}")
+        reopens[run, entry, number] += 1
+    required = Counter((run, entry, number) for run, _ in expected if run.startswith("host-")
+                       for entry in ("production", "standalone") for number in ("1", "2"))
+    if reopens != required:
+        raise ValueError(f"missing={required - reopens}, unexpected={reopens - required}")
     for mode, outcome, armed in (
         ("missing", "Some(TimedOut)", "false"),
         ("wrong", "Some(InvalidData)", "false"),
@@ -70,14 +90,18 @@ def audit(output):
     for invalid in ("", output.replace("stage=before_atomic_rename", "stage=other", 1),
                     output + "\n" + output, output.replace("reaped=true", "reaped=false", 1),
                     output.replace("mode=missing", "mode=other"),
-                    output.replace("backpressure metrics:", "")):
+                    output.replace("backpressure metrics:", ""),
+                    output.replace("RECOVERY_REOPEN ", "", 1),
+                    output.replace("entry=production", "entry=standalone", 1),
+                    output.replace(" pass=2 rows=", " pass=1 rows=", 1),
+                    output.replace(" pass=2 rows=", " pass=2 rows=9", 1)):
         try:
             verify(invalid)
         except ValueError:
             continue
         raise ValueError("negative control was accepted")
     print(f"Verified {len(inventory())} crash boundaries, four observer cases, "
-          "writer saturation and six negative controls.")
+          "two passes per host recovery entry, writer saturation and ten negative controls.")
 
 
 def run(package, *args):
