@@ -165,10 +165,19 @@ impl KeystrokeHandoffGate {
     /// Starts holding with `first`, the key that asked for native text input. A gate that is
     /// already engaged keeps its order and simply holds `first` behind the queued keys.
     pub fn begin(&mut self, first: HeldKey) {
+        self.try_hold_sequence(&[first]);
+    }
+
+    /// Admit a complete synthetic chord or leave the current queue and phase untouched.
+    pub fn try_hold_sequence(&mut self, keys: &[HeldKey]) -> bool {
+        if keys.is_empty() || keys.len() > HANDOFF_QUEUE_CAP.saturating_sub(self.queue.len()) {
+            return false;
+        }
         if matches!(self.phase, GateState::Open) {
             self.phase = GateState::Holding;
         }
-        self.push(first);
+        self.queue.extend_from_slice(keys);
+        true
     }
 
     /// Routes a real key observed by the hook.
@@ -251,17 +260,45 @@ impl KeystrokeHandoffGate {
         self.phase = GateState::Open;
         self.queue.clear();
     }
-
-    fn push(&mut self, key: HeldKey) {
-        if self.queue.len() < HANDOFF_QUEUE_CAP {
-            self.queue.push(key);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_sequences_are_atomic_even_while_a_prior_batch_is_draining() {
+        let chord = [
+            key(0xa0, false),
+            key(65, false),
+            key(65, true),
+            key(0xa0, true),
+        ];
+        for draining in [false, true] {
+            for free in 0..=chord.len() {
+                let mut gate = KeystrokeHandoffGate::new();
+                assert!(!gate.try_hold_sequence(&[]));
+                assert!(!gate.try_hold_sequence(&vec![key(1, false); HANDOFF_QUEUE_CAP + 1]));
+                assert!(!gate.is_engaged());
+                if draining {
+                    gate.begin(key(1, false));
+                    assert!(gate.take_batch().is_some());
+                }
+                let mut expected = vec![key(2, false); HANDOFF_QUEUE_CAP - free];
+                assert!(gate.try_hold_sequence(&expected));
+                let phase = gate.phase();
+                assert_eq!(gate.try_hold_sequence(&chord), free == chord.len());
+                assert_eq!(gate.phase(), phase);
+                if free == chord.len() {
+                    expected.extend(chord);
+                }
+                if draining {
+                    assert_eq!(gate.on_replayed_key(), DrainProgress::DrainAgain);
+                }
+                assert_eq!(gate.take_batch(), Some(expected));
+            }
+        }
+    }
 
     const fn key(vk: u32, key_up: bool) -> HeldKey {
         HeldKey {

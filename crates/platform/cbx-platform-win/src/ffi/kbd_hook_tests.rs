@@ -83,9 +83,14 @@ fn text_candidate_keys_cover_layout_text_keys_but_not_controls() {
         assert!(!is_text_candidate_vk(vk), "vk 0x{vk:02X}");
     }
     assert_eq!(
-        classify_hook_injection(LLKHF_INJECTED.0, CLIPBOARDX_REPLAY_EXTRA_INFO),
+        classify_hook_injection(LLKHF_INJECTED.0, handoff::replay_tag(42)),
         KeyInjectionKind::SelfSynthesized
     );
+    assert_eq!(
+        classify_hook_injection(0, handoff::replay_tag(42)),
+        KeyInjectionKind::Hardware
+    );
+    assert!(!handoff::is_replay_tag(CLIPBOARDX_MASK_EXTRA_INFO));
 }
 
 #[test]

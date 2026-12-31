@@ -28,8 +28,24 @@ use super::{CLIPBOARDX_MASK_EXTRA_INFO, RUNTIME_HOOK_CONTROL_HWND};
 use crate::ffi::ime_text::{current_layout_is_cjk, own_window_ime_state};
 use crate::ffi::win32_hwnd::resolve_registered_main_hwnd;
 
-/// `dwExtraInfo` tag on re-injected keys; the hook counts them instead of routing them.
-pub(crate) const CLIPBOARDX_REPLAY_EXTRA_INFO: usize = 0x4342_5852;
+// Reserve a distinct range per batch, including keys refused by the injector.
+const SERIAL_MASK: usize = usize::MAX >> (usize::BITS / 2);
+const REPLAY_PREFIX: usize = (0x4342_5852 & SERIAL_MASK) << (usize::BITS / 2);
+static NEXT_SERIAL: AtomicUsize = AtomicUsize::new(1);
+
+pub(super) const fn is_replay_tag(tag: usize) -> bool {
+    tag & !SERIAL_MASK == REPLAY_PREFIX
+}
+
+pub(super) const fn replay_tag(serial: usize) -> usize {
+    REPLAY_PREFIX | (serial & SERIAL_MASK)
+}
+
+fn reserve_receipts(count: usize) -> usize {
+    let first = NEXT_SERIAL.fetch_add(count, Ordering::Relaxed);
+    EXPECTED_RECEIPT.set(Some(first));
+    first
+}
 pub(super) const WM_APP_HANDOFF_DRAIN: u32 = 0x80CC;
 pub(super) const WM_APP_HANDOFF_ABORT: u32 = 0x80CD;
 pub(super) const WM_APP_HANDOFF_RESET: u32 = 0x80CE;
@@ -56,6 +72,7 @@ thread_local! {
     static HOOK_SESSION: Cell<usize> = const { Cell::new(1) };
     static TIMER_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static REPLAY: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static EXPECTED_RECEIPT: Cell<Option<usize>> = const { Cell::new(None) };
     static GATE: RefCell<KeystrokeHandoffGate> = const { RefCell::new(KeystrokeHandoffGate::new()) };
 }
 
@@ -135,6 +152,7 @@ fn arm_liveness_timer() -> bool {
 }
 
 fn disarm_liveness_timer() {
+    EXPECTED_RECEIPT.set(None);
     TIMER_STARTED.set(None);
     if let Some(hwnd) = control_hwnd() {
         // SAFETY: Runs on the hook thread that owns the control window.
@@ -144,13 +162,18 @@ fn disarm_liveness_timer() {
     }
 }
 
-/// Hook thread: starts holding with `first` and waits for the panel to reach `wanted`.
-pub(super) fn begin(first: HeldKey, wanted: Option<ImeTextState>) -> bool {
+/// Hook thread: reserve the entire key sequence before publishing readiness.
+pub(super) fn begin(keys: &[HeldKey], wanted: Option<ImeTextState>) -> bool {
     let started = GATE.with(|gate| !gate.borrow().is_engaged());
     if started && !arm_liveness_timer() {
         return false;
     }
-    GATE.with(|gate| gate.borrow_mut().begin(first));
+    if !GATE.with(|gate| gate.borrow_mut().try_hold_sequence(keys)) {
+        if started {
+            disarm_liveness_timer();
+        }
+        return false;
+    }
     if !started {
         return true;
     }
@@ -190,12 +213,19 @@ pub(super) fn route_real_key(key: HeldKey) -> GateRoute {
 
 /// Hook thread: counts a re-injected key. Returns `true` when every held key has reached the
 /// panel.
-pub(super) fn on_replayed_key() -> bool {
+pub(super) fn on_replayed_key(tag: usize) -> bool {
     // The pending reset owns cleanup outside this re-entrant callback.
     if HOOK_SESSION.get() != PANEL_SESSION.load(Ordering::Acquire) {
         return false;
     }
+    let Some(expected) = EXPECTED_RECEIPT.get() else {
+        return false;
+    };
+    if tag != replay_tag(expected) {
+        return false;
+    }
     let progress = GATE.with(|gate| gate.borrow_mut().on_replayed_key());
+    EXPECTED_RECEIPT.set((progress == DrainProgress::InFlight).then_some(expected.wrapping_add(1)));
     match progress {
         DrainProgress::DrainAgain => {
             // Never inject from inside the hook callback: the next batch goes out from the
@@ -210,10 +240,6 @@ pub(super) fn on_replayed_key() -> bool {
         }
         DrainProgress::InFlight | DrainProgress::Ignored => false,
     }
-}
-
-fn replay_input(key: HeldKey) -> INPUT {
-    replay_input_with_extra(key, CLIPBOARDX_REPLAY_EXTRA_INFO)
 }
 
 fn replay_input_with_extra(key: HeldKey, extra_info: usize) -> INPUT {
@@ -318,7 +344,15 @@ pub(super) fn drain(expected_gen: usize, target: usize) -> HandoffOutcome {
         disarm_liveness_timer();
         return HandoffOutcome::None;
     };
-    let inputs: Vec<INPUT> = batch.iter().copied().map(replay_input).collect();
+    let first_serial = reserve_receipts(batch.len());
+    let inputs: Vec<INPUT> = batch
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, key)| {
+            replay_input_with_extra(key, replay_tag(first_serial.wrapping_add(index)))
+        })
+        .collect();
     // SAFETY: `inputs` holds fully initialized `INPUT_KEYBOARD` structs.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
     if sent < inputs.len() {
@@ -552,6 +586,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_duplicate_and_early_receipts_never_advance_the_next_batch() {
+        let previous = HOOK_SESSION.replace(PANEL_SESSION.load(Ordering::Acquire));
+        let old = reserve_receipts(4);
+        let fresh = reserve_receipts(2);
+        let keys = typed_key_sequence(0x41, 0xa0, 0x2a);
+        GATE.with(|gate| {
+            let mut gate = gate.borrow_mut();
+            assert!(gate.try_hold_sequence(&keys));
+            assert_eq!(gate.take_batch(), Some(keys.clone()));
+        });
+        let second = fresh.wrapping_add(1);
+        for serial in [old, old.wrapping_add(3), second] {
+            assert!(!on_replayed_key(replay_tag(serial)));
+            assert_eq!(EXPECTED_RECEIPT.get(), Some(fresh));
+        }
+        assert!(!on_replayed_key(replay_tag(fresh)));
+        assert!(!on_replayed_key(replay_tag(fresh)));
+        assert_eq!(EXPECTED_RECEIPT.get(), Some(second));
+        assert!(on_replayed_key(replay_tag(second)));
+        assert!(!on_replayed_key(replay_tag(second)));
+        assert_eq!(EXPECTED_RECEIPT.get(), None);
+        assert!(GATE.with(|gate| !gate.borrow().is_engaged()));
+        HOOK_SESSION.set(previous);
+    }
+
+    #[test]
     fn late_replay_receipt_cannot_finish_a_retired_session() {
         let previous = HOOK_SESSION.replace(PANEL_SESSION.load(Ordering::Acquire).wrapping_sub(1));
         GATE.with(|gate| {
@@ -559,7 +619,9 @@ mod tests {
             gate.begin(typed_key_sequence(0x41, 0xa0, 0x2a)[0]);
             assert!(gate.take_batch().is_some());
         });
-        let accepted = on_replayed_key();
+        let first = reserve_receipts(1);
+        let accepted = on_replayed_key(replay_tag(first));
+        assert_eq!(EXPECTED_RECEIPT.take(), Some(first));
         HOOK_SESSION.set(previous);
         assert!(!accepted);
         GATE.with(|gate| {

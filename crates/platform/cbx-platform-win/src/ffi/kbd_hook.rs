@@ -338,7 +338,9 @@ pub(crate) const fn is_power_resume_event(msg: u32, wparam: usize) -> bool {
 
 /// Classifies `KBDLLHOOKSTRUCT` `(flags, dwExtraInfo)` into hardware, external remapper, or self.
 pub(crate) const fn classify_hook_injection(flags_raw: u32, extra_info: usize) -> KeyInjectionKind {
-    if extra_info == CLIPBOARDX_MASK_EXTRA_INFO || extra_info == CLIPBOARDX_REPLAY_EXTRA_INFO {
+    if extra_info == CLIPBOARDX_MASK_EXTRA_INFO
+        || (flags_raw & LLKHF_INJECTED.0 != 0 && handoff::is_replay_tag(extra_info))
+    {
         KeyInjectionKind::SelfSynthesized
     } else if (flags_raw & LLKHF_INJECTED.0) != 0 {
         KeyInjectionKind::ExternalInjected
@@ -872,15 +874,16 @@ unsafe extern "system" fn power_watcher_wndproc(
             return LRESULT(0);
         }
         let keys = handoff::typed_key_sequence(wparam.0, u32::from(VK_LSHIFT.0), LSHIFT_SCAN_CODE);
-        if let Some((first, rest)) = keys.split_first() {
-            if !handoff::begin(*first, None) {
-                with_hook_handler(|handler| handler.on_text_handoff_released(&keys));
-                return LRESULT(0);
-            }
-            for key in rest {
-                let _ = handoff::route_real_key(*key);
-            }
+        let session = lparam.0 as usize;
+        if handoff::begin(&keys, None) {
             handoff::request_editor_paint();
+        } else {
+            // Return only the unsubmitted suffix, in order, with a single settlement.
+            let mut held = handoff::abort();
+            held.extend(keys);
+            if handoff::sync_session() == session {
+                with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+            }
         }
         return LRESULT(0);
     } else if msg == WM_TIMER && wparam.0 == handoff::HANDOFF_LIVENESS_TIMER_ID {
@@ -979,8 +982,8 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
     if code == HC_ACTION as i32
         && let Some(packet) = parse_raw_hook_packet(wparam, lparam)
     {
-        if packet.extra_info == CLIPBOARDX_REPLAY_EXTRA_INFO {
-            if handoff::on_replayed_key() {
+        if packet.injection.is_self_synthesized() && handoff::is_replay_tag(packet.extra_info) {
+            if handoff::on_replayed_key(packet.extra_info) {
                 with_hook_handler(|handler| handler.on_text_handoff_settled());
             }
         } else if !packet.injection.is_self_synthesized() {
@@ -1031,7 +1034,7 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
 
             if let Some(act) = action {
                 if let Some(request) = act.text_handoff {
-                    let armed = handoff::begin(held, request.wanted);
+                    let armed = handoff::begin(&[held], request.wanted);
                     with_hook_handler(|handler| handler.on_text_handoff_started());
                     if !armed {
                         with_hook_handler(|handler| handler.on_text_handoff_released(&[held]));
@@ -1251,9 +1254,8 @@ pub(crate) use inject::{sample_held_modifier_keys, send_native_key_tap, send_nat
 #[path = "kbd_hook_handoff.rs"]
 mod handoff;
 pub(crate) use handoff::{
-    CLIPBOARDX_REPLAY_EXTRA_INFO, check_panel_text_ready,
-    request_abort as request_text_handoff_abort, request_reset as request_text_handoff_reset,
-    request_typed_key_handoff, waiting_for_panel,
+    check_panel_text_ready, request_abort as request_text_handoff_abort,
+    request_reset as request_text_handoff_reset, request_typed_key_handoff, waiting_for_panel,
 };
 
 #[path = "kbd_hook_keymap.rs"]
